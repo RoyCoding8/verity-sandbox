@@ -189,7 +189,7 @@ test('Node file identity resolves directory aliases and keeps checkout-relative 
       symlinkSync(root, alias, process.platform === 'win32' ? 'junction' : 'dir');
       const result = run(alias, [path.join(alias, 'required.cjs')]);
       assert.equal(result.executed, 1);
-      assert.deepEqual(result.files, [realpathSync(path.join(root, 'required.cjs'))]);
+      assert.deepEqual(result.files, [realpathSync.native(path.join(root, 'required.cjs'))]);
       assert.deepEqual(result.case_ids, [JSON.stringify(['required.cjs', 'required'])]);
       assert.deepEqual(run(root, ['required.cjs']).case_ids, result.case_ids);
       if (process.platform === 'win32') {
