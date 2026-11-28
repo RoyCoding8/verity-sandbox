@@ -1,8 +1,10 @@
 import { run } from 'node:test';
 import path from 'node:path';
+import { realpathSync } from 'node:fs';
 import { inspect } from 'node:util';
 
-const files = process.argv.slice(2).map(file => path.resolve(file));
+const cwd = realpathSync(process.cwd());
+const files = process.argv.slice(2).map(file => realpathSync(path.resolve(file)));
 const result = { executed: 0, failed: 0, skipped: 0, files: [], case_ids: [] };
 const observed = new Set();
 const stream = run({ files });
@@ -16,8 +18,9 @@ for await (const event of stream) {
     const synthetic = data.file && data.name === data.file && data.line === 1 && data.column === 1;
     if (synthetic || data.details?.type === 'suite') continue;
     if (data.file) {
-      observed.add(path.resolve(data.file));
-      result.case_ids.push(JSON.stringify([path.relative(process.cwd(), data.file).split(path.sep).join('/'), data.name]));
+      const file = realpathSync(data.file);
+      observed.add(file);
+      result.case_ids.push(JSON.stringify([path.relative(cwd, file).split(path.sep).join('/'), data.name]));
     }
     if (data.skip || data.todo) result.skipped++;
     else result.executed++;

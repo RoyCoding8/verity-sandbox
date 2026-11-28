@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -73,6 +73,41 @@ test('unittest case identities survive target grouping, order, and checkout loca
     assert.deepEqual(run(candidate, targets), expected);
     assert.deepEqual(run(candidate, [...targets].reverse()), expected);
     assert.deepEqual(run(candidate, targets.map(target => path.join(candidate, target))), expected);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+
+test('Node file identity resolves directory aliases and keeps checkout-relative case IDs', () => {
+  const directory = mkdtempSync(path.join(tmpdir(), 'verity-node-alias-'));
+  const environment = { ...process.env };
+  delete environment.NODE_TEST_CONTEXT;
+  delete environment.NODE_OPTIONS;
+  const run = (cwd, files) => {
+    const output = spawnSync(process.execPath, [runner, ...files], { cwd, encoding: 'utf8', env: environment });
+    assert.equal(output.status, 0, `${output.stderr}\n${output.stdout}`);
+    return JSON.parse(output.stdout);
+  };
+  try {
+    for (const checkout of ['baseline', 'candidate']) {
+      const root = path.join(directory, checkout);
+      mkdirSync(root);
+      writeFileSync(path.join(root, 'required.cjs'), "const {test}=require('node:test');test('required',()=>{});");
+      writeFileSync(path.join(root, 'empty.cjs'), '');
+      const alias = path.join(directory, `${checkout}-alias`);
+      symlinkSync(root, alias, process.platform === 'win32' ? 'junction' : 'dir');
+      const result = run(alias, [path.join(alias, 'required.cjs')]);
+      assert.equal(result.executed, 1);
+      assert.deepEqual(result.files, [realpathSync(path.join(root, 'required.cjs'))]);
+      assert.deepEqual(result.case_ids, [JSON.stringify(['required.cjs', 'required'])]);
+      assert.deepEqual(run(root, ['required.cjs']).case_ids, result.case_ids);
+      const incomplete = spawnSync(process.execPath, [runner, path.join(alias, 'required.cjs'), path.join(alias, 'empty.cjs')], {
+        cwd: alias, encoding: 'utf8', env: environment,
+      });
+      assert.equal(incomplete.status, 1);
+      assert.equal(JSON.parse(incomplete.stdout).executed, 1);
+    }
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }
