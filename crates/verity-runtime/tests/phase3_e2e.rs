@@ -2,9 +2,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
-use verity_core::{
-    CheckerVerdict, CommitOid, GateError, RelPath, TaskId, VerdictStatus, VerifierKind,
-};
+use verity_core::{CheckerVerdict, CommitOid, RelPath, TaskId, VerdictStatus, VerifierKind};
 use verity_runtime::git::{
     commit_tree, commit_worktree_changes, create_worktree, read_ref, remove_worktree, run_git,
     update_ref_cas,

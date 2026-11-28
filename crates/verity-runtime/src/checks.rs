@@ -1261,7 +1261,11 @@ pub fn validate_verus(stdout: &str, success: bool) -> Result<(), String> {
     let (verified, errors) = summary
         .split_once(" verified, ")
         .ok_or("malformed Verus summary")?;
-    if verified.parse::<usize>().ok().filter(|n| *n > 0).is_none() || errors.trim() != "0 errors" {
+    let errors = errors
+        .trim()
+        .strip_suffix(" (partial verification with `--verify-*`)")
+        .unwrap_or(errors.trim());
+    if verified.parse::<usize>().ok().filter(|n| *n > 0).is_none() || errors != "0 errors" {
         return Err("Verus executed zero obligations or reported errors".into());
     }
     Ok(())
@@ -1435,10 +1439,16 @@ mod tests {
         let verified = "verification results:: 1 verified, 0 errors\n";
         assert!(validate_verus(verified, true).is_ok());
         assert!(validate_verus(verified, false).is_err());
+        let partial = "verification results:: 1 verified, 0 errors (partial verification with `--verify-*`)\n";
+        assert!(validate_verus(partial, true).is_ok());
+        assert!(validate_verus(partial, false).is_err());
         for output in [
             "",
             "verification results:: 0 verified, 0 errors\n",
             "verification results:: 1 verified, 1 errors\n",
+            "verification results:: 0 verified, 0 errors (partial verification with `--verify-*`)\n",
+            "verification results:: 1 verified, 1 errors (partial verification with `--verify-*`)\n",
+            "verification results:: 1 verified, 0 errors (unknown qualifier)\n",
             "verification results:: malformed\n",
         ] {
             assert!(validate_verus(output, true).is_err(), "{output}");
