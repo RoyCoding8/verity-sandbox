@@ -21,19 +21,19 @@ const source = readFileSync(new URL("../../../src-tauri/resources/verity-extensi
 const compiled = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText;
 let requestDeadline;
 function loadExtension(files = fsPromises) {
-const exports = {};
-new Function("exports", "require", "setTimeout", compiled)(exports, name => {
-  if (name === "node:path") return path;
-  if (name === "node:fs/promises") return files;
-  if (name === "node:os") return os;
-  if (name === "typebox") return { Type };
-  if (name === "@earendil-works/pi-coding-agent") return { truncateTail: content => ({ content }) };
-  throw new Error(`Unexpected extension dependency ${name}`);
-}, (callback, delay) => {
-  if (delay >= 120_000) requestDeadline = callback;
-  return setTimeout(callback, delay);
-});
-return exports;
+  const exports = {};
+  new Function("exports", "require", "setTimeout", compiled)(exports, name => {
+    if (name === "node:path") return path;
+    if (name === "node:fs/promises") return files;
+    if (name === "node:os") return os;
+    if (name === "typebox") return { Type };
+    if (name === "@earendil-works/pi-coding-agent") return { truncateTail: content => ({ content }) };
+    throw new Error(`Unexpected extension dependency ${name}`);
+  }, (callback, delay) => {
+    if (delay >= 120_000) requestDeadline = callback;
+    return setTimeout(callback, delay);
+  });
+  return exports;
 }
 const exports = loadExtension();
 
@@ -52,7 +52,7 @@ test("relative repositories resolve once against the Pi context for every tool",
           assert.equal(request.repo_path, options.cwd);
           return { code: 0, stdout: JSON.stringify({ schema_version: 1, task_id: "relative", mode: "audit", lifecycle: "completed", checking: "not_checked", reason: "Done" }), stderr: "" };
         }
-        return { code: 0, stdout: "{}", stderr: "" };
+        return { code: 0, stdout: args[0] === "results" ? "[]" : "{}", stderr: "" };
       },
     });
     const ctx = { cwd: path.resolve("pi session"), model: { provider: "p", id: "m" } };

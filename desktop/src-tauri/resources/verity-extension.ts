@@ -307,7 +307,7 @@ function registerVeritySubagentTools(pi: ExtensionAPI): void {
     }, { additionalProperties: false }),
     async execute(_id, params, signal, onUpdate, ctx) {
       if (!ctx.model) throw new Error("Select a provider and model before delegation");
-      const repo = params.repo_path?.trim() || ctx.cwd;
+      const repo = path.resolve(ctx.cwd, params.repo_path?.trim() || ".");
       const request = {
         repo_path: repo, task_id: params.task_id, goal: params.goal, retry_of: params.retry_of,
         execution: { provider: ctx.model.provider, model: ctx.model.id, thinking: ctx.thinkingLevel ?? pi.getThinkingLevel(), timeout_secs: params.timeout_secs, max_tool_calls: params.max_tool_calls },
@@ -352,7 +352,9 @@ function registerVeritySubagentTools(pi: ExtensionAPI): void {
         signal?.removeEventListener("abort", cancel);
         clearTimeout(deadline);
         await cancellation;
-        try { await unlink(requestFile); } finally { await rmdir(directory); }
+        try { await unlink(requestFile); }
+        catch (error) { if (!isRecord(error) || error.code !== "ENOENT") throw error; }
+        finally { await rmdir(directory); }
       }
       if (result.killed) {
         return { isError: true, content: [{ type: "text", text: formatSubagentOutput(result.stdout, result.stderr, result.code) }],
@@ -383,7 +385,7 @@ function registerVeritySubagentTools(pi: ExtensionAPI): void {
     description: "Request cooperative cancellation of one active task. Its controller stops native worker/checker groups and persists the result.",
     parameters: Type.Object({ repo_path: Type.Optional(Type.String()), task_id: Type.String({ minLength: 1 }) }, { additionalProperties: false }),
     async execute(_id, params, _signal, _onUpdate, ctx) {
-      const repo = params.repo_path?.trim() || ctx.cwd;
+      const repo = path.resolve(ctx.cwd, params.repo_path?.trim() || ".");
       const response = await pi.exec(verityBin, ["cancel", repo, params.task_id], { cwd: repo, timeout: 5_000 });
       if (response.code !== 0) throw new Error(formatSubagentOutput(response.stdout, response.stderr, response.code));
       return { content: [{ type: "text", text: response.stdout }], details: { cancellationRequested: true, taskId: params.task_id } };
@@ -394,7 +396,7 @@ function registerVeritySubagentTools(pi: ExtensionAPI): void {
     description: "Load persisted results for all four delegation modes. Legacy formal handoffs remain available through desktop review.",
     parameters: Type.Object({ repo_path: Type.Optional(Type.String()) }, { additionalProperties: false }),
     async execute(_id, params, signal, _onUpdate, ctx) {
-      const repo = params.repo_path?.trim() || ctx.cwd;
+      const repo = path.resolve(ctx.cwd, params.repo_path?.trim() || ".");
       const result = await pi.exec(verityBin, ["results", repo], { cwd: repo, signal, timeout: 10_000 });
       if (result.code !== 0) throw new Error(formatSubagentOutput(result.stdout, result.stderr, result.code));
       const results = parseCliJson(result.stdout);
@@ -407,7 +409,7 @@ function registerVeritySubagentTools(pi: ExtensionAPI): void {
     description: "Explicitly remove a retained worker worktree and matching candidate ref after review. Requires expected candidate identity. Runtime refuses active, dirty, changed, or unknown workspaces and preserves the result.",
     parameters: Type.Object({ repo_path: Type.Optional(Type.String()), task_id: Type.String(), expected_candidate: Type.String() }, { additionalProperties: false }),
     async execute(_id, params, signal, _onUpdate, ctx) {
-      const repo = params.repo_path?.trim() || ctx.cwd;
+      const repo = path.resolve(ctx.cwd, params.repo_path?.trim() || ".");
       const result = await pi.exec(verityBin, ["cleanup", repo, params.task_id, params.expected_candidate], { cwd: repo, signal, timeout: 30_000 });
       if (result.code !== 0) throw new Error(formatSubagentOutput(result.stdout, result.stderr, result.code));
       const cleanup = parseCliJson(result.stdout);
