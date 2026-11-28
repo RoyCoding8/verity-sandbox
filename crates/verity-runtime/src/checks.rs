@@ -329,8 +329,8 @@ fn version(
     let output = run(context, command(program, cwd).args(args), stem)?;
     if !output.status.success() {
         return Err(format!(
-            "unavailable: {program} version query failed: {}",
-            output.stderr.trim()
+            "unavailable: {program} version query failed ({}): {}{}",
+            output.status, output.stdout, output.stderr
         ));
     }
     let version = format!("{}{}", output.stdout, output.stderr)
@@ -457,10 +457,7 @@ pub fn run_test(context: &CheckContext<'_>, check: &TestCheck, index: usize) -> 
             .iter()
             .map(|target| inside(&project, target, false))
             .collect::<Result<Vec<_>, _>>()?;
-        let mut cmd;
-        let output;
-        let report;
-        match check.adapter {
+        let (output, report) = match check.adapter {
             TestAdapter::Node => {
                 result.version = Some(version(
                     context,
@@ -472,11 +469,12 @@ pub fn run_test(context: &CheckContext<'_>, check: &TestCheck, index: usize) -> 
                 let script = context.evidence.join("test-node.mjs");
                 fs::write(&script, include_str!("../resources/test-node.mjs"))
                     .map_err(|e| e.to_string())?;
-                cmd = command("node", &project);
+                let mut cmd = command("node", &project);
                 cmd.arg(script).args(&targets);
-                output = run(context, &mut cmd, &stem)?;
-                report = serde_json::from_str(output.stdout.trim())
+                let output = run(context, &mut cmd, &stem)?;
+                let report: Value = serde_json::from_str(output.stdout.trim())
                     .map_err(|e| format!("malformed Node event report: {e}"))?;
+                (output, report)
             }
             TestAdapter::Pytest | TestAdapter::Unittest => {
                 let python = std::env::var("VERITY_PYTHON").unwrap_or_else(|_| {
@@ -509,7 +507,7 @@ pub fn run_test(context: &CheckContext<'_>, check: &TestCheck, index: usize) -> 
                 let script = context.evidence.join("test-python.py");
                 fs::write(&script, include_str!("../resources/test-python.py"))
                     .map_err(|e| e.to_string())?;
-                cmd = command(&python, &project);
+                let mut cmd = command(&python, &project);
                 cmd.arg(script)
                     .arg(if check.adapter == TestAdapter::Pytest {
                         "pytest"
@@ -517,7 +515,7 @@ pub fn run_test(context: &CheckContext<'_>, check: &TestCheck, index: usize) -> 
                         "unittest"
                     })
                     .args(&targets);
-                output = run(context, &mut cmd, &stem)?;
+                let output = run(context, &mut cmd, &stem)?;
                 let reports: Vec<_> = output
                     .stdout
                     .lines()
@@ -526,8 +524,9 @@ pub fn run_test(context: &CheckContext<'_>, check: &TestCheck, index: usize) -> 
                 if reports.len() != 1 {
                     return Err("missing or duplicate Python runner report".into());
                 }
-                report = serde_json::from_str(reports[0])
+                let report = serde_json::from_str(reports[0])
                     .map_err(|e| format!("malformed Python report: {e}"))?;
+                (output, report)
             }
             TestAdapter::Vitest => {
                 if !project.join("package-lock.json").is_file()
@@ -565,15 +564,16 @@ pub fn run_test(context: &CheckContext<'_>, check: &TestCheck, index: usize) -> 
                     &[cli.to_str().ok_or("non-UTF8 Vitest path")?, "--version"],
                     &format!("{stem}-version"),
                 )?);
-                cmd = command("node", &project);
+                let mut cmd = command("node", &project);
                 cmd.arg(cli).args(["run", "--reporter=json"]).args(&targets);
-                output = run(context, &mut cmd, &stem)?;
+                let output = run(context, &mut cmd, &stem)?;
                 let value: Value = serde_json::from_str(output.stdout.trim())
                     .map_err(|e| format!("malformed Vitest JSON: {e}"))?;
-                report = normalize_vitest(&value, &targets, &project)?;
+                let report = normalize_vitest(&value, &targets, &project)?;
+                (output, report)
             }
             TestAdapter::Cargo => return Err("unsupported Cargo runner dispatch".into()),
-        }
+        };
         let observed = counts(&report)?;
         result.case_ids = report["case_ids"]
             .as_array()
@@ -1069,7 +1069,7 @@ pub fn run_formal(context: &CheckContext<'_>, check: &FormalCheck, index: usize)
                             context,
                             command(&program, &project)
                                 .arg(inside(&project, target, false)?)
-                                .args(["--verify-function", &obligation.name]),
+                                .args(["--verify-root", "--verify-function", &obligation.name]),
                             &format!("{stem}-{number}-{obligation_number}"),
                         )?;
                         validate_verus(&output.stdout, output.status.success())?;
@@ -1096,12 +1096,14 @@ pub fn run_formal(context: &CheckContext<'_>, check: &FormalCheck, index: usize)
                 validate_tlc_obligations(&cfg, &check.obligations)?;
                 let jar = std::env::var("VERITY_TLC_JAR")
                     .map_err(|_| "unavailable: VERITY_TLC_JAR is unset".to_string())?;
-                result.version = Some(version(
+                let help = run(
                     context,
-                    &project,
-                    "java",
-                    &["-cp", &jar, "tlc2.TLC", "-help"],
+                    command("java", &project).args(["-cp", &jar, "tlc2.TLC", "-help"]),
                     &format!("{stem}-version"),
+                )?;
+                result.version = Some(tlc_help_version(
+                    &format!("{}{}", help.stdout, help.stderr),
+                    help.status.code(),
                 )?);
                 let output = run(
                     context,
@@ -1347,6 +1349,22 @@ fn validate_tlc_obligations(config: &str, obligations: &[Obligation]) -> Result<
     Ok(())
 }
 
+fn tlc_help_version(output: &str, exit_code: Option<i32>) -> Result<String, String> {
+    let version = output.lines().find_map(|line| {
+        line.trim()
+            .strip_prefix("TLC - ")?
+            .split_once(" - Version ")
+            .map(|(_, version)| version.trim())
+            .filter(|version| !version.is_empty())
+    });
+    match (exit_code, version) {
+        (Some(0 | 1), Some(version)) => Ok(format!("TLC Version {version}")),
+        _ => Err(format!(
+            "unavailable: TLC help/version query failed (exit {exit_code:?}): {output}"
+        )),
+    }
+}
+
 pub fn validate_tlc(stdout: &str, success: bool) -> Result<(), String> {
     if !success
         || !stdout.contains("Model checking completed. No error has been found.")
@@ -1384,6 +1402,47 @@ mod tests {
         ));
         fs::create_dir(&directory).unwrap();
         directory
+    }
+
+    #[test]
+    fn tlc_help_exit_one_reports_version_without_establishing_a_model_pass() {
+        let help = "\nNAME\n\tTLC - provides model checking and simulation of TLA+ specifications - Version 2.19 of 08 August 2024\n\nSYNOPSIS\n\tTLC [options] SPEC\n";
+        assert_eq!(
+            tlc_help_version(help, Some(1)).unwrap(),
+            "TLC Version 2.19 of 08 August 2024"
+        );
+        assert!(tlc_help_version(help, Some(0)).is_ok());
+        assert!(validate_tlc(help, false).is_err());
+        assert!(validate_tlc(help, true).is_err());
+        for (output, exit_code) in [
+            (help, Some(2)),
+            (help, None),
+            ("", Some(1)),
+            ("TLC - model checker - Version ", Some(1)),
+            ("Error: Could not find or load main class tlc2.TLC", Some(1)),
+        ] {
+            assert!(
+                tlc_help_version(output, exit_code)
+                    .unwrap_err()
+                    .starts_with("unavailable:"),
+                "{output} {exit_code:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn verus_requires_a_successful_nonempty_error_free_summary() {
+        let verified = "verification results:: 1 verified, 0 errors\n";
+        assert!(validate_verus(verified, true).is_ok());
+        assert!(validate_verus(verified, false).is_err());
+        for output in [
+            "",
+            "verification results:: 0 verified, 0 errors\n",
+            "verification results:: 1 verified, 1 errors\n",
+            "verification results:: malformed\n",
+        ] {
+            assert!(validate_verus(output, true).is_err(), "{output}");
+        }
     }
 
     #[test]

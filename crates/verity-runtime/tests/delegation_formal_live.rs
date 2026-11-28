@@ -100,7 +100,7 @@ impl Fixture {
         let index = self.next_run.fetch_add(1, Ordering::Relaxed);
         let evidence = self.root.join(format!("evidence-{index}"));
         fs::create_dir(&evidence).unwrap();
-        run_formal(
+        let result = run_formal(
             &CheckContext {
                 repo: &self.repo,
                 checkout: &self.checkout,
@@ -110,7 +110,17 @@ impl Fixture {
             },
             check,
             index,
-        )
+        );
+        if result.outcome != CheckingOutcome::Passed {
+            eprintln!("formal check failed: {result:?}");
+            for path in &result.evidence {
+                match fs::read_to_string(path) {
+                    Ok(output) => eprintln!("{path}\n{output}"),
+                    Err(error) => eprintln!("{path}: {error}"),
+                }
+            }
+        }
+        result
     }
 }
 
