@@ -1439,7 +1439,7 @@ impl PiSessionSupervisor {
                                     if let Some(task) = args
                                         .get("task_id")
                                         .and_then(JsonValue::as_str)
-                                        .filter(|task| verity_core::TaskId::parse(*task).is_ok())
+                                        .filter(|task| verity_core::TaskId::parse(task).is_ok())
                                     {
                                         let repo = args
                                             .get("repo_path")

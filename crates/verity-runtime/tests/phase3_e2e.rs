@@ -11,8 +11,8 @@ use verity_runtime::git::{
 };
 use verity_runtime::handoff::{build_spec_handoff, extract_spec_only, RunLog};
 use verity_runtime::orchestrator::{
-    approve_and_merge, handoff_path_for, handoff_to_json, MergeResult, OrchestratorError,
-    PersistedHandoff,
+    approve_and_merge, handoff_path_for, handoff_to_json, worktree_path_for, MergeResult,
+    OrchestratorError, PersistedHandoff,
 };
 use verity_runtime::pi_rpc::{run_pi_prompt, PiRpcConfig, PiRpcError};
 

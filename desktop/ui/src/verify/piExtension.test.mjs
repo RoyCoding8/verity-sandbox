@@ -229,7 +229,7 @@ test("an active delegation tool executes the staged CLI and reports its argument
   assert.deepEqual(result.activeTools, verityTools);
   assert.equal(result.execution.isError, true);
   assert.notEqual(result.execution.details.exitCode, 0);
-  assert.match(result.execution.content[0].text, /task id.*invalid/i);
+  assert.match(result.execution.content[0].text, /path cannot contain '\.' or '\.\.' segments/);
   assert.equal(result.execution.details.verdictAvailable, false);
 });
 
