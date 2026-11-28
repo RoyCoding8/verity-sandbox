@@ -2,7 +2,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 
 const readTools = Object.freeze(["read", "grep", "find", "ls"]);
-const writeTools = Object.freeze([...readTools, "bash", "powershell", "write", "edit"]);
+const writeTools = Object.freeze([...readTools, "bash", ...(process.platform === "win32" ? ["powershell"] : []), "write", "edit"]);
 const modes = Object.freeze({ audit: readTools, tested: writeTools, formal: writeTools, unchecked: writeTools });
 
 function deny(reason) {

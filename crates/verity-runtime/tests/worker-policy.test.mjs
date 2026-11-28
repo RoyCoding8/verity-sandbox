@@ -30,6 +30,8 @@ for (const mode of writableModes) {
     const { root } = fixture(t);
     const policy = createWorkerPolicy({ mode, worktree: root });
     assert.ok(policy.allowedTools.includes("write") && policy.allowedTools.includes("edit"));
+    assert.ok(policy.allowedTools.includes("bash"));
+    assert.equal(policy.allowedTools.includes("powershell"), process.platform === "win32");
     const target = policy.resolve("nested/deeper/file.txt");
     await policy.operations.mkdir(path.dirname(target));
     await policy.operations.writeFile(target, "first long value");
@@ -314,6 +316,8 @@ export default async function probe(pi) {
         assert.deepEqual(fs.readdirSync(root).sort(), [".git", "hardlink.txt", "linked-dir"]);
       } else {
         assert.ok(result.active.includes("write") && result.active.includes("edit"));
+        assert.ok(result.active.includes("bash"));
+        assert.equal(result.active.includes("powershell"), process.platform === "win32");
         assert.equal(fs.readFileSync(path.join(root, "nested/file.txt"), "utf8"), "after");
         assert.match(result.write.content[0].text, /Successfully wrote/);
         assert.match(result.edit.details.patch, /^-before$/m);

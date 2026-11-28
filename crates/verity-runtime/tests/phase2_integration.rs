@@ -4,8 +4,8 @@ use std::process::Command;
 use verity_core::classify_kani_report;
 use verity_core::{CommitOid, RelPath, TaskId, VerdictStatus};
 use verity_runtime::git::{
-    changed_paths, commit_tree, commit_worktree_changes, create_worktree, git_common_dir,
-    merge_tree, read_ref, remove_worktree, update_ref_cas, GitError, MergeOutcome,
+    changed_paths, commit_tree, commit_worktree_changes, create_worktree, merge_tree, read_ref,
+    remove_worktree, update_ref_cas, GitError, MergeOutcome,
 };
 use verity_runtime::jail::{JailError, WorkspaceJail};
 use verity_runtime::verifiers::{hygiene_lint_lean, hygiene_lint_rust, parse_kani_json};
