@@ -13,7 +13,7 @@ const bootstrap = fileURLToPath(new URL("../resources/verity-worker.ts", import.
 const policyModule = fileURLToPath(new URL("../resources/worker-policy.mjs", import.meta.url));
 
 function fixture(t) {
-  const base = fs.realpathSync(fs.mkdtempSync(path.join(tmpdir(), "verity-worker-")));
+  const base = fs.realpathSync.native(fs.mkdtempSync(path.join(tmpdir(), "verity-worker-")));
   t.after(() => fs.rmSync(base, { recursive: true, force: true }));
   const root = path.join(base, "tree");
   const outside = path.join(base, "tree-other");
@@ -48,6 +48,7 @@ for (const mode of writableModes) {
     const badPaths = [sentinel, path.join(outside, "new.txt"), "../tree-other/sentinel.txt",
       ".git", ".git/config", ".verity/handoffs/fake.json", "nested/.GIT/config",
       "file:stream", "NUL", "aux.txt", "COM1.log", "file.", "file ", ".git.",
+      ...(process.platform === "win32" ? ["SHORT~1/file.txt"] : []),
       "C:sentinel.txt", "C:\\outside\\sentinel.txt", "\\\\host\\share\\sentinel.txt",
       "\\\\?\\C:\\sentinel.txt", "\\??\\C:\\sentinel.txt", "\\sentinel.txt", "bad\0name"];
     for (const target of badPaths) {

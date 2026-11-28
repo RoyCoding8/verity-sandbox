@@ -10,7 +10,7 @@ import { candidateToolCalls, prepareLanguageFixtures, validateCandidateToolResul
 
 const cli = path.resolve(process.env.VERITY_TEST_CLI || `target/debug/verity${process.platform === "win32" ? ".exe" : ""}`);
 assert.ok(existsSync(cli), `Build the CLI before running this check: ${cli}`);
-const tempRoot = realpathSync(tmpdir());
+const tempRoot = realpathSync.native(tmpdir());
 const fixture = mkdtempSync(path.join(tempRoot, "verity-delegation-"));
 const repo = path.join(fixture, "repo");
 const agent = path.join(fixture, "agent");
