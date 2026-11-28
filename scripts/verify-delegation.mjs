@@ -301,9 +301,10 @@ try {
   assert.ok(failed.worktree_path && existsSync(failed.worktree_path), "failed candidates must remain available");
   const formal = await execute({ repo_path: repo, task_id: "formal-missing-proof", goal: "Commit the code change but deliberately omit the required candidate model for this negative control.", execution, mode: { kind: "formal", ...shared, write_scope: ["src", "proof"], contract: { identity: "missing-proof-control", checks: [{ id: "required-proof", adapter: "tlc", project_dir: ".", targets: ["proof/Counter.tla", "proof/Counter.cfg"], obligations: [{ name: "TypeOK", statement: "x remains in the finite set {0, 1}" }], artifacts: [{ path: "proof/Counter.tla", content: formalModel }, { path: "proof/Counter.cfg", content: formalConfig }], scope: "model", assumptions: [], bounds: ["Two reachable states. No production-code correspondence claim."], allowed_axioms: [] }] } } }, env);
   assert.equal(formal.checking, "failed", "a worker answer without the required proof cannot pass");
-  assert.equal(formal.checks.length, 1);
-  assert.equal(formal.checks[0].unavailable, false, JSON.stringify(formal));
-  assert.match(formal.checks[0].reason, /missing target proof\/Counter\.tla:/);
+  assert.equal(formal.lifecycle, "failed", JSON.stringify(formal));
+  assert.match(formal.reason, /^missing target proof\/Counter\.tla:/);
+  assert.equal(formal.checks.length, 0, "Missing contract inputs must be rejected before a checker runs");
+  assert.equal(formal.checked_commit, null);
   assert.ok(formal.worktree_path && existsSync(formal.worktree_path));
   const verified = await execute({ repo_path: repo, task_id: "formal-success", goal: "Submit the exact assigned Counter model and configuration, commit them with the code change, and return the candidate SHA. Evidence concerns this model only.", execution, mode: { kind: "formal", ...shared, write_scope: ["src", "proof"], contract: { identity: "counter-model-v1", checks: [{ id: "counter-invariant", adapter: "tlc", project_dir: "proof", targets: ["Counter.tla", "Counter.cfg"], obligations: [{ name: "TypeOK", statement: "x remains in the finite set {0, 1}" }], artifacts: [{ path: "Counter.tla", content: formalModel }, { path: "Counter.cfg", content: formalConfig }], scope: "model", assumptions: [], bounds: ["Two reachable states. No production-code correspondence claim."], allowed_axioms: [] }] } } }, env);
   assert.equal(verified.lifecycle, "completed", JSON.stringify(verified));
