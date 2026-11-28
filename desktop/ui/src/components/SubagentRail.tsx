@@ -7,7 +7,6 @@ import {
   type SubagentMode,
   type SubagentStatus,
   type SubagentTaskItem,
-  type VerifierKind,
 } from "../types/verity";
 import {
   AlertIcon,
@@ -19,7 +18,7 @@ import {
   ShieldCheckIcon,
   TerminalIcon,
 } from "./Icons";
-import { Md3Select, type Md3SelectOption } from "./Md3Select";
+import { parseDelegationMode, parseModeKind } from "../types/delegation";
 import "./VerificationRail.css";
 
 export interface SubagentRailProps {
@@ -37,11 +36,6 @@ interface StatusPresentation {
   tone: StatusTone;
 }
 
-const VERIFIER_OPTIONS: readonly Md3SelectOption[] = [
-  { value: "kani", label: "Rust + Kani" },
-  { value: "lean", label: "Lean 4" },
-];
-
 function statusPresentation(status: SubagentStatus): StatusPresentation {
   switch (status) {
     case "running":
@@ -52,6 +46,7 @@ function statusPresentation(status: SubagentStatus): StatusPresentation {
       return { label: "Approved", tone: "success" };
     case "merged":
       return { label: "Merged", tone: "success" };
+    case "completed":
     case "completed_readonly":
       return { label: "Done", tone: "neutral" };
     case "rejected":
@@ -134,11 +129,18 @@ export function SubagentRail({
   spawning = false,
 }: SubagentRailProps) {
   const [formOpen, setFormOpen] = useState(false);
-  const [mode, setMode] = useState<SubagentMode>("write");
+  const [mode, setMode] = useState<SubagentMode>("tested");
   const [taskId, setTaskId] = useState("");
   const [goal, setGoal] = useState("");
   const [scopeInput, setScopeInput] = useState("");
-  const [verifier, setVerifier] = useState<VerifierKind>("kani");
+  const [baseRef, setBaseRef] = useState("HEAD");
+  const [forbidden, setForbidden] = useState("");
+  const [acceptance, setAcceptance] = useState("");
+  const [checkJson, setCheckJson] = useState("[]");
+  const [contractJson, setContractJson] = useState('{"identity":"","checks":[]}');
+  const [exceptionReason, setExceptionReason] = useState("");
+  const [timeoutSecs, setTimeoutSecs] = useState(300);
+  const [maxToolCalls, setMaxToolCalls] = useState(64);
   const [formError, setFormError] = useState<string | null>(null);
 
   const activeTasks = tasks.filter((t) => isActiveStatus(t.status));
@@ -156,60 +158,43 @@ export function SubagentRail({
       return;
     }
 
-    if (mode === "readonly") {
+    try {
+      const trimmedId = taskId.trim();
+      if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(trimmedId)) throw new Error("Use a unique kebab-case task ID.");
+      if (!Number.isSafeInteger(timeoutSecs) || timeoutSecs <= 0 || !Number.isSafeInteger(maxToolCalls) || maxToolCalls <= 0) throw new Error("Budgets must be positive integers.");
+      const workspace = { base_ref: baseRef.trim(), write_scope: parseScopeInput(scopeInput), forbidden: parseScopeInput(forbidden) };
+      const rawMode = mode === "audit" ? { kind: mode }
+        : mode === "tested" ? { kind: mode, ...workspace, acceptance, checks: JSON.parse(checkJson) }
+        : mode === "formal" ? { kind: mode, ...workspace, contract: JSON.parse(contractJson) }
+        : { kind: mode, ...workspace, exception_reason: exceptionReason };
+      const parsed = parseDelegationMode(rawMode);
       setFormError(null);
-      void onSpawnSubagent({ mode: "readonly", goal: trimmedGoal });
-      setGoal("");
-      setFormOpen(false);
-      return;
-    }
-
-    const trimmedId = taskId.trim();
-    const writeScope = parseScopeInput(scopeInput);
-    if (trimmedId.length === 0) {
-      setFormError("Write subagents require a task ID for their worktree.");
-      return;
-    }
-    if (writeScope.length === 0) {
-      setFormError("Specify at least one relative path in write scope.");
-      return;
-    }
-
-    setFormError(null);
-    void onSpawnSubagent({
-      mode: "write",
-      taskId: trimmedId,
-      goal: trimmedGoal,
-      writeScope,
-      verifier,
-    });
-    setTaskId("");
-    setGoal("");
-    setScopeInput("");
-    setFormOpen(false);
+      void Promise.resolve(onSpawnSubagent({ taskId: trimmedId, goal: trimmedGoal, mode: parsed, timeoutSecs, maxToolCalls }))
+        .catch(error => setFormError(String(error)));
+    } catch (error) { setFormError(error instanceof Error ? error.message : String(error)); }
   }
 
   function renderTaskCard(task: SubagentTaskItem) {
     const selected = task.taskId === selectedTaskId;
     const statusInfo = statusPresentation(task.status);
     const toolRatio = budgetRatio(
-      task.budget.toolCallsUsed,
-      task.budget.toolCallsLimit
+      task.budget?.toolCallsUsed ?? 0,
+      task.budget?.toolCallsLimit ?? 0
     );
     const clockRatio = budgetRatio(
-      task.budget.wallClockSecsUsed,
-      task.budget.wallClockSecsLimit
+      task.budget?.wallClockSecsUsed ?? 0,
+      task.budget?.wallClockSecsLimit ?? 0
     );
     const maxSeverity = ratioSeverity(Math.max(toolRatio, clockRatio));
-    const showMeters = selected || task.status === "running";
+    const showMeters = task.budget !== null && task.budget.toolCallsLimit > 0 && task.budget.wallClockSecsLimit > 0 && (selected || task.status === "running");
     const headline =
       task.goal.trim().length > 0 ? task.goal.trim() : task.taskId;
     const verifierText =
       task.verifier !== null
         ? formatVerifierLabel(task.verifier)
-        : task.mode === "readonly"
-          ? "Read-Only"
-          : "Worktree";
+        : task.mode === "audit"
+          ? "Audit"
+          : task.mode;
 
     return (
       <button
@@ -260,8 +245,7 @@ export function SubagentRail({
                   : ""
             }`}
           >
-            {task.budget.toolCallsUsed}/{task.budget.toolCallsLimit} tools ·{" "}
-            {formatDurationSecs(task.budget.wallClockSecsUsed)}
+            {task.budget ? `${task.budget.toolCallsUsed} tools · ${formatDurationSecs(task.budget.wallClockSecsUsed)}` : "Usage not recorded"}
           </span>
         </div>
 
@@ -269,13 +253,13 @@ export function SubagentRail({
           <div className="vr-budget-block">
             <BudgetMeter
               label="Tool calls"
-              valueText={`${task.budget.toolCallsUsed}/${task.budget.toolCallsLimit}`}
+              valueText={`${task.budget?.toolCallsUsed ?? 0}/${task.budget?.toolCallsLimit ?? 0}`}
               ratio={toolRatio}
               icon="tools"
             />
             <BudgetMeter
               label="Wall clock"
-              valueText={`${formatDurationSecs(task.budget.wallClockSecsUsed)} / ${formatDurationSecs(task.budget.wallClockSecsLimit)}`}
+              valueText={`${formatDurationSecs(task.budget?.wallClockSecsUsed ?? 0)} / ${formatDurationSecs(task.budget?.wallClockSecsLimit ?? 0)}`}
               ratio={clockRatio}
               icon="clock"
             />
@@ -321,70 +305,35 @@ export function SubagentRail({
       {formOpen && onSpawnSubagent && (
         <form className="vr-spawn-form" onSubmit={handleSpawnSubmit}>
           <div className="vr-segmented" role="group" aria-label="Subagent mode">
-            <button
-              type="button"
-              className={`vr-segmented-btn${mode === "readonly" ? " is-active" : ""}`}
-              aria-pressed={mode === "readonly"}
-              onClick={() => setMode("readonly")}
-            >
-              <TerminalIcon size={13} />
-              Read-Only
-            </button>
-            <button
-              type="button"
-              className={`vr-segmented-btn${mode === "write" ? " is-active" : ""}`}
-              aria-pressed={mode === "write"}
-              onClick={() => setMode("write")}
-            >
-              <ShieldCheckIcon size={13} />
-              Write · Worktree
-            </button>
+            {(["audit", "tested", "formal", "unchecked"] satisfies SubagentMode[]).map(kind => (
+              <button type="button" key={kind} className={`vr-segmented-btn${mode === kind ? " is-active" : ""}`}
+                aria-pressed={mode === kind} onClick={() => setMode(parseModeKind(kind))}>{kind === "unchecked" ? "Unchecked" : kind}</button>
+            ))}
           </div>
-
-          {mode === "write" && (
-            <>
-              <div className="vr-field-grid">
-                <label className="vr-field">
-                  Task ID
-                  <input
-                    type="text"
-                    className="vr-input vr-input--mono"
-                    value={taskId}
-                    onChange={(e) => setTaskId(e.target.value)}
-                    placeholder="task-safe-sub"
-                  />
-                </label>
-
-                <label className="vr-field" htmlFor="vr-verifier-select">
-                  Verifier
-                  <Md3Select
-                    id="vr-verifier-select"
-                    variant="field"
-                    placement="bottom"
-                    ariaLabel="Verifier"
-                    value={verifier}
-                    options={VERIFIER_OPTIONS}
-                    onChange={(next) => {
-                      if (next === "kani" || next === "lean") {
-                        setVerifier(next);
-                      }
-                    }}
-                  />
-                </label>
-              </div>
-
-              <label className="vr-field">
-                Write scope (comma-separated paths)
-                <input
-                  type="text"
-                  className="vr-input vr-input--mono"
-                  value={scopeInput}
-                  onChange={(e) => setScopeInput(e.target.value)}
-                  placeholder="crates/verity-core/src/scope.rs"
-                />
-              </label>
-            </>
-          )}
+          <p className="vr-empty-state">{mode === "audit" ? "Audit has no worktree or edit/write tools." : "The harness creates the worktree automatically. Dedicated edit/write tools are restricted to it. Shell remains cooperative; no OS sandbox."}</p>
+          <label className="vr-field">Task ID<input className="vr-input" value={taskId} onChange={e => setTaskId(e.target.value)} placeholder="unique-task-id" required /></label>
+          {mode !== "audit" && <>
+            <label className="vr-field">Base ref<input className="vr-input" value={baseRef} onChange={e => setBaseRef(e.target.value)} required /></label>
+            <label className="vr-field">Write scope (relative paths)<input className="vr-input" value={scopeInput} onChange={e => setScopeInput(e.target.value)} required /></label>
+            <label className="vr-field">Forbidden paths<input className="vr-input" value={forbidden} onChange={e => setForbidden(e.target.value)} /></label>
+          </>}
+          {mode === "tested" && <>
+            <label className="vr-field">Acceptance requirements<textarea className="vr-textarea" value={acceptance} onChange={e => setAcceptance(e.target.value)} required /></label>
+            <label className="vr-field">Required check entries (JSON)<textarea className="vr-textarea" value={checkJson} onChange={e => setCheckJson(e.target.value)} required /></label>
+            <p className="vr-empty-state">Supported combinations: JavaScript with node or vitest; TypeScript with vitest; Python with pytest or unittest; Rust with cargo. Each entry requires id, language, adapter, project_dir, targets. protected_paths freezes baseline artifacts. Cargo targets use lib or test:name. No arbitrary commands.</p>
+          </>}
+          {mode === "formal" && <>
+            <label className="vr-field">Main-owned formal contract (JSON)<textarea className="vr-textarea" value={contractJson} onChange={e => setContractJson(e.target.value)} required /></label>
+            <p className="vr-empty-state">Contract has identity and checks. Each check declares id, adapter (kani, lean, verus, tlc), project_dir, targets, obligations (name/statement), artifacts (path/content), scope (code/model/correspondence), assumptions, bounds, and allowed_axioms. Formal review and merge approval remain separate.</p>
+          </>}
+          {mode === "unchecked" && <>
+            <p className="vr-form-error" role="alert">Unchecked is discouraged. Stop and use a checked mode unless supported checks genuinely cannot apply. Completion carries no verification claim.</p>
+            <label className="vr-field">Exception reason<textarea className="vr-textarea" value={exceptionReason} onChange={e => setExceptionReason(e.target.value)} required /></label>
+          </>}
+          <div className="vr-field-grid">
+            <label className="vr-field">Timeout seconds<input type="number" min="1" className="vr-input" value={timeoutSecs} onChange={e => setTimeoutSecs(Number(e.target.value))} /></label>
+            <label className="vr-field">Tool call limit<input type="number" min="1" className="vr-input" value={maxToolCalls} onChange={e => setMaxToolCalls(Number(e.target.value))} /></label>
+          </div>
 
           <label className="vr-field">
             Goal
@@ -393,9 +342,9 @@ export function SubagentRail({
               value={goal}
               onChange={(e) => setGoal(e.target.value)}
               placeholder={
-                mode === "readonly"
-                  ? "Audit read-only sandbox mount configuration..."
-                  : "Implement checked subtraction and add kani::cover! probes..."
+                mode === "audit"
+                  ? "Inspect code and report findings..."
+                  : "Implement the change and submit the required evidence..."
               }
             />
           </label>
@@ -417,10 +366,10 @@ export function SubagentRail({
                 <RefreshIcon size={14} />
                 Spawning…
               </>
-            ) : mode === "readonly" ? (
-              "Run Read-Only Subagent"
+            ) : mode === "audit" ? (
+              "Run Audit"
             ) : (
-              "Spawn Isolated Write Subagent"
+              "Delegate in Automatic Worktree"
             )}
           </button>
         </form>
@@ -428,8 +377,7 @@ export function SubagentRail({
 
       {tasks.length === 0 ? (
         <div className="vr-empty-state">
-          No subagents yet. Spawn a Read-Only audit or an isolated Write
-          worktree task.
+          No subagents yet. Choose audit, tested, formal, or discouraged unchecked delegation.
         </div>
       ) : (
         <>

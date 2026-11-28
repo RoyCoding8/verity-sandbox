@@ -1,3 +1,4 @@
+import type { DelegationMode, DelegationResult, ModeKind } from "./delegation";
 /**
  * Domain types and boundary parsers for Verity's formal-verification UI.
  * Wire shapes mirror `desktop/src-tauri/src/verity_bridge.rs` and
@@ -40,12 +41,6 @@ export interface HandoffView {
   spec_digest: string;
 }
 
-export interface ReadOnlyResponse {
-  summary: string;
-  tool_calls: number;
-  settled: boolean;
-}
-
 export interface MergeResponse {
   status: "merged" | "conflict";
   commit: string | null;
@@ -53,17 +48,7 @@ export interface MergeResponse {
   conflicts: string[];
 }
 
-export interface SpawnWriteTaskInput {
-  repo_path: string;
-  task_id: string;
-  base_ref: string;
-  write_scope: string[];
-  forbidden?: string[];
-  verifier: VerifierKind;
-  goal: string;
-}
-
-export type SubagentMode = "readonly" | "write";
+export type SubagentMode = ModeKind;
 
 export type SubagentStatus =
   | "running"
@@ -72,6 +57,7 @@ export type SubagentStatus =
   | "merged"
   | "rejected"
   | "completed_readonly"
+  | "completed"
   | "failed";
 
 export interface SubagentBudget {
@@ -81,32 +67,29 @@ export interface SubagentBudget {
   wallClockSecsLimit: number;
 }
 
-export interface SubagentTaskItem {
+interface SubagentTaskDetails {
   taskId: string;
   goal: string;
-  mode: SubagentMode;
   status: SubagentStatus;
   verifier: VerifierKind | null;
   worktreePath: string | null;
   writeScope: string[];
-  budget: SubagentBudget;
-  handoff?: HandoffView;
+  budget: SubagentBudget | null;
   diffText?: string;
-  readonlySummary?: string;
 }
 
-export type SpawnSubagentRequest =
-  | {
-      mode: "readonly";
-      goal: string;
-    }
-  | {
-      mode: "write";
-      taskId: string;
-      goal: string;
-      writeScope: string[];
-      verifier: VerifierKind;
-    };
+export type SubagentTaskItem = SubagentTaskDetails & (
+  | { mode: "formal"; handoff: HandoffView; result?: never }
+  | { mode: SubagentMode; result: DelegationResult; handoff?: never }
+);
+
+export type SpawnSubagentRequest = {
+  taskId: string;
+  goal: string;
+  mode: DelegationMode;
+  timeoutSecs: number;
+  maxToolCalls: number;
+};
 
 export type MergeTreeStatus =
   | { kind: "clean" }
