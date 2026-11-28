@@ -1182,6 +1182,36 @@ pub struct PiAppState {
 }
 
 impl PiAppState {
+    pub fn delegation_selection(
+        &self,
+        expected: &verity_core::delegation::Execution,
+    ) -> Result<Vec<(String, String)>, String> {
+        let selected = self
+            .inner
+            .selected_model
+            .lock()
+            .map_err(|_| "Model selection unavailable")?
+            .clone()
+            .ok_or("Select a model before delegation")?;
+        let thinking = *self
+            .inner
+            .thinking_level
+            .lock()
+            .map_err(|_| "Thinking selection unavailable")?;
+        if selected.provider != expected.provider
+            || selected.model_id != expected.model
+            || expected.thinking.as_deref() != Some(thinking.as_str())
+        {
+            return Err("Model or thinking selection changed; refresh and retry delegation".into());
+        }
+        let mut store = ProviderStore::load(&self.inner.provider_store_path)
+            .map_err(|_| "Could not read selected provider configuration")?;
+        store
+            .profiles
+            .retain(|profile| profile.id == selected.provider);
+        Ok(build_pi_provider_env(&store))
+    }
+
     /// Creates default desktop state using the persisted project registry and standard provider store.
     pub fn new_default() -> Self {
         let default_cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
@@ -4330,6 +4360,84 @@ lines.on("line", (line) => {
             validate_external_open_url("https://[::1]:3000/path?x=1&y=2").unwrap(),
             "https://[::1]:3000/path?x=1&y=2"
         );
+    }
+
+    #[test]
+    fn delegation_selection_rejects_stale_settings_and_only_supplies_selected_provider() {
+        let dir = unique_temp_dir("delegation-selection");
+        let store_path = dir.join("providers.json");
+        let mut store = ProviderStore::default();
+        for id in ["selected", "unrelated"] {
+            store
+                .upsert(ProviderProfileInput {
+                    id: id.into(),
+                    name: id.into(),
+                    api: "openai-completions".into(),
+                    base_url: "http://127.0.0.1:8000/v1".into(),
+                    sign_in_url: None,
+                    models: vec!["fixture-model".into()],
+                    api_key: Some(format!("fixture-{id}-key")),
+                })
+                .unwrap();
+        }
+        store.save_atomic(&store_path).unwrap();
+        let state = PiAppState::with_config(
+            dir.clone(),
+            store_path,
+            PiSessionConfig {
+                program: "/nonexistent/verity-missing-pi-binary".into(),
+                args: vec![],
+                cwd: dir.clone(),
+                env: vec![],
+                command_timeout: Duration::from_secs(1),
+                no_session: false,
+            },
+        );
+        let expected = verity_core::delegation::Execution {
+            provider: "selected".into(),
+            model: "fixture-model".into(),
+            thinking: Some("high".into()),
+            timeout_secs: 10,
+            max_tool_calls: 3,
+        };
+        assert!(state.delegation_selection(&expected).is_err());
+        *state.inner.selected_model.lock().unwrap() = Some(ModelOption {
+            provider: expected.provider.clone(),
+            model_id: expected.model.clone(),
+            label: "Fixture".into(),
+        });
+        *state.inner.thinking_level.lock().unwrap() = ThinkingLevel::High;
+        let env = state.delegation_selection(&expected).unwrap();
+        let metadata = &env
+            .iter()
+            .find(|(key, _)| key == "VERITY_DESKTOP_PROVIDERS")
+            .unwrap()
+            .1;
+        assert!(metadata.contains("selected"));
+        assert!(!metadata.contains("unrelated"));
+        assert!(!metadata.contains("fixture-selected-key"));
+        assert!(env.iter().any(|(_, value)| value == "fixture-selected-key"));
+        assert!(!env
+            .iter()
+            .any(|(_, value)| value == "fixture-unrelated-key"));
+        for stale in [
+            verity_core::delegation::Execution {
+                provider: "unrelated".into(),
+                ..expected.clone()
+            },
+            verity_core::delegation::Execution {
+                model: "different".into(),
+                ..expected.clone()
+            },
+            verity_core::delegation::Execution {
+                thinking: Some("low".into()),
+                ..expected.clone()
+            },
+        ] {
+            assert!(state.delegation_selection(&stale).is_err());
+        }
+        assert!(!state.has_live_supervisor());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

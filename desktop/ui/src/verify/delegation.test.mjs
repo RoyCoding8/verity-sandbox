@@ -1,0 +1,90 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { createServer } from "vite";
+
+const result = {
+  schema_version: 1, task_id: "fixture", mode: "tested", lifecycle: "completed", checking: "passed",
+  reason: "Independent checker completed", provider: "fixture-provider", model: "chosen-model", thinking: "high",
+  worktree_path: "C:/actual-worker/fixture", base_commit: "a".repeat(40), candidate_commit: "b".repeat(40),
+  checked_commit: "b".repeat(40), request_digest: "c".repeat(64),
+  checks: [{ id: "required", outcome: "passed", reason: "2 executed", unavailable: false, executed: 2,
+    failed: 0, skipped: 0, version: "Node fixture", evidence: ["checker/output.json"], scope: null, assumptions: [], bounds: [] }],
+  evidence: ["submission.json"], summary: "Candidate retained", elapsed_ms: 4321, tool_calls: 7, cleaned_up: false,
+  claim_limits: ["Tests do not prove complete task coverage"],
+};
+
+test("four-mode desktop boundaries and review preserve runtime evidence", async t => {
+  const server = await createServer({ root: fileURLToPath(new URL("../..", import.meta.url)),
+    server: { middlewareMode: true, ws: false }, optimizeDeps: { noDiscovery: true, include: [] }, appType: "custom", logLevel: "error" });
+  t.after(() => server.close());
+  const { parseDelegationResult, parseDelegationMode } = await server.ssrLoadModule("/src/types/delegation.ts");
+  const { delegationTask } = await server.ssrLoadModule("/src/types/delegationTask.ts");
+  const { DelegationReview } = await server.ssrLoadModule("/src/components/DelegationReview.tsx");
+  const { SubagentRail } = await server.ssrLoadModule("/src/components/SubagentRail.tsx");
+  const { tauriApi } = await server.ssrLoadModule("/src/api/tauri.ts");
+  const workspace = { base_ref: "HEAD", write_scope: ["src"], forbidden: ["secrets"] };
+  const check = { id: "node-check", language: "javascript", adapter: "node", project_dir: ".", targets: ["test/required.test.js"], protected_paths: ["package.json"] };
+  assert.deepEqual(parseDelegationMode({ kind: "audit" }), { kind: "audit" });
+  assert.equal(parseDelegationMode({ kind: "tested", ...workspace, acceptance: "Required behavior", checks: [check] }).kind, "tested");
+  assert.equal(parseDelegationMode({ kind: "formal", ...workspace, contract: { identity: "contract-v1", checks: [{
+    id: "proof", adapter: "lean", project_dir: ".", targets: ["Proof.lean"], obligations: [{ name: "safe", statement: "True" }],
+    artifacts: [{ path: "Proof.lean", content: "theorem safe : True := by trivial" }], scope: "model", assumptions: [], bounds: [], allowed_axioms: [],
+  }] } }).kind, "formal");
+  assert.equal(parseDelegationMode({ kind: "unchecked", ...workspace, exception_reason: "Unsupported runner" }).kind, "unchecked");
+  for (const mode of [
+    { kind: "future" }, { kind: "unchecked", ...workspace, exception_reason: " " },
+    { kind: "tested", ...workspace, acceptance: "Behavior", checks: [] },
+    { kind: "tested", ...workspace, acceptance: "Behavior", checks: [{ ...check, language: "typescript", adapter: "node" }] },
+    { kind: "tested", ...workspace, acceptance: "Behavior", checks: [{ ...check, adapter: "echo success" }] },
+    { kind: "formal", ...workspace, contract: { identity: "x", checks: [] } },
+    { kind: "tested", ...workspace, acceptance: "Behavior", checks: [{ ...check, command: "echo pass" }] },
+  ]) assert.throws(() => parseDelegationMode(mode));
+
+  assert.deepEqual(parseDelegationResult(result), result);
+  for (const patch of [
+    { mode: "unknown" }, { mode: "unchecked" }, { mode: "audit" }, { schema_version: 9 },
+    { lifecycle: "unknown" }, { checking: "pass" }, { checked_commit: "d".repeat(40) }, { checks: [] },
+    { checks: [{ ...result.checks[0], executed: 0 }] }, { checks: [{ ...result.checks[0], skipped: 1 }] },
+    { checks: [{ ...result.checks[0], unavailable: true }] }, { checks: [{ ...result.checks[0], outcome: "failed" }] },
+    { elapsed_ms: -1 }, { tool_calls: "7" }, { request_digest: "fake" }, { candidate_commit: "not-a-sha" }, { cleaned_up: "true" },
+  ]) assert.throws(() => parseDelegationResult({ ...result, ...patch }), JSON.stringify(patch));
+
+  const task = delegationTask(parseDelegationResult(result));
+  assert.equal(task.worktreePath, result.worktree_path);
+  assert.equal(task.budget.toolCallsUsed, 7);
+  assert.equal(task.budget.wallClockSecsUsed, 4.321);
+  assert.equal(task.handoff, undefined);
+  assert.equal(delegationTask({ ...result, checking: "failed" }).status, "failed");
+  for (const mode of ["audit", "tested", "formal", "unchecked"]) {
+    const sample = parseDelegationResult({ ...result, mode,
+      checking: mode === "audit" || mode === "unchecked" ? "not_checked" : "passed",
+      worktree_path: mode === "audit" ? null : result.worktree_path,
+      checked_commit: mode === "audit" || mode === "unchecked" ? null : result.checked_commit,
+      checks: mode === "audit" || mode === "unchecked" ? [] : result.checks });
+    const html = renderToStaticMarkup(createElement(DelegationReview, { result: sample, onCleanup: async () => {} }));
+    assert.ok(html.includes(result.reason));
+    if (sample.checked_commit) assert.ok(html.includes(result.checked_commit));
+    assert.ok(html.includes(result.request_digest));
+    assert.ok(html.includes("4321"));
+    if (sample.checks.length) assert.ok(html.includes("checker/output.json"));
+    assert.ok(html.includes("Tests do not prove complete task coverage"));
+    assert.equal(html.includes("Approve Spec for Merge"), false);
+    if (mode === "audit") assert.ok(html.includes("No worktree (audit)"));
+    else {
+      assert.ok(html.includes(result.worktree_path));
+      assert.match(html, /<button[^>]*disabled=""[^>]*>Remove reviewed worker worktree/);
+    }
+  }
+  const cleaned = renderToStaticMarkup(createElement(DelegationReview, { result: { ...result, cleaned_up: true }, onCleanup: async () => {} }));
+  assert.ok(cleaned.includes("(cleaned up)"));
+  assert.match(cleaned, /<button[^>]*disabled=""[^>]*>Worker cleaned up/);
+  const rail = renderToStaticMarkup(createElement(SubagentRail, { tasks: [task], selectedTaskId: task.taskId, onSelectTask() {} }));
+  assert.ok(rail.includes("7 tools"));
+  await assert.rejects(tauriApi.delegate({}), /No worker or checker ran/);
+  await assert.rejects(tauriApi.cleanupDelegation("repo", "task", result.candidate_commit), /native runtime/);
+  await assert.rejects(tauriApi.approveAndMergeHandoff({}), /native runtime/);
+  assert.deepEqual(await tauriApi.listDelegationResults("repo"), []);
+});

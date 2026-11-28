@@ -1,0 +1,14 @@
+import type { DelegationResult } from "./delegation";
+import type { SpawnSubagentRequest, SubagentTaskItem } from "./verity";
+
+export function delegationTask(result: DelegationResult, request?: SpawnSubagentRequest): SubagentTaskItem {
+  return {
+    taskId: result.task_id, goal: request?.goal ?? result.task_id, mode: result.mode,
+    status: result.lifecycle === "completed" && result.checking !== "failed" ? "completed" : "failed",
+    verifier: null, worktreePath: result.worktree_path,
+    writeScope: request && request.mode.kind !== "audit" ? request.mode.write_scope : [],
+    budget: { toolCallsUsed: result.tool_calls, toolCallsLimit: request?.maxToolCalls ?? 0,
+      wallClockSecsUsed: result.elapsed_ms / 1000, wallClockSecsLimit: request?.timeoutSecs ?? 0 },
+    result,
+  };
+}
