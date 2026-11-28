@@ -160,7 +160,7 @@ async function executeThroughMcp(request, env) {
   try {
     const catalog = await rpc(1, "tools/list");
     const tools = catalog.result.tools.map(tool => tool.name);
-    for (const name of ["verity_delegate", "verity_results", "verity_review", "verity_cleanup"]) assert.ok(tools.includes(name), name);
+    for (const name of ["verity_delegate", "verity_results", "verity_review", "verity_cleanup", "verity_cancel"]) assert.ok(tools.includes(name), name);
     const response = await rpc(2, "tools/call", { name: "verity_delegate", arguments: request });
     assert.equal(response.result.isError, false, JSON.stringify(response));
     const result = JSON.parse(response.result.content[0].text);
@@ -232,7 +232,7 @@ export default function probe(pi) {
     if (fixtureError) throw fixtureError;
     assert.ok(existsSync(resultPath), stderr);
     const observed = JSON.parse(readFileSync(resultPath, "utf8"));
-    for (const name of ["verity_delegate", "verity_list_results", "verity_cleanup"]) assert.ok(observed.active.includes(name), name);
+    for (const name of ["verity_delegate", "verity_list_results", "verity_cleanup", "verity_cancel"]) assert.ok(observed.active.includes(name), name);
     assert.notEqual(observed.result.isError, true, JSON.stringify(observed.result));
     assert.equal(observed.result.details.result.task_id, request.task_id);
     return observed.result.details.result;
@@ -291,6 +291,7 @@ try {
     assert.ok(check.executed > 0, check.id);
     assert.equal(check.failed, 0, check.id);
     assert.equal(check.skipped, 0, check.id);
+    assert.ok(check.case_ids.length > 0, `Missing executed case identities for ${check.id}`);
   }
   assert.equal(git(["rev-parse", "HEAD"], tested.worktree_path), tested.candidate_commit);
   assert.equal(readFileSync(path.join(tested.worktree_path, "src/value.mjs"), "utf8"), "export const value = 2;\n");

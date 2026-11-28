@@ -125,7 +125,7 @@ Writable modes additionally require `base_ref`, `write_scope`, and `forbidden`. 
 
 `verity mcp` reads newline-delimited JSON-RPC 2.0 requests on standard input. It exposes `verity_delegate`, `verity_results`, `verity_review`, `verity_cancel`, `verity_cleanup`, `verity_capabilities`, and `verity_merge_approved`. Use `tools/list` for their schemas. Delegation uses the same request shape as the CLI and cannot supply arbitrary worker executables or checker commands.
 
-The desktop Pi extension exposes `verity_delegate`, `verity_list_results`, and `verity_cleanup`. It takes the selected provider, model, and thinking setting from the main Pi session and passes them to the same runtime controller.
+The desktop Pi extension exposes `verity_delegate`, `verity_list_results`, `verity_cancel`, and `verity_cleanup`. It takes the selected provider, model, and thinking setting from the main Pi session and passes them to the same runtime controller.
 
 ## Test and formal adapters
 
