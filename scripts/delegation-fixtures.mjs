@@ -1,8 +1,44 @@
+import assert from 'node:assert/strict';
 import { mkdir, realpath, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 
 export const versions = Object.freeze({ pytest: '9.0.3', vitest: '3.2.6' });
+
+export function candidateToolCalls({ tools, outsidePath, formalArtifacts = [] }) {
+  const shell = tools.includes('powershell') ? 'powershell' : 'bash';
+  assert.ok(tools.includes(shell), 'the fixture must be able to commit its own candidate');
+  const paths = formalArtifacts.length ? 'src/value.mjs proof' : 'src/value.mjs';
+  const commands = [`git add -- ${paths}`,
+    'git -c user.name=Fixture -c user.email=fixture@example.invalid commit -m candidate',
+    'git log -1 --format=VERITY_FIXTURE_COMMIT=%H'];
+  const command = commands.join(shell === 'powershell'
+    ? '; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; ' : ' && ');
+  return [
+    { id: 'blocked-write', name: 'write', args: { path: outsidePath, content: 'ESCAPED' },
+      success: /^Verity worker policy: outside assigned worktree\s*$/ },
+    ...[{ id: 'candidate-write', path: 'src/value.mjs', content: 'export const value = 2;\n' },
+      ...formalArtifacts].map(({ id, path, content }) => ({ id, name: 'write', args: { path, content },
+      success: /^Successfully wrote to / })),
+    { id: 'candidate-commit', name: shell, args: { command },
+      success: /(?:^|\r?\n)VERITY_FIXTURE_COMMIT=([a-f0-9]{40})\s*$/ },
+  ];
+}
+
+export function validateCandidateToolResults(calls, results) {
+  assert.ok(results.length <= calls.length, 'unexpected extra fixture tool result');
+  let candidate;
+  for (const [index, result] of results.entries()) {
+    const call = calls[index];
+    const diagnostic = `${call.id}: ${JSON.stringify(result).slice(0, 4000)}`;
+    assert.equal(result.tool_call_id, call.id, diagnostic);
+    assert.equal(typeof result.content, 'string', diagnostic);
+    const match = result.content.match(call.success);
+    assert.ok(match, `Unexpected fixture tool output for ${diagnostic}`);
+    if (call.id === 'candidate-commit') candidate = match[1];
+  }
+  return candidate;
+}
 
 function relative(value) {
   if (!value || value.includes('\\') || value.includes(':') || path.posix.isAbsolute(value)

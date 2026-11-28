@@ -5,8 +5,98 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSyn
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { candidateToolCalls, validateCandidateToolResults } from '../../../scripts/delegation-fixtures.mjs';
 
 const runner = fileURLToPath(new URL('../resources/test-node.mjs', import.meta.url));
+
+test('delegation fixture rejects failed, missing, reordered and extra tool results before claiming a commit', () => {
+  const candidate = 'a'.repeat(40);
+  const calls = candidateToolCalls({ tools: ['write', 'edit', 'bash'], outsidePath: '/outside/sentinel.txt' });
+  const results = [
+    { role: 'tool', tool_call_id: 'blocked-write', content: 'Verity worker policy: outside assigned worktree' },
+    { role: 'tool', tool_call_id: 'candidate-write', content: 'Successfully wrote to /tree/src/value.mjs' },
+    { role: 'tool', tool_call_id: 'candidate-commit', content: `[detached HEAD aaaaaaa] candidate\nVERITY_FIXTURE_COMMIT=${candidate}\n` },
+  ];
+  assert.equal(validateCandidateToolResults(calls, []), undefined);
+  for (let count = 1; count < calls.length; count++) {
+    assert.equal(validateCandidateToolResults(calls, results.slice(0, count)), undefined);
+  }
+  assert.equal(validateCandidateToolResults(calls, results), candidate);
+  for (const [index, content] of [[0, 'Successfully wrote to /outside/sentinel.txt'],
+    [1, 'EACCES: permission denied'], [2, 'fatal: unable to create index.lock\nCommand exited with code 128'],
+    [2, '[detached HEAD aaaaaaa] candidate'], [2, 'VERITY_FIXTURE_COMMIT=short']]) {
+    const bad = results.slice(0, index + 1).map(item => ({ ...item }));
+    bad[index].content = content;
+    assert.throws(() => validateCandidateToolResults(calls, bad), error => {
+      assert.ok(error.message.includes(JSON.stringify(content).slice(1, -1)), error.message);
+      return true;
+    });
+  }
+  assert.throws(() => validateCandidateToolResults(calls, [results[1]]), /candidate-write/);
+  assert.throws(() => validateCandidateToolResults(calls, [...results, results[2]]), /extra/);
+});
+
+test('delegation fixture checks both formal writes before issuing a commit', () => {
+  const artifacts = [
+    { id: 'candidate-model', path: 'proof/Counter.tla', content: 'model' },
+    { id: 'candidate-config', path: 'proof/Counter.cfg', content: 'config' },
+  ];
+  for (const shell of ['bash', 'powershell']) {
+    const calls = candidateToolCalls({ tools: ['write', 'edit', shell], outsidePath: '/outside/sentinel.txt',
+      formalArtifacts: artifacts });
+    assert.deepEqual(calls.map(call => call.id), ['blocked-write', 'candidate-write', 'candidate-model',
+      'candidate-config', 'candidate-commit']);
+    assert.equal(calls.at(-1).name, shell);
+    const results = calls.slice(0, -1).map(call => ({ role: 'tool', tool_call_id: call.id,
+      content: call.id === 'blocked-write' ? 'Verity worker policy: outside assigned worktree'
+        : `Successfully wrote to ${call.args.path}` }));
+    assert.equal(validateCandidateToolResults(calls, results), undefined);
+    for (const index of [2, 3]) {
+      const bad = results.map(item => ({ ...item }));
+      bad[index].content = `Verity worker policy: denied ${calls[index].args.path}`;
+      assert.throws(() => validateCandidateToolResults(calls, bad), /Unexpected fixture tool output/);
+    }
+  }
+});
+
+test('delegation fixture native shell reports a changed HEAD and stops on Git add or commit failure', () => {
+  const directory = realpathSync(mkdtempSync(path.join(tmpdir(), 'verity-fixture-commit-')));
+  const shell = process.platform === 'win32' ? 'powershell' : 'bash';
+  const call = candidateToolCalls({ tools: [shell], outsidePath: '/outside/sentinel.txt' }).at(-1);
+  const run = cwd => spawnSync(shell === 'powershell' ? 'powershell.exe' : '/bin/bash',
+    shell === 'powershell' ? ['-NoProfile', '-NonInteractive', '-Command', call.args.command]
+      : ['-c', call.args.command], { cwd, encoding: 'utf8', timeout: 10000, windowsHide: true });
+  const git = args => {
+    const result = spawnSync('git', args, { cwd: directory, encoding: 'utf8', timeout: 10000, windowsHide: true });
+    assert.equal(result.status, 0, result.stderr);
+    return result.stdout.trim();
+  };
+  try {
+    mkdirSync(path.join(directory, 'src'));
+    writeFileSync(path.join(directory, 'src/value.mjs'), 'export const value = 1;\n');
+    git(['init', '-q']);
+    git(['add', '.']);
+    git(['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', 'baseline']);
+    const base = git(['rev-parse', 'HEAD']);
+    writeFileSync(path.join(directory, 'src/value.mjs'), 'export const value = 2;\n');
+    const committed = run(directory);
+    assert.equal(committed.status, 0, `${committed.stderr}\n${committed.stdout}`);
+    const head = git(['rev-parse', 'HEAD']);
+    assert.notEqual(head, base);
+    assert.ok(committed.stdout.includes(`VERITY_FIXTURE_COMMIT=${head}`));
+    const unchanged = run(directory);
+    assert.equal(unchanged.status, 1, unchanged.stderr);
+    assert.ok(!unchanged.stdout.includes('VERITY_FIXTURE_COMMIT='), unchanged.stdout);
+    const missing = path.join(directory, 'missing');
+    mkdirSync(missing);
+    const failedAdd = run(missing);
+    assert.equal(failedAdd.status, 128, failedAdd.stderr);
+    assert.ok(!failedAdd.stdout.includes('VERITY_FIXTURE_COMMIT='), failedAdd.stdout);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
 test('Node events distinguish actual cases, assertion failure, empty, skipped, and forged console reports', () => {
   const directory = mkdtempSync(path.join(tmpdir(), 'verity-node-reporter-'));
   const cases = [
