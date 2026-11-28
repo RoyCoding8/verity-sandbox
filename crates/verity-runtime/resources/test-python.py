@@ -4,6 +4,14 @@ import os
 import sys
 import unittest
 
+
+def identity_path(path):
+    path = os.path.realpath(path)
+    if os.name == "nt" and not path.startswith("\\\\?\\"):
+        path = "\\\\?\\UNC\\" + path[2:] if path.startswith("\\\\") else "\\\\?\\" + path
+    return path
+
+
 adapter, *targets = sys.argv[1:]
 result = {"executed": 0, "failed": 0, "skipped": 0, "files": [], "case_ids": []}
 if adapter == "pytest":
@@ -27,8 +35,8 @@ if adapter == "pytest":
 else:
     sys.path.insert(0, os.getcwd())
     suite = unittest.TestSuite()
-    for target in targets:
-        relative = os.path.relpath(os.path.realpath(target), os.path.realpath(os.getcwd())).replace(os.sep, "/")
+    for target in map(os.path.realpath, targets):
+        relative = os.path.relpath(identity_path(target), identity_path(os.getcwd())).replace(os.sep, "/")
         spec = importlib.util.spec_from_file_location("verity_test_" + relative.encode("utf-8").hex(), target)
         module = importlib.util.module_from_spec(spec)
         sys.modules[spec.name] = module

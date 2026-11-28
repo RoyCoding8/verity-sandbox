@@ -352,6 +352,23 @@ fn counts(value: &Value) -> Result<(usize, usize, usize), String> {
     Ok((count("executed")?, count("failed")?, count("skipped")?))
 }
 
+fn python_report(output: &Capture) -> Result<Value, String> {
+    let reports: Vec<_> = output
+        .stdout
+        .lines()
+        .filter_map(|line| line.strip_prefix("VERITY_RESULT="))
+        .collect();
+    if reports.len() != 1 {
+        return Err(format!(
+            "missing or duplicate Python runner report (reports={}, {}): {}",
+            reports.len(),
+            output.status,
+            output.stderr.chars().take(4096).collect::<String>()
+        ));
+    }
+    serde_json::from_str(reports[0]).map_err(|e| format!("malformed Python report: {e}"))
+}
+
 fn accept_counts(
     executed: usize,
     failed: usize,
@@ -516,16 +533,7 @@ pub fn run_test(context: &CheckContext<'_>, check: &TestCheck, index: usize) -> 
                     })
                     .args(&targets);
                 let output = run(context, &mut cmd, &stem)?;
-                let reports: Vec<_> = output
-                    .stdout
-                    .lines()
-                    .filter_map(|line| line.strip_prefix("VERITY_RESULT="))
-                    .collect();
-                if reports.len() != 1 {
-                    return Err("missing or duplicate Python runner report".into());
-                }
-                let report = serde_json::from_str(reports[0])
-                    .map_err(|e| format!("malformed Python report: {e}"))?;
+                let report = python_report(&output)?;
                 (output, report)
             }
             TestAdapter::Vitest => {
@@ -1508,6 +1516,35 @@ mod tests {
         }
         assert!(files.iter().all(|file| fs::read_to_string(file).is_ok()));
         fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn python_reports_reject_missing_duplicate_and_malformed_reports_with_diagnostics() {
+        #[cfg(unix)]
+        use std::os::unix::process::ExitStatusExt;
+        #[cfg(windows)]
+        use std::os::windows::process::ExitStatusExt;
+
+        let mut output = Capture {
+            status: std::process::ExitStatus::from_raw(0),
+            stdout: String::new(),
+            stderr: "ValueError: path is on mount".into(),
+        };
+        for stdout in ["", "VERITY_RESULT={}\nVERITY_RESULT={}\n"] {
+            output.stdout = stdout.into();
+            let error = python_report(&output).unwrap_err();
+            assert!(error.starts_with("missing or duplicate Python runner report"));
+            assert!(error.contains(&output.status.to_string()), "{error}");
+            assert!(error.contains(&output.stderr), "{error}");
+        }
+        output.stderr = "diagnostic\n".repeat(1000);
+        assert!(python_report(&output).unwrap_err().len() < 4500);
+        output.stdout = "VERITY_RESULT=invalid\n".into();
+        assert!(python_report(&output)
+            .unwrap_err()
+            .starts_with("malformed Python report"));
+        output.stdout = "runner chatter\nVERITY_RESULT={\"executed\":1}\n".into();
+        assert_eq!(python_report(&output).unwrap()["executed"], 1);
     }
 
     #[test]

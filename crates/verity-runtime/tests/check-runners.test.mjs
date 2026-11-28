@@ -134,11 +134,16 @@ test('Node events distinguish actual cases, assertion failure, empty, skipped, a
 
 test('unittest case identities survive target grouping, order, and checkout location', () => {
   const directory = mkdtempSync(path.join(tmpdir(), 'verity-python-reporter-'));
-  const pythonRunner = fileURLToPath(new URL('../resources/test-python.py', import.meta.url));
+  const pythonRunner = path.toNamespacedPath(fileURLToPath(new URL('../resources/test-python.py', import.meta.url)));
+  const python = process.env.VERITY_PYTHON || (process.platform === 'win32' ? 'python' : 'python3');
+  const allowed = new Set(['PATH', 'SYSTEMROOT', 'WINDIR', 'COMSPEC', 'PATHEXT', 'TEMP', 'TMP',
+    'TMPDIR', 'HOME', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA', 'CARGO_HOME', 'RUSTUP_HOME']);
+  const environment = Object.fromEntries(Object.entries(process.env).filter(([key]) => allowed.has(key.toUpperCase())));
+  Object.assign(environment, { NO_COLOR: '1', TERM: 'dumb', CI: '1' });
   const targets = ['left/test_same.py', 'right/test_same.py'];
   const run = (cwd, files) => {
-    const output = spawnSync('python', [pythonRunner, 'unittest', ...files], {
-      cwd, encoding: 'utf8', env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' },
+    const output = spawnSync(python, [pythonRunner, 'unittest', ...files], {
+      cwd, encoding: 'utf8', env: environment, timeout: 10000, windowsHide: true,
     });
     assert.equal(output.status, 0, output.stderr);
     const result = JSON.parse(output.stdout.split('VERITY_RESULT=')[1]);
@@ -146,6 +151,8 @@ test('unittest case identities survive target grouping, order, and checkout loca
     assert.equal(result.failed, 0);
     assert.equal(result.skipped, 0);
     assert.equal(result.files.length, files.length);
+    assert.deepEqual(result.files.map(file => path.toNamespacedPath(realpathSync.native(file))).sort(),
+      files.map(file => path.toNamespacedPath(realpathSync.native(path.resolve(cwd, file)))).sort());
     return result.case_ids.sort();
   };
   try {
@@ -163,6 +170,12 @@ test('unittest case identities survive target grouping, order, and checkout loca
     assert.deepEqual(run(candidate, targets), expected);
     assert.deepEqual(run(candidate, [...targets].reverse()), expected);
     assert.deepEqual(run(candidate, targets.map(target => path.join(candidate, target))), expected);
+    if (process.platform === 'win32') {
+      const canonicalTargets = targets.map(target => path.toNamespacedPath(path.join(candidate, target)));
+      assert.deepEqual(run(candidate, canonicalTargets), expected);
+      assert.deepEqual(run(path.toNamespacedPath(candidate), canonicalTargets), expected);
+      assert.deepEqual(run(path.toNamespacedPath(candidate), targets), expected);
+    }
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }
