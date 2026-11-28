@@ -11,7 +11,7 @@ const result = {
   worktree_path: "C:/actual-worker/fixture", base_commit: "a".repeat(40), candidate_commit: "b".repeat(40),
   checked_commit: "b".repeat(40), request_digest: "c".repeat(64),
   checks: [{ id: "required", outcome: "passed", reason: "2 executed", unavailable: false, executed: 2,
-    failed: 0, skipped: 0, version: "Node fixture", evidence: ["checker/output.json"], scope: null, assumptions: [], bounds: [] }],
+    failed: 0, skipped: 0, case_ids: ["required case one", "required case two"], version: "Node fixture", evidence: ["checker/output.json"], scope: null, assumptions: [], bounds: [] }],
   evidence: ["submission.json"], summary: "Candidate retained", elapsed_ms: 4321, tool_calls: 7, cleaned_up: false,
   claim_limits: ["Tests do not prove complete task coverage"],
 };
@@ -46,7 +46,8 @@ test("four-mode desktop boundaries and review preserve runtime evidence", async 
   assert.deepEqual(parseDelegationResult(result), result);
   for (const patch of [
     { mode: "unknown" }, { mode: "unchecked" }, { mode: "audit" }, { schema_version: 9 },
-    { lifecycle: "unknown" }, { checking: "pass" }, { checked_commit: "d".repeat(40) }, { checks: [] },
+    { lifecycle: "unknown" }, { checking: "pass" }, { checking: "not_checked" }, { checked_commit: "d".repeat(40) }, { checks: [] },
+    { checks: [{ ...result.checks[0], case_ids: [42] }] }, { checks: [{ ...result.checks[0], case_ids: undefined }] },
     { checks: [{ ...result.checks[0], executed: 0 }] }, { checks: [{ ...result.checks[0], skipped: 1 }] },
     { checks: [{ ...result.checks[0], unavailable: true }] }, { checks: [{ ...result.checks[0], outcome: "failed" }] },
     { elapsed_ms: -1 }, { tool_calls: "7" }, { request_digest: "fake" }, { candidate_commit: "not-a-sha" }, { cleaned_up: "true" },
@@ -58,6 +59,7 @@ test("four-mode desktop boundaries and review preserve runtime evidence", async 
   assert.equal(task.budget.wallClockSecsUsed, 4.321);
   assert.equal(task.handoff, undefined);
   assert.equal(delegationTask({ ...result, checking: "failed" }).status, "failed");
+  assert.equal(delegationTask({ ...result, checking: "not_checked" }).status, "failed");
   for (const mode of ["audit", "tested", "formal", "unchecked"]) {
     const sample = parseDelegationResult({ ...result, mode,
       checking: mode === "audit" || mode === "unchecked" ? "not_checked" : "passed",
@@ -69,7 +71,10 @@ test("four-mode desktop boundaries and review preserve runtime evidence", async 
     if (sample.checked_commit) assert.ok(html.includes(result.checked_commit));
     assert.ok(html.includes(result.request_digest));
     assert.ok(html.includes("4321"));
-    if (sample.checks.length) assert.ok(html.includes("checker/output.json"));
+    if (sample.checks.length) {
+      assert.ok(html.includes("checker/output.json"));
+      for (const identity of result.checks[0].case_ids) assert.ok(html.includes(identity));
+    }
     assert.ok(html.includes("Tests do not prove complete task coverage"));
     assert.equal(html.includes("Approve Spec for Merge"), false);
     if (mode === "audit") assert.ok(html.includes("No worktree (audit)"));
@@ -81,10 +86,23 @@ test("four-mode desktop boundaries and review preserve runtime evidence", async 
   const cleaned = renderToStaticMarkup(createElement(DelegationReview, { result: { ...result, cleaned_up: true }, onCleanup: async () => {} }));
   assert.ok(cleaned.includes("(cleaned up)"));
   assert.match(cleaned, /<button[^>]*disabled=""[^>]*>Worker cleaned up/);
+  const active = parseDelegationResult({ ...result, lifecycle: "running", checking: "not_checked", checked_commit: null, checks: [] });
+  assert.equal(delegationTask(active).status, "running");
+  const activeHtml = renderToStaticMarkup(createElement(DelegationReview, { result: active, onCleanup: async () => {}, onCancel: async () => {} }));
+  assert.ok(activeHtml.includes(result.task_id));
+  assert.ok(activeHtml.includes(result.worktree_path));
+  assert.match(activeHtml, /<button[^>]*>Cancel task/);
+  assert.equal(activeHtml.includes("Remove reviewed worker worktree"), false);
+  for (const mode of ["tested", "formal"]) {
+    assert.equal(delegationTask(parseDelegationResult({ ...active, mode })).status, "running");
+    assert.throws(() => parseDelegationResult({ ...active, mode, lifecycle: "completed" }), /checking verdict/);
+    assert.throws(() => parseDelegationResult({ ...result, mode, lifecycle: "running" }), /Active tasks/);
+  }
   const rail = renderToStaticMarkup(createElement(SubagentRail, { tasks: [task], selectedTaskId: task.taskId, onSelectTask() {} }));
   assert.ok(rail.includes("7 tools"));
   await assert.rejects(tauriApi.delegate({}), /No worker or checker ran/);
   await assert.rejects(tauriApi.cleanupDelegation("repo", "task", result.candidate_commit), /native runtime/);
+  await assert.rejects(tauriApi.cancelDelegation("repo", "task"), /native runtime/);
   await assert.rejects(tauriApi.approveAndMergeHandoff({}), /native runtime/);
   assert.deepEqual(await tauriApi.listDelegationResults("repo"), []);
 });

@@ -92,6 +92,8 @@ export function App() {
   const [mergeEntries, setMergeEntries] = useState<MergeQueueEntry[]>([]);
   const [rawLogLines, setRawLogLines] = useState<string[]>([]);
   const [spawning, setSpawning] = useState(false);
+  const [manualTask, setManualTask] = useState<{ taskId: string; repoPath: string } | null>(null);
+  const [cancellingManual, setCancellingManual] = useState(false);
   const [shellError, setShellError] = useState<string | null>(null);
   const [dismissedStoreError, setDismissedStoreError] = useState<string | null>(
     null
@@ -155,6 +157,41 @@ export function App() {
       cancelled = true;
     };
   }, [desktopRuntime, activeProjectId, activeProjectPath]);
+
+  const watchingDelegations = spawning || state.isStreaming || subagents.some(task => task.status === "running");
+  useEffect(() => {
+    if (!desktopRuntime || !activeProjectPath) return;
+    let cancelled = false;
+    let loading = false;
+    async function refresh() {
+      if (cancelled || loading || !activeProjectPath) return;
+      loading = true;
+      try {
+        const results = await tauriApi.listDelegationResults(activeProjectPath);
+        if (cancelled) return;
+        setSubagents(previous => {
+          const current = results.map(result => {
+            const old = previous.find(task => task.taskId === result.task_id);
+            if (old?.result && old.result.lifecycle !== "running" && result.lifecycle === "running") return old;
+            return { ...delegationTask(result), goal: old?.goal ?? result.task_id };
+          });
+          return [...current, ...previous.filter(task => !results.some(result => result.task_id === task.taskId))];
+        });
+      } catch (error) {
+        if (!cancelled) setShellError(`Cannot refresh delegation results: ${String(error)}`);
+      } finally { loading = false; }
+    }
+    void refresh();
+    const timer = watchingDelegations ? window.setInterval(() => void refresh(), 1000) : undefined;
+    const listening = tauriApi.listenPiEvents(event => {
+      if (event.type === "agent_settled" || event.type === "tool_execution_end") void refresh();
+    });
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+      void listening.then(unlisten => unlisten());
+    };
+  }, [desktopRuntime, activeProjectPath, watchingDelegations]);
 
   const selectedTask = useMemo(
     () => subagents.find((t) => t.taskId === selectedTaskId) ?? null,
@@ -250,6 +287,9 @@ export function App() {
     try {
       if (!activeProjectPath) throw new Error("Select a project before delegation");
       if (!desktopRuntime) throw new Error("Native delegation is unavailable in browser preview. No worker or checker ran.");
+      setSelectedTaskId(req.taskId);
+      setManualTask({ taskId: req.taskId, repoPath: activeProjectPath });
+      setCancellingManual(false);
       const result = await tauriApi.delegate({
         repo_path: activeProjectPath, task_id: req.taskId, goal: req.goal, mode: req.mode,
         execution: { provider: state.selectedModel.provider, model: state.selectedModel.modelId,
@@ -265,7 +305,15 @@ export function App() {
       setShellError(`Failed to spawn subagent: ${message}`);
     } finally {
       setSpawning(false);
+      setManualTask(null);
     }
+  }
+
+  async function handleCancelManualTask() {
+    if (!manualTask) return;
+    setCancellingManual(true);
+    try { await tauriApi.cancelDelegation(manualTask.repoPath, manualTask.taskId); }
+    catch (error) { setShellError(`Cannot cancel task: ${String(error)}`); setCancellingManual(false); }
   }
 
   function handleApproveSpec(handoff: HandoffView) {
@@ -711,13 +759,29 @@ export function App() {
                 onSpawnSubagent={handleSpawnSubagent}
                 spawning={spawning}
               />
-              {selectedTask?.result && <DelegationReview key={selectedTask.taskId} result={selectedTask.result} onCleanup={async expectedCandidate => {
-                if (!activeProjectPath) throw new Error("Select a project before cleanup");
-                const cleaned = await tauriApi.cleanupDelegation(activeProjectPath, selectedTask.taskId, expectedCandidate);
-                if (projectPathRef.current !== activeProjectPath) return;
-                setSubagents(prev => prev.map(task => task.taskId === cleaned.task_id && task.result
-                  ? { ...task, result: cleaned } : task));
-              }} />}
+              {manualTask?.repoPath === activeProjectPath && !subagents.some(task => task.taskId === manualTask.taskId) && (
+                <section className="vr-panel" aria-label="Active delegation">
+                  <p>Task {manualTask.taskId}. Waiting for the runtime to publish its worktree and initial result.</p>
+                  <button type="button" className="vr-btn" disabled={cancellingManual} onClick={() => void handleCancelManualTask()}>
+                    {cancellingManual ? "Cancellation requested" : "Cancel task"}
+                  </button>
+                </section>
+              )}
+              {selectedTask?.result && (
+                <DelegationReview key={selectedTask.taskId} result={selectedTask.result}
+                  onCancel={async () => {
+                    if (!activeProjectPath) throw new Error("Select a project before cancellation");
+                    await tauriApi.cancelDelegation(activeProjectPath, selectedTask.taskId);
+                  }}
+                  onCleanup={async expectedCandidate => {
+                    if (!activeProjectPath) throw new Error("Select a project before cleanup");
+                    const cleaned = await tauriApi.cleanupDelegation(activeProjectPath, selectedTask.taskId, expectedCandidate);
+                    if (projectPathRef.current !== activeProjectPath) return;
+                    setSubagents(prev => prev.map(task => task.taskId === cleaned.task_id && task.result
+                      ? { ...task, result: cleaned } : task));
+                  }}
+                />
+              )}
               {!selectedTask?.result && <SpecReviewDrawer
                 handoff={selectedTask?.handoff ?? null}
                 approved={

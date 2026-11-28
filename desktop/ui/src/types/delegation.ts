@@ -39,11 +39,11 @@ export type CheckResult = {
   id: string; outcome: CheckingOutcome; reason: string; unavailable: boolean;
   executed: number; failed: number; skipped: number; version: string | null;
   evidence: string[]; scope: "code" | "model" | "correspondence" | null;
-  assumptions: string[]; bounds: string[];
+  assumptions: string[]; bounds: string[]; case_ids: string[];
 };
 type ResultIdentity = {
   schema_version: number; task_id: string;
-  lifecycle: "completed" | "failed" | "cancelled" | "timed_out";
+  lifecycle: "running" | "completed" | "failed" | "cancelled" | "timed_out";
   checking: CheckingOutcome; reason: string; provider: string; model: string;
   thinking: string | null; worktree_path: string | null;
   base_commit: string | null; candidate_commit: string | null; checked_commit: string | null;
@@ -53,7 +53,8 @@ type ResultIdentity = {
 export type DelegationResult = ResultIdentity & (
   | { mode: "audit"; checking: "not_checked"; worktree_path: null }
   | { mode: "unchecked"; checking: "not_checked" }
-  | { mode: "tested" | "formal" }
+  | { mode: "tested" | "formal"; lifecycle: "running"; checking: "not_checked" | "failed" }
+  | { mode: "tested" | "formal"; lifecycle: Exclude<ResultIdentity["lifecycle"], "running">; checking: "passed" | "failed" }
 );
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -157,14 +158,14 @@ function parseCheckResult(value: unknown): CheckResult {
   if (typeof v.unavailable !== "boolean") throw new Error("Invalid unavailable flag");
   return { id: text(v.id), outcome: outcome(v.outcome), reason: text(v.reason), unavailable: v.unavailable,
     executed: count(v.executed), failed: count(v.failed), skipped: count(v.skipped), version: nullableText(v.version),
-    evidence: strings(v.evidence), scope: v.scope === null ? null : scope(v.scope), assumptions: strings(v.assumptions), bounds: strings(v.bounds) };
+    evidence: strings(v.evidence), scope: v.scope === null ? null : scope(v.scope), assumptions: strings(v.assumptions), bounds: strings(v.bounds), case_ids: strings(v.case_ids) };
 }
 export function parseDelegationResult(value: unknown): DelegationResult {
   const v = record(value);
   if (v.schema_version !== 1) throw new Error("Unsupported result schema version");
   const mode = parseModeKind(v.mode);
   const lifecycle = v.lifecycle;
-  if (lifecycle !== "completed" && lifecycle !== "failed" && lifecycle !== "cancelled" && lifecycle !== "timed_out") throw new Error("Unknown lifecycle");
+  if (lifecycle !== "running" && lifecycle !== "completed" && lifecycle !== "failed" && lifecycle !== "cancelled" && lifecycle !== "timed_out") throw new Error("Unknown lifecycle");
   if (!Array.isArray(v.checks)) throw new Error("Invalid checks");
   if (v.cleaned_up !== undefined && typeof v.cleaned_up !== "boolean") throw new Error("Invalid cleanup state");
   const digest = text(v.request_digest);
@@ -183,9 +184,14 @@ export function parseDelegationResult(value: unknown): DelegationResult {
     if (common.checking !== "not_checked" || common.checked_commit !== null || common.checks.length !== 0) throw new Error("Unchecked cannot have a checked pass");
     return { ...common, mode, checking: "not_checked" };
   }
+  if (lifecycle === "running") {
+    if (common.checking === "passed") throw new Error("Active tasks cannot have a checked pass");
+    return { ...common, mode, lifecycle, checking: common.checking };
+  }
+  if (common.checking === "not_checked") throw new Error("Checked modes require a checking verdict");
   if (common.checking === "passed" && (lifecycle !== "completed" || !common.candidate_commit || common.checked_commit !== common.candidate_commit ||
     common.checks.length === 0 || common.checks.some(c => c.outcome !== "passed" || c.unavailable || c.executed === 0 || c.failed !== 0 || c.skipped !== 0))) {
     throw new Error("Checked pass has missing or inconsistent candidate evidence");
   }
-  return { ...common, mode };
+  return { ...common, mode, lifecycle, checking: common.checking };
 }

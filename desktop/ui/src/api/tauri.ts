@@ -2588,6 +2588,11 @@ export const tauriApi = {
     return results.map(parseDelegationResult);
   },
 
+  async cancelDelegation(repoPath: string, taskId: string): Promise<void> {
+    if (!isTauriRuntime()) throw new Error("Cancellation requires the native runtime");
+    await invoke<void>("cancel_delegation", { repoPath, taskId });
+  },
+
   async cleanupDelegation(repoPath: string, taskId: string, expectedCandidate: string): Promise<DelegationResult> {
     if (!isTauriRuntime()) throw new Error("Cleanup requires the native runtime");
     const result = parseDelegationResult(await invoke<unknown>("cleanup_delegation", { repoPath, taskId, expectedCandidate }));

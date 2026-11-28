@@ -2,6 +2,9 @@ import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import { existsSync, realpathSync, readFileSync } from "node:fs";
 import path from "node:path";
+import * as fsPromises from "node:fs/promises";
+import * as os from "node:os";
+import { getEventListeners } from "node:events";
 import { test } from "node:test";
 import ts from "typescript";
 
@@ -17,11 +20,17 @@ const { Value } = piRequire("typebox/value");
 const source = readFileSync(new URL("../../../src-tauri/resources/verity-extension.ts", import.meta.url), "utf8");
 const compiled = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText;
 const exports = {};
-new Function("exports", "require", compiled)(exports, name => {
+let requestDeadline;
+new Function("exports", "require", "setTimeout", compiled)(exports, name => {
   if (name === "node:path") return path;
+  if (name === "node:fs/promises") return fsPromises;
+  if (name === "node:os") return os;
   if (name === "typebox") return { Type };
   if (name === "@earendil-works/pi-coding-agent") return { truncateTail: content => ({ content }) };
   throw new Error(`Unexpected extension dependency ${name}`);
+}, (callback, delay) => {
+  if (delay >= 120_000) requestDeadline = callback;
+  return setTimeout(callback, delay);
 });
 
 test("production tools use one structured CLI request and the actual Pi selection", async () => {
@@ -37,19 +46,21 @@ test("production tools use one structured CLI request and the actual Pi selectio
     let active = ["read", "edit", "write"];
     let code = 0;
     let stdout = "";
+    let executionError;
     const pi = {
       registerTool(tool) { tools.set(tool.name, tool); active.push(tool.name); },
       on(name, handler) { events.set(name, handler); },
       getActiveTools: () => active, setActiveTools(next) { active = next; },
       getThinkingLevel: () => "high",
       async exec(binary, args, options) {
-        calls.push({ binary, args, options });
+        calls.push({ binary, args, options, request: args[0] === "delegate" ? JSON.parse(readFileSync(args[1].slice(1), "utf8")) : undefined });
+        if (args[0] === "delegate" && executionError) throw executionError;
         return args.length === 0 ? { code: 2, stdout: "Verity 1\n  verity delegate <request>\n  verity results <repo>\n  verity cleanup <repo>", stderr: "" }
           : { code, stdout, stderr: "", killed: false };
       },
     };
     exports.default(pi);
-    const names = ["verity_cleanup", "verity_delegate", "verity_list_results"];
+    const names = ["verity_cancel", "verity_cleanup", "verity_delegate", "verity_list_results"];
     assert.deepEqual([...tools.keys()].sort(), names);
     const statuses = [];
     const ctx = { cwd: path.resolve("repo with spaces"), model: { provider: "chosen-provider", id: "selected-model" }, ui: {
@@ -63,20 +74,25 @@ test("production tools use one structured CLI request and the actual Pi selectio
     const modes = [
       { kind: "audit" },
       { kind: "tested", ...workspace, acceptance: "Acceptance", checks: [{ id: "node", language: "javascript", adapter: "node", project_dir: ".", targets: ["test.js"], protected_paths: ["package.json"] }] },
-      { kind: "formal", ...workspace, contract: { identity: "contract", checks: [{ id: "proof", adapter: "lean", project_dir: ".", targets: ["Proof.lean"], obligations: [{ name: "proof", statement: "True" }], artifacts: [{ path: "Proof.lean", content: "proof" }], scope: "model", assumptions: [], bounds: [], allowed_axioms: [] }] } },
+      { kind: "formal", ...workspace, contract: { identity: "contract", checks: [{ id: "proof", adapter: "lean", project_dir: ".", targets: ["Proof.lean"], obligations: [{ name: "proof", statement: "True" }], artifacts: [{ path: "Proof.lean", content: "proof".repeat(15_000) }], scope: "model", assumptions: [], bounds: [], allowed_axioms: [] }] } },
       { kind: "unchecked", ...workspace, exception_reason: "Unsupported checker" },
     ];
     for (const mode of modes) {
       const params = { task_id: "fixture", goal: "A goal with spaces and $()", timeout_secs: 9, max_tool_calls: 3, mode };
       assert.equal(Value.Check(delegate.parameters, params), true);
-      const result = { schema_version: 1, lifecycle: "completed", checking: mode.kind === "audit" || mode.kind === "unchecked" ? "not_checked" : "passed", task_id: "fixture", mode: mode.kind, reason: "Runtime verdict", worktree_path: mode.kind === "audit" ? null : "C:/actual/worktree", candidate_commit: "b".repeat(40), evidence: ["runtime.json"] };
+      const result = { schema_version: 1, lifecycle: "completed", checking: mode.kind === "audit" || mode.kind === "unchecked" ? "not_checked" : "passed", task_id: "fixture", mode: mode.kind, reason: "Runtime verdict", worktree_path: mode.kind === "audit" ? null : "C:/actual/worktree", candidate_commit: "b".repeat(40), evidence: ["runtime.json"], checks: [{ id: "required", case_ids: ["retained case identity"] }] };
       stdout = JSON.stringify(result);
       const updates = [];
       const returned = await delegate.execute("id", params, undefined, update => updates.push(update), ctx);
       const call = calls.at(-1);
       assert.equal(call.args.length, 2);
       assert.equal(call.args[0], "delegate");
-      const request = JSON.parse(call.args[1]);
+      assert.ok(call.args.join(" ").length < 32_768);
+      assert.ok(call.args[1].startsWith("@"));
+      assert.equal(existsSync(call.args[1].slice(1)), false);
+      assert.equal(call.options.signal, undefined);
+      assert.equal(call.options.timeout, undefined);
+      const request = call.request;
       assert.deepEqual(request.execution, { provider: "chosen-provider", model: "selected-model", thinking: "high", timeout_secs: 9, max_tool_calls: 3 });
       assert.deepEqual(request.mode, mode);
       assert.equal(request.repo_path, ctx.cwd);
@@ -85,6 +101,12 @@ test("production tools use one structured CLI request and the actual Pi selectio
       assert.deepEqual(updates.at(-1).details.result, result);
     }
     const params = { task_id: "fixture", goal: "Goal", timeout_secs: 9, max_tool_calls: 3, mode: { kind: "audit" } };
+    executionError = new Error("Controller could not start");
+    await assert.rejects(delegate.execute("id", params, undefined, undefined, ctx), /Controller could not start/);
+    assert.equal(existsSync(calls.at(-1).args[1].slice(1)), false);
+    executionError = undefined;
+    stdout = JSON.stringify({ schema_version: 1, task_id: "fixture", mode: "tested", lifecycle: "completed", checking: "not_checked", reason: "Unchecked checked work" });
+    await assert.rejects(delegate.execute("id", { ...params, mode: modes[1] }, undefined, undefined, ctx), /invalid delegation identity/);
     assert.equal(Value.Check(delegate.parameters, { ...params, mode: { kind: "unknown" } }), false);
     assert.equal(Value.Check(delegate.parameters, { ...params, mode: { kind: "unchecked", ...workspace, exception_reason: "" } }), false);
     assert.equal(Value.Check(delegate.parameters, { ...params, mode: { ...modes[1], checks: [{ ...modes[1].checks[0], command: "echo success" }] } }), false);
@@ -108,6 +130,101 @@ test("production tools use one structured CLI request and the actual Pi selectio
     stdout = '{"cleaned":true}';
     await tools.get("verity_cleanup").execute("id", { task_id: "fixture", expected_candidate: "b".repeat(40) }, undefined, undefined, ctx);
     assert.deepEqual(calls.at(-1).args, ["cleanup", ctx.cwd, "fixture", "b".repeat(40)]);
+    stdout = '{"status":"cancellation_requested"}';
+    const cancelled = await tools.get("verity_cancel").execute("id", { task_id: "fixture" }, undefined, undefined, ctx);
+    assert.deepEqual(calls.at(-1).args, ["cancel", ctx.cwd, "fixture"]);
+    assert.equal(cancelled.details.cancellationRequested, true);
+    assert.equal(calls.at(-1).options.signal, undefined);
+  } finally {
+    for (const key of Object.keys(process.env)) if (!(key in saved)) delete process.env[key];
+    Object.assign(process.env, saved);
+  }
+});
+
+test("abort and deadline reach durable cancellation across reservation races and retain the controller result", async () => {
+  const saved = { ...process.env };
+  try {
+    process.env.VERITY_MCP_BIN = path.resolve("fixture-verity-cli");
+    delete process.env.VERITY_DISABLE_SUBAGENT_TOOLS;
+    const tools = new Map();
+    for (const trigger of ["before", "during", "deadline"]) {
+      const abort = new AbortController();
+      if (trigger === "before") abort.abort();
+      let complete;
+      let launched;
+      const started = new Promise(resolve => { launched = resolve; });
+      const running = new Promise(resolve => { complete = resolve; });
+      let attempts = 0;
+      let requestFile;
+      const result = { schema_version: 1, task_id: "cancel-fixture", mode: "audit", lifecycle: "cancelled", checking: "not_checked", reason: "cancelled", evidence: ["worker.stderr"] };
+      exports.default({
+        registerTool: tool => tools.set(tool.name, tool), on() {}, getThinkingLevel: () => "high",
+        async exec(_binary, args, options) {
+          if (args[0] === "delegate") {
+            assert.equal(options.signal, undefined);
+            assert.equal(options.timeout, undefined);
+            requestFile = args[1].slice(1);
+            assert.ok(readFileSync(requestFile, "utf8").includes("cancel-fixture"));
+            launched();
+            return running;
+          }
+          assert.deepEqual(args, ["cancel", path.resolve("repo"), "cancel-fixture"]);
+          if (++attempts === 1) return { code: 1, stdout: "", stderr: "task is not active" };
+          complete({ code: 1, killed: false, stdout: JSON.stringify(result), stderr: "" });
+          return { code: 0, stdout: '{"status":"cancellation_requested"}', stderr: "" };
+        },
+      });
+      const pending = tools.get("verity_delegate").execute("id", {
+        task_id: "cancel-fixture", goal: "Cancel", timeout_secs: 1, max_tool_calls: 1, mode: { kind: "audit" },
+      }, abort.signal, undefined, { cwd: path.resolve("repo"), model: { provider: "p", id: "m" } });
+      await started;
+      if (trigger === "deadline") requestDeadline();
+      else abort.abort();
+      const returned = await pending;
+      assert.equal(attempts, 2);
+      assert.deepEqual(returned.details.result, result);
+      assert.equal(returned.isError, true);
+      assert.equal(existsSync(requestFile), false);
+      assert.equal(getEventListeners(abort.signal, "abort").length, 0);
+    }
+  } finally {
+    for (const key of Object.keys(process.env)) if (!(key in saved)) delete process.env[key];
+    Object.assign(process.env, saved);
+  }
+});
+
+test("unavailable cancellation is reported with the eventual retained result", async () => {
+  const saved = { ...process.env };
+  try {
+    process.env.VERITY_MCP_BIN = path.resolve("fixture-verity-cli");
+    delete process.env.VERITY_DISABLE_SUBAGENT_TOOLS;
+    const tools = new Map();
+    let complete;
+    let cancelAttempted;
+    const attempted = new Promise(resolve => { cancelAttempted = resolve; });
+    const result = { schema_version: 1, task_id: "fixture", mode: "audit", lifecycle: "completed", checking: "not_checked", reason: "Completed" };
+    exports.default({
+      registerTool: tool => tools.set(tool.name, tool), on() {}, getThinkingLevel: () => "high",
+      async exec(_binary, args) {
+        if (args[0] === "delegate") return new Promise(resolve => { complete = resolve; });
+        cancelAttempted();
+        return { code: 1, stdout: "", stderr: "cancellation unavailable" };
+      },
+    });
+    const abort = new AbortController();
+    abort.abort();
+    const updates = [];
+    const pending = tools.get("verity_delegate").execute("id", {
+      task_id: "fixture", goal: "Goal", timeout_secs: 1, max_tool_calls: 1, mode: { kind: "audit" },
+    }, abort.signal, update => updates.push(update), { cwd: path.resolve("repo"), model: { provider: "p", id: "m" } });
+    await attempted;
+    complete({ code: 0, killed: false, stdout: JSON.stringify(result), stderr: "" });
+    const returned = await pending;
+    assert.equal(returned.isError, true);
+    assert.match(returned.details.cancellationError, /cancellation unavailable/);
+    assert.deepEqual(returned.details.result, result);
+    assert.ok(returned.content.some(item => /Cancellation failed/.test(item.text)));
+    assert.ok(updates.some(update => /Waiting for the controller/.test(update.content[0].text)));
   } finally {
     for (const key of Object.keys(process.env)) if (!(key in saved)) delete process.env[key];
     Object.assign(process.env, saved);
