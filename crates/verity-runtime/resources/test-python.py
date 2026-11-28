@@ -27,8 +27,9 @@ if adapter == "pytest":
 else:
     sys.path.insert(0, os.getcwd())
     suite = unittest.TestSuite()
-    for index, target in enumerate(targets):
-        spec = importlib.util.spec_from_file_location("verity_test_" + str(index), target)
+    for target in targets:
+        relative = os.path.relpath(os.path.realpath(target), os.path.realpath(os.getcwd())).replace(os.sep, "/")
+        spec = importlib.util.spec_from_file_location("verity_test_" + relative.encode("utf-8").hex(), target)
         module = importlib.util.module_from_spec(spec)
         sys.modules[spec.name] = module
         spec.loader.exec_module(module)
