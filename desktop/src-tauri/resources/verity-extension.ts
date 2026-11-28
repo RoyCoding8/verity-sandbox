@@ -1,4 +1,6 @@
 import * as path from "node:path";
+import { mkdtemp, writeFile, unlink, rmdir } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import {
   truncateTail,
   type ExtensionAPI,
@@ -14,7 +16,7 @@ const DEFAULT_COST = Object.freeze({
   cacheWrite: 0,
 });
 const KEYLESS_FALLBACK_API_KEY = "verity-no-key";
-const VERITY_TOOLS = new Set(["verity_delegate", "verity_list_results", "verity_cleanup"]);
+const VERITY_TOOLS = new Set(["verity_delegate", "verity_list_results", "verity_cleanup", "verity_cancel"]);
 
 const API_MAP: Readonly<Record<string, string>> = Object.freeze({
   "openai-completions": "openai-completions",
@@ -314,9 +316,44 @@ function registerVeritySubagentTools(pi: ExtensionAPI): void {
       onUpdate?.({ content: [{ type: "text", text: params.mode.kind === "audit"
         ? `Auditing ${repo}; no worktree or edit/write tools.`
         : `Runtime is provisioning the ${params.mode.kind} worktree for ${params.task_id}. The exact path will be returned by the runtime.` }], details: { request } });
-      const result = await pi.exec(verityBin, ["delegate", JSON.stringify(request)], {
-        cwd: repo, signal, timeout: (params.timeout_secs + 120) * 1000,
-      });
+      const directory = await mkdtemp(path.join(tmpdir(), "verity-request-"));
+      const requestFile = path.join(directory, "request.json");
+      let settled = false;
+      let cancellation: Promise<void> | undefined;
+      let cancellationError: string | undefined;
+      const cancel = () => {
+        cancellation ??= (async () => {
+          for (let attempt = 0; attempt < 50 && !settled; attempt++) {
+            const response = await pi.exec(verityBin, ["cancel", repo, params.task_id], { cwd: repo, timeout: 5_000 });
+            if (response.code === 0) return;
+            if (!`${response.stdout}\n${response.stderr}`.includes("task is not active")) {
+              throw new Error(formatSubagentOutput(response.stdout, response.stderr, response.code));
+            }
+            await new Promise(resolve => setTimeout(resolve, 100));
+          }
+          if (!settled) throw new Error("Cancellation could not reach the controller after task reservation retries");
+        })().catch(error => {
+          cancellationError = String(error);
+          onUpdate?.({ content: [{ type: "text", text: `Cancellation failed: ${cancellationError}. Waiting for the controller's result.` }],
+            details: { cancellationError, taskId: params.task_id } });
+        });
+      };
+      let result: Awaited<ReturnType<ExtensionAPI["exec"]>>;
+      let deadline: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await writeFile(requestFile, JSON.stringify(request), { flag: "wx", mode: 0o600 });
+        const running = pi.exec(verityBin, ["delegate", `@${requestFile}`], { cwd: repo });
+        signal?.addEventListener("abort", cancel, { once: true });
+        if (signal?.aborted) cancel();
+        deadline = setTimeout(cancel, (params.timeout_secs + 120) * 1000);
+        result = await running;
+      } finally {
+        settled = true;
+        signal?.removeEventListener("abort", cancel);
+        clearTimeout(deadline);
+        await cancellation;
+        try { await unlink(requestFile); } finally { await rmdir(directory); }
+      }
       if (result.killed) {
         return { isError: true, content: [{ type: "text", text: formatSubagentOutput(result.stdout, result.stderr, result.code) }],
           details: { exitCode: result.code, killed: result.killed, verdictAvailable: false } };
@@ -331,12 +368,25 @@ function registerVeritySubagentTools(pi: ExtensionAPI): void {
       if (!isRecord(delegated) || delegated.schema_version !== 1 || delegated.task_id !== params.task_id ||
         delegated.mode !== params.mode.kind || typeof delegated.reason !== "string" ||
         !["completed", "failed", "cancelled", "timed_out"].includes(String(delegated.lifecycle)) ||
-        !["passed", "failed", "not_checked"].includes(String(delegated.checking))) {
+        !["passed", "failed", "not_checked"].includes(String(delegated.checking)) ||
+        ((params.mode.kind === "tested" || params.mode.kind === "formal") && delegated.checking === "not_checked")) {
         throw new Error("Verity returned an invalid delegation identity or result");
       }
       onUpdate?.({ content: [{ type: "text", text: JSON.stringify(delegated) }], details: { result: delegated } });
-      return { isError: delegated.lifecycle !== "completed" || delegated.checking === "failed",
-        content: [{ type: "text", text: JSON.stringify(delegated, null, 2) }], details: { result: delegated } };
+      return { isError: Boolean(cancellationError) || delegated.lifecycle !== "completed" || delegated.checking === "failed",
+        content: [{ type: "text", text: JSON.stringify(delegated, null, 2) }, ...(cancellationError ? [{ type: "text" as const, text: `Cancellation failed: ${cancellationError}` }] : [])],
+        details: { result: delegated, ...(cancellationError ? { cancellationError } : {}) } };
+    },
+  });
+  pi.registerTool({
+    name: "verity_cancel", label: "Verity Cancel",
+    description: "Request cooperative cancellation of one active task. Its controller stops native worker/checker groups and persists the result.",
+    parameters: Type.Object({ repo_path: Type.Optional(Type.String()), task_id: Type.String({ minLength: 1 }) }, { additionalProperties: false }),
+    async execute(_id, params, _signal, _onUpdate, ctx) {
+      const repo = params.repo_path?.trim() || ctx.cwd;
+      const response = await pi.exec(verityBin, ["cancel", repo, params.task_id], { cwd: repo, timeout: 5_000 });
+      if (response.code !== 0) throw new Error(formatSubagentOutput(response.stdout, response.stderr, response.code));
+      return { content: [{ type: "text", text: response.stdout }], details: { cancellationRequested: true, taskId: params.task_id } };
     },
   });
   pi.registerTool({

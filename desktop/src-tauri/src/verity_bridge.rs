@@ -1,6 +1,9 @@
 use serde::Serialize;
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use tauri::State;
 use verity_core::delegation::{DelegationRequest, DelegationResult};
 use verity_core::{TaskId, VerdictStatus};
@@ -10,6 +13,47 @@ use verity_runtime::handoff::RunLog;
 use verity_runtime::orchestrator::{
     approve_and_merge, load_handoff, verifier_kind_str, MergeResult, PersistedHandoff,
 };
+
+type DelegationTokens = HashMap<(String, String), Arc<AtomicBool>>;
+
+#[derive(Clone, Default)]
+pub struct ActiveDelegations {
+    tasks: Arc<Mutex<DelegationTokens>>,
+    closing: Arc<AtomicBool>,
+}
+
+impl ActiveDelegations {
+    pub fn shutdown(&self) {
+        self.closing.store(true, Ordering::Release);
+        loop {
+            {
+                let tasks = self.tasks.lock().expect("delegation lock poisoned");
+                if tasks.is_empty() {
+                    break;
+                }
+                for token in tasks.values() {
+                    token.store(true, Ordering::Release);
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+}
+
+struct ActiveDelegation {
+    active: ActiveDelegations,
+    key: (String, String),
+}
+
+impl Drop for ActiveDelegation {
+    fn drop(&mut self) {
+        self.active
+            .tasks
+            .lock()
+            .expect("delegation lock poisoned")
+            .remove(&self.key);
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct HygieneViolationView {
@@ -199,15 +243,33 @@ pub async fn list_run_log(repo_path: String) -> Result<Vec<String>, String> {
 #[tauri::command]
 pub async fn delegate_subagent(
     state: State<'_, PiAppState>,
+    active: State<'_, ActiveDelegations>,
     input: DelegationRequest,
 ) -> Result<DelegationResult, String> {
     let app_state = state.inner().clone();
+    let active = active.inner().clone();
+    let key = (input.repo_path.clone(), input.task_id.clone());
+    let cancelled = Arc::new(AtomicBool::new(false));
+    {
+        let mut tasks = active
+            .tasks
+            .lock()
+            .map_err(|_| "Delegation state unavailable")?;
+        if active.closing.load(Ordering::Acquire) {
+            return Err("Desktop is closing".into());
+        }
+        if tasks.contains_key(&key) {
+            return Err("Task already active".into());
+        }
+        tasks.insert(key.clone(), cancelled.clone());
+    }
+    let guard = ActiveDelegation { active, key };
     tauri::async_runtime::spawn_blocking(move || {
+        let _guard = guard;
         let selected_env = app_state.delegation_selection(&input.execution)?;
         let mut options = DelegateOptions::from_environment();
-        options
-            .provider_keys
-            .retain(|name, _| !name.starts_with("VERITY_DESKTOP_KEY_"));
+        options.cancelled = cancelled;
+        options.provider_keys.clear();
         for (name, value) in selected_env {
             if name == "VERITY_DESKTOP_PROVIDERS" {
                 options.providers_json = Some(value);
@@ -216,6 +278,31 @@ pub async fn delegate_subagent(
             }
         }
         delegation::delegate_with_options(input, options)
+    })
+    .await
+    .map_err(|e| format!("blocking task failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn cancel_delegation(
+    active: State<'_, ActiveDelegations>,
+    repo_path: String,
+    task_id: String,
+) -> Result<(), String> {
+    let token = active
+        .tasks
+        .lock()
+        .map_err(|_| "Delegation state unavailable")?
+        .get(&(repo_path.clone(), task_id.clone()))
+        .cloned();
+    if let Some(token) = &token {
+        token.store(true, Ordering::Release);
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        match delegation::cancel(Path::new(&repo_path), &task_id) {
+            Err(error) if token.is_some() && error == "task is not active" => Ok(()),
+            result => result,
+        }
     })
     .await
     .map_err(|e| format!("blocking task failed: {e}"))?

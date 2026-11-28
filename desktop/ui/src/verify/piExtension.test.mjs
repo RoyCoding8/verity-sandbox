@@ -11,7 +11,7 @@ import { fileURLToPath } from "node:url";
 const extension = fileURLToPath(
   new URL("../../../src-tauri/resources/verity-extension.ts", import.meta.url),
 );
-const verityTools = ["verity_cleanup", "verity_delegate", "verity_list_results"];
+const verityTools = ["verity_cancel", "verity_cleanup", "verity_delegate", "verity_list_results"];
 const host = spawnSync("rustc", ["-vV"], { encoding: "utf8" }).stdout?.match(/^host: (.+)$/m)?.[1];
 assert.ok(host, "rustc must report the host target for the staged CLI test");
 const stagedCli = process.env.VERITY_TEST_CLI || fileURLToPath(new URL(

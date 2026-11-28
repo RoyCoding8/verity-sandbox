@@ -1277,6 +1277,7 @@ pub struct PiSessionSupervisor {
     reload_hook: ReloadHook,
     next_id: AtomicU64,
     shutdown_flag: Arc<AtomicBool>,
+    delegations: Arc<Mutex<HashMap<String, (PathBuf, String)>>>,
 }
 
 impl PiSessionSupervisor {
@@ -1327,6 +1328,7 @@ impl PiSessionSupervisor {
         let pending: Arc<Mutex<PendingMap>> = Arc::new(Mutex::new(HashMap::new()));
         let extension_ui = Arc::new(Mutex::new(ExtensionUiTracker::new()));
         let shutdown_flag = Arc::new(AtomicBool::new(false));
+        let delegations = Arc::new(Mutex::new(HashMap::new()));
 
         let s_buf = Arc::clone(&stderr_buf);
         let stderr_handle = std::thread::Builder::new()
@@ -1358,6 +1360,8 @@ impl PiSessionSupervisor {
         let r_reload = Arc::clone(&reload_hook);
         let r_sink = Arc::clone(&event_sink);
         let r_shutdown = Arc::clone(&shutdown_flag);
+        let r_delegations = Arc::clone(&delegations);
+        let delegation_cwd = config.cwd.clone();
 
         let reader_handle = match std::thread::Builder::new()
             .name("pi-rpc-stdout".to_string())
@@ -1397,6 +1401,37 @@ impl PiSessionSupervisor {
                     if let Some(event) = parse_pi_ui_event(&val, trimmed) {
                         let mut trigger_reload = false;
                         match &event {
+                            PiUiEvent::ToolExecutionStart {
+                                tool_call_id: Some(id),
+                                tool_name: Some(name),
+                                ..
+                            } if name == "verity_delegate" => {
+                                if let Some(args) = val.get("args") {
+                                    if let Some(task) =
+                                        args.get("task_id").and_then(JsonValue::as_str)
+                                    {
+                                        let repo = args
+                                            .get("repo_path")
+                                            .and_then(JsonValue::as_str)
+                                            .filter(|repo| !repo.trim().is_empty())
+                                            .map(|repo| PathBuf::from(repo.trim()))
+                                            .unwrap_or_else(|| delegation_cwd.clone());
+                                        r_delegations
+                                            .lock()
+                                            .expect("delegation lock poisoned")
+                                            .insert(id.clone(), (repo, task.to_string()));
+                                    }
+                                }
+                            }
+                            PiUiEvent::ToolExecutionEnd {
+                                tool_call_id: Some(id),
+                                ..
+                            } => {
+                                r_delegations
+                                    .lock()
+                                    .expect("delegation lock poisoned")
+                                    .remove(id);
+                            }
                             PiUiEvent::AgentSettled { .. } => {
                                 let mut act = r_activity.lock().expect("activity lock poisoned");
                                 if let Ok(tr) =
@@ -1488,6 +1523,7 @@ impl PiSessionSupervisor {
             reload_hook,
             next_id: AtomicU64::new(1),
             shutdown_flag,
+            delegations,
         })
     }
 
@@ -2054,8 +2090,58 @@ impl PiSessionSupervisor {
     /// Idempotently shuts down the Pi child process tree, closes stdin, drains waiters,
     /// and joins the background stdout and stderr reader threads.
     pub fn shutdown(&self) {
-        self.shutdown_flag.store(true, Ordering::Release);
-
+        if self.shutdown_flag.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        if !self
+            .delegations
+            .lock()
+            .expect("delegation lock poisoned")
+            .is_empty()
+        {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            loop {
+                let tasks: Vec<_> = self
+                    .delegations
+                    .lock()
+                    .expect("delegation lock poisoned")
+                    .iter()
+                    .map(|(id, task)| (id.clone(), task.clone()))
+                    .collect();
+                if tasks.is_empty() {
+                    break;
+                }
+                if Instant::now() >= deadline {
+                    let message = "Delegation cancellation has not settled. The Pi/controller processes were retained to preserve their results.".to_string();
+                    eprintln!("{message}");
+                    (self.event_sink)(PiUiEvent::Error {
+                        message,
+                        raw_json: String::new(),
+                    });
+                    return;
+                }
+                for (id, (repo, task)) in tasks {
+                    if verity_runtime::delegation::load_result(&repo, &task).is_ok_and(|result| {
+                        result.lifecycle != verity_core::delegation::Lifecycle::Running
+                    }) {
+                        self.delegations
+                            .lock()
+                            .expect("delegation lock poisoned")
+                            .remove(&id);
+                        continue;
+                    }
+                    if let Err(error) = verity_runtime::delegation::cancel(&repo, &task) {
+                        if error != "task is not active" {
+                            push_stderr_line(
+                                &self.stderr_buf,
+                                format!("Cannot cancel delegation {task}: {error}"),
+                            );
+                        }
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
         // Close stdin first to signal clean EOF.
         {
             let mut stdin_guard = self.stdin.lock().expect("stdin lock poisoned");
