@@ -241,6 +241,15 @@ fn assert_missing_and_wrong_target(fixture: &Fixture, check: &FormalCheck, wrong
 
 fn assert_unavailable(fixture: &Fixture, check: &FormalCheck, key: &'static str) {
     let missing = fixture.root.join("checker-does-not-exist");
+    if key == "PATH" {
+        fs::create_dir(&missing).unwrap();
+        let name = if cfg!(windows) { "git.exe" } else { "git" };
+        let git = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+            .map(|directory| directory.join(name))
+            .find(|candidate| candidate.is_file())
+            .expect("Git must remain available while only Lean is unavailable");
+        fs::copy(git, missing.join(name)).unwrap();
+    }
     let _environment = EnvironmentOverride::new(key, missing.as_os_str());
     let result = fixture.run(check);
     assert_eq!(result.outcome, CheckingOutcome::Failed, "{result:?}");

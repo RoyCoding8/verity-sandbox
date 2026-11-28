@@ -1,6 +1,6 @@
 # Verity architecture and reference
 
-Verity pairs a pure Rust verification core, a Git and sandbox runtime, a CLI and local MCP server, and a Tauri v2 desktop app. This document covers system structure, workspace layout, the write-task lifecycle, CLI and MCP usage, checker configuration, and project self-verification.
+Verity pairs a Rust domain core, a native process and Git runtime, a CLI and local MCP server, and a Tauri v2 desktop app. The runtime owns delegation policy across all entry points.
 
 ## System architecture
 
@@ -11,9 +11,10 @@ flowchart LR
     Shell -->|Per-turn checkpoints| Shadow["Shadow-Git Snapshots<br/>Targeted revert and redo"]
     Shell -->|Subagent lifecycle| Runtime["Verity Runtime<br/>crates/verity-runtime"]
     CLI["Verity CLI and MCP<br/>crates/verity-cli"] --> Runtime
-    Runtime --> Worktree["Detached Git worktree<br/>Linux bubblewrap worker"]
-    Runtime --> Gate["Checker worktree and lints<br/>Kani or Lean 4 and hygiene scan"]
-    Gate --> Merge["Spec-only handoff<br/>Verified-base merge"]
+    Runtime --> Worktree["Native Pi worker<br/>Automatic writable worktree"]
+    Runtime --> Gate["Exact candidate checkout<br/>Tests or formal contract checks"]
+    Gate --> Result["Mode-specific result<br/>Candidate, verdict, and evidence"]
+    Runtime --> Audit["Audit worker<br/>Read tools, no worktree"]
     Core["Pure Domain Core<br/>crates/verity-core"] -.-> Runtime
     Core -.-> Shell
 ```
@@ -25,45 +26,37 @@ flowchart LR
 | Multi-project desktop | Stores workspaces in `~/.verity/projects.json` (or `$VERITY_HOME/projects.json`), opens repositories through the native folder picker (`tauri-plugin-dialog`), and isolates Pi sessions and archive state (`session-meta.json`) per project. |
 | Pi RPC and providers | Supports slash commands, skills, prompt templates, `!` and `!!` bash execution, session settings and stats, and extension dialogs, toasts, and widgets. Provider settings live in `providers.json`, which Verity writes with owner-only permissions on Unix. |
 | Turn revert and checkpoints | Captures shadow Git snapshots in `~/.verity/snapshots/` for conditional file restore on turn revert and file-only redo. |
-| Subagents and handoffs | Runs read-only subagents via Pi read tools, isolates write subagents in detached Git worktrees, enforces scope and comment-aware hygiene lints, runs Kani or Lean 4 in a fresh checkout, and integrates approved candidates with `git merge-tree`. |
+| Subagents and results | Offers audit, tested, formal, and unchecked modes. Creates writable worktrees, guards dedicated editing tools, checks committed candidates, and reports evidence without automatic integration. |
 
 ## Workspace layout
 
 | Path | Contents |
 | :--- | :--- |
 | [`crates/verity-core`](crates/verity-core) | Zero-IO Rust domain types, Pi session transitions and wire parsing, provider URL validation, write-scope rules with a co-located Verus proof in [`crates/verity-core/src/scope/proof.rs`](crates/verity-core/src/scope/proof.rs), Kani verdict classification, and JSON parsing. |
-| [`crates/verity-runtime`](crates/verity-runtime) | Native `git worktree` and `git merge-tree` operations, rootless Linux `bubblewrap` and macOS `sandbox-exec` sandboxing, `O_NOFOLLOW` workspace path jail (`jail.rs`), comment-aware Kani and Lean 4 hygiene scanners, Pi JSONL RPC client, write-subagent orchestrator, and spec-only handoff extractor. |
-| [`crates/verity-cli`](crates/verity-cli) | Headless `verity` CLI (`run-readonly`, `spawn`, `review`, `merge`, `log`) and local STDIO JSON-RPC 2.0 MCP server (`verity mcp`). |
+| [`crates/verity-runtime`](crates/verity-runtime) | Native workers and checker processes, automatic Git worktrees, committed-candidate scope checks, test and formal adapters, durable results, and explicit cleanup. The trusted Pi bootstrap guards edit and write operations. |
+| [`crates/verity-cli`](crates/verity-cli) | Headless delegation, result inspection, cleanup, and historical formal approval commands, plus the local STDIO JSON-RPC 2.0 MCP server. |
 | [`desktop/`](desktop) | Tauri v2 Rust backend (`desktop/src-tauri/`) and Material Design 3 React 19 frontend (`desktop/ui/`). |
 | [`formal/`](formal) | Kani proof harnesses for `verity-core` (`formal/src/`) and TLA+ models plus trace replay scripts for approval and desktop checkpoint restore (`formal/tla/`). |
 
 ## Write task lifecycle and merge approval
 
-A write task runs through six stages from invocation to branch integration:
+A request selects its provider, model, thinking setting, budgets, and one of four modes. Audit has no worktree and exposes only read, grep, find, and ls. Every writable mode supplies a base ref, write scope, and forbidden paths.
 
-1. You supply a repository path, `task_id`, `base_ref`, non-empty `write_scope`, optional `forbidden` paths, verifier (`kani` or `lean`), and goal.
-2. Verity resolves `base_ref` to `base_commit`, creates a locked detached worktree at `<repo>/.verity/worktrees/<task_id>`, and starts Pi inside a Linux `bubblewrap` sandbox.
-3. After Pi returns, Verity commits the worktree changes to `candidate_commit` and extracts the committed diff between `base_commit` and `candidate_commit`.
-4. Verity checks the committed diff paths against `write_scope` and `forbidden` using `verity_core::check_scope`.
-5. For a settled turn with live verification enabled, Verity runs Kani or Lean 4 offline in a fresh checkout at `<repo>/.verity/checker-worktrees/<task_id>`. Otherwise it records an inconclusive verdict. Verity scans the changed files, extracts a review summary, computes `spec_digest`, and saves the handoff under `<repo>/.verity/handoffs/`. It attempts to log the result and remove its temporary worktrees when the operation ends.
-6. On approval, Verity verifies the submitted `spec_digest`, confirms a `pass` verdict and clean hygiene report, checks the target branch state, merges via `git merge-tree --write-tree` and `git commit-tree`, and updates or fast-forwards the target branch.
+1. Verity freezes the request and required check artifacts before launching a worker. Tested mode declares its runners and targets. Formal mode supplies an authoritative contract, statements, assumptions, and bounds. Unchecked mode requires an exception reason.
+2. For a writable mode, the runtime creates the worktree and tells both agents its path. The worker starts natively with the selected model and a trusted tool-policy extension. Neither agent needs to create another worktree.
+3. The worker edits and commits inside that worktree. Verity stops the worker, checks submission cleanliness and committed diff scope, and pins the candidate commit.
+4. Tested and formal modes run their required checks in a fresh checkout of the candidate. A missing checker, empty suite, skipped required check, changed contract, or invalid report cannot pass. Results identify the exact commit and request digest.
+5. The runtime persists the outcome and diagnostics. Worker worktrees remain available after success or failure. Cleanup is explicit and refuses active or changed work. A retry uses a new task ID. No mode merges automatically.
 
-### Worker sandbox and checked Git diff scope
+### Tool restrictions and checked Git diff scope
 
-Verity separates process isolation during editing from scope enforcement after the edit finishes:
+Audit disables write and edit everywhere. Tested, formal, and unchecked workers use stock Pi editing tools with guarded filesystem operations. Paths must resolve inside the assigned worktree. Traversal, links, hardlinks, ambiguous platform paths, and Git or controller metadata are rejected. The initial prompt also instructs workers to use and commit only in the assigned worktree.
 
-- **Worker sandbox during execution.** On Linux, the write worker runs under `bubblewrap` (`bwrap`) with a read-only root filesystem, dropped capabilities (`--cap-drop ALL`), isolated user, PID, and IPC namespaces, `--disable-userns`, `--die-with-parent`, a writable mount on `.verity/worktrees/<task_id>`, read-only mounts on `$GIT_COMMON_DIR` and the worktree `.git` entry, `HOME` set to the worktree, and `TMPDIR=/tmp`. Network access stays enabled so Pi can call the model provider, and the controller forwards `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `GOOGLE_API_KEY`, and `OPENROUTER_API_KEY` when set in the controller environment. While running, Pi can write anywhere inside its detached worktree except Git metadata. The `WorkspaceJail` helper in [`crates/verity-runtime/src/jail.rs`](crates/verity-runtime/src/jail.rs) provides `O_NOFOLLOW` path-jailed file operations for library callers, separate from the Pi CLI subprocess.
-- **Checked Git diff scope after completion.** Once Pi finishes, Verity commits the worktree and runs `git diff --no-ext-diff --no-renames --raw --no-abbrev --ignore-submodules=none` between `base_commit` and `candidate_commit`. Verity rejects any non-regular file entry such as a symlink or submodule, then checks the resulting case-sensitive Git tree paths with `verity_core::check_scope`. Empty diffs are rejected, `forbidden` prefixes override `write_scope`, and any path outside `write_scope` fails the task before handoff creation.
-- **Offline checker sandbox.** External Kani and Lean 4 checkers run in a separate fresh worktree under an offline sandbox (`--unshare-net` on Linux) with read-only mounts for the configured checker binary, config, and Lean export file.
+These restrictions apply to dedicated tools. Shell commands remain cooperative and can access the host filesystem. Native worker and checker processes have no OS sandbox, and worktree separation is not a security boundary against hostile commands.
 
-### Read-only fallback
+The committed candidate diff is checked independently with the existing Git scope policy. Forbidden paths override allowed scope. Tests and formal checks operate on a fresh candidate checkout rather than mutable worker files. Required baseline test artifacts and runner configuration cannot be weakened to obtain a pass.
 
-Read-only subagents (`verity run-readonly`, `verity_run_readonly`, and desktop `run_readonly_subagent`) use OS sandboxing when available and fall back to Pi tool restrictions elsewhere:
-
-- On Linux when `bubblewrap` with user and PID namespaces is available (`pi_sandbox_available()`), Verity mounts the repository read-only (`--ro-bind`), sets `HOME=/tmp`, enables network access for provider calls, and passes `--no-extensions --no-prompt-templates --tools read,grep,find,ls`.
-- On macOS, Windows, or Linux hosts without `bubblewrap`, Verity runs Pi directly without an OS filesystem sandbox and relies on `--no-extensions --no-prompt-templates --tools read,grep,find,ls` to restrict the worker to read-only tools.
-
-Write subagents have no fallback. Non-Linux hosts and Linux hosts without `bubblewrap` reject write tasks before starting Pi.
+New mode-specific results remain separate from historical formal handoffs. Historical approval still requires the approved spec digest, passing formal evidence, clean hygiene, and a valid target branch state.
 
 ### Branch integration and expected-OID updates
 
@@ -95,67 +88,62 @@ The desktop app locates `verity` beside its own executable or on `PATH`. Set `VE
 
 ### CLI subcommands
 
-- `verity run-readonly <repo> <goal> [pi-bin]` runs a read-only Pi subagent and prints a JSON summary.
-- `verity spawn <repo> <task-id> <base-ref> <kani|lean> <write-scope-csv> <goal> [pi-bin]` runs a write subagent, checks scope and verification, and writes `.verity/handoffs/<task-id>.json`.
-- `verity review <repo> <task-id>` prints the saved handoff JSON for a task.
-- `verity merge <repo> <task-id> <target-ref> <approved-digest>` merges an approved candidate into `target-ref` if its `spec_digest` matches and all gates pass.
-- `verity log <repo>` prints events from `.verity/run-log.jsonl`.
-- `verity mcp` starts a local STDIO JSON-RPC 2.0 MCP server.
+- `verity delegate <request-json|@request-file|->` runs one explicitly configured delegation. Use `@request-file` or standard input to avoid shell quoting limits.
+- `verity results <repo>` lists persisted mode-specific results.
+- `verity review <repo> <task-id>` reads a delegation result or historical formal handoff.
+- `verity cleanup <repo> <task-id> <expected-candidate>` removes a matching clean, inactive worker worktree and candidate ref. Evidence and a cleanup record remain available.
+- `verity capabilities` lists supported adapters and their limits. `verity schema` prints the delegation request schema.
+- `verity merge <repo> <task-id> <target-ref> <approved-digest>` applies the historical formal approval gate. New delegation results do not authorize this command.
+- `verity log <repo>` reads the historical run log. `verity mcp` starts the local STDIO MCP server.
 
-### CLI example workflow
+A delegation request names `repo_path`, `task_id`, `goal`, `execution`, and a tagged `mode`. Execution contains the provider, model, thinking setting, timeout, and tool-call budget. Retries use a new task ID and may identify the previous task in `retry_of`.
 
-```sh
-# 1. Inspect a repository without modifying files
-./target/release/verity run-readonly /path/to/repo "Summarize how request validation works"
-
-# 2. Run a scoped write task checked with Kani
-./target/release/verity spawn /path/to/repo fix-overflow main kani "src/math.rs" \
-  "Fix saturating addition in add_u32 and add a Kani proof harness"
-
-# 3. Inspect the handoff and copy its spec_digest
-./target/release/verity review /path/to/repo fix-overflow
-
-# 4. Merge the candidate commit into main using the approved spec_digest
-SPEC_DIGEST="paste-64-char-hex-digest-here"
-./target/release/verity merge /path/to/repo fix-overflow main "$SPEC_DIGEST"
-```
-
-### MCP tools and example
-
-`verity mcp` reads newline-delimited JSON-RPC 2.0 requests on stdin and exposes three tools:
-
-- `verity_run_readonly` (`repo`, `goal`)
-- `verity_spawn_write` (`repo`, `task_id`, `write_scope`, `verifier`, `goal`, plus optional `base_ref` defaulting to `"HEAD"` and optional `forbidden`)
-- `verity_merge_approved` (`repo`, `task_id`, `target_ref`, `approved_digest`)
-
-MCP requests always use the controller's Pi command and reject `pi_bin` or `pi_args` overrides. Example `tools/call` request to spawn a Kani write task:
+An audit request has this shape:
 
 ```json
-{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"verity_spawn_write","arguments":{"repo":"/path/to/repo","task_id":"fix-overflow","base_ref":"main","write_scope":["src/math.rs"],"verifier":"kani","goal":"Fix saturating addition in add_u32 and add a Kani proof harness"}}}
+{
+  "repo_path": "/path/to/repo",
+  "task_id": "audit-validation",
+  "goal": "Summarize request validation without changing files.",
+  "execution": {
+    "provider": "your-configured-provider",
+    "model": "your-configured-model",
+    "thinking": "off",
+    "timeout_secs": 120,
+    "max_tool_calls": 20
+  },
+  "mode": { "kind": "audit" }
+}
 ```
 
-## Configuring Kani and Lean 4 checkers
+Save the request as `request.json` and run `verity delegate @request.json`. The runtime confirms the selected worker model before prompting. An unavailable selection fails instead of substituting another model.
 
-App checkers verify candidate write tasks inside `.verity/checker-worktrees/<task_id>`. Keep all checker binaries, configs, and Lean export files outside the candidate worktree, and pass absolute paths:
+Writable modes additionally require `base_ref`, `write_scope`, and `forbidden`. Tested mode requires `acceptance` and explicit `checks`. Each check names its language, adapter, project directory, targets, and any additional protected baseline paths. Mixed-language repositories supply multiple check entries. Formal mode requires a fixed contract with named obligations and authoritative artifacts. Unchecked mode requires a nonempty `exception_reason`.
 
-- **Kani (`0.68.0`).** Set `VERITY_KANI` to the absolute path of a trusted `kani` or `cargo-kani` executable with a prepared toolchain. By default, Verity discovers `#[kani::proof]` and `#[cfg_attr(kani, kani::proof)]` harnesses in changed `.rs` files and runs standalone `kani` (`--crate-name verity_candidate`). For proofs under `src/` in a package with a `Cargo.toml`, set `VERITY_CARGO_KANI` to an absolute `cargo-kani` or `cargo` binary (or point `VERITY_KANI` to `cargo-kani`) so Verity runs `cargo kani`. Verity requires at least one successful assertion check rather than implicit safety or `cover!` checks alone. Because Kani checks bounded properties, inspect the extracted spec, unwind bounds, and any `kani::assume` lines in the handoff before approving.
-- **Lean 4.** Set `VERITY_LEAN_COMPARATOR` to the absolute path of a trusted `lake` binary and `VERITY_LEAN_COMPARATOR_CONFIG` to the absolute path of your comparator JSON configuration. Place `challenge.export` at the repository root (or pass `lean_challenge_export` through `WriteTaskOptions` in Rust) so Verity can run `lake comparator --config=... --challenge-from-export=... --paranoid`.
+### MCP tools
 
-### Layer 1 hygiene scanners
+`verity mcp` reads newline-delimited JSON-RPC 2.0 requests on standard input. It exposes `verity_delegate`, `verity_results`, `verity_review`, `verity_cleanup`, `verity_capabilities`, and `verity_merge_approved`. Use `tools/list` for their schemas. Delegation uses the same request shape as the CLI and cannot supply arbitrary worker executables or checker commands.
 
-Before building a handoff, Verity runs comment-aware and string-aware scanners (`hygiene_lint_rust` and `hygiene_lint_lean`) over every changed file to flag recognized bypass patterns:
+The desktop Pi extension exposes `verity_delegate`, `verity_list_results`, and `verity_cleanup`. It takes the selected provider, model, and thinking setting from the main Pi session and passes them to the same runtime controller.
 
-- **Rust.** `kani::stub`, `kani::should_panic`, `no-unwinding-assertions`, and `kani::assume` (or imported `assume(...)`) without a `// verity:trusted-assume` comment on that line.
-- **Lean 4.** `sorry`, custom `axiom `, `partial def`, `unsafe `, `@[implemented_by`, `@[extern`, `@[csimp`, and `native_decide`.
+## Test and formal adapters
 
-These scanners flag known escape hatches rather than guaranteeing detection of every possible workaround.
+Tested checks support Node's test runner for JavaScript, Vitest for JavaScript and TypeScript, Python unittest and pytest, and Cargo's standard Rust unit and integration tests. The request explicitly selects each runner. The runtime does not guess a repository's language or execute arbitrary worker-supplied commands. Custom Cargo test harnesses and doctests are not qualified adapters.
+
+Required baseline tests and runner configuration are fixed before launch. Candidates may add tests, but cannot remove required tests, replace them with empty suites, or skip required targets. Missing binaries, malformed reports, crashes, and timeouts produce failed checks with diagnostic reasons. A missing checker is reported as unavailable.
+
+Formal checks name the adapter, project directory, targets, obligations, authoritative artifact contents, claim scope, assumptions, bounds, and allowed axioms. The controller checks an exact committed candidate and records those limits with the verdict. Kani checks bounded Rust properties, Lean checks the requested statements and allowed axioms, Verus checks named proof obligations, and TLC checks an explicit finite model. TLC evidence concerns the model. Production-code verification requires a code claim or a checked correspondence. TLAPS is unavailable until its acceptance policy is qualified.
+
+Configure trusted checker paths outside worker worktrees. Kani uses `VERITY_KANI` and, for Cargo projects, `VERITY_CARGO_KANI`. Lean requires trusted `lake` and `lean` executables on `PATH`. Verus and TLC use their configured executable or JAR paths. `verity capabilities` reports adapter requirements.
+
+The hygiene scanners reject recognized admissions and bypasses. A worker comment cannot authorize `kani::assume`. Lean admissions and unauthorized axioms cannot pass. Hygiene checks supplement the actual checker and fixed contract; they do not establish security against hostile native processes.
 
 ## Project verification and CI
 
 Project proof CI verifies Verity's own codebase independently of the app checkers that run on user write tasks. Verity's verification suite has three layers:
 
 1. **Formal verification.** Kani `0.68.0` harnesses in [`formal/src/`](formal/src) check bounded properties for scope policy, paths, Pi session transitions, verifier verdicts, provider URLs, and JSON helpers. A Verus proof in [`crates/verity-core/src/scope/proof.rs`](crates/verity-core/src/scope/proof.rs) verifies the shared Rust scope decision across all supported input lengths. TLA+ models in [`formal/tla/approval/`](formal/tla/approval) and [`formal/tla/restore/`](formal/tla/restore) check approval and desktop restore state machines, and CI validates recorded production traces against them.
-2. **Runtime and desktop backend tests.** Tests in [`crates/verity-runtime/tests/`](crates/verity-runtime/tests) and [`desktop/src-tauri/`](desktop/src-tauri) exercise real Git worktrees and `merge-tree`, Linux worker isolation, handoff digests, Kani and Lean export parsing, targeted snapshot restore and redo, and Pi JSONL commands.
+2. **Runtime and desktop backend tests.** Tests in [`crates/verity-runtime/tests/`](crates/verity-runtime/tests) and [`desktop/src-tauri/`](desktop/src-tauri) exercise real Git worktrees and `merge-tree`, native worker lifecycle and dedicated editing restrictions, handoff digests, Kani and Lean export parsing, targeted snapshot restore and redo, and Pi JSONL commands.
 3. **Frontend and Pi extension tests.** Tests in [`desktop/ui/src/verify/`](desktop/ui/src/verify) check the TypeScript event parser and store laws, render approval and merge views, and exercise the bundled Pi extension offline.
 
 ### Running project checks locally

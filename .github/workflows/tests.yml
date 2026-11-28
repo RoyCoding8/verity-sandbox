@@ -7,8 +7,13 @@ on:
 
 jobs:
   rust:
-    name: Rust fmt, clippy, and tests
-    runs-on: ubuntu-latest
+    name: Native harness (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
 
@@ -17,17 +22,41 @@ jobs:
         with:
           components: rustfmt, clippy
 
-      - name: Install bubblewrap for sandbox tests
-        run: sudo apt-get update && sudo apt-get install -y bubblewrap
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
+      - name: Install pinned Pi for native delegation
+        run: npm install --global @earendil-works/pi-coding-agent@1.5.2
+
+      - name: Install pinned Python test runner
+        run: python -m pip install pytest==9.0.3
 
       - name: Check formatting
+        if: matrix.os == 'ubuntu-latest'
         run: cargo fmt --all -- --check
 
       - name: Run Clippy
+        if: matrix.os == 'ubuntu-latest'
         run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Run workspace tests
-        run: cargo test --workspace
+        run: cargo test --locked --workspace
+
+      - name: Build the native CLI
+        run: cargo build --locked -p verity-cli
+
+      - name: Verify dedicated worker tool boundaries
+        env:
+          VERITY_REQUIRE_PI: '1'
+        run: node --test crates/verity-runtime/tests/worker-policy.test.mjs
+
+      - name: Verify real Pi delegation against an offline provider
+        run: node scripts/verify-delegation.mjs
 
   frontend:
     name: Desktop UI typecheck and build
@@ -49,7 +78,7 @@ jobs:
 
       - name: Run frontend state and rendering tests
         working-directory: desktop/ui
-        run: node --test src/verify/piStore.laws.mjs src/verify/verificationViews.test.mjs
+        run: node --test src/verify/piStore.laws.mjs src/verify/verificationViews.test.mjs src/verify/delegation.test.mjs
 
       - name: Install Rust for the CLI sidecar
         uses: dtolnay/rust-toolchain@stable
@@ -58,4 +87,4 @@ jobs:
         working-directory: desktop/ui
         run: |
           npm --prefix ../.. run sidecar:prepare
-          npm exec --yes --package=@earendil-works/pi-coding-agent@1.5.2 -- node --test src/verify/piExtension.test.mjs
+          npm exec --yes --package=@earendil-works/pi-coding-agent@1.5.2 -- node --test src/verify/piExtension.test.mjs src/verify/piDelegation.test.mjs
