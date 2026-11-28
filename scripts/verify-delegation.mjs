@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -200,7 +200,9 @@ export default function probe(pi) {
     const tool = tools.get("verity_delegate");
     if (!tool || !active.includes("verity_delegate")) throw new Error("Production delegation tool is inactive");
     const result = await tool.execute("fixture", ${JSON.stringify(params)}, undefined, undefined, ctx);
-    writeFileSync(${JSON.stringify(resultPath)}, JSON.stringify({active, result}));
+    const discovery = process.platform === "win32" && process.env.VERITY_WINDOWS_TOOLCHAIN_DIAGNOSTICS === "1"
+      ? Object.fromEntries(["PATH", "SystemRoot", "ProgramFiles", "ProgramFiles(x86)", "ProgramData", "ALLUSERSPROFILE"].map(key => [key, process.env[key] !== undefined])) : undefined;
+    writeFileSync(${JSON.stringify(resultPath)}, JSON.stringify({active, result, discovery}));
   });
 }
 `);
@@ -227,6 +229,7 @@ export default function probe(pi) {
     if (fixtureError) throw fixtureError;
     assert.ok(existsSync(resultPath), stderr);
     const observed = JSON.parse(readFileSync(resultPath, "utf8"));
+    if (observed.discovery) console.error(JSON.stringify({ mainPiDiscoveryPresent: observed.discovery }));
     for (const name of ["verity_delegate", "verity_list_results", "verity_cleanup", "verity_cancel"]) assert.ok(observed.active.includes(name), name);
     assert.notEqual(observed.result.isError, true, JSON.stringify(observed.result));
     assert.equal(observed.result.details.result.task_id, request.task_id);
@@ -351,6 +354,20 @@ try {
     for (const name of ["worker.jsonl", "worker.stderr", "result.json"]) {
       const file = path.join(directory, name);
       if (existsSync(file)) evidence[name] = readFileSync(file, "utf8").slice(-8000);
+    }
+    if (process.platform === "win32" && process.env.VERITY_WINDOWS_TOOLCHAIN_DIAGNOSTICS === "1") {
+      evidence.hostDiscoveryPresent = Object.fromEntries(
+        ["PATH", "SystemRoot", "ProgramFiles", "ProgramFiles(x86)", "ProgramData", "ALLUSERSPROFILE"]
+          .map(key => [key, process.env[key] !== undefined]));
+      for (const phase of ["baseline-checks", "."]) {
+        const checks = path.join(directory, phase);
+        if (!existsSync(checks)) continue;
+        for (const name of readdirSync(checks).filter(name => /^test-\d+(?:-\d+)?-(?:list|run|version)-toolchain\.json$/.test(name)).sort().slice(0, 2)) {
+          const file = path.join(checks, name);
+          try { evidence[`${phase}/${name}`] = JSON.parse(readFileSync(file, "utf8")); }
+          catch { evidence[`${phase}/${name}`] = { unreadable: true }; }
+        }
+      }
     }
   }
   console.error(JSON.stringify({ status: "failed", platform: process.platform,

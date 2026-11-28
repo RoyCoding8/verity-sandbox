@@ -311,12 +311,126 @@ fn command(program: &str, cwd: &Path) -> Command {
 }
 
 fn run(context: &CheckRun<'_, '_>, command: &mut Command, stem: &str) -> Result<Capture, String> {
-    capture(
+    let output = capture(
         command,
         &context.evidence.join(stem),
         context.remaining()?,
         context.cancelled,
-    )
+    )?;
+    #[cfg(windows)]
+    if command.get_program() == "cargo"
+        && !output.status.success()
+        && std::env::var("VERITY_WINDOWS_TOOLCHAIN_DIAGNOSTICS").as_deref() == Ok("1")
+    {
+        windows_toolchain_diagnostics(context, command, stem, &output);
+    }
+    Ok(output)
+}
+
+#[cfg(windows)]
+fn windows_toolchain_diagnostics(
+    context: &CheckRun<'_, '_>,
+    cargo: &Command,
+    stem: &str,
+    output: &Capture,
+) {
+    const PROBE: &str = r#"
+$ErrorActionPreference = 'Stop'
+$present = [ordered]@{}
+$roots = [ordered]@{}
+foreach ($key in @('PATH','SystemRoot','ProgramFiles','ProgramFiles(x86)','ProgramData','ALLUSERSPROFILE','USERPROFILE','CARGO_HOME','RUSTUP_HOME','RUSTUP_TOOLCHAIN','CARGO_BUILD_TARGET','VCINSTALLDIR','VSINSTALLDIR','VCToolsVersion','VisualStudioVersion','VSCMD_ARG_TGT_ARCH','WindowsSdkDir','WindowsSDKVersion','LIB','INCLUDE','RUSTFLAGS','CARGO_ENCODED_RUSTFLAGS','RUSTC','RUSTC_WRAPPER','RUSTC_WORKSPACE_WRAPPER','CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER')) {
+    $value = [Environment]::GetEnvironmentVariable($key)
+    $present[$key] = $null -ne $value
+    if ($key -in @('SystemRoot','ProgramFiles','ProgramFiles(x86)','ProgramData','ALLUSERSPROFILE')) {
+        $roots[$key] = $null -ne $value -and (Test-Path -LiteralPath $value -PathType Container)
+    }
+}
+$tools = [ordered]@{}
+foreach ($name in @('cargo.exe','rustc.exe','link.exe','cl.exe')) {
+    $tools[$name] = @(Get-Command $name -CommandType Application -All -ErrorAction SilentlyContinue | Select-Object -First 4 | ForEach-Object {
+        if ($_.Source -match '\\VC\\Tools\\MSVC\\') { 'msvc' }
+        elseif ($_.Source -match '\\(Git|msys64|mingw64)\\') { 'gnu' }
+        elseif ($_.Source -match '\\.cargo\\bin\\') { 'rustup' }
+        else { 'other' }
+    })
+}
+$rust = @(& rustc --version --verbose 2>$null)
+$rustStatus = $LASTEXITCODE
+$rust = @($rust | Where-Object { $_ -match '^(rustc |commit-hash: |host: |release: )' } | Select-Object -First 4 | ForEach-Object { $_.Substring(0, [Math]::Min(160, $_.Length)) })
+$programs = [Environment]::GetEnvironmentVariable('ProgramFiles(x86)')
+if ($null -eq $programs) { $programs = [Environment]::GetEnvironmentVariable('ProgramFiles') }
+$vs = [ordered]@{ present = $false; status = $null; instances = @() }
+if ($programs) {
+    $vswhere = Join-Path $programs 'Microsoft Visual Studio/Installer/vswhere.exe'
+    $vs.present = Test-Path -LiteralPath $vswhere -PathType Leaf
+    if ($vs.present) {
+        $raw = @(& $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -format text -nologo 2>$null)
+        $vs.status = $LASTEXITCODE
+        if ($vs.status -eq 0) {
+            $properties = @{}
+            foreach ($line in $raw) {
+                if ($line -match '^(installationPath|installationVersion):\s*(.+)$') { $properties[$Matches[1]] = $Matches[2] }
+            }
+            if ($properties.installationPath) {
+                $versionFile = Join-Path $properties.installationPath 'VC/Auxiliary/Build/Microsoft.VCToolsVersion.default.txt'
+                $version = if (Test-Path -LiteralPath $versionFile) { (Get-Content -LiteralPath $versionFile -TotalCount 1).Trim() } else { '' }
+                $linker = $false
+                if ($version -match '^\d+(\.\d+){1,3}$') {
+                    $linker = Test-Path -LiteralPath (Join-Path $properties.installationPath "VC/Tools/MSVC/$version/bin/Hostx64/x64/link.exe") -PathType Leaf
+                }
+                $vs.instances = @([ordered]@{ versionPresent = $null -ne $properties.installationVersion; defaultToolset = $version -ne ''; x64Linker = $linker })
+            }
+        }
+    }
+}
+[ordered]@{ envPresent = $present; rootsExist = $roots; tools = $tools; rustcStatus = $rustStatus; rustc = $rust; vswhere = $vs } | ConvertTo-Json -Depth 8 -Compress
+"#;
+    let mut report = serde_json::json!({ "cargoStatus": output.status.code() });
+    for label in ["cargo-environment", "cli-inherited"] {
+        let Some(timeout) = context
+            .remaining()
+            .ok()
+            .filter(|remaining| *remaining > Duration::from_secs(6))
+        else {
+            break;
+        };
+        let mut probe = Command::new("powershell.exe");
+        probe
+            .args([
+                "-NoLogo",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                PROBE,
+            ])
+            .current_dir(cargo.get_current_dir().unwrap_or(context.checkout));
+        if label == "cargo-environment" {
+            probe.env_clear();
+            for (key, value) in cargo.get_envs() {
+                if let Some(value) = value {
+                    probe.env(key, value);
+                }
+            }
+        }
+        let observed = capture(
+            &mut probe,
+            &context.evidence.join(format!("{stem}-{label}")),
+            timeout.min(Duration::from_secs(5)),
+            context.cancelled,
+        );
+        report[label] = match observed {
+            Ok(observed) => serde_json::json!({
+                "status": observed.status.code(),
+                "snapshot": serde_json::from_str::<Value>(observed.stdout.trim()).ok(),
+                "stderrPresent": !observed.stderr.is_empty(),
+            }),
+            Err(_) => serde_json::json!({ "unavailable": true }),
+        };
+    }
+    let _ = fs::write(
+        context.evidence.join(format!("{stem}-toolchain.json")),
+        report.to_string(),
+    );
 }
 
 fn version(
