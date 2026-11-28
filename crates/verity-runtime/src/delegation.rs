@@ -1,0 +1,794 @@
+use crate::checks::{self, CheckContext};
+use crate::git::{self, GitError};
+use crate::pi_rpc::{run_selected_pi_prompt, PiRpcConfig, PiRpcError};
+use std::collections::BTreeMap;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use verity_core::delegation::*;
+use verity_core::{check_scope, CommitOid, RelPath, TaskId};
+
+#[derive(Clone, Default)]
+pub struct DelegateOptions {
+    pub pi_program: Option<String>,
+    pub pi_args: Vec<String>,
+    pub providers_json: Option<String>,
+    pub provider_keys: BTreeMap<String, String>,
+    pub cancelled: Arc<AtomicBool>,
+}
+
+impl DelegateOptions {
+    pub fn from_environment() -> Self {
+        Self {
+            pi_program: std::env::var("VERITY_PI_BIN").ok(),
+            providers_json: std::env::var("VERITY_DESKTOP_PROVIDERS").ok(),
+            provider_keys: std::env::vars()
+                .filter(|(name, _)| {
+                    name.starts_with("VERITY_DESKTOP_KEY_") || name.ends_with("_API_KEY")
+                })
+                .collect(),
+            ..Self::default()
+        }
+    }
+}
+
+fn io(error: std::io::Error) -> String {
+    error.to_string()
+}
+fn ge(error: GitError) -> String {
+    error.to_string()
+}
+
+fn native_path(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let text = path.to_string_lossy();
+        if let Some(rest) = text.strip_prefix(r"\\?\") {
+            return PathBuf::from(rest);
+        }
+    }
+    path
+}
+
+fn repository(path: &Path) -> Result<PathBuf, String> {
+    let path = native_path(path.canonicalize().map_err(io)?);
+    let output = git::run_git(&path, &["rev-parse", "--show-toplevel"]).map_err(ge)?;
+    if !output.status.success() {
+        return Err("repo_path is not a Git working tree".into());
+    }
+    let top = native_path(
+        Path::new(String::from_utf8_lossy(&output.stdout).trim())
+            .canonicalize()
+            .map_err(io)?,
+    );
+    if top != path {
+        return Err("repo_path must identify the repository root".into());
+    }
+    Ok(path)
+}
+
+fn storage(repo: &Path) -> Result<PathBuf, String> {
+    let common = git::git_common_dir(repo)
+        .map_err(ge)?
+        .canonicalize()
+        .map_err(io)?;
+    Ok(native_path(common).join("verity-delegations"))
+}
+
+fn task_directory(repo: &Path, task: &str) -> Result<PathBuf, String> {
+    TaskId::parse(task).map_err(|e| e.to_string())?;
+    Ok(storage(repo)?.join(task))
+}
+
+fn private_directory(path: &Path) -> Result<(), String> {
+    fs::create_dir_all(path).map_err(io)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).map_err(io)?;
+    }
+    Ok(())
+}
+
+fn atomic_write(path: &Path, text: &str) -> Result<(), String> {
+    let temporary = path.with_extension(format!("tmp-{}", std::process::id()));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temporary)
+        .map_err(io)?;
+    file.write_all(text.as_bytes())
+        .and_then(|_| file.sync_all())
+        .map_err(io)?;
+    fs::rename(&temporary, path).map_err(io)
+}
+
+struct ActiveTask(PathBuf);
+impl Drop for ActiveTask {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+struct CheckerTree {
+    repo: PathBuf,
+    path: PathBuf,
+}
+
+struct CancellationMonitor {
+    finished: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+impl CancellationMonitor {
+    fn start(directory: &Path, cancelled: Arc<AtomicBool>) -> Self {
+        let finished = Arc::new(AtomicBool::new(false));
+        let stopped = finished.clone();
+        let marker = directory.join("cancel-requested");
+        let thread = std::thread::spawn(move || {
+            while !stopped.load(Ordering::Relaxed) {
+                if marker.exists() {
+                    cancelled.store(true, Ordering::Relaxed);
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        });
+        Self {
+            finished,
+            thread: Some(thread),
+        }
+    }
+}
+impl Drop for CancellationMonitor {
+    fn drop(&mut self) {
+        self.finished.store(true, Ordering::Relaxed);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+impl Drop for CheckerTree {
+    fn drop(&mut self) {
+        let _ = git::remove_worktree(&self.repo, &self.path);
+    }
+}
+
+pub fn candidate_ref(task_id: &str) -> Result<String, String> {
+    TaskId::parse(task_id).map_err(|e| e.to_string())?;
+    Ok(format!("refs/verity/candidates/{task_id}"))
+}
+
+pub fn delegate(request: DelegationRequest) -> Result<DelegationResult, String> {
+    delegate_with_options(request, DelegateOptions::from_environment())
+}
+
+pub fn delegate_json(raw: &str) -> Result<String, String> {
+    delegate(DelegationRequest::from_json(raw)?).map(|result| result.to_json())
+}
+
+pub fn delegate_with_options(
+    request: DelegationRequest,
+    options: DelegateOptions,
+) -> Result<DelegationResult, String> {
+    request.validate()?;
+    let started = Instant::now();
+    let repo = repository(Path::new(&request.repo_path))?;
+    let directory = task_directory(&repo, &request.task_id)?;
+    if crate::orchestrator::handoff_path_for(
+        &repo,
+        &TaskId::parse(&request.task_id).map_err(|e| e.to_string())?,
+    )
+    .exists()
+    {
+        return Err("task_id belongs to a legacy formal handoff; retry with a new task_id".into());
+    }
+    private_directory(directory.parent().ok_or("missing controller directory")?)?;
+    fs::create_dir(&directory).map_err(|e| {
+        format!("task_id already reserved or unavailable; retry with a new task_id: {e}")
+    })?;
+    private_directory(&directory)?;
+    let active_path = directory.join("active");
+    fs::write(&active_path, std::process::id().to_string()).map_err(io)?;
+    let _active = ActiveTask(active_path);
+    let _cancellation = CancellationMonitor::start(&directory, options.cancelled.clone());
+    atomic_write(&directory.join("request.json"), &request.to_json())?;
+    let mut result = DelegationResult {
+        schema_version: SCHEMA_VERSION, task_id: request.task_id.clone(), mode: request.mode.kind().into(),
+        lifecycle: Lifecycle::Running, checking: if matches!(request.mode, DelegationMode::Tested { .. } | DelegationMode::Formal { .. }) { CheckingOutcome::Failed } else { CheckingOutcome::NotChecked },
+        reason: "delegation did not complete".into(), provider: request.execution.provider.clone(), model: request.execution.model.clone(), thinking: request.execution.thinking.clone(),
+        worktree_path: None, base_commit: None, candidate_commit: None, checked_commit: None, request_digest: request.digest(),
+        checks: vec![], evidence: vec![directory.join("request.json").to_string_lossy().into_owned()], summary: String::new(), elapsed_ms: 0, tool_calls: 0, cleaned_up: false,
+        claim_limits: vec!["Native shell commands are cooperative. Dedicated edit/write guards are not OS filesystem isolation.".into(), "Passing tests establish the observed cases, not complete capture of the requested goal.".into(), "Formal scope, assumptions and bounds belong to each required check. A model check does not prove production code.".into(), "No candidate is automatically accepted or merged. Later edits require checking again.".into()],
+    };
+    let outcome = execute(&request, &options, &repo, &directory, &mut result);
+    if let Err(reason) = outcome {
+        result.lifecycle = if options.cancelled.load(Ordering::Relaxed) {
+            Lifecycle::Cancelled
+        } else if reason.contains("timed out") || reason.contains("wall-clock timeout") {
+            Lifecycle::TimedOut
+        } else {
+            Lifecycle::Failed
+        };
+        result.reason = reason;
+    }
+    if result.checked_commit.is_none() {
+        if let Some(worktree) = &result.worktree_path {
+            if let Ok(Some(candidate)) = git::read_ref(Path::new(worktree), "HEAD") {
+                let reference = candidate_ref(&request.task_id)?;
+                if let Ok(Some(old)) = git::read_ref(&repo, &reference) {
+                    if git::update_ref_cas(&repo, &reference, &candidate, Some(&old)).is_ok() {
+                        result.candidate_commit = Some(candidate.as_str().into());
+                    }
+                }
+            }
+        }
+    }
+    for name in ["worker.jsonl", "worker.stderr", "baseline.json"] {
+        let path = directory.join(name);
+        let text = path.to_string_lossy().into_owned();
+        if path.is_file() && !result.evidence.contains(&text) {
+            result.evidence.push(text);
+        }
+    }
+    result.elapsed_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+    atomic_write(&directory.join("result.json"), &result.to_json())?;
+    Ok(result)
+}
+
+fn worker_environment(
+    request: &DelegationRequest,
+    options: &DelegateOptions,
+    directory: &Path,
+    cwd: &Path,
+) -> Result<Vec<(String, String)>, String> {
+    let mut env = vec![
+        ("VERITY_WORKER_MODE".into(), request.mode.kind().into()),
+        (
+            "VERITY_WORKTREE".into(),
+            if matches!(request.mode, DelegationMode::Audit) {
+                String::new()
+            } else {
+                cwd.to_string_lossy().into_owned()
+            },
+        ),
+        ("VERITY_DISABLE_SUBAGENT_TOOLS".into(), "1".into()),
+        (
+            "PI_CODING_AGENT_DIR".into(),
+            directory.join("pi-agent").to_string_lossy().into_owned(),
+        ),
+    ];
+    private_directory(&directory.join("pi-agent"))?;
+    if let Some(raw) = &options.providers_json {
+        let providers: Vec<serde_json::Value> = serde_json::from_str(raw)
+            .map_err(|e| format!("invalid controller provider registration: {e}"))?;
+        let matching: Vec<_> = providers
+            .into_iter()
+            .filter(|entry| entry["id"].as_str() == Some(request.execution.provider.as_str()))
+            .collect();
+        if matching.len() > 1 {
+            return Err("duplicate selected provider registration".into());
+        }
+        if let Some(provider) = matching.first() {
+            if !provider["models"].as_array().is_some_and(|models| {
+                models
+                    .iter()
+                    .any(|model| model.as_str() == Some(request.execution.model.as_str()))
+            }) {
+                return Err("selected model is absent from selected provider registration".into());
+            }
+            if let Some(key_name) = provider["api_key_env"]
+                .as_str()
+                .filter(|key| !key.is_empty())
+            {
+                if !key_name.starts_with("VERITY_DESKTOP_KEY_")
+                    || !key_name
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                {
+                    return Err("invalid selected credential variable".into());
+                }
+                let key = options
+                    .provider_keys
+                    .get(key_name)
+                    .ok_or("selected provider credential unavailable")?;
+                env.push((key_name.into(), key.clone()));
+            }
+            env.push((
+                "VERITY_DESKTOP_PROVIDERS".into(),
+                serde_json::to_string(&matching).map_err(|e| e.to_string())?,
+            ));
+            return Ok(env);
+        }
+    }
+    env.push(("VERITY_DESKTOP_PROVIDERS".into(), "[]".into()));
+    let key_name = match request.execution.provider.as_str() {
+        "openai" => "OPENAI_API_KEY",
+        "anthropic" => "ANTHROPIC_API_KEY",
+        "google" | "gemini" => "GEMINI_API_KEY",
+        "openrouter" => "OPENROUTER_API_KEY",
+        _ => return Err("selected provider registration unavailable".into()),
+    };
+    if let Some(key) = options.provider_keys.get(key_name) {
+        env.push((key_name.into(), key.clone()));
+    } else {
+        return Err(
+            "selected provider credential unavailable; no user-wide authentication fallback".into(),
+        );
+    }
+    Ok(env)
+}
+
+fn clean_candidate(worktree: &Path) -> Result<(), String> {
+    let output = git::run_git(
+        worktree,
+        &["status", "--porcelain=v1", "--untracked-files=all"],
+    )
+    .map_err(ge)?;
+    if !output.status.success() || !output.stdout.is_empty() {
+        return Err("candidate contains uncommitted or untracked files".into());
+    }
+    Ok(())
+}
+
+fn execute(
+    request: &DelegationRequest,
+    options: &DelegateOptions,
+    repo: &Path,
+    directory: &Path,
+    result: &mut DelegationResult,
+) -> Result<(), String> {
+    let task = TaskId::parse(&request.task_id).map_err(|e| e.to_string())?;
+    let mut frozen = BTreeMap::new();
+    let mut baseline_cases: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let cwd = if let Some((base_ref, _, _)) = request.mode.workspace() {
+        let base = git::read_ref(repo, &format!("{base_ref}^{{commit}}"))
+            .map_err(ge)?
+            .ok_or("base_ref does not identify a commit")?;
+        if let DelegationMode::Tested { checks, .. } = &request.mode {
+            frozen = checks::freeze_baseline(repo, &base, checks)?;
+        }
+        atomic_write(
+            &directory.join("baseline.json"),
+            &serde_json::to_string(&frozen).map_err(|e| e.to_string())?,
+        )?;
+        let worktree = repo.join(".verity/worktrees").join(&request.task_id);
+        git::create_worktree(repo, &worktree, &task, &base).map_err(ge)?;
+        let worktree = native_path(worktree.canonicalize().map_err(io)?);
+        result.worktree_path = Some(worktree.to_string_lossy().into_owned());
+        result.base_commit = Some(base.as_str().into());
+        git::update_ref_cas(repo, &candidate_ref(&request.task_id)?, &base, None).map_err(ge)?;
+        result.candidate_commit = Some(base.as_str().into());
+        worktree
+    } else {
+        repo.to_path_buf()
+    };
+    if let DelegationMode::Tested {
+        checks: required, ..
+    } = &request.mode
+    {
+        let base = CommitOid::parse(
+            result
+                .base_commit
+                .as_deref()
+                .ok_or("missing base identity")?,
+        )
+        .map_err(|e| e.to_string())?;
+        let path = repo
+            .join(".verity/checker-worktrees")
+            .join(format!("{}-baseline", request.task_id));
+        git::create_worktree(repo, &path, &task, &base).map_err(ge)?;
+        let baseline = CheckerTree {
+            repo: repo.to_path_buf(),
+            path,
+        };
+        let evidence = directory.join("baseline-checks");
+        private_directory(&evidence)?;
+        let context = CheckContext {
+            repo,
+            checkout: &baseline.path,
+            evidence: &evidence,
+            timeout: Duration::from_secs(request.execution.timeout_secs),
+            cancelled: &options.cancelled,
+        };
+        let mut number = 0;
+        for check in required {
+            let mut identities = vec![];
+            for target in &check.targets {
+                let project = baseline.path.join(&check.project_dir);
+                let existed = if check.adapter == TestAdapter::Cargo {
+                    target == "lib"
+                        || project
+                            .join(format!("tests/{}.rs", target.trim_start_matches("test:")))
+                            .is_file()
+                } else {
+                    project.join(target).is_file()
+                };
+                if !existed {
+                    continue;
+                }
+                let mut single = check.clone();
+                single.targets = vec![target.clone()];
+                let discovery = checks::run_test(&context, &single, number);
+                number += 1;
+                if discovery.case_ids.is_empty()
+                    || discovery.unavailable
+                    || !(discovery.outcome == CheckingOutcome::Passed
+                        || discovery.reason.starts_with("required tests did not pass:"))
+                {
+                    return Err(format!(
+                        "unavailable: cannot freeze required baseline case identities for {}: {}",
+                        check.id, discovery.reason
+                    ));
+                }
+                identities.extend(discovery.case_ids);
+            }
+            baseline_cases.insert(check.id.clone(), identities);
+        }
+        atomic_write(
+            &directory.join("baseline-case-ids.json"),
+            &serde_json::to_string(&baseline_cases).map_err(|e| e.to_string())?,
+        )?;
+        result
+            .evidence
+            .push(evidence.to_string_lossy().into_owned());
+    }
+    atomic_write(&directory.join("result.json"), &result.to_json())?;
+    let bootstrap = directory.join("verity-worker.ts");
+    fs::write(&bootstrap, include_str!("../resources/verity-worker.ts")).map_err(io)?;
+    fs::write(
+        directory.join("worker-policy.mjs"),
+        include_str!("../resources/worker-policy.mjs"),
+    )
+    .map_err(io)?;
+    let environment = worker_environment(request, options, directory, &cwd)?;
+    let mut cfg =
+        PiRpcConfig::default_pi(cwd.clone(), matches!(request.mode, DelegationMode::Audit));
+    if let Some(program) = &options.pi_program {
+        cfg.program = program.clone();
+    }
+    cfg.args = options.pi_args.clone();
+    cfg.args.extend(
+        [
+            "--mode",
+            "rpc",
+            "--no-session",
+            "--no-extensions",
+            "--no-skills",
+            "--no-prompt-templates",
+            "--no-themes",
+            "-e",
+        ]
+        .into_iter()
+        .map(str::to_string),
+    );
+    cfg.args.push(bootstrap.to_string_lossy().into_owned());
+    if matches!(request.mode, DelegationMode::Audit) {
+        cfg.args
+            .extend(["--tools".into(), "read,grep,find,ls".into()]);
+    }
+    cfg.timeout = Duration::from_secs(request.execution.timeout_secs);
+    cfg.max_tool_calls = request.execution.max_tool_calls;
+    let prompt = if matches!(request.mode, DelegationMode::Audit) {
+        format!("Read-only audit. Repository {}. No worktree was created. Do not modify files or Git state. Only inspect and report.\n\n{}", repo.display(), request.goal)
+    } else {
+        let warning = if let DelegationMode::Unchecked {
+            exception_reason, ..
+        } = &request.mode
+        {
+            format!("WARNING: unchecked work is discouraged. Stop and use a checked mode unless supported testing/formal paths genuinely cannot apply. Exception supplied by the main agent: {exception_reason}\n")
+        } else {
+            String::new()
+        };
+        format!("{warning}Assigned worktree: {}\nWork and commit ONLY in this exact worktree. Do not create another worktree. Do not edit shared Git/controller metadata. Dedicated edit/write tools are restricted to this tree; native shell commands remain cooperative. The fixed main-owned request follows. Do not weaken baseline tests, configuration or formal artifacts. Commit all intended files. Your FINAL answer must be a JSON object {{\"candidate_commit\":\"<full HEAD SHA>\",\"summary\":\"what changed\"}}. The controller independently checks the committed candidate; never report a checker verdict.\n\n{}\n\n{}", cwd.display(), request.to_json(), request.goal)
+    };
+    let worker = run_selected_pi_prompt(
+        &cfg,
+        &request.execution,
+        &environment,
+        &prompt,
+        &options.cancelled,
+        &directory.join("worker"),
+    )
+    .map_err(|error| match error {
+        PiRpcError::Timeout => "worker timed out".to_string(),
+        other => other.to_string(),
+    })?;
+    result.tool_calls = worker.tool_calls;
+    result.summary = worker.final_text.clone();
+    result.evidence.extend([
+        directory
+            .join("worker.jsonl")
+            .to_string_lossy()
+            .into_owned(),
+        directory
+            .join("worker.stderr")
+            .to_string_lossy()
+            .into_owned(),
+    ]);
+    if !worker.settled {
+        return Err("worker did not settle".into());
+    }
+    if matches!(request.mode, DelegationMode::Audit) {
+        result.lifecycle = Lifecycle::Completed;
+        result.reason = "audit completed without a worker worktree or checking operation".into();
+        return Ok(());
+    }
+    let submission: serde_json::Value = serde_json::from_str(worker.final_text.trim())
+        .map_err(|e| format!("missing or malformed structured candidate submission: {e}"))?;
+    result.summary = submission["summary"]
+        .as_str()
+        .filter(|summary| !summary.trim().is_empty())
+        .ok_or("submission requires a readable summary")?
+        .into();
+    let declared = CommitOid::parse(
+        submission["candidate_commit"]
+            .as_str()
+            .ok_or("submission requires candidate_commit")?,
+    )
+    .map_err(|e| e.to_string())?;
+    let head = git::read_ref(&cwd, "HEAD^{commit}")
+        .map_err(ge)?
+        .ok_or("missing worker HEAD")?;
+    if declared != head {
+        return Err("submitted candidate does not match stopped worker HEAD".into());
+    }
+    let base = CommitOid::parse(
+        result
+            .base_commit
+            .as_deref()
+            .ok_or("missing base identity")?,
+    )
+    .map_err(|e| e.to_string())?;
+    if head == base {
+        return Err("worker did not commit a candidate".into());
+    }
+    clean_candidate(&cwd)?;
+    let ancestor = git::run_git(
+        repo,
+        &["merge-base", "--is-ancestor", base.as_str(), head.as_str()],
+    )
+    .map_err(ge)?;
+    if !ancestor.status.success() {
+        return Err("candidate is not descended from the assigned base".into());
+    }
+    git::update_ref_cas(repo, &candidate_ref(&request.task_id)?, &head, Some(&base)).map_err(ge)?;
+    result.candidate_commit = Some(head.as_str().into());
+    let changed = git::changed_paths(repo, &base, &head).map_err(ge)?;
+    let (_, scope, forbidden) = request.mode.workspace().ok_or("missing write scope")?;
+    let paths = |values: &[String]| {
+        values
+            .iter()
+            .map(|p| RelPath::parse(p).map_err(|e| e.to_string()))
+            .collect::<Result<Vec<_>, _>>()
+    };
+    check_scope(&changed, &paths(scope)?, &paths(forbidden)?).map_err(|e| e.to_string())?;
+    checks::validate_baseline(repo, &head, &frozen)?;
+    if matches!(request.mode, DelegationMode::Unchecked { .. }) {
+        result.lifecycle = Lifecycle::Completed;
+        result.reason =
+            "unchecked candidate retained; no tests or formal obligations were run".into();
+        return Ok(());
+    }
+    let checker_path = repo
+        .join(".verity/checker-worktrees")
+        .join(&request.task_id);
+    git::create_worktree(repo, &checker_path, &task, &head).map_err(ge)?;
+    let checker = CheckerTree {
+        repo: repo.to_path_buf(),
+        path: checker_path,
+    };
+    let context = CheckContext {
+        repo,
+        checkout: &checker.path,
+        evidence: directory,
+        timeout: cfg.timeout,
+        cancelled: &options.cancelled,
+    };
+    match &request.mode {
+        DelegationMode::Tested { checks, .. } => {
+            for (index, check) in checks.iter().enumerate() {
+                let mut checked = checks::run_test(&context, check, index);
+                if let Some(required) = baseline_cases.get(&check.id) {
+                    if let Some(missing) = required
+                        .iter()
+                        .find(|identity| !checked.case_ids.contains(identity))
+                    {
+                        checked.outcome = CheckingOutcome::Failed;
+                        checked.reason =
+                            format!("required baseline test case did not execute: {missing}");
+                    }
+                }
+                result.checks.push(checked);
+            }
+        }
+        DelegationMode::Formal { contract, .. } => {
+            for (index, check) in contract.checks.iter().enumerate() {
+                result
+                    .checks
+                    .push(checks::run_formal(&context, check, index));
+            }
+        }
+        _ => unreachable!(),
+    }
+    let changed_checker =
+        git::run_git(&checker.path, &["diff", "--exit-code", "HEAD", "--"]).map_err(ge)?;
+    if !changed_checker.status.success() {
+        return Err("checker changed tracked candidate inputs; verdict rejected".into());
+    }
+    if git::read_ref(&cwd, "HEAD").map_err(ge)?.as_ref() != Some(&head)
+        || git::read_ref(repo, &candidate_ref(&request.task_id)?)
+            .map_err(ge)?
+            .as_ref()
+            != Some(&head)
+    {
+        return Err("candidate identity changed during checking".into());
+    }
+    clean_candidate(&cwd)?;
+    result.checked_commit = Some(head.as_str().into());
+    result.lifecycle = if options.cancelled.load(Ordering::Relaxed) {
+        Lifecycle::Cancelled
+    } else {
+        Lifecycle::Completed
+    };
+    if !result.checks.is_empty()
+        && result
+            .checks
+            .iter()
+            .all(|check| check.outcome == CheckingOutcome::Passed)
+    {
+        result.checking = CheckingOutcome::Passed;
+        result.reason = "every required check passed on the exact candidate commit".into();
+    } else {
+        result.checking = CheckingOutcome::Failed;
+        result.reason = result
+            .checks
+            .iter()
+            .filter(|check| check.outcome != CheckingOutcome::Passed)
+            .map(|check| format!("{}: {}", check.id, check.reason))
+            .collect::<Vec<_>>()
+            .join("; ");
+    }
+    Ok(())
+}
+
+pub fn load_result(repo: &Path, task_id: &str) -> Result<DelegationResult, String> {
+    let repo = repository(repo)?;
+    let raw =
+        fs::read_to_string(task_directory(&repo, task_id)?.join("result.json")).map_err(io)?;
+    let result = DelegationResult::from_json(&raw)?;
+    if result.task_id != task_id {
+        return Err("result task identity mismatch".into());
+    }
+    Ok(result)
+}
+
+pub fn cancel(repo: &Path, task_id: &str) -> Result<(), String> {
+    let repo = repository(repo)?;
+    let directory = task_directory(&repo, task_id)?;
+    if !directory.join("active").is_file() {
+        return Err("task is not active".into());
+    }
+    match OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(directory.join("cancel-requested"))
+    {
+        Ok(mut file) => file
+            .write_all(b"requested\n")
+            .and_then(|_| file.sync_all())
+            .map_err(io),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(error) => Err(io(error)),
+    }
+}
+
+pub fn list_results(repo: &Path) -> Result<Vec<DelegationResult>, String> {
+    let repo = repository(repo)?;
+    let root = storage(&repo)?;
+    if !root.exists() {
+        return Ok(vec![]);
+    }
+    let mut results = vec![];
+    for entry in fs::read_dir(root).map_err(io)? {
+        let entry = entry.map_err(io)?;
+        let task = entry.file_name().to_string_lossy().into_owned();
+        if entry.path().join("result.json").is_file() {
+            results.push(load_result(&repo, &task)?);
+        }
+    }
+    results.sort_by(|a, b| a.task_id.cmp(&b.task_id));
+    Ok(results)
+}
+
+pub fn cleanup(
+    repo: &Path,
+    task_id: &str,
+    expected_candidate: &str,
+) -> Result<DelegationResult, String> {
+    let repo = repository(repo)?;
+    let expected = CommitOid::parse(expected_candidate).map_err(|e| e.to_string())?;
+    let directory = task_directory(&repo, task_id)?;
+    if directory.join("active").exists() {
+        return Err("refusing cleanup of active or interrupted-unknown worker".into());
+    }
+    let lock = directory.join("cleanup.lock");
+    let _file = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&lock)
+        .map_err(|e| format!("cleanup already active or unknown: {e}"))?;
+    let _guard = ActiveTask(lock);
+    let mut result = load_result(&repo, task_id)?;
+    if result.candidate_commit.as_deref() != Some(expected_candidate) {
+        return Err("cleanup candidate identity mismatch".into());
+    }
+    if result.cleaned_up {
+        return Ok(result);
+    }
+    let worktree = PathBuf::from(
+        result
+            .worktree_path
+            .as_ref()
+            .ok_or("audit has no worker worktree to clean")?,
+    );
+    let expected_path = repo.join(".verity/worktrees").join(task_id);
+    if worktree != expected_path
+        || native_path(worktree.canonicalize().map_err(io)?) != expected_path
+    {
+        return Err("refusing unknown or redirected worker path".into());
+    }
+    if native_path(
+        git::git_common_dir(&worktree)
+            .map_err(ge)?
+            .canonicalize()
+            .map_err(io)?,
+    ) != native_path(
+        git::git_common_dir(&repo)
+            .map_err(ge)?
+            .canonicalize()
+            .map_err(io)?,
+    ) {
+        return Err("worker belongs to a different repository".into());
+    }
+    if git::read_ref(&worktree, "HEAD").map_err(ge)?.as_ref() != Some(&expected)
+        || git::read_ref(&repo, &candidate_ref(task_id)?)
+            .map_err(ge)?
+            .as_ref()
+            != Some(&expected)
+    {
+        return Err("cleanup candidate ref or worker HEAD changed".into());
+    }
+    let status = git::run_git(
+        &worktree,
+        &[
+            "status",
+            "--porcelain=v1",
+            "--untracked-files=all",
+            "--ignored=matching",
+        ],
+    )
+    .map_err(ge)?;
+    if !status.status.success() || !status.stdout.is_empty() {
+        return Err("refusing cleanup of dirty worker, including ignored files".into());
+    }
+    git::remove_worktree(&repo, &worktree).map_err(ge)?;
+    let output = git::run_git(
+        &repo,
+        &[
+            "update-ref",
+            "-d",
+            &candidate_ref(task_id)?,
+            expected_candidate,
+        ],
+    )
+    .map_err(ge)?;
+    if !output.status.success() {
+        return Err("candidate ref changed during cleanup; record retained".into());
+    }
+    result.cleaned_up = true;
+    atomic_write(&directory.join("result.json"), &result.to_json())?;
+    Ok(result)
+}

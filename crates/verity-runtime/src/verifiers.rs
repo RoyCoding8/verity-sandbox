@@ -1,4 +1,3 @@
-use crate::sandbox::{default_offline_config, run_sandboxed, SandboxConfig, SandboxError};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::Output;
@@ -10,11 +9,25 @@ use verity_core::{
     KaniCheck, KaniReport, RelPath, VerdictStatus,
 };
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VerifierError {
+    NotAvailable(String),
+    Io(String),
+}
+impl std::fmt::Display for VerifierError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotAvailable(reason) => write!(f, "unavailable: {reason}"),
+            Self::Io(reason) => write!(f, "checker execution failed: {reason}"),
+        }
+    }
+}
+impl std::error::Error for VerifierError {}
+
 /// A single source line split into executable code (with comments and string
 /// literals replaced by whitespace) and extracted comment text.
 struct ScannedLine {
     code: String,
-    comments: String,
 }
 
 fn is_ident_byte(b: u8) -> bool {
@@ -201,6 +214,17 @@ fn strip_rust_comments(source: &str) -> String {
     }
 
     out
+}
+
+pub(crate) fn formal_rust_code(source: &str) -> String {
+    scan_rust_lines(source)
+        .iter()
+        .map(|line| normalize_rust_path_spaces(&line.code))
+        .collect::<Vec<_>>()
+        .join("\n")
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect()
 }
 
 /// Parses a Rust string literal (`"..."` or `r#"..."#`) at `pos` and returns
@@ -477,19 +501,17 @@ pub(crate) fn discover_kani_proofs(files: &[(RelPath, String)]) -> Vec<KaniTarge
 
 /// Strips Rust line comments (`//`), nested block comments (`/* ... */`),
 /// string literals (`"..."`, `b"..."`, `c"..."`, `r#"..."#`), and char literals
-/// while preserving 1-to-1 line numbering and retaining comment text per line.
+/// while preserving 1-to-1 line numbering.
 fn scan_rust_lines(source: &str) -> Vec<ScannedLine> {
     let bytes = source.as_bytes();
     let len = bytes.len();
     let mut i = 0usize;
     let mut lines: Vec<ScannedLine> = Vec::new();
     let mut code = String::new();
-    let mut comments = String::new();
 
-    let flush_line = |lines: &mut Vec<ScannedLine>, code: &mut String, comments: &mut String| {
+    let flush_line = |lines: &mut Vec<ScannedLine>, code: &mut String| {
         lines.push(ScannedLine {
             code: std::mem::take(code),
-            comments: std::mem::take(comments),
         });
     };
 
@@ -497,11 +519,9 @@ fn scan_rust_lines(source: &str) -> Vec<ScannedLine> {
         // Line comment: // ... \n
         if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'/') {
             i += 2;
-            let start = i;
             while i < len && bytes[i] != b'\n' {
                 i += 1;
             }
-            comments.push_str(&source[start..i]);
             code.push(' ');
             continue;
         }
@@ -519,11 +539,10 @@ fn scan_rust_lines(source: &str) -> Vec<ScannedLine> {
                     depth -= 1;
                     i += 2;
                 } else if bytes[i] == b'\n' {
-                    flush_line(&mut lines, &mut code, &mut comments);
+                    flush_line(&mut lines, &mut code);
                     i += 1;
                 } else {
                     let ch = source[i..].chars().next().unwrap();
-                    comments.push(ch);
                     i += ch.len_utf8();
                 }
             }
@@ -547,7 +566,7 @@ fn scan_rust_lines(source: &str) -> Vec<ScannedLine> {
                     }
                 }
                 if bytes[i] == b'\n' {
-                    flush_line(&mut lines, &mut code, &mut comments);
+                    flush_line(&mut lines, &mut code);
                 }
                 i += 1;
             }
@@ -564,7 +583,7 @@ fn scan_rust_lines(source: &str) -> Vec<ScannedLine> {
                     i += 1;
                     if i < len {
                         if bytes[i] == b'\n' {
-                            flush_line(&mut lines, &mut code, &mut comments);
+                            flush_line(&mut lines, &mut code);
                         }
                         i += 1;
                     }
@@ -572,7 +591,7 @@ fn scan_rust_lines(source: &str) -> Vec<ScannedLine> {
                     i += 1;
                     break;
                 } else if bytes[i] == b'\n' {
-                    flush_line(&mut lines, &mut code, &mut comments);
+                    flush_line(&mut lines, &mut code);
                     i += 1;
                 } else {
                     i += 1;
@@ -590,7 +609,7 @@ fn scan_rust_lines(source: &str) -> Vec<ScannedLine> {
         }
 
         if bytes[i] == b'\n' {
-            flush_line(&mut lines, &mut code, &mut comments);
+            flush_line(&mut lines, &mut code);
             i += 1;
             continue;
         }
@@ -600,8 +619,8 @@ fn scan_rust_lines(source: &str) -> Vec<ScannedLine> {
         i += ch.len_utf8();
     }
 
-    if !code.is_empty() || !comments.is_empty() || lines.is_empty() {
-        flush_line(&mut lines, &mut code, &mut comments);
+    if !code.is_empty() || lines.is_empty() {
+        flush_line(&mut lines, &mut code);
     }
     lines
 }
@@ -837,13 +856,13 @@ pub fn hygiene_lint_rust(rel_path: &str, source: &str) -> HygieneReport {
         }
         let has_assume_call = contains_call(&code, "kani::assume", true)
             || (has_kani_assume_import && contains_call(&code, "assume", false));
-        if has_assume_call && !scanned.comments.contains("verity:trusted-assume") {
+        if has_assume_call {
             violations.push(HygieneViolation {
                 rule: "unreviewed-kani-assume".to_string(),
                 path: rel_path.to_string(),
                 line: line_no,
                 detail:
-                    "kani::assume must be marked with '// verity:trusted-assume' for spec review"
+                    "kani::assume requires a frozen main-owned assumption; comments cannot authorize it"
                         .to_string(),
             });
         }
@@ -1169,10 +1188,13 @@ fn classify_kani_export_with_crate(
 const KANI_CRATE: &str = "verity_candidate";
 static NEXT_KANI_RUN: AtomicUsize = AtomicUsize::new(0);
 
-pub(crate) fn run_kani_proof_sandboxed(
+pub(crate) fn run_kani_proof_native(
     worktree_dir: &Path,
     target: &KaniTarget,
-) -> Result<CheckerVerdict, SandboxError> {
+    evidence: &Path,
+    timeout: std::time::Duration,
+    cancelled: &std::sync::atomic::AtomicBool,
+) -> Result<CheckerVerdict, VerifierError> {
     let worktree_dir = canonical_path(worktree_dir)?;
     let program = configured_checker_path("VERITY_KANI", &worktree_dir)?;
     let source_path = worktree_dir.join(target.source.as_str());
@@ -1183,15 +1205,21 @@ pub(crate) fn run_kani_proof_sandboxed(
         ));
     }
 
-    let run_dir = worktree_dir.join(format!(
-        ".verity-kani-{}-{}",
+    let run_dir = evidence.join(format!(
+        "formal-kani-{}-{}",
         std::process::id(),
         NEXT_KANI_RUN.fetch_add(1, Ordering::Relaxed),
     ));
-    fs::create_dir(&run_dir).map_err(sandbox_io)?;
-    let verdict = capture_kani_verdict(&program, &worktree_dir, &source_path, &run_dir, target);
-    fs::remove_dir_all(&run_dir).map_err(sandbox_io)?;
-    verdict
+    fs::create_dir(&run_dir).map_err(checker_io)?;
+    capture_kani_verdict(
+        &program,
+        &worktree_dir,
+        &source_path,
+        &run_dir,
+        target,
+        timeout,
+        cancelled,
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1223,10 +1251,11 @@ fn build_kani_invocation(
     target: &KaniTarget,
     kani_program: &Path,
     cargo_kani_env: Option<&str>,
-) -> Result<KaniInvocation, SandboxError> {
+) -> Result<KaniInvocation, VerifierError> {
     let manifest_path = worktree_dir.join("Cargo.toml");
     let has_cargo_manifest = manifest_path.is_file();
-    let in_src = target.source.as_str().starts_with("src/");
+    let in_src =
+        target.source.as_str().starts_with("src/") || target.source.as_str().starts_with("tests/");
     let is_cargo_kani_bin = binary_name_matches(kani_program, "cargo-kani");
     let cargo_env_enabled = cargo_kani_env
         .is_some_and(|v| !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("false"));
@@ -1263,6 +1292,9 @@ fn build_kani_invocation(
             "--export-json".to_string(),
             path_arg(report_path)?.to_string(),
         ]);
+        if target.source.as_str().starts_with("tests/") {
+            args.push("--tests".into());
+        }
         return Ok(KaniInvocation {
             mode: KaniMode::Cargo,
             program,
@@ -1295,7 +1327,9 @@ fn capture_kani_verdict(
     source_path: &Path,
     run_dir: &Path,
     target: &KaniTarget,
-) -> Result<CheckerVerdict, SandboxError> {
+    timeout: std::time::Duration,
+    cancelled: &std::sync::atomic::AtomicBool,
+) -> Result<CheckerVerdict, VerifierError> {
     let report_path = run_dir.join("report.json");
     let cargo_kani_env = env::var("VERITY_CARGO_KANI").ok();
     let invocation = build_kani_invocation(
@@ -1312,16 +1346,26 @@ fn capture_kani_verdict(
     } else {
         program
     };
-    let cfg = checker_sandbox(worktree_dir, tool_anchor)?;
+    let _ = tool_anchor;
     let arg_refs: Vec<&str> = invocation.args.iter().map(String::as_str).collect();
-    let out = run_sandboxed(&cfg, path_arg(&invocation.program)?, &arg_refs)?;
+    let mut command = std::process::Command::new(&invocation.program);
+    command.args(&arg_refs).current_dir(worktree_dir);
+    crate::process::clean_environment(&mut command);
+    let captured =
+        crate::process::capture(&mut command, &run_dir.join("checker"), timeout, cancelled)
+            .map_err(VerifierError::Io)?;
+    let out = Output {
+        status: captured.status,
+        stdout: captured.stdout.into_bytes(),
+        stderr: captured.stderr.into_bytes(),
+    };
     let expected_crate = match invocation.mode {
         KaniMode::Standalone => Some(KANI_CRATE),
         KaniMode::Cargo => None,
     };
     match fs::symlink_metadata(&report_path) {
         Ok(metadata) if metadata.is_file() => {
-            let raw = fs::read_to_string(&report_path).map_err(sandbox_io)?;
+            let raw = fs::read_to_string(&report_path).map_err(checker_io)?;
             Ok(classify_kani_export_with_crate(
                 &raw,
                 out.status.code(),
@@ -1342,7 +1386,7 @@ fn capture_kani_verdict(
                 checker_diagnostic(&out),
             ),
         )),
-        Err(error) => Err(sandbox_io(error)),
+        Err(error) => Err(checker_io(error)),
     }
 }
 
@@ -1357,67 +1401,47 @@ fn checker_diagnostic(out: &Output) -> String {
     output.trim().chars().take(1024).collect()
 }
 
-fn sandbox_io(error: std::io::Error) -> SandboxError {
-    SandboxError::Io(error.to_string())
+fn checker_io(error: std::io::Error) -> VerifierError {
+    VerifierError::Io(error.to_string())
 }
 
-fn canonical_path(path: &Path) -> Result<PathBuf, SandboxError> {
+fn canonical_path(path: &Path) -> Result<PathBuf, VerifierError> {
     path.canonicalize()
-        .map_err(|error| SandboxError::Io(format!("{}: {error}", path.display())))
+        .map_err(|error| VerifierError::Io(format!("{}: {error}", path.display())))
 }
 
-fn path_arg(path: &Path) -> Result<&str, SandboxError> {
+fn path_arg(path: &Path) -> Result<&str, VerifierError> {
     path.to_str()
-        .ok_or_else(|| SandboxError::Io("checker path is not UTF-8".to_string()))
+        .ok_or_else(|| VerifierError::Io("checker path is not UTF-8".to_string()))
 }
 
 fn independent_checker_file(
     path: &Path,
     worktree_dir: &Path,
     role: &str,
-) -> Result<PathBuf, SandboxError> {
+) -> Result<PathBuf, VerifierError> {
     if path.is_absolute() {
         let canonical = canonical_path(path)?;
         if canonical.is_file() && !canonical.starts_with(worktree_dir) {
             return Ok(canonical);
         }
     }
-    Err(SandboxError::NotAvailable(format!(
+    Err(VerifierError::NotAvailable(format!(
         "{role} must be an absolute path to a regular file outside the candidate worktree"
     )))
 }
 
-fn configured_checker_path(variable: &str, worktree_dir: &Path) -> Result<PathBuf, SandboxError> {
+fn configured_checker_path(variable: &str, worktree_dir: &Path) -> Result<PathBuf, VerifierError> {
     let path = env::var_os(variable)
-        .ok_or_else(|| SandboxError::NotAvailable(format!("{variable} is unset")))?;
+        .ok_or_else(|| VerifierError::NotAvailable(format!("{variable} is unset")))?;
     independent_checker_file(Path::new(&path), worktree_dir, variable)
 }
 
-fn checker_sandbox(worktree_dir: &Path, program: &Path) -> Result<SandboxConfig, SandboxError> {
-    let bin_dir = program
-        .parent()
-        .ok_or_else(|| SandboxError::Io("checker has no tool directory".to_string()))?;
-    let tool_path = env::join_paths([
-        bin_dir,
-        Path::new("/usr/local/bin"),
-        Path::new("/usr/bin"),
-        Path::new("/bin"),
-    ])
-    .map_err(|error| SandboxError::Io(error.to_string()))?;
-    let mut cfg = default_offline_config(worktree_dir, None);
-    cfg.read_only_paths.push(program.to_path_buf());
-    cfg.env_passthrough.push((
-        "PATH".to_string(),
-        path_arg(Path::new(&tool_path))?.to_string(),
-    ));
-    Ok(cfg)
-}
-
 /// Runs a trusted Lake comparator against an independently maintained configuration and export.
-pub fn run_lean_comparator_sandboxed(
+pub fn run_lean_comparator_native(
     worktree_dir: &Path,
     challenge_export: &Path,
-) -> Result<CheckerVerdict, SandboxError> {
+) -> Result<CheckerVerdict, VerifierError> {
     let worktree_dir = canonical_path(worktree_dir)?;
     let program = configured_checker_path("VERITY_LEAN_COMPARATOR", &worktree_dir)?;
     let config = configured_checker_path("VERITY_LEAN_COMPARATOR_CONFIG", &worktree_dir)?;
@@ -1425,13 +1449,15 @@ pub fn run_lean_comparator_sandboxed(
         independent_checker_file(challenge_export, &worktree_dir, "Lean challenge export")?;
     let config_flag = format!("--config={}", path_arg(&config)?);
     let challenge_flag = format!("--challenge-from-export={}", path_arg(&challenge_export)?);
-    let mut sandbox = checker_sandbox(&worktree_dir, &program)?;
-    sandbox.read_only_paths.extend([config, challenge_export]);
-    let out = run_sandboxed(
-        &sandbox,
-        path_arg(&program)?,
-        &["comparator", &config_flag, &challenge_flag, "--paranoid"],
-    )?;
+    let mut command = std::process::Command::new(&program);
+    command.current_dir(&worktree_dir).args([
+        "comparator",
+        &config_flag,
+        &challenge_flag,
+        "--paranoid",
+    ]);
+    crate::process::clean_environment(&mut command);
+    let out = command.output().map_err(checker_io)?;
     if out.status.success() {
         return Ok(CheckerVerdict {
             status: VerdictStatus::Pass,
