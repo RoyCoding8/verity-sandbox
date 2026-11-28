@@ -776,15 +776,35 @@ pub fn run_formal(context: &CheckContext<'_>, check: &FormalCheck, index: usize)
         )?
         .into_iter()
         .collect();
-        paths.extend(check.artifacts.iter().map(|artifact| {
-            if check.project_dir == "." {
-                artifact.path.clone()
-            } else {
-                format!("{}/{}", check.project_dir, artifact.path)
-            }
-        }));
+        paths.extend(
+            check
+                .artifacts
+                .iter()
+                .map(|artifact| &artifact.path)
+                .chain(&check.targets)
+                .map(|path| {
+                    if check.project_dir == "." {
+                        path.clone()
+                    } else {
+                        format!("{}/{path}", check.project_dir)
+                    }
+                }),
+        );
+        let mut lean_sources = Vec::new();
         for path in paths {
             let source_path = inside(context.checkout, &path, false)?;
+            if check.adapter == FormalAdapter::Lean
+                && source_path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| {
+                        name.contains(".olean") || name.ends_with(".ir") || name.ends_with(".ilean")
+                    })
+            {
+                return Err(format!(
+                    "unavailable: Lean candidate precompiled modules are unsupported: {path}"
+                ));
+            }
             let extension = source_path
                 .extension()
                 .and_then(|v| v.to_str())
@@ -821,11 +841,15 @@ pub fn run_formal(context: &CheckContext<'_>, check: &FormalCheck, index: usize)
                     }
                 }
             }
-            if check.adapter == FormalAdapter::Lean
-                && extension == "lean"
-                && !crate::verifiers::hygiene_lint_lean(&path, &source).is_clean()
-            {
-                return Err(format!("Lean admission/axiom hygiene rejected {path}"));
+            if check.adapter == FormalAdapter::Lean && extension == "lean" {
+                if !crate::verifiers::hygiene_lint_lean(&path, &source).is_clean() {
+                    return Err(format!("Lean admission/axiom hygiene rejected {path}"));
+                }
+                validate_lean_elaboration_boundary(&source)
+                    .map_err(|reason| format!("{reason}: {path}"))?;
+                if local != "lakefile.lean" {
+                    lean_sources.push(source_path.clone());
+                }
             }
             if check.adapter == FormalAdapter::Verus
                 && extension == "rs"
@@ -899,6 +923,71 @@ pub fn run_formal(context: &CheckContext<'_>, check: &FormalCheck, index: usize)
                     &["env", "lean", "--version"],
                     &format!("{stem}-version"),
                 )?);
+                let lake = run(
+                    context,
+                    command("lake", &project).arg("env"),
+                    &format!("{stem}-environment"),
+                )?;
+                if !lake.status.success() {
+                    return Err("Lean Lake environment resolution failed".into());
+                }
+                let mut environment: BTreeMap<String, String> = lake
+                    .stdout
+                    .lines()
+                    .filter_map(|line| line.split_once('='))
+                    .map(|(key, value)| (key.to_string(), value.to_string()))
+                    .collect();
+                let modules = context.evidence.join(format!("{stem}-lean-modules"));
+                fs::create_dir(&modules).map_err(|e| e.to_string())?;
+                let modules = modules.canonicalize().map_err(|e| e.to_string())?;
+                let mut search_path = vec![modules.clone()];
+                search_path.extend(std::env::split_paths(&std::ffi::OsString::from(
+                    environment
+                        .get("LEAN_PATH")
+                        .ok_or("Lake did not report LEAN_PATH")?,
+                )));
+                environment.insert(
+                    "LEAN_PATH".into(),
+                    std::env::join_paths(search_path)
+                        .map_err(|e| e.to_string())?
+                        .to_string_lossy()
+                        .into_owned(),
+                );
+                let trusted = modules.join("VerityTrustedCheck.lean");
+                fs::write(&trusted, LEAN_TRUSTED_CHECKER).map_err(|e| e.to_string())?;
+                let compiled = run(
+                    context,
+                    command("lean", &project)
+                        .envs(&environment)
+                        .arg("--root")
+                        .arg(&modules)
+                        .arg("-o")
+                        .arg(trusted.with_extension("olean"))
+                        .arg(&trusted),
+                    &format!("{stem}-trusted"),
+                )?;
+                if !compiled.status.success() {
+                    return Err(format!(
+                        "Lean trusted checker did not compile: {}{}",
+                        compiled.stdout, compiled.stderr
+                    ));
+                }
+                let preflight = modules.join("VeritySourcePreflight.lean");
+                let mut source = "import VerityTrustedCheck\n".to_string();
+                for path in lean_sources {
+                    let path = serde_json::to_string(&path.to_string_lossy())
+                        .map_err(|e| e.to_string())?;
+                    source.push_str(&format!("run_elab VerityTrustedCheck.checkSource {path}\n"));
+                }
+                fs::write(&preflight, source).map_err(|e| e.to_string())?;
+                let parsed = run(
+                    context,
+                    command("lean", &project).envs(&environment).arg(&preflight),
+                    &format!("{stem}-source-preflight"),
+                )?;
+                if !parsed.status.success() {
+                    return Err(format!("unavailable: Lean candidate syntax outside supported declaration subset: {}{}", parsed.stdout, parsed.stderr));
+                }
                 for (number, target) in check.targets.iter().enumerate() {
                     let target_path = inside(&project, target, false)?;
                     let module = target
@@ -911,11 +1000,22 @@ pub fn run_formal(context: &CheckContext<'_>, check: &FormalCheck, index: usize)
                     }) {
                         return Err("unsupported Lean module path".into());
                     }
+                    if module.split('.').next() == Some("VerityTrustedCheck") {
+                        return Err("reserved Lean checker module".into());
+                    }
+                    let output_path = modules.join(target).with_extension("olean");
+                    fs::create_dir_all(
+                        output_path
+                            .parent()
+                            .ok_or("missing Lean module directory")?,
+                    )
+                    .map_err(|e| e.to_string())?;
                     let compiled = run(
                         context,
-                        command("lake", &project)
-                            .args(["env", "lean", "-o"])
-                            .arg(target_path.with_extension("olean"))
+                        command("lean", &project)
+                            .envs(&environment)
+                            .arg("-o")
+                            .arg(output_path)
                             .arg(&target_path),
                         &format!("{stem}-{number}-module"),
                     )?;
@@ -924,20 +1024,10 @@ pub fn run_formal(context: &CheckContext<'_>, check: &FormalCheck, index: usize)
                     }
                     let allowed =
                         serde_json::to_string(&check.allowed_axioms).map_err(|e| e.to_string())?;
-                    let mut source =
-                        format!("import Lean\nimport {module}\nopen Lean Elab Term Meta\n");
+                    let mut source = format!("import VerityTrustedCheck\nimport {module}\n");
                     for obligation in &check.obligations {
                         source.push_str(&format!(
-                            r#"run_elab do
-  let actual := (<- getConstInfo ``{name}).type
-  let expected <- elabType (<- `({statement}))
-  unless <- isDefEq actual expected do
-    throwError "Lean statement check failed: type mismatch"
-  let allowed : List String := {allowed}
-  for dependency in <- collectAxioms ``{name} do
-    if dependency.toString == "sorryAx" || !allowed.contains dependency.toString then
-      throwError "unauthorized Lean axiom"
-#print axioms {name}
+                            r#"run_elab VerityTrustedCheck.check ``{name} (<- `({statement})) {allowed}
 "#,
                             statement = obligation.statement,
                             name = obligation.name
@@ -947,15 +1037,8 @@ pub fn run_formal(context: &CheckContext<'_>, check: &FormalCheck, index: usize)
                     fs::write(&trusted, source).map_err(|e| e.to_string())?;
                     let output = run(
                         context,
-                        command("lake", &project)
-                            .args(["env", "lean"])
-                            .arg(&trusted),
+                        command("lean", &project).envs(&environment).arg(&trusted),
                         &format!("{stem}-{number}-check"),
-                    )?;
-                    validate_lean_axioms(
-                        &output.stdout,
-                        &check.obligations,
-                        &check.allowed_axioms,
                     )?;
                     if !output.status.success() {
                         return Err(format!(
@@ -963,6 +1046,11 @@ pub fn run_formal(context: &CheckContext<'_>, check: &FormalCheck, index: usize)
                             output.stdout, output.stderr
                         ));
                     }
+                    validate_lean_axioms(
+                        &output.stdout,
+                        &check.obligations,
+                        &check.allowed_axioms,
+                    )?;
                     result.executed += check.obligations.len();
                 }
             }
@@ -1049,6 +1137,83 @@ pub fn run_formal(context: &CheckContext<'_>, check: &FormalCheck, index: usize)
         }
     }
     result
+}
+
+const LEAN_TRUSTED_CHECKER: &str = r#"import Lean
+open Lean Elab Term Meta
+namespace VerityTrustedCheck
+def checkSource (path : String) : TermElabM Unit := do
+  let parsed <- Lean.Parser.testParseFile (<- getEnv) (System.FilePath.mk path)
+  let header : Lean.Elab.HeaderSyntax := ⟨parsed[0]⟩
+  for dependency in header.imports do
+    let module := dependency.module.toString
+    unless ["Init", "Lean", "Std"].any (fun root => module == root || module.startsWith (root ++ ".")) do
+      throwError "unsupported Lean candidate import outside Init, Lean, Std: {module}"
+  let allowed := ["Lean.Parser.Command.declaration", "Lean.Parser.Command.namespace",
+    "Lean.Parser.Command.section",
+    "Lean.Parser.Command.end", "Lean.Parser.Command.open", "Lean.Parser.Command.variable",
+    "Lean.Parser.Command.universe", "Lean.Parser.Command.moduleDoc", "Lean.Parser.Command.eoi"]
+  for command in parsed[1].getArgs do
+    unless allowed.contains command.getKind.toString do
+      throwError "unsupported Lean candidate command: {command.getKind}"
+def check (name : Name) (statement : Syntax) (allowed : List String) : TermElabM Unit := do
+  let actual := (<- getConstInfo name).type
+  let expected <- elabType statement
+  unless <- isDefEq actual expected do
+    throwError "Lean statement check failed: type mismatch"
+  let axioms <- collectAxioms name
+  for dependency in axioms do
+    if dependency.toString == "sorryAx" || !allowed.contains dependency.toString then
+      throwError "unauthorized Lean axiom"
+  logInfo m!"'{name}' depends on axioms: {axioms.qsort Name.lt |>.map MessageData.ofConstName |>.toList}"
+end VerityTrustedCheck
+"#;
+
+fn validate_lean_elaboration_boundary(source: &str) -> Result<(), String> {
+    let code = crate::verifiers::scan_lean_lines(source).join("\n");
+    let tokens: Vec<_> = code
+        .split(|ch: char| !ch.is_alphanumeric() && ch != '_' && ch != '\'')
+        .filter(|token| !token.is_empty())
+        .collect();
+    for token in &tokens {
+        if [
+            "macro",
+            "macro_rules",
+            "syntax",
+            "declare_syntax_cat",
+            "elab",
+            "elab_rules",
+            "notation",
+            "infix",
+            "infixl",
+            "infixr",
+            "prefix",
+            "postfix",
+            "mixfix",
+            "initialize",
+            "builtin_initialize",
+            "run_cmd",
+            "run_elab",
+            "run_meta",
+            "run_tac",
+            "deriving",
+            "attribute",
+            "export",
+        ]
+        .contains(token)
+        {
+            return Err(format!(
+                "unavailable: Lean candidate elaborator/syntax hooks are unsupported ({token})"
+            ));
+        }
+    }
+    let mut characters = code.chars().filter(|ch| !ch.is_whitespace()).peekable();
+    while let Some(character) = characters.next() {
+        if character == '#' || (character == '@' && characters.peek() == Some(&'[')) {
+            return Err("unavailable: Lean candidate elaborator/syntax hooks are unsupported (command or attribute)".into());
+        }
+    }
+    Ok(())
 }
 
 pub fn validate_lean_axioms(

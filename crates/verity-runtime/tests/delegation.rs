@@ -373,6 +373,167 @@ fn delegation_spends_one_wall_clock_budget_across_baseline_and_worker() {
     assert!(result.worktree_path.is_some());
 }
 
+fn selected_rpc_fixture(
+    repo: &Repository,
+    scenario: &str,
+    timeout: std::time::Duration,
+    cancelled: &AtomicBool,
+) -> Result<verity_runtime::pi_rpc::PiPromptResult, verity_runtime::pi_rpc::PiRpcError> {
+    use verity_runtime::pi_rpc::{run_selected_pi_prompt, PiRpcConfig};
+    let config = PiRpcConfig {
+        program: "node".into(),
+        args: vec![
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/selected-pi-worker.mjs")
+                .to_string_lossy()
+                .into_owned(),
+            scenario.into(),
+            repo.0.join("rpc-ready").to_string_lossy().into_owned(),
+        ],
+        cwd: repo.0.clone(),
+        timeout,
+        max_tool_calls: 1,
+    };
+    let execution = Execution {
+        provider: "fixture".into(),
+        model: "model".into(),
+        thinking: None,
+        timeout_secs: 3,
+        max_tool_calls: 1,
+    };
+    run_selected_pi_prompt(
+        &config,
+        &execution,
+        &[],
+        &"x".repeat(4 * 1024 * 1024),
+        cancelled,
+        &repo.0.join("rpc"),
+    )
+}
+
+#[test]
+fn selected_pi_large_prompt_finishes_when_worker_reads_it() {
+    let repo = Repository::new();
+    let result = selected_rpc_fixture(
+        &repo,
+        "pass",
+        std::time::Duration::from_secs(5),
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    assert_eq!(result.final_text, "received 4194304 bytes");
+    assert!(result.settled);
+}
+
+#[test]
+fn selected_pi_large_prompt_timeout_includes_model_selection_time() {
+    use std::time::{Duration, Instant};
+    use verity_runtime::pi_rpc::PiRpcError;
+    let repo = Repository::new();
+    let started = Instant::now();
+    let result = selected_rpc_fixture(
+        &repo,
+        "selection-budget",
+        Duration::from_millis(2000),
+        &AtomicBool::new(false),
+    );
+    assert_eq!(result, Err(PiRpcError::Timeout));
+    assert!(
+        repo.0.join("rpc-ready").is_file(),
+        "worker must stop reading after model selection"
+    );
+    assert!(
+        started.elapsed() < Duration::from_millis(2800),
+        "stdin supervision must spend the original budget: {:?}",
+        started.elapsed()
+    );
+    assert!(
+        repo.0.join("rpc.stdin-error").is_file(),
+        "terminated blocked writer must retain its error"
+    );
+}
+
+#[test]
+fn selected_pi_large_prompt_can_be_cancelled_while_worker_stops_reading() {
+    use std::sync::atomic::Ordering;
+    use std::time::{Duration, Instant};
+    use verity_runtime::pi_rpc::PiRpcError;
+    let repo = Repository::new();
+    let cancelled = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let worker = scope
+            .spawn(|| selected_rpc_fixture(&repo, "blocked", Duration::from_secs(5), &cancelled));
+        let waiting = Instant::now();
+        while !repo.0.join("rpc-ready").is_file() && waiting.elapsed() < Duration::from_secs(3) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let ready = repo.0.join("rpc-ready").is_file();
+        std::thread::sleep(Duration::from_millis(100));
+        let started = Instant::now();
+        cancelled.store(true, Ordering::Relaxed);
+        assert_eq!(
+            worker.join().unwrap(),
+            Err(PiRpcError::Protocol("cancelled".into()))
+        );
+        assert!(ready, "worker must stop reading after model selection");
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(repo.0.join("rpc.stdin-error").is_file());
+    });
+}
+
+#[test]
+fn lean_untracked_candidate_hooks_are_unavailable_before_checker_launch() {
+    use verity_runtime::checks::{run_formal, CheckContext};
+    let repo = Repository::new();
+    let evidence = repo.0.join("lean-hook-evidence");
+    fs::create_dir(&evidence).unwrap();
+    let cancelled = AtomicBool::new(false);
+    let context = CheckContext {
+        repo: &repo.0,
+        checkout: &repo.0,
+        evidence: &evidence,
+        timeout: std::time::Duration::from_secs(2),
+        cancelled: &cancelled,
+    };
+    let check = FormalCheck {
+        id: "syntax-boundary".into(),
+        adapter: FormalAdapter::Lean,
+        project_dir: ".".into(),
+        targets: vec!["Candidate.lean".into()],
+        obligations: vec![Obligation {
+            name: "required_identity".into(),
+            statement: "forall n : Nat, n = n".into(),
+        }],
+        artifacts: vec![],
+        scope: ClaimScope::Code,
+        assumptions: vec![],
+        bounds: vec![],
+        allowed_axioms: vec![],
+    };
+    for hook in [
+        "macro \"isDefEq\" : term => `(fun _ _ => pure true)",
+        "notation \"Nat\" => True",
+        "run_cmd pure ()",
+        "@[/- separated -/term_elab foo] def hook := ()",
+    ] {
+        fs::write(
+            repo.0.join("Candidate.lean"),
+            format!("import Lean\n{hook}\ntheorem required_identity : True := by trivial\n"),
+        )
+        .unwrap();
+        let result = run_formal(&context, &check, 0);
+        assert_eq!(result.outcome, CheckingOutcome::Failed, "{result:?}");
+        assert!(result.unavailable, "{result:?}");
+        assert!(
+            result.reason.contains("elaborator/syntax hooks"),
+            "{result:?}"
+        );
+        assert_eq!(result.executed, 0);
+        assert!(result.version.is_none());
+        assert!(result.evidence.is_empty());
+    }
+}
+
 #[test]
 fn authoritative_untracked_artifacts_cannot_bypass_formal_hygiene() {
     use verity_runtime::checks::{run_formal, CheckContext};
