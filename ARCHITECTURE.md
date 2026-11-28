@@ -139,7 +139,7 @@ Formal checks name the adapter, project directory, targets, obligations, authori
 
 Configure trusted checker paths outside worker worktrees. Kani uses `VERITY_KANI` and, for Cargo projects, `VERITY_CARGO_KANI`. Lean requires trusted `lake` and `lean` executables on `PATH`. Verus and TLC use their configured executable or JAR paths. `verity capabilities` reports adapter requirements.
 
-The hygiene scanners reject recognized admissions and bypasses. A worker comment cannot authorize `kani::assume`. Lean admissions and unauthorized axioms cannot pass. Hygiene checks supplement the actual checker and fixed contract; they do not establish security against hostile native processes.
+The hygiene scanners reject recognized admissions and bypasses. A worker comment cannot authorize `kani::assume`. Lean admissions and unauthorized axioms cannot pass. The initial Lean adapter supports declarations importing only `Init`, `Lean`, or `Std`; custom syntax, elaborator hooks, attributes, precompiled candidate modules, and local-module imports return unavailable. Its statement and axiom comparator is compiled before candidate imports. Hygiene checks supplement the actual checker and fixed contract; they do not establish security against hostile native processes.
 
 ## Project verification and CI
 
