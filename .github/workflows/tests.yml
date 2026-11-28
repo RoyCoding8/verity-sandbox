@@ -40,6 +40,9 @@ jobs:
       - name: Install pinned Python test runner
         run: python -m pip install pytest==9.0.3
 
+      - name: Verify test reporter failures and stable identities
+        run: node --test crates/verity-runtime/tests/check-runners.test.mjs
+
       - name: Check formatting
         if: matrix.os == 'ubuntu-latest'
         run: cargo fmt --all -- --check
