@@ -58,7 +58,7 @@ Read [ARCHITECTURE.md](ARCHITECTURE.md) for the system diagram, feature overview
 - [Workspace layout](ARCHITECTURE.md#workspace-layout): crates, Tauri shell, UI, and formal verification directories
 - [Write task lifecycle and merge approval](ARCHITECTURE.md#write-task-lifecycle-and-merge-approval): automatic worktrees, tool restrictions, checked candidates, branch merge rules, and desktop snapshots
 - [CLI and MCP usage](ARCHITECTURE.md#cli-and-mcp-usage): subcommands, `verity mcp` tools, and example workflows
-- [Configuring Kani and Lean 4 checkers](ARCHITECTURE.md#configuring-kani-and-lean-4-checkers): environment variables, standalone or Cargo Kani, Lean comparator setup, and hygiene scanners
+- [Test and formal adapters](ARCHITECTURE.md#test-and-formal-adapters): supported runners, checker configuration, evidence limits, and hygiene scanners
 - [Project verification and CI](ARCHITECTURE.md#project-verification-and-ci): local test, lint, Kani, Verus, and TLA+ checks for Verity itself
 
 ## License

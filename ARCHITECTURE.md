@@ -91,6 +91,7 @@ The desktop app locates `verity` beside its own executable or on `PATH`. Set `VE
 - `verity delegate <request-json|@request-file|->` runs one explicitly configured delegation. Use `@request-file` or standard input to avoid shell quoting limits.
 - `verity results <repo>` lists persisted mode-specific results.
 - `verity review <repo> <task-id>` reads a delegation result or historical formal handoff.
+- `verity cancel <repo> <task-id>` requests cancellation. The running controller stops its worker or checker process tree and preserves the result and worker worktree.
 - `verity cleanup <repo> <task-id> <expected-candidate>` removes a matching clean, inactive worker worktree and candidate ref. Evidence and a cleanup record remain available.
 - `verity capabilities` lists supported adapters and their limits. `verity schema` prints the delegation request schema.
 - `verity merge <repo> <task-id> <target-ref> <approved-digest>` applies the historical formal approval gate. New delegation results do not authorize this command.
@@ -122,7 +123,7 @@ Writable modes additionally require `base_ref`, `write_scope`, and `forbidden`. 
 
 ### MCP tools
 
-`verity mcp` reads newline-delimited JSON-RPC 2.0 requests on standard input. It exposes `verity_delegate`, `verity_results`, `verity_review`, `verity_cleanup`, `verity_capabilities`, and `verity_merge_approved`. Use `tools/list` for their schemas. Delegation uses the same request shape as the CLI and cannot supply arbitrary worker executables or checker commands.
+`verity mcp` reads newline-delimited JSON-RPC 2.0 requests on standard input. It exposes `verity_delegate`, `verity_results`, `verity_review`, `verity_cancel`, `verity_cleanup`, `verity_capabilities`, and `verity_merge_approved`. Use `tools/list` for their schemas. Delegation uses the same request shape as the CLI and cannot supply arbitrary worker executables or checker commands.
 
 The desktop Pi extension exposes `verity_delegate`, `verity_list_results`, and `verity_cleanup`. It takes the selected provider, model, and thinking setting from the main Pi session and passes them to the same runtime controller.
 
@@ -173,7 +174,7 @@ Run the Kani `0.68.0` proofs in `formal/`:
 npm run formal
 ```
 
-The workflows in [`.github/workflows/formal.yml`](.github/workflows/formal.yml), [`.github/workflows/desktop.yml`](.github/workflows/desktop.yml), and [`.github/workflows/tests.yml`](.github/workflows/tests.yml) also run the pinned Linux Verus proof on `crates/verity-core/src/lib.rs`, live Linux Kani and Lean comparator end-to-end tests, and TLC checks on the TLA+ models. To install TLC locally with Java available, run `bash formal/tla/install-tool.sh /tmp/tla2tools.jar`.
+The workflows in [`.github/workflows/formal.yml`](.github/workflows/formal.yml), [`.github/workflows/desktop.yml`](.github/workflows/desktop.yml), and [`.github/workflows/tests.yml`](.github/workflows/tests.yml) run Verus on the shared scope policy, live Linux Kani, Lean, Verus, and TLC adapter checks, and the approval and restore TLA+ models. Native harness jobs exercise Pi delegation, supported test runners, cancellation, and worktree retention on Linux, Windows, and macOS. To install TLC locally with Java available, run `bash formal/tla/install-tool.sh /tmp/tla2tools.jar`.
 
 ### Validate a local branch on GitHub
 
