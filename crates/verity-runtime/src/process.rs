@@ -64,6 +64,13 @@ pub fn prepare(command: &mut Command) {
 }
 
 pub fn clean_environment(command: &mut Command) {
+    clean_environment_from(command, |key| std::env::var_os(key));
+}
+
+fn clean_environment_from(
+    command: &mut Command,
+    mut get_env: impl FnMut(&str) -> Option<std::ffi::OsString>,
+) {
     command.env_clear();
     for key in [
         "PATH",
@@ -80,8 +87,12 @@ pub fn clean_environment(command: &mut Command) {
         "LOCALAPPDATA",
         "CARGO_HOME",
         "RUSTUP_HOME",
+        #[cfg(windows)]
+        "ProgramFiles",
+        #[cfg(windows)]
+        "ProgramFiles(x86)",
     ] {
-        if let Some(value) = std::env::var_os(key) {
+        if let Some(value) = get_env(key) {
             command.env(key, value);
         }
     }
@@ -141,6 +152,65 @@ pub fn capture(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clean_environment_preserves_host_discovery_without_overrides_or_secrets() {
+        use std::collections::BTreeMap;
+        use std::ffi::OsString;
+
+        let host = BTreeMap::from([
+            ("PATH", "host-bin"),
+            ("TEMP", "host-temp"),
+            ("CARGO_HOME", "host-cargo"),
+            ("RUSTUP_HOME", "host-rustup"),
+            ("ProgramFiles", "host-programs"),
+            ("ProgramFiles(x86)", "host-programs-x86"),
+            ("OPENAI_API_KEY", "secret"),
+            ("ANTHROPIC_API_KEY", "secret"),
+            ("GITHUB_TOKEN", "secret"),
+            ("NODE_OPTIONS", "--require=untrusted"),
+            ("PYTHONPATH", "untrusted"),
+            ("RUSTFLAGS", "-Clinker=untrusted"),
+            ("CARGO_ENCODED_RUSTFLAGS", "-Clinker=untrusted"),
+            ("RUSTC_WRAPPER", "untrusted"),
+            ("RUSTC_WORKSPACE_WRAPPER", "untrusted"),
+            ("CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER", "untrusted"),
+            ("LIB", "untrusted"),
+            ("INCLUDE", "untrusted"),
+            ("VSINSTALLDIR", "untrusted"),
+        ]);
+        let mut command = Command::new("not-spawned");
+        command.envs(host.iter());
+        clean_environment_from(&mut command, |key| host.get(key).map(OsString::from));
+        let selected: BTreeMap<_, _> = command
+            .get_envs()
+            .map(|(key, value)| (key.to_str().unwrap(), value.unwrap().to_str().unwrap()))
+            .collect();
+        let mut expected = BTreeMap::from([
+            ("PATH", "host-bin"),
+            ("TEMP", "host-temp"),
+            ("CARGO_HOME", "host-cargo"),
+            ("RUSTUP_HOME", "host-rustup"),
+            ("CI", "1"),
+            ("NO_COLOR", "1"),
+            ("TERM", "dumb"),
+        ]);
+        if cfg!(windows) {
+            expected.insert("ProgramFiles", "host-programs");
+            expected.insert("ProgramFiles(x86)", "host-programs-x86");
+        }
+        assert_eq!(selected, expected);
+
+        clean_environment_from(&mut command, |_| None);
+        let selected: BTreeMap<_, _> = command
+            .get_envs()
+            .map(|(key, value)| (key.to_str().unwrap(), value.unwrap().to_str().unwrap()))
+            .collect();
+        assert_eq!(
+            selected,
+            BTreeMap::from([("CI", "1"), ("NO_COLOR", "1"), ("TERM", "dumb")])
+        );
+    }
 
     #[test]
     fn deadline_spends_one_budget_across_phases_and_cancellation_has_precedence() {
