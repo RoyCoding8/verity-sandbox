@@ -1231,7 +1231,7 @@ pub type ReloadHook = Arc<dyn Fn() + Send + Sync>;
 type PendingMap = HashMap<RequestId, mpsc::Sender<Result<PiRpcResponse, PiSessionError>>>;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum ShutdownState {
+pub(crate) enum ShutdownState {
     Running,
     Draining,
     Stopped,
@@ -1632,6 +1632,10 @@ impl PiSessionSupervisor {
                 .lock()
                 .expect("delegation lock poisoned")
                 .is_empty()
+    }
+
+    pub(crate) fn shutdown_status(&self) -> ShutdownState {
+        *self.shutdown_state.lock().expect("shutdown lock poisoned")
     }
 
     /// Returns the recent captured stderr lines from the Pi child process, if any.

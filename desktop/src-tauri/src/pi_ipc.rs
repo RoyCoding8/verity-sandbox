@@ -2,7 +2,7 @@ use crate::attachments::PendingAttachment;
 use crate::extension_ui::{DialogId, ExtensionUiAnswer, ExtensionUiError};
 use crate::pi_session::{
     EventSink, PiRpcResponse, PiSessionConfig, PiSessionError, PiSessionSupervisor, PiUiEvent,
-    ReloadDisposition, ReloadHook,
+    ReloadDisposition, ReloadHook, ShutdownState,
 };
 use crate::projects::{
     default_projects_store_path, default_session_meta_path, delete_session_file,
@@ -1138,6 +1138,7 @@ fn require_non_empty(field: &str, value: &str) -> Result<String, String> {
 
 struct PiAppStateInner {
     supervisor: Mutex<Option<Arc<PiSessionSupervisor>>>,
+    supervisor_transition: Mutex<()>,
     default_cwd: PathBuf,
     projects_store_path: PathBuf,
     session_meta_path: PathBuf,
@@ -1156,20 +1157,45 @@ struct PiAppStateInner {
 }
 
 impl PiAppStateInner {
-    fn shutdown(&self) {
-        let taken = {
-            let mut guard = self.supervisor.lock().expect("supervisor lock poisoned");
-            guard.take()
-        };
-        if let Some(sup) = taken {
+    fn lock_supervisors(&self) -> Result<std::sync::MutexGuard<'_, ()>, String> {
+        self.supervisor_transition.try_lock().map_err(|_| {
+            "Pi is changing sessions or shutting down. Retry when it settles.".to_string()
+        })
+    }
+
+    fn stop_supervisor(slot: &Mutex<Option<Arc<PiSessionSupervisor>>>) -> Result<(), String> {
+        let owner = slot.lock().expect("supervisor lock poisoned").clone();
+        if let Some(sup) = owner {
             sup.shutdown();
+            if sup.shutdown_status() != ShutdownState::Stopped {
+                return Err("Pi shutdown has not settled. Its supervisor was retained; retry shutdown before continuing.".to_string());
+            }
+            let mut guard = slot.lock().expect("supervisor lock poisoned");
+            if guard.as_ref().is_some_and(|owner| Arc::ptr_eq(owner, &sup)) {
+                guard.take();
+            }
         }
+        Ok(())
+    }
+
+    fn shutdown(&self) -> Result<(), String> {
+        let _transition = self.lock_supervisors()?;
+        let pending = Self::stop_supervisor(&self.pending_supervisor);
+        let active = Self::stop_supervisor(&self.supervisor);
+        pending.and(active)
     }
 }
 
 impl Drop for PiAppStateInner {
     fn drop(&mut self) {
-        self.shutdown();
+        if let Err(error) = self.shutdown() {
+            eprintln!("{error} Unsettled Pi owners are retained until process exit.");
+            for slot in [&self.supervisor, &self.pending_supervisor] {
+                if let Some(owner) = slot.lock().expect("supervisor lock poisoned").take() {
+                    std::mem::forget(owner);
+                }
+            }
+        }
     }
 }
 
@@ -1221,6 +1247,7 @@ impl PiAppState {
         Self {
             inner: Arc::new(PiAppStateInner {
                 supervisor: Mutex::new(None),
+                supervisor_transition: Mutex::new(()),
                 default_cwd,
                 projects_store_path,
                 session_meta_path,
@@ -1252,6 +1279,7 @@ impl PiAppState {
         Self {
             inner: Arc::new(PiAppStateInner {
                 supervisor: Mutex::new(None),
+                supervisor_transition: Mutex::new(()),
                 default_cwd: project_path,
                 projects_store_path,
                 session_meta_path,
@@ -1325,7 +1353,7 @@ impl PiAppState {
             Ok(ReloadDisposition::ExecutedImmediately) => {
                 self.inner
                     .provider_reload_pending
-                    .store(false, Ordering::Release);
+                    .store(true, Ordering::Release);
                 self.shutdown();
             }
             Ok(ReloadDisposition::DeferredUntilSettled) => {
@@ -1341,41 +1369,66 @@ impl PiAppState {
 
     /// Idempotently returns a live `PiSessionSupervisor`, reconciling any exited/stale instance
     /// and injecting `0o600` provider env vars + `VERITY_MCP_BIN` into the child process.
-    /// Always swaps out and shuts down any replaced supervisor outside the mutex.
+    /// Retains any draining owner and joins stopped readers before publishing a replacement.
     pub fn ensure_supervisor_with_sink(
         &self,
         event_sink: EventSink,
     ) -> Result<Arc<PiSessionSupervisor>, String> {
-        let registry = self.inner.registry.lock().expect("registry lock poisoned");
-        let mut supervisor = self
+        let _transition = self.inner.lock_supervisors()?;
+        let pending = self
+            .inner
+            .pending_supervisor
+            .lock()
+            .expect("pending supervisor lock poisoned")
+            .clone();
+        if let Some(pending) = pending {
+            if pending.shutdown_status() == ShutdownState::Running {
+                return Err("Pi is preparing another session. Retry when it settles.".to_string());
+            }
+            PiAppStateInner::stop_supervisor(&self.inner.pending_supervisor)?;
+        }
+        let existing = self
             .inner
             .supervisor
             .lock()
-            .expect("supervisor lock poisoned");
-        if let Some(existing) = supervisor.as_ref() {
+            .expect("supervisor lock poisoned")
+            .clone();
+        if let Some(existing) = existing {
             let should_recycle = self.inner.provider_reload_pending.load(Ordering::Acquire)
                 && existing.activity().is_idle();
-            if existing.is_alive() && !should_recycle {
-                return Ok(Arc::clone(existing));
+            if existing.shutdown_status() == ShutdownState::Running
+                && existing.is_alive()
+                && !should_recycle
+            {
+                return Ok(existing);
             }
-            if should_recycle {
-                self.inner
-                    .provider_reload_pending
-                    .store(false, Ordering::Release);
-            }
+            PiAppStateInner::stop_supervisor(&self.inner.supervisor)?;
         }
 
+        let registry = self.inner.registry.lock().expect("registry lock poisoned");
         let project_path = registry
             .active_project()
             .map(|project| PathBuf::from(&project.path))
             .unwrap_or_else(|| self.inner.default_cwd.clone());
-        let arc = self.spawn_supervisor(project_path, event_sink)?;
-        let old = supervisor.replace(Arc::clone(&arc));
-        drop(supervisor);
         drop(registry);
-        if let Some(old) = old {
-            old.shutdown();
-        }
+        let reload_pending = self
+            .inner
+            .provider_reload_pending
+            .swap(false, Ordering::AcqRel);
+        let arc = self
+            .spawn_supervisor(project_path, event_sink)
+            .inspect_err(|_| {
+                if reload_pending {
+                    self.inner
+                        .provider_reload_pending
+                        .store(true, Ordering::Release);
+                }
+            })?;
+        *self
+            .inner
+            .supervisor
+            .lock()
+            .expect("supervisor lock poisoned") = Some(Arc::clone(&arc));
 
         self.replay_pending_preferences(&arc);
         Ok(arc)
@@ -1433,15 +1486,26 @@ impl PiAppState {
     /// Replays any model or thinking-level selections made while Pi was unavailable
     /// so a newly started supervisor converges idempotently to `PiAppState`.
     fn require_idle_supervisor(&self) -> Result<(), String> {
+        if self
+            .inner
+            .pending_supervisor
+            .lock()
+            .expect("pending supervisor lock poisoned")
+            .is_some()
+        {
+            return Err(
+                "Pi is preparing or draining another session. Retry when it settles.".to_string(),
+            );
+        }
         let supervisor = self
             .inner
             .supervisor
             .lock()
             .expect("supervisor lock poisoned");
-        if supervisor
-            .as_ref()
-            .is_some_and(|sup| sup.is_alive() && !sup.activity().is_idle())
-        {
+        if supervisor.as_ref().is_some_and(|sup| {
+            sup.shutdown_status() == ShutdownState::Draining
+                || (sup.is_alive() && !sup.activity().is_idle())
+        }) {
             return Err("Wait for Pi to finish before switching projects.".to_string());
         }
         Ok(())
@@ -1567,9 +1631,15 @@ impl PiAppState {
         }
     }
 
-    /// Idempotently shuts down any running `PiSessionSupervisor` (safe to call on `RunEvent::Exit` and `Drop`).
-    pub fn shutdown(&self) {
-        self.inner.shutdown();
+    /// Returns true only after all owned supervisors have stopped and their readers have joined.
+    pub fn shutdown(&self) -> bool {
+        match self.inner.shutdown() {
+            Ok(()) => true,
+            Err(error) => {
+                eprintln!("{error}");
+                false
+            }
+        }
     }
 
     /// Returns whether a live supervisor is currently active.
@@ -1580,6 +1650,13 @@ impl PiAppState {
             .lock()
             .expect("supervisor lock poisoned");
         guard.as_ref().is_some_and(|s| s.is_alive())
+            || self
+                .inner
+                .pending_supervisor
+                .lock()
+                .expect("pending supervisor lock poisoned")
+                .as_ref()
+                .is_some_and(|s| s.is_alive())
     }
 
     // --- Pure/Testable IPC Operation Implementations ---
@@ -1753,6 +1830,25 @@ impl PiAppState {
         }
     }
 
+    fn update_projects(
+        &self,
+        update: impl FnOnce(&mut ProjectRegistry) -> Result<bool, String>,
+    ) -> Result<(), String> {
+        let _transition = self.inner.lock_supervisors()?;
+        let mut next = self
+            .inner
+            .registry
+            .lock()
+            .expect("registry lock poisoned")
+            .clone();
+        if update(&mut next)? {
+            PiAppStateInner::stop_supervisor(&self.inner.supervisor)?;
+        }
+        next.save_atomic(&self.inner.projects_store_path)?;
+        *self.inner.registry.lock().expect("registry lock poisoned") = next;
+        Ok(())
+    }
+
     pub fn add_project_with_sink(
         &self,
         event_sink: EventSink,
@@ -1761,14 +1857,10 @@ impl PiAppState {
         let _workspace = self.lock_workspace();
         self.require_idle_supervisor()?;
         let trimmed = require_non_empty("path", &path)?;
-        {
-            let mut reg = self.inner.registry.lock().expect("registry lock poisoned");
-            let mut next = reg.clone();
+        self.update_projects(|next| {
             next.add_project(Path::new(&trimmed))?;
-            next.save_atomic(&self.inner.projects_store_path)?;
-            *reg = next;
-        }
-        self.shutdown();
+            Ok(true)
+        })?;
         Ok(self.bootstrap_with_sink(event_sink))
     }
 
@@ -1780,17 +1872,10 @@ impl PiAppState {
         let _workspace = self.lock_workspace();
         self.require_idle_supervisor()?;
         let trimmed = require_non_empty("path", &path)?;
-        let active_changed = {
-            let mut reg = self.inner.registry.lock().expect("registry lock poisoned");
-            let mut next = reg.clone();
+        self.update_projects(|next| {
             let (_removed, active_was_removed, _next) = next.remove_project(Path::new(&trimmed))?;
-            next.save_atomic(&self.inner.projects_store_path)?;
-            *reg = next;
-            active_was_removed
-        };
-        if active_changed {
-            self.shutdown();
-        }
+            Ok(active_was_removed)
+        })?;
         Ok(self.bootstrap_with_sink(event_sink))
     }
 
@@ -1802,14 +1887,10 @@ impl PiAppState {
         let _workspace = self.lock_workspace();
         self.require_idle_supervisor()?;
         let trimmed = require_non_empty("path", &path)?;
-        {
-            let mut reg = self.inner.registry.lock().expect("registry lock poisoned");
-            let mut next = reg.clone();
+        self.update_projects(|next| {
             next.set_active_project(Path::new(&trimmed))?;
-            next.save_atomic(&self.inner.projects_store_path)?;
-            *reg = next;
-        }
-        self.shutdown();
+            Ok(true)
+        })?;
         Ok(self.bootstrap_with_sink(event_sink))
     }
 
@@ -1949,6 +2030,29 @@ impl PiAppState {
         project: &PiProject,
         event_sink: EventSink,
     ) -> Result<(Arc<PiSessionSupervisor>, Arc<AtomicBool>), String> {
+        let _transition = self.inner.lock_supervisors()?;
+        if self
+            .inner
+            .pending_supervisor
+            .lock()
+            .expect("pending supervisor lock poisoned")
+            .is_some()
+        {
+            return Err(
+                "Another Pi session is still owned. Retry shutdown before continuing.".to_string(),
+            );
+        }
+        let current = self
+            .inner
+            .supervisor
+            .lock()
+            .expect("supervisor lock poisoned")
+            .clone();
+        if let Some(current) = current {
+            if current.shutdown_status() != ShutdownState::Running || !current.is_alive() {
+                PiAppStateInner::stop_supervisor(&self.inner.supervisor)?;
+            }
+        }
         let committed = Arc::new(AtomicBool::new(false));
         let route_events = Arc::clone(&committed);
         let sink: EventSink = Arc::new(move |event| {
@@ -1959,25 +2063,29 @@ impl PiAppState {
             }
         });
         let sup = self.spawn_supervisor(PathBuf::from(&project.path), sink)?;
-        Ok((sup, committed))
-    }
-
-    fn run_staged<R>(
-        &self,
-        candidate: &Arc<PiSessionSupervisor>,
-        operation: impl FnOnce(&PiSessionSupervisor) -> R,
-    ) -> R {
         *self
             .inner
             .pending_supervisor
             .lock()
-            .expect("pending supervisor lock poisoned") = Some(Arc::clone(candidate));
-        let result = operation(candidate);
-        self.inner
+            .expect("pending supervisor lock poisoned") = Some(Arc::clone(&sup));
+        Ok((sup, committed))
+    }
+
+    fn finish_staged<R>(
+        &self,
+        candidate: &Arc<PiSessionSupervisor>,
+        result: Result<R, String>,
+    ) -> Result<R, String> {
+        let still_pending = self
+            .inner
             .pending_supervisor
             .lock()
             .expect("pending supervisor lock poisoned")
-            .take();
+            .as_ref()
+            .is_some_and(|pending| Arc::ptr_eq(pending, candidate));
+        if still_pending {
+            PiAppStateInner::stop_supervisor(&self.inner.pending_supervisor)?;
+        }
         result
     }
 
@@ -2005,44 +2113,70 @@ impl PiAppState {
         } else {
             (self.ensure_supervisor_with_sink(event_sink)?, None)
         };
-        let response = if staged.is_some() {
-            self.run_staged(&candidate, |sup| operation(sup, target))
-        } else {
-            operation(&candidate, target)
-        }?;
-        if activation_cancelled(&response) {
-            return Ok(None);
-        }
-        let confirmed = self.confirmed_session(&candidate, &target.id)?;
-        if expected_session_id.is_some_and(|expected| expected != confirmed.session.id) {
-            return Err("Pi did not open the selected chat.".to_string());
-        }
-        if let Some(committed) = staged {
-            let mut registry = self.inner.registry.lock().expect("registry lock poisoned");
-            let mut updated = registry.clone();
-            updated.set_active_project(Path::new(&target.path))?;
-            updated.save_atomic(&self.inner.projects_store_path)?;
-            let mut supervisor = self
-                .inner
-                .supervisor
-                .lock()
-                .expect("supervisor lock poisoned");
-            *registry = updated;
-            let old = supervisor.replace(Arc::clone(&candidate));
-            committed.store(true, Ordering::Release);
-            drop(supervisor);
-            drop(registry);
-            if let Some(old) = old {
-                old.shutdown();
+        let result = (|| {
+            let response = operation(&candidate, target)?;
+            if activation_cancelled(&response) {
+                return Ok(None);
             }
-            self.replay_pending_preferences(&candidate);
+            let confirmed = self.confirmed_session(&candidate, &target.id)?;
+            if expected_session_id.is_some_and(|expected| expected != confirmed.session.id) {
+                return Err("Pi did not open the selected chat.".to_string());
+            }
+            if let Some(committed) = staged.as_ref() {
+                let _transition = self.inner.lock_supervisors()?;
+                if candidate.shutdown_status() != ShutdownState::Running
+                    || !self
+                        .inner
+                        .pending_supervisor
+                        .lock()
+                        .expect("pending supervisor lock poisoned")
+                        .as_ref()
+                        .is_some_and(|pending| Arc::ptr_eq(pending, &candidate))
+                {
+                    return Err(
+                        "Pi session preparation was interrupted. Retry the session change."
+                            .to_string(),
+                    );
+                }
+                let mut updated = self
+                    .inner
+                    .registry
+                    .lock()
+                    .expect("registry lock poisoned")
+                    .clone();
+                updated.set_active_project(Path::new(&target.path))?;
+                PiAppStateInner::stop_supervisor(&self.inner.supervisor)?;
+                updated.save_atomic(&self.inner.projects_store_path)?;
+                let mut registry = self.inner.registry.lock().expect("registry lock poisoned");
+                let mut supervisor = self
+                    .inner
+                    .supervisor
+                    .lock()
+                    .expect("supervisor lock poisoned");
+                *registry = updated;
+                *supervisor = Some(Arc::clone(&candidate));
+                self.inner
+                    .pending_supervisor
+                    .lock()
+                    .expect("pending supervisor lock poisoned")
+                    .take();
+                committed.store(true, Ordering::Release);
+                drop(supervisor);
+                drop(registry);
+                self.replay_pending_preferences(&candidate);
+            }
+            *self
+                .inner
+                .active_session_id
+                .lock()
+                .expect("active_session_id lock poisoned") = Some(confirmed.session.id.clone());
+            Ok(Some(confirmed))
+        })();
+        if staged.is_some() {
+            self.finish_staged(&candidate, result)
+        } else {
+            result
         }
-        *self
-            .inner
-            .active_session_id
-            .lock()
-            .expect("active_session_id lock poisoned") = Some(confirmed.session.id.clone());
-        Ok(Some(confirmed))
     }
 
     fn saved_session(
@@ -2121,7 +2255,8 @@ impl PiAppState {
 
         let mut saved = self.saved_session(project, &session_id)?;
         let (candidate, _) = self.staged_supervisor(project, event_sink)?;
-        self.run_staged(&candidate, |sup| {
+        let result = (|| {
+            let sup = &candidate;
             let response = sup.switch_session(&saved.path).map_err(|e| e.to_string())?;
             if activation_cancelled(&response) {
                 return Err("Pi cancelled opening the selected chat.".to_string());
@@ -2132,7 +2267,8 @@ impl PiAppState {
             sup.set_session_name(&name).map_err(|e| e.to_string())?;
             saved.name = self.active_session_summary(sup, &project_id)?.name;
             Ok(saved)
-        })
+        })();
+        self.finish_staged(&candidate, result)
     }
 
     pub fn get_tree_with_sink(
@@ -2719,15 +2855,26 @@ impl PiAppState {
         Ok(())
     }
 
+    fn abort_target(&self) -> Option<Arc<PiSessionSupervisor>> {
+        let active = self
+            .inner
+            .supervisor
+            .lock()
+            .expect("supervisor lock poisoned");
+        let pending = self
+            .inner
+            .pending_supervisor
+            .lock()
+            .expect("pending supervisor lock poisoned");
+        pending
+            .as_ref()
+            .filter(|sup| sup.is_alive())
+            .or_else(|| active.as_ref().filter(|sup| sup.is_alive()))
+            .cloned()
+    }
+
     pub fn abort_with_sink(&self, event_sink: EventSink) -> Result<(), String> {
-        let live = {
-            let guard = self
-                .inner
-                .supervisor
-                .lock()
-                .expect("supervisor lock poisoned");
-            guard.as_ref().filter(|s| s.is_alive()).cloned()
-        };
+        let live = self.abort_target();
         let Some(sup) = live else {
             event_sink(PiUiEvent::AgentSettled {
                 summary: Some("aborted".to_string()),
@@ -2740,14 +2887,7 @@ impl PiAppState {
     }
 
     pub fn abort_retry_with_sink(&self, event_sink: EventSink) -> Result<(), String> {
-        let live = {
-            let guard = self
-                .inner
-                .supervisor
-                .lock()
-                .expect("supervisor lock poisoned");
-            guard.as_ref().filter(|s| s.is_alive()).cloned()
-        };
+        let live = self.abort_target();
         let Some(sup) = live else {
             event_sink(PiUiEvent::AgentSettled {
                 summary: Some("aborted".to_string()),
@@ -3707,6 +3847,245 @@ mod tests {
             command_timeout: Duration::from_secs(5),
             no_session: false,
         }
+    }
+
+    fn retained_delegation_repo(path: &Path) {
+        fs::create_dir_all(path).unwrap();
+        assert!(Command::new("git")
+            .args(["init", "-q"])
+            .arg(path)
+            .status()
+            .unwrap()
+            .success());
+        let directory = path.join(".git/verity-delegations/fixture");
+        fs::create_dir_all(&directory).unwrap();
+        fs::write(directory.join("active"), "unknown controller identity").unwrap();
+        let result = serde_json::json!({
+            "schema_version": 1, "task_id": "fixture", "mode": "audit", "lifecycle": "completed",
+            "checking": "not_checked", "reason": "fixture", "provider": "p", "model": "m",
+            "thinking": "high", "worktree_path": null, "base_commit": null, "candidate_commit": null,
+            "checked_commit": null, "request_digest": "digest", "checks": [], "evidence": [],
+            "summary": "fixture", "elapsed_ms": 0, "tool_calls": 0, "claim_limits": [], "cleaned_up": false,
+        }).to_string();
+        verity_core::delegation::DelegationResult::from_json(&result).unwrap();
+        fs::write(directory.join("result.json"), result).unwrap();
+    }
+
+    fn retained_owner_config(root: &Path, trigger: &str) -> PiSessionConfig {
+        PiSessionConfig {
+            program: "node".to_string(),
+            args: vec!["-e".to_string(), r#"
+const fs = require("node:fs");
+fs.appendFileSync(process.env.SPAWN_LOG, process.cwd() + "\n");
+const send = (event) => process.stdout.write(JSON.stringify(event) + "\n");
+require("node:readline").createInterface({ input: process.stdin }).on("line", (line) => {
+  const request = JSON.parse(line);
+  if (request.type === process.env.DELEGATE_ON) {
+    send({type:"tool_execution_start", toolCallId:"tc", toolName:"verity_delegate", args:{repo_path:".", task_id:"fixture"}});
+    send({type:"tool_execution_end", toolCallId:"tc", toolName:"verity_delegate", isError:true});
+    send({type:"agent_end"});
+  }
+  send({type:"response", id:request.id, command:request.type, success:true,
+    data:request.type === "new_session" ? {cancelled:true} : {sessionId:"original", sessionFile:"session.jsonl", messages:[]}});
+});
+"#.to_string()],
+            cwd: root.to_path_buf(),
+            env: vec![
+                ("SPAWN_LOG".to_string(), root.join("spawns.log").to_string_lossy().into_owned()),
+                ("DELEGATE_ON".to_string(), trigger.to_string()),
+            ],
+            command_timeout: Duration::from_secs(5),
+            no_session: false,
+        }
+    }
+
+    fn wait_for_drain(supervisor: &PiSessionSupervisor) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while supervisor.shutdown_status() != ShutdownState::Draining {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "shutdown did not start draining"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn incomplete_shutdown_retains_owner_and_rejects_replacement_until_retry() {
+        let root = unique_temp_dir("retained-shutdown-owner");
+        retained_delegation_repo(&root);
+        let state = PiAppState::with_config(
+            root.clone(),
+            root.join("providers.json"),
+            retained_owner_config(&root, "prompt"),
+        );
+        let weak = Arc::downgrade(&state.inner);
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&events);
+        let sink: EventSink = Arc::new(move |event| {
+            if matches!(event, PiUiEvent::Error { .. }) {
+                let state = PiAppState {
+                    inner: weak.upgrade().unwrap(),
+                };
+                assert_eq!(
+                    state.project_path(),
+                    fs::canonicalize(&state.inner.default_cwd).unwrap()
+                );
+                assert!(state.has_live_supervisor());
+                assert!(state.ensure_supervisor_with_sink(Arc::new(|_| {})).is_err());
+            }
+            recorded.lock().unwrap().push(event);
+        });
+        let supervisor = state
+            .ensure_supervisor_with_sink(Arc::clone(&sink))
+            .unwrap();
+        supervisor.prompt("delegate", vec![]).unwrap();
+        let saved_projects = fs::read(&state.inner.projects_store_path).unwrap();
+        let shutting_down = state.clone();
+        let shutdown = std::thread::spawn(move || shutting_down.shutdown());
+        wait_for_drain(&supervisor);
+        assert!(state.has_live_supervisor());
+        assert!(state
+            .ensure_supervisor_with_sink(Arc::clone(&sink))
+            .is_err());
+        assert!(state
+            .switch_project_with_sink(Arc::clone(&sink), root.to_string_lossy().into_owned())
+            .is_err());
+        assert!(state
+            .add_project_with_sink(Arc::clone(&sink), root.to_string_lossy().into_owned())
+            .is_err());
+        assert!(state
+            .remove_project_with_sink(Arc::clone(&sink), root.to_string_lossy().into_owned())
+            .is_err());
+        assert!(state
+            .new_session_with_sink(Arc::clone(&sink), None, None)
+            .is_err());
+        state.notify_providers_changed();
+        assert!(!shutdown.join().unwrap());
+        assert!(state.has_live_supervisor());
+        assert_eq!(
+            fs::read(&state.inner.projects_store_path).unwrap(),
+            saved_projects
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("spawns.log"))
+                .unwrap()
+                .lines()
+                .count(),
+            1
+        );
+        assert!(!events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|event| matches!(event, PiUiEvent::AgentSettled { .. })));
+
+        fs::remove_file(root.join(".git/verity-delegations/fixture/active")).unwrap();
+        let replacement = state.ensure_supervisor_with_sink(sink).unwrap();
+        replacement.get_state().unwrap();
+        assert!(!Arc::ptr_eq(&supervisor, &replacement));
+        assert!(supervisor.shutdown_status() == ShutdownState::Stopped);
+        assert_eq!(
+            fs::read_to_string(root.join("spawns.log"))
+                .unwrap()
+                .lines()
+                .count(),
+            2
+        );
+        assert!(state.shutdown());
+        assert!(state.shutdown());
+        assert!(!state.has_live_supervisor());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn cancelled_staging_retains_draining_candidate_without_committing_project() {
+        let root = unique_temp_dir("retained-staged-owner");
+        let other = root.join("other");
+        retained_delegation_repo(&root);
+        retained_delegation_repo(&other);
+        let state = PiAppState::with_config(
+            root.clone(),
+            root.join("providers.json"),
+            retained_owner_config(&root, "new_session"),
+        );
+        let sink: EventSink = Arc::new(|_| {});
+        state
+            .add_project_with_sink(Arc::clone(&sink), other.to_string_lossy().into_owned())
+            .unwrap();
+        state
+            .switch_project_with_sink(Arc::clone(&sink), root.to_string_lossy().into_owned())
+            .unwrap();
+        let original = state
+            .ensure_supervisor_with_sink(Arc::clone(&sink))
+            .unwrap();
+        original.get_state().unwrap();
+        let initial_spawns = fs::read_to_string(root.join("spawns.log"))
+            .unwrap()
+            .lines()
+            .count();
+        let saved_projects = fs::read(&state.inner.projects_store_path).unwrap();
+        let saved_session = state.inner.active_session_id.lock().unwrap().clone();
+        let project = state
+            .snapshot_projects()
+            .0
+            .into_iter()
+            .find(|project| project.id == project_from_path(&other).id)
+            .unwrap();
+        let changing = state.clone();
+        let change_sink = Arc::clone(&sink);
+        let change = std::thread::spawn(move || {
+            changing.new_session_with_sink(change_sink, Some(project.id), None)
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let candidate = loop {
+            if let Some(candidate) = state.inner.pending_supervisor.lock().unwrap().clone() {
+                break candidate;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "candidate did not start"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        wait_for_drain(&candidate);
+        assert!(state.has_live_supervisor());
+        assert!(state
+            .ensure_supervisor_with_sink(Arc::clone(&sink))
+            .is_err());
+        assert!(state.abort_retry_with_sink(Arc::clone(&sink)).is_err());
+        assert!(change.join().unwrap().is_err());
+        assert!(candidate.shutdown_status() == ShutdownState::Draining);
+        assert_eq!(state.project_path(), fs::canonicalize(&root).unwrap());
+        assert_eq!(
+            fs::read(&state.inner.projects_store_path).unwrap(),
+            saved_projects
+        );
+        assert_eq!(
+            *state.inner.active_session_id.lock().unwrap(),
+            saved_session
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("spawns.log"))
+                .unwrap()
+                .lines()
+                .count(),
+            initial_spawns + 1
+        );
+        fs::remove_file(other.join(".git/verity-delegations/fixture/active")).unwrap();
+        let retained = state.ensure_supervisor_with_sink(sink).unwrap();
+        assert!(Arc::ptr_eq(&original, &retained));
+        assert!(candidate.shutdown_status() == ShutdownState::Stopped);
+        assert_eq!(
+            fs::read_to_string(root.join("spawns.log"))
+                .unwrap()
+                .lines()
+                .count(),
+            initial_spawns + 1
+        );
+        assert!(state.shutdown());
+        assert!(state.shutdown());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
