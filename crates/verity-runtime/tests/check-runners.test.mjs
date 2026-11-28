@@ -102,6 +102,13 @@ test('Node file identity resolves directory aliases and keeps checkout-relative 
       assert.deepEqual(result.files, [realpathSync(path.join(root, 'required.cjs'))]);
       assert.deepEqual(result.case_ids, [JSON.stringify(['required.cjs', 'required'])]);
       assert.deepEqual(run(root, ['required.cjs']).case_ids, result.case_ids);
+      if (process.platform === 'win32') {
+        const namespacedRoot = path.toNamespacedPath(root);
+        const namespacedFile = path.toNamespacedPath(path.join(root, 'required.cjs'));
+        const canonical = run(namespacedRoot, [namespacedFile]);
+        assert.deepEqual(canonical.case_ids, result.case_ids);
+        assert.deepEqual(canonical.files, result.files);
+      }
       const incomplete = spawnSync(process.execPath, [runner, path.join(alias, 'required.cjs'), path.join(alias, 'empty.cjs')], {
         cwd: alias, encoding: 'utf8', env: environment,
       });
