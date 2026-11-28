@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use verity_core::delegation::*;
 use verity_runtime::delegation::{
@@ -9,17 +9,27 @@ use verity_runtime::delegation::{
 };
 use verity_runtime::git::{commit_worktree_changes, read_ref, run_git};
 
+static NEXT_FIXTURE: AtomicUsize = AtomicUsize::new(0);
+
 struct Repository(PathBuf);
 impl Repository {
     fn new() -> Self {
-        let path = std::env::temp_dir().join(format!(
-            "verity-delegation-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let timestamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = loop {
+            let path = std::env::temp_dir().join(format!(
+                "verity-delegation-{}-{timestamp}-{}",
+                std::process::id(),
+                NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed)
+            ));
+            match fs::create_dir(&path) {
+                Ok(()) => break path,
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => panic!("create fixture {}: {error}", path.display()),
+            }
+        };
         fs::create_dir_all(path.join("src")).unwrap();
         fs::create_dir_all(path.join("tests")).unwrap();
         fs::write(path.join("src/value.mjs"), "export const value = 1;\n").unwrap();
@@ -30,10 +40,15 @@ impl Repository {
         .unwrap();
         fs::write(path.join("package.json"), "{\"type\":\"module\"}\n").unwrap();
         fs::write(path.join("tests/value.test.mjs"), "import {test} from 'node:test'; import assert from 'node:assert/strict'; import {value} from '../src/value.mjs'; test('required value',()=>assert.equal(value,2));\n").unwrap();
-        assert!(run_git(&path, &["init", "-b", "main"])
-            .unwrap()
-            .status
-            .success());
+        let init = run_git(&path, &["init", "-b", "main"]).unwrap();
+        assert!(
+            init.status.success(),
+            "git init -b main in {} failed: {}\nstdout: {}\nstderr: {}",
+            path.display(),
+            init.status,
+            String::from_utf8_lossy(&init.stdout),
+            String::from_utf8_lossy(&init.stderr)
+        );
         commit_worktree_changes(&path, "baseline").unwrap();
         Self(path)
     }
