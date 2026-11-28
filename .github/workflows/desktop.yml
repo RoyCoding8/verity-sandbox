@@ -2,7 +2,7 @@ name: Desktop build (Tauri v2)
 
 on:
   push:
-    branches: [main, 'ci/verify/**']
+    branches: [main]
   pull_request:
 
 concurrency:

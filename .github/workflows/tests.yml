@@ -2,7 +2,7 @@ name: Tests and lints
 
 on:
   push:
-    branches: [main, 'ci/verify/**']
+    branches: [main]
   pull_request:
 
 concurrency:
