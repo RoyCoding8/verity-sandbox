@@ -669,7 +669,7 @@ fn scan_rust_lines(source: &str) -> Vec<ScannedLine> {
 
 /// Strips Lean 4 line comments (`--`), nested block comments (`/- ... -/`),
 /// and string literals (`"..."`) while preserving 1-to-1 line numbering.
-fn scan_lean_lines(source: &str) -> Vec<String> {
+pub(crate) fn scan_lean_lines(source: &str) -> Vec<String> {
     let bytes = source.as_bytes();
     let len = bytes.len();
     let mut i = 0usize;

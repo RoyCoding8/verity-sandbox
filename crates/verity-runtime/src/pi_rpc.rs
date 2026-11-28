@@ -164,6 +164,8 @@ pub fn run_selected_pi_prompt(
     let mut child = cmd
         .spawn()
         .map_err(|e| PiRpcError::SpawnFailed(e.to_string()))?;
+    let mut writer = None;
+    let mut reader_thread = None;
     let result = (|| {
         let mut stdin = child
             .stdin
@@ -174,28 +176,50 @@ pub fn run_selected_pi_prompt(
             .take()
             .ok_or_else(|| PiRpcError::Io("missing stdout".into()))?;
         let (sender, receiver) = mpsc::sync_channel(8);
-        std::thread::spawn(move || {
-            let mut reader = BufReader::new(stdout);
-            loop {
-                let mut line = String::new();
-                let value = match reader
-                    .by_ref()
-                    .take((MAX_RPC_BYTES + 1) as u64)
-                    .read_line(&mut line)
-                {
-                    Ok(0) => return,
-                    Ok(n) if n > MAX_RPC_BYTES || !line.ends_with('\n') => {
-                        Err("oversized or unterminated RPC event".to_string())
+        reader_thread = Some(
+            std::thread::Builder::new()
+                .spawn(move || {
+                    let mut reader = BufReader::new(stdout);
+                    loop {
+                        let mut line = String::new();
+                        let value = match reader
+                            .by_ref()
+                            .take((MAX_RPC_BYTES + 1) as u64)
+                            .read_line(&mut line)
+                        {
+                            Ok(0) => return,
+                            Ok(n) if n > MAX_RPC_BYTES || !line.ends_with('\n') => {
+                                Err("oversized or unterminated RPC event".to_string())
+                            }
+                            Ok(_) => Ok(line),
+                            Err(e) => Err(e.to_string()),
+                        };
+                        let stop = value.is_err();
+                        if sender.send(value).is_err() || stop {
+                            return;
+                        }
                     }
-                    Ok(_) => Ok(line),
-                    Err(e) => Err(e.to_string()),
-                };
-                let stop = value.is_err();
-                if sender.send(value).is_err() || stop {
-                    return;
-                }
-            }
-        });
+                })
+                .map_err(|e| PiRpcError::Io(e.to_string()))?,
+        );
+        let (requests, writes) = mpsc::sync_channel::<String>(1);
+        let (written, completions) = mpsc::channel();
+        writer = Some(
+            std::thread::Builder::new()
+                .spawn(move || {
+                    while let Ok(payload) = writes.recv() {
+                        let result = stdin
+                            .write_all(payload.as_bytes())
+                            .and_then(|_| stdin.write_all(b"\n"))
+                            .and_then(|_| stdin.flush())
+                            .map_err(|e| e.to_string());
+                        let _ = written.send(result.clone());
+                        result?;
+                    }
+                    Ok::<(), String>(())
+                })
+                .map_err(|e| PiRpcError::Io(e.to_string()))?,
+        );
         let mut transcript = std::fs::File::create(evidence.with_extension("jsonl"))
             .map_err(|e| PiRpcError::Io(e.to_string()))?;
         let mut bytes = 0usize;
@@ -231,15 +255,31 @@ pub fn run_selected_pi_prompt(
                 return parse_json(&line).map_err(|e| PiRpcError::Protocol(e.to_string()));
             }
         };
-        let mut send = |value: serde_json::Value| -> Result<(), PiRpcError> {
+        let send = |value: serde_json::Value| -> Result<(), PiRpcError> {
             let payload =
                 serde_json::to_string(&value).map_err(|e| PiRpcError::Protocol(e.to_string()))?;
             if payload.len() > MAX_RPC_BYTES {
                 return Err(PiRpcError::Protocol("RPC request limit exceeded".into()));
             }
-            writeln!(stdin, "{payload}")
-                .and_then(|_| stdin.flush())
-                .map_err(|e| PiRpcError::Io(e.to_string()))
+            requests
+                .send(payload)
+                .map_err(|e| PiRpcError::Io(e.to_string()))?;
+            loop {
+                if cancelled.load(Ordering::Relaxed) {
+                    return Err(PiRpcError::Protocol("cancelled".into()));
+                }
+                let remaining = cfg
+                    .timeout
+                    .checked_sub(started.elapsed())
+                    .ok_or(PiRpcError::Timeout)?;
+                match completions.recv_timeout(remaining.min(Duration::from_millis(100))) {
+                    Ok(result) => return result.map_err(PiRpcError::Io),
+                    Err(RecvTimeoutError::Timeout) => continue,
+                    Err(RecvTimeoutError::Disconnected) => {
+                        return Err(PiRpcError::Io("RPC stdin writer stopped".into()))
+                    }
+                }
+            }
         };
         let mut request = |value: serde_json::Value| -> Result<JsonValue, PiRpcError> {
             let id = value["id"].as_str().unwrap_or_default().to_string();
@@ -303,11 +343,28 @@ pub fn run_selected_pi_prompt(
         }
     })();
     crate::process::terminate(&mut child);
+    let write_result = writer
+        .map(|thread| {
+            thread
+                .join()
+                .unwrap_or_else(|_| Err("RPC stdin writer panicked".into()))
+        })
+        .unwrap_or(Ok(()));
+    if let Err(error) = &write_result {
+        let _ = std::fs::write(evidence.with_extension("stdin-error"), error);
+    }
+    let read_result = reader_thread
+        .map(|thread| thread.join())
+        .transpose()
+        .map(|_| ())
+        .map_err(|_| PiRpcError::Io("RPC stdout reader panicked".into()));
     if cancelled.load(Ordering::Relaxed) {
         Err(PiRpcError::Protocol("cancelled".into()))
     } else if started.elapsed() >= cfg.timeout {
         Err(PiRpcError::Timeout)
     } else {
+        write_result.map_err(PiRpcError::Io)?;
+        read_result?;
         result
     }
 }

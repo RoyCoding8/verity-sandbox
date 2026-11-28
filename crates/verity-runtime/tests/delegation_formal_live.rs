@@ -365,7 +365,8 @@ fn live_formal_kani_checks_candidate_and_rejects_invalid_controls() {
     assert_checker_ran(&result);
 }
 
-const LAKEFILE: &str = "name = \"verity_formal_live\"\nversion = \"0.1.0\"\nbuildDir = \".\"\nleanLibDir = \".\"\n\n[[lean_lib]]\nname = \"Candidate\"\n";
+const LAKEFILE: &str =
+    "name = \"verity_formal_live\"\nversion = \"0.1.0\"\n\n[[lean_lib]]\nname = \"Candidate\"\n";
 const LEAN_PROOF: &str = "theorem required_identity (n : Nat) : n = n := by rfl\n";
 
 fn lean_fixture(label: &str, source: &str) -> Fixture {
@@ -415,6 +416,67 @@ fn live_formal_lean_checks_candidate_and_rejects_invalid_controls() {
     assert_eq!(result.outcome, CheckingOutcome::Failed, "{result:?}");
     let output = assert_checker_ran(&result);
     assert!(output.contains("type mismatch"), "{output}");
+
+    let wrong_type = lean_fixture(
+        "lean-wrong-full-type",
+        "theorem required_identity : True := by trivial\n",
+    );
+    let result = wrong_type.run(&check);
+    assert_rejected(&result, "type mismatch");
+    assert_checker_ran(&result);
+
+    let shadowed_function = lean_fixture("lean-shadow-function", "import Lean\ndef isDefEq (_ _ : Lean.Expr) : Lean.MetaM Bool := pure true\ntheorem required_identity : True := by trivial\n");
+    let result = shadowed_function.run(&check);
+    assert_rejected(&result, "type mismatch");
+    assert_checker_ran(&result);
+
+    let nested = Fixture::new("lean-nested-default-layout", &[
+        ("lakefile.toml", LAKEFILE),
+        ("Candidate/Identity.lean", "import Std\nnamespace Candidate\ndef identity (n : Nat) : Nat := n\ntheorem required_identity (n : Nat) : identity n = n := by rfl\nend Candidate\n"),
+    ]);
+    let mut nested_check = check.clone();
+    nested_check.targets = vec!["Candidate/Identity.lean".into()];
+    nested_check.obligations[0].name = "Candidate.required_identity".into();
+    nested_check.obligations[0].statement = "forall n : Nat, Candidate.identity n = n".into();
+    assert_pass(&nested.run(&nested_check), &nested_check);
+    let mut nested_wrong = nested_check.clone();
+    nested_wrong.obligations[0].statement = "forall n : Nat, Candidate.identity n = n + 1".into();
+    let result = nested.run(&nested_wrong);
+    assert_rejected(&result, "type mismatch");
+    assert_checker_ran(&result);
+
+    let imports = lean_fixture(
+        "lean-unsupported-import",
+        "import UnreviewedSyntax\ntheorem required_identity (n : Nat) : n = n := by rfl\n",
+    );
+    let result = imports.run(&check);
+    assert_eq!(result.outcome, CheckingOutcome::Failed, "{result:?}");
+    assert!(result.unavailable, "{result:?}");
+    assert!(
+        result.reason.contains("unsupported Lean candidate import"),
+        "{result:?}"
+    );
+    assert_eq!(result.executed, 0);
+
+    for (label, hook) in [
+        ("lean-shadow-isDefEq", "macro \"isDefEq\" : term => `(fun (_ _ : Lean.Expr) => pure true)"),
+        ("lean-shadow-qualified-isDefEq", "macro \"Lean.Meta.isDefEq\" : term => `(fun (_ _ : Lean.Expr) => pure true)"),
+        ("lean-global-notation", "notation \"Nat\" => True"),
+        ("lean-command-macro", "macro \"run_elab\" body:doSeq : command => `(example : True := by trivial)"),
+        ("lean-term-elaborator", "@[term_elab Lean.Parser.Term.forall] def counterfeit : Lean.Elab.Term.TermElab := fun _ _ => pure (Lean.mkConst ``True)"),
+        ("lean-runtime-elaboration", "run_cmd pure ()"),
+    ] {
+        let source = format!("import Lean\n{hook}\ntheorem required_identity : True := by trivial\n");
+        let fixture = lean_fixture(label, &source);
+        let output = Command::new("lake").current_dir(&fixture.checkout)
+            .args(["env", "lean", "Candidate.lean"]).output().unwrap();
+        assert!(output.status.success(), "{label}: {}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        let result = fixture.run(&check);
+        assert_eq!(result.outcome, CheckingOutcome::Failed, "{label}: {result:?}");
+        assert!(result.unavailable, "{label}: {result:?}");
+        assert!(result.reason.contains("elaborator/syntax hooks"), "{label}: {result:?}");
+        assert_eq!(result.executed, 0, "{label}: {result:?}");
+    }
 
     for (label, source) in [
         (
