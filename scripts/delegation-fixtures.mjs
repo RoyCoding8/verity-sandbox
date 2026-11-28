@@ -1,0 +1,114 @@
+import { mkdir, realpath, writeFile } from 'node:fs/promises';
+import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+
+export const versions = Object.freeze({ pytest: '9.0.3', vitest: '3.2.6' });
+
+function relative(value) {
+  if (!value || value.includes('\\') || value.includes(':') || path.posix.isAbsolute(value)
+      || value.split('/').some(part => !part || part === '.' || part === '..')) {
+    throw new Error(`Invalid fixture path: ${value}`);
+  }
+  return value;
+}
+
+function run(command, args, cwd) {
+  const windowsNpm = process.platform === 'win32' && command === 'npm';
+  const result = spawnSync(windowsNpm ? (process.env.ComSpec || 'cmd.exe') : command,
+    windowsNpm ? ['/d', '/s', '/c', `npm ${args.join(' ')}`] : args,
+    { cwd, encoding: 'utf8', timeout: 120_000, maxBuffer: 1024 * 1024, windowsHide: true });
+  if (result.error || result.status !== 0) {
+    throw new Error(`${command} fixture setup failed: ${result.error?.message
+      || result.stderr?.slice(-2000) || `exit ${result.status}, signal ${result.signal}`}`);
+  }
+}
+
+export async function prepareLanguageFixtures(repo) {
+  const root = await realpath(repo);
+  const files = {
+    'python/.gitignore': '__pycache__/\n.pytest_cache/\n',
+    'python/value.py': 'def value():\n    return 2\n',
+    'python/test_value.py': `import importlib.util
+from pathlib import Path
+import unittest
+
+spec = importlib.util.spec_from_file_location("fixture_value", Path(__file__).with_name("value.py"))
+production = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(production)
+
+class ValueTest(unittest.TestCase):
+    def test_value(self):
+        self.assertEqual(production.value(), 2)
+`,
+    'python/pytest.ini': '[pytest]\ntestpaths = .\npython_files = test_*.py\n',
+    'rust/.gitignore': '/target/\n',
+    'rust/Cargo.toml': `[package]
+name = "delegation-fixture"
+version = "0.1.0"
+edition = "2021"
+
+[workspace]
+`,
+    'rust/src/lib.rs': 'pub fn value() -> u8 {\n    2\n}\n',
+    'rust/tests/value.rs': `#[test]
+fn production_value() {
+    assert_eq!(delegation_fixture::value(), 2);
+}
+`,
+    'typescript/.gitignore': '/node_modules/\n/coverage/\n',
+    'typescript/package.json': `${JSON.stringify({
+      name: 'delegation-fixture', version: '0.1.0', private: true, type: 'module',
+      devDependencies: { vitest: versions.vitest },
+    }, null, 2)}\n`,
+    'typescript/src/value.ts': 'export function value(): number {\n  return 2;\n}\n',
+    'typescript/value.test.ts': `import { expect, test } from 'vitest';
+import { value } from './src/value';
+
+test('production value', () => {
+  const actual: number = value();
+  expect(actual).toBe(2);
+});
+`,
+    'typescript/vitest.config.ts': `import { defineConfig } from 'vitest/config';
+
+export default defineConfig({ test: { include: ['value.test.ts'] } });
+`,
+  };
+  // Reserve fresh directories so retries cannot overwrite an existing baseline.
+  for (const directory of ['python', 'rust', 'typescript']) {
+    await mkdir(path.join(root, relative(directory)));
+  }
+  for (const [name, content] of Object.entries(files)) {
+    const destination = path.join(root, relative(name));
+    await mkdir(path.dirname(destination), { recursive: true });
+    await writeFile(destination, content, { flag: 'wx' });
+  }
+  run('cargo', ['generate-lockfile', '--offline'], path.join(root, 'rust'));
+  run('npm', ['install', '--package-lock-only', '--ignore-scripts', '--no-audit', '--no-fund',
+    '--registry=https://registry.npmjs.org'], path.join(root, 'typescript'));
+
+  const checks = [
+    ...['unittest', 'pytest'].map(adapter => ({
+      id: `python-${adapter}`, language: 'python', adapter, project_dir: 'python',
+      targets: ['test_value.py'],
+      protected_paths: ['test_value.py', 'pytest.ini', 'value.py', '.gitignore'],
+    })),
+    {
+      id: 'rust-cargo', language: 'rust', adapter: 'cargo', project_dir: 'rust',
+      targets: ['test:value'],
+      protected_paths: ['tests/value.rs', 'Cargo.toml', 'Cargo.lock', 'src/lib.rs', '.gitignore'],
+    },
+    {
+      id: 'typescript-vitest', language: 'typescript', adapter: 'vitest', project_dir: 'typescript',
+      targets: ['value.test.ts'],
+      protected_paths: ['value.test.ts', 'vitest.config.ts', 'package.json', 'package-lock.json',
+        'src/value.ts', '.gitignore'],
+    },
+  ];
+  for (const check of checks) {
+    relative(check.project_dir);
+    check.protected_paths.forEach(relative);
+    if (check.adapter !== 'cargo') check.targets.forEach(relative);
+  }
+  return { checks, versions };
+}
