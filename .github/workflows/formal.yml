@@ -101,7 +101,14 @@ jobs:
         run: |
           if ! command -v cargo-kani >/dev/null 2>&1; then
             cargo install --locked kani-verifier --version 0.68.0
+          fi
+          toolchain_file="$HOME/.kani/kani-0.68.0/rust-toolchain-version"
+          if [ ! -f "$toolchain_file" ]; then
             cargo kani setup
+          fi
+          toolchain="$(cat "$toolchain_file")"
+          if ! rustup which --toolchain "$toolchain" rustc >/dev/null 2>&1; then
+            rustup toolchain install "$toolchain" --profile minimal
           fi
 
       - name: Run Kani proofs on verity-formal
