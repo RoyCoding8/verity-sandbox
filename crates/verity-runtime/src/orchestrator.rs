@@ -1,6 +1,5 @@
 use crate::git::{
-    changed_paths, commit_tree, integrate_branch, merge_tree, read_ref, run_git, GitError,
-    MergeOutcome,
+    commit_tree, integrate_branch, merge_tree, read_ref, run_git, GitError, MergeOutcome,
 };
 use crate::handoff::{candidate_spec_digest, RunLog};
 use crate::pi_rpc::PiRpcError;

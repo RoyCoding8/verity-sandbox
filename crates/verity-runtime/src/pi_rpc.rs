@@ -145,6 +145,13 @@ pub fn run_selected_pi_prompt(
     evidence: &std::path::Path,
 ) -> Result<PiPromptResult, PiRpcError> {
     use std::sync::atomic::Ordering;
+    let started = Instant::now();
+    if cancelled.load(Ordering::Relaxed) {
+        return Err(PiRpcError::Protocol("cancelled".into()));
+    }
+    if cfg.timeout.is_zero() {
+        return Err(PiRpcError::Timeout);
+    }
     let mut cmd = Command::new(resolve_pi_program(&cfg.program));
     cmd.args(&cfg.args).current_dir(&cfg.cwd);
     crate::process::clean_environment(&mut cmd);
@@ -189,7 +196,6 @@ pub fn run_selected_pi_prompt(
                 }
             }
         });
-        let started = Instant::now();
         let mut transcript = std::fs::File::create(evidence.with_extension("jsonl"))
             .map_err(|e| PiRpcError::Io(e.to_string()))?;
         let mut bytes = 0usize;
@@ -297,7 +303,13 @@ pub fn run_selected_pi_prompt(
         }
     })();
     crate::process::terminate(&mut child);
-    result
+    if cancelled.load(Ordering::Relaxed) {
+        Err(PiRpcError::Protocol("cancelled".into()))
+    } else if started.elapsed() >= cfg.timeout {
+        Err(PiRpcError::Timeout)
+    } else {
+        result
+    }
 }
 
 /// Extracts text delta from either nested Pi `assistantMessageEvent` (`text_delta`)
