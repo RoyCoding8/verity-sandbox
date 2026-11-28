@@ -74,7 +74,6 @@ test('production value', () => {
 export default defineConfig({ test: { include: ['value.test.ts'] } });
 `,
   };
-  // Reserve fresh directories so retries cannot overwrite an existing baseline.
   for (const directory of ['python', 'rust', 'typescript']) {
     await mkdir(path.join(root, relative(directory)));
   }

@@ -133,6 +133,8 @@ Tested checks support Node's test runner for JavaScript, Vitest for JavaScript a
 
 Required baseline tests and runner configuration are fixed before launch. Candidates may add tests, but cannot remove required tests, replace them with empty suites, or skip required targets. Missing binaries, malformed reports, crashes, and timeouts produce failed checks with diagnostic reasons. A missing checker is reported as unavailable.
 
+Baseline protection freezes whole files. Tested mode therefore rejects changes to production files that also contain baseline tests, including Rust modules with embedded tests.
+
 Formal checks name the adapter, project directory, targets, obligations, authoritative artifact contents, claim scope, assumptions, bounds, and allowed axioms. The controller checks an exact committed candidate and records those limits with the verdict. Kani checks bounded Rust properties, Lean checks the requested statements and allowed axioms, Verus checks named proof obligations, and TLC checks an explicit finite model. TLC evidence concerns the model. Production-code verification requires a code claim or a checked correspondence. TLAPS is unavailable until its acceptance policy is qualified.
 
 Configure trusted checker paths outside worker worktrees. Kani uses `VERITY_KANI` and, for Cargo projects, `VERITY_CARGO_KANI`. Lean requires trusted `lake` and `lean` executables on `PATH`. Verus and TLC use their configured executable or JAR paths. `verity capabilities` reports adapter requirements.
