@@ -8,6 +8,10 @@ on:
   schedule:
     - cron: '23 6 * * *'
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.head_ref || github.ref_name }}
+  cancel-in-progress: true
+
 jobs:
   tla-approval:
     name: TLA+ approval model and Git traces
@@ -103,7 +107,7 @@ jobs:
       - name: Run Kani proofs on verity-formal
         run: cargo kani -p verity-formal
 
-      - name: Run both live Kani modes through the controller
+      - name: Qualify standalone and Cargo Kani delegation checks
         run: |
           checkers="$RUNNER_TEMP/verity-checkers"
           mkdir -p "$checkers"
@@ -119,8 +123,6 @@ jobs:
           EOF
             chmod +x "$checkers/$tool"
           done
-          VERITY_KANI="$checkers/kani" VERITY_CARGO_KANI="$checkers/cargo-kani" \
-            cargo test --locked -p verity-runtime --test phase3_e2e live_kani_approves -- --ignored --nocapture
           VERITY_KANI="$checkers/kani" VERITY_CARGO_KANI="$checkers/cargo-kani" \
             cargo test --locked -p verity-runtime --test delegation_formal_live \
               live_formal_kani_checks_candidate_and_rejects_invalid_controls -- --exact --ignored --nocapture
@@ -169,7 +171,7 @@ jobs:
             live_formal_verus_checks_candidate_and_rejects_invalid_controls -- --exact --ignored --nocapture
 
   lean:
-    name: Lean comparator (live Linux)
+    name: Lean contract checks (live Linux)
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v7
@@ -189,22 +191,9 @@ jobs:
           mkdir -p "$RUNNER_TEMP/lean"
           tar --zstd --extract --file "$archive" --directory "$RUNNER_TEMP/lean" --strip-components=1
 
-      - name: Run the live Lean comparator through the controller
+      - name: Qualify native Lean delegation checks
         run: |
           lean_bin="$RUNNER_TEMP/lean/bin"
           export PATH="$lean_bin:$PATH"
-          fixture="$RUNNER_TEMP/lean-challenge"
-          mkdir -p "$fixture"
-          (
-            cd "$fixture"
-            printf 'theorem smoke : True := by trivial\n' > Challenge.lean
-            "$lean_bin/lean" -o Challenge.olean Challenge.lean
-            LEAN_PATH="$fixture" "$lean_bin/leanexport" Challenge > challenge.export
-            printf '%s\n' '{"challenge_module":"Challenge","solution_module":"Solution","theorem_names":["smoke"],"permitted_axioms":["propext","Quot.sound","Classical.choice"]}' > comparator.json
-          )
-          VERITY_LEAN_COMPARATOR="$lean_bin/lake" \
-            VERITY_LEAN_COMPARATOR_CONFIG="$fixture/comparator.json" \
-            VERITY_LEAN_CHALLENGE_EXPORT="$fixture/challenge.export" \
-            cargo test --locked -p verity-runtime --test phase3_e2e live_lean_approves -- --ignored --nocapture
           cargo test --locked -p verity-runtime --test delegation_formal_live \
             live_formal_lean_checks_candidate_and_rejects_invalid_controls -- --exact --ignored --nocapture

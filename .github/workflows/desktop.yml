@@ -5,6 +5,10 @@ on:
     branches: [main, 'ci/verify/**']
   pull_request:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.head_ref || github.ref_name }}
+  cancel-in-progress: true
+
 jobs:
   desktop:
     name: Build Tauri v2 desktop (${{ matrix.os }})

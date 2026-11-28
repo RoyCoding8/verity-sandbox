@@ -5,6 +5,10 @@ on:
     branches: [main, 'ci/verify/**']
   pull_request:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.head_ref || github.ref_name }}
+  cancel-in-progress: true
+
 jobs:
   rust:
     name: Native harness (${{ matrix.os }})
@@ -57,6 +61,19 @@ jobs:
 
       - name: Verify real Pi delegation against an offline provider
         run: node scripts/verify-delegation.mjs
+
+      - name: Download and verify pinned TLC
+        shell: python
+        run: |
+          import hashlib, os, pathlib, urllib.request
+          target = pathlib.Path(os.environ["RUNNER_TEMP"]) / "tla2tools.jar"
+          urllib.request.urlretrieve("https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar", target)
+          assert hashlib.sha256(target.read_bytes()).hexdigest() == "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88"
+
+      - name: Qualify native TLC delegation
+        env:
+          VERITY_TLC_JAR: ${{ runner.temp }}/tla2tools.jar
+        run: cargo test --locked -p verity-runtime --test delegation_formal_live live_formal_tlc_checks_candidate_and_rejects_invalid_controls -- --exact --ignored --nocapture
 
   frontend:
     name: Desktop UI typecheck and build

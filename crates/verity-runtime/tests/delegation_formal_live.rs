@@ -324,6 +324,45 @@ fn live_formal_kani_checks_candidate_and_rejects_invalid_controls() {
         &[("proof.rs", "#[kani::proof]\nfn required_identity() {}\n")],
     );
     assert_rejected(&tampered.run(&check), "main-owned formal artifact changed");
+
+    assert!(std::env::var_os("VERITY_CARGO_KANI").is_some());
+    let manifest = "[package]\nname = \"verity-formal-live\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\n";
+    let proof = "#[kani::proof]\nfn required_identity() {\n let n: u8 = kani::any();\n assert!(verity_formal_live::identity(n) == n);\n kani::cover!(n == 42, \"reachable_input\");\n}\n";
+    let mut cargo_check = check.clone();
+    cargo_check.targets = vec!["tests/proof.rs".into()];
+    cargo_check.artifacts = vec![
+        ContractArtifact {
+            path: "Cargo.toml".into(),
+            content: manifest.into(),
+        },
+        ContractArtifact {
+            path: "tests/proof.rs".into(),
+            content: proof.into(),
+        },
+    ];
+    let cargo = Fixture::new(
+        "cargo-kani-pass",
+        &[
+            ("Cargo.toml", manifest),
+            ("tests/proof.rs", proof),
+            ("src/lib.rs", "pub fn identity(n: u8) -> u8 { n }\n"),
+        ],
+    );
+    assert_pass(&cargo.run(&cargo_check), &cargo_check);
+    let cargo_bad = Fixture::new(
+        "cargo-kani-counterexample",
+        &[
+            ("Cargo.toml", manifest),
+            ("tests/proof.rs", proof),
+            (
+                "src/lib.rs",
+                "pub fn identity(n: u8) -> u8 { if n == 0 { 1 } else { n } }\n",
+            ),
+        ],
+    );
+    let result = cargo_bad.run(&cargo_check);
+    assert_rejected(&result, "Kani required_identity: check failed:");
+    assert_checker_ran(&result);
 }
 
 const LAKEFILE: &str = "name = \"verity_formal_live\"\nversion = \"0.1.0\"\nbuildDir = \".\"\nleanLibDir = \".\"\n\n[[lean_lib]]\nname = \"Candidate\"\n";
