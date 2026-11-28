@@ -19,11 +19,12 @@ const { Type } = piRequire("typebox");
 const { Value } = piRequire("typebox/value");
 const source = readFileSync(new URL("../../../src-tauri/resources/verity-extension.ts", import.meta.url), "utf8");
 const compiled = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText;
-const exports = {};
 let requestDeadline;
+function loadExtension(files = fsPromises) {
+const exports = {};
 new Function("exports", "require", "setTimeout", compiled)(exports, name => {
   if (name === "node:path") return path;
-  if (name === "node:fs/promises") return fsPromises;
+  if (name === "node:fs/promises") return files;
   if (name === "node:os") return os;
   if (name === "typebox") return { Type };
   if (name === "@earendil-works/pi-coding-agent") return { truncateTail: content => ({ content }) };
@@ -31,6 +32,75 @@ new Function("exports", "require", "setTimeout", compiled)(exports, name => {
 }, (callback, delay) => {
   if (delay >= 120_000) requestDeadline = callback;
   return setTimeout(callback, delay);
+});
+return exports;
+}
+const exports = loadExtension();
+
+test("relative repositories resolve once against the Pi context for every tool", async () => {
+  const saved = process.env.VERITY_MCP_BIN;
+  process.env.VERITY_MCP_BIN = path.resolve("fixture-verity-cli");
+  try {
+    const tools = new Map();
+    const calls = [];
+    exports.default({
+      registerTool: tool => tools.set(tool.name, tool), on() {}, getThinkingLevel: () => "high",
+      async exec(_binary, args, options) {
+        calls.push({ args, options });
+        if (args[0] === "delegate") {
+          const request = JSON.parse(readFileSync(args[1].slice(1), "utf8"));
+          assert.equal(request.repo_path, options.cwd);
+          return { code: 0, stdout: JSON.stringify({ schema_version: 1, task_id: "relative", mode: "audit", lifecycle: "completed", checking: "not_checked", reason: "Done" }), stderr: "" };
+        }
+        return { code: 0, stdout: "{}", stderr: "" };
+      },
+    });
+    const ctx = { cwd: path.resolve("pi session"), model: { provider: "p", id: "m" } };
+    for (const repo of ["child repo", "../sibling repo", path.resolve("absolute repo")]) {
+      const expected = path.resolve(ctx.cwd, repo);
+      await tools.get("verity_delegate").execute("id", { repo_path: repo, task_id: "relative", goal: "Goal", timeout_secs: 1, max_tool_calls: 1, mode: { kind: "audit" } }, undefined, undefined, ctx);
+      assert.equal(calls.at(-1).options.cwd, expected);
+      for (const name of ["verity_cancel", "verity_cleanup", "verity_list_results"]) {
+        await tools.get(name).execute("id", { repo_path: repo, task_id: "relative", expected_candidate: "b".repeat(40) }, undefined, undefined, ctx);
+        assert.equal(calls.at(-1).args[1], expected);
+        assert.equal(calls.at(-1).options.cwd, expected);
+      }
+    }
+  } finally {
+    if (saved === undefined) delete process.env.VERITY_MCP_BIN;
+    else process.env.VERITY_MCP_BIN = saved;
+  }
+});
+
+test("request cleanup preserves write failures and reports real unlink failures", async () => {
+  const saved = process.env.VERITY_MCP_BIN;
+  process.env.VERITY_MCP_BIN = path.resolve("fixture-verity-cli");
+  try {
+    for (const failure of ["write", "unlink"]) {
+      const tools = new Map();
+      const expected = Object.assign(new Error(`${failure} denied`), { code: "EACCES" });
+      let directory;
+      const files = {
+        ...fsPromises,
+        async mkdtemp(prefix) { directory = await fsPromises.mkdtemp(prefix); return directory; },
+        async writeFile(...args) { if (failure === "write") throw expected; return fsPromises.writeFile(...args); },
+        async unlink(file) { await fsPromises.unlink(file); if (failure === "unlink") throw expected; },
+      };
+      loadExtension(files).default({
+        registerTool: tool => tools.set(tool.name, tool), on() {}, getThinkingLevel: () => "high",
+        async exec() { return { code: 0, stdout: "{}", stderr: "" }; },
+      });
+      try {
+        await assert.rejects(tools.get("verity_delegate").execute("id", { task_id: "fixture", goal: "Goal", timeout_secs: 1, max_tool_calls: 1, mode: { kind: "audit" } }, undefined, undefined, { cwd: path.resolve("repo"), model: { provider: "p", id: "m" } }), error => error === expected);
+        assert.equal(existsSync(directory), false);
+      } finally {
+        if (directory) await fsPromises.rm(directory, { recursive: true, force: true });
+      }
+    }
+  } finally {
+    if (saved === undefined) delete process.env.VERITY_MCP_BIN;
+    else process.env.VERITY_MCP_BIN = saved;
+  }
 });
 
 test("production tools use one structured CLI request and the actual Pi selection", async () => {
