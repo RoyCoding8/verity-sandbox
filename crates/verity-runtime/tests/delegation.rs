@@ -71,7 +71,7 @@ impl Repository {
                 provider: "fixture".into(),
                 model: "model".into(),
                 thinking: Some("off".into()),
-                timeout_secs: 5,
+                timeout_secs: 15,
                 max_tool_calls: 8,
             },
             mode,
@@ -162,6 +162,303 @@ fn baseline_tests_cannot_be_deleted_weakened_or_reconfigured() {
     assert!(frozen.contains_key("tests/value.test.mjs"));
     assert!(frozen.contains_key("package.json"));
     assert!(!frozen.contains_key("src/config.rs"));
+}
+
+#[test]
+fn candidates_cannot_add_runner_configs_or_hooks_but_can_add_production_and_tests() {
+    for path in [
+        "conftest.py",
+        "tests/conftest.py",
+        "pytest.ini",
+        "vitest.config.ts",
+        "vitest.config.mts",
+        "vite.config.js",
+        "build.rs",
+        ".cargo/config.toml",
+        "tests/__init__.py",
+        "sitecustomize.py",
+    ] {
+        let repo = Repository::new();
+        let base = read_ref(&repo.0, "HEAD").unwrap().unwrap();
+        let checks = match repo.request("freeze", "tested").mode {
+            DelegationMode::Tested { checks, .. } => checks,
+            _ => unreachable!(),
+        };
+        let frozen = verity_runtime::checks::freeze_baseline(&repo.0, &base, &checks).unwrap();
+        let added = repo.0.join(path);
+        fs::create_dir_all(added.parent().unwrap()).unwrap();
+        fs::write(&added, "candidate-controlled setup\n").unwrap();
+        commit_worktree_changes(&repo.0, "add runner hook").unwrap();
+        let candidate = read_ref(&repo.0, "HEAD").unwrap().unwrap();
+        verity_runtime::checks::validate_baseline(&repo.0, &candidate, &frozen).unwrap();
+        let error = verity_runtime::checks::validate_added_runner_configs(
+            &repo.0, &base, &candidate, &checks,
+        )
+        .unwrap_err();
+        assert!(error.contains(path), "{error}");
+    }
+    let repo = Repository::new();
+    let base = read_ref(&repo.0, "HEAD").unwrap().unwrap();
+    let checks = match repo.request("freeze", "tested").mode {
+        DelegationMode::Tested { checks, .. } => checks,
+        _ => unreachable!(),
+    };
+    let frozen = verity_runtime::checks::freeze_baseline(&repo.0, &base, &checks).unwrap();
+    fs::write(
+        repo.0.join("src/appconfig.rs"),
+        "fn config() { let _ = \"x\".split(','); wait(); }\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.0.join("tests/new.test.mjs"),
+        "import {test} from 'node:test'; test('additional', () => {});\n",
+    )
+    .unwrap();
+    commit_worktree_changes(&repo.0, "add production and tests").unwrap();
+    let candidate = read_ref(&repo.0, "HEAD").unwrap().unwrap();
+    verity_runtime::checks::validate_baseline(&repo.0, &candidate, &frozen).unwrap();
+    verity_runtime::checks::validate_added_runner_configs(&repo.0, &base, &candidate, &checks)
+        .unwrap();
+    let new_frozen = verity_runtime::checks::freeze_baseline(&repo.0, &candidate, &checks).unwrap();
+    assert!(!new_frozen.contains_key("src/appconfig.rs"));
+    assert!(new_frozen.contains_key("tests/new.test.mjs"));
+}
+
+#[test]
+fn nested_projects_freeze_parent_configs_and_reject_new_parent_hooks() {
+    let repo = Repository::new();
+    for (path, content) in [
+        (".cargo/config.toml", "[build]\njobs = 1\n"),
+        (
+            "packages/value/tests/value.py",
+            "def test_value(): assert True\n",
+        ),
+        ("packages/pyproject.toml", "[tool.pytest.ini_options]\n"),
+        ("packages/value/.cargo/config.toml", "[build]\njobs = 1\n"),
+    ] {
+        let path = repo.0.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, content).unwrap();
+    }
+    commit_worktree_changes(&repo.0, "nested project baseline").unwrap();
+    let base = read_ref(&repo.0, "HEAD").unwrap().unwrap();
+    let checks = vec![TestCheck {
+        id: "nested".into(),
+        language: Language::Python,
+        adapter: TestAdapter::Pytest,
+        project_dir: "packages/value".into(),
+        targets: vec!["tests/value.py".into()],
+        protected_paths: vec![],
+    }];
+    let frozen = verity_runtime::checks::freeze_baseline(&repo.0, &base, &checks).unwrap();
+    for path in [
+        "package.json",
+        ".cargo/config.toml",
+        "packages/pyproject.toml",
+        "packages/value/.cargo/config.toml",
+    ] {
+        assert!(frozen.contains_key(path), "{path}");
+    }
+    fs::write(
+        repo.0.join("packages/conftest.py"),
+        "def pytest_runtest_call(item): pass\n",
+    )
+    .unwrap();
+    commit_worktree_changes(&repo.0, "add parent hook").unwrap();
+    let candidate = read_ref(&repo.0, "HEAD").unwrap().unwrap();
+    assert!(verity_runtime::checks::validate_added_runner_configs(
+        &repo.0, &base, &candidate, &checks
+    )
+    .unwrap_err()
+    .contains("packages/conftest.py"));
+    fs::write(
+        repo.0.join("packages/pyproject.toml"),
+        "[tool.pytest.ini_options]\naddopts = '-k nothing'\n",
+    )
+    .unwrap();
+    commit_worktree_changes(&repo.0, "change parent config").unwrap();
+    let candidate = read_ref(&repo.0, "HEAD").unwrap().unwrap();
+    assert!(
+        verity_runtime::checks::validate_baseline(&repo.0, &candidate, &frozen)
+            .unwrap_err()
+            .contains("packages/pyproject.toml")
+    );
+}
+
+#[test]
+fn controller_rejects_added_hooks_in_tested_and_formal_modes_before_checking() {
+    let repo = Repository::new();
+    for formal in [false, true] {
+        let task = if formal { "formal-hook" } else { "tested-hook" };
+        let mut request = repo.request(task, "tested");
+        if formal {
+            request.mode = DelegationMode::Formal {
+                base_ref: "HEAD".into(),
+                write_scope: vec!["src".into(), "tests".into(), "package.json".into()],
+                forbidden: vec![],
+                contract: FormalContract {
+                    identity: "fixed".into(),
+                    checks: vec![FormalCheck {
+                        id: "fixed".into(),
+                        adapter: FormalAdapter::Tlaps,
+                        project_dir: ".".into(),
+                        targets: vec!["Contract.tla".into()],
+                        obligations: vec![Obligation {
+                            name: "Required".into(),
+                            statement: "TRUE".into(),
+                        }],
+                        artifacts: vec![ContractArtifact {
+                            path: "Contract.tla".into(),
+                            content: "fixed main contract".into(),
+                        }],
+                        scope: ClaimScope::Model,
+                        assumptions: vec![],
+                        bounds: vec![],
+                        allowed_axioms: vec![],
+                    }],
+                },
+            };
+        }
+        let result = delegate_with_options(request.clone(), options("new-config")).unwrap();
+        assert_eq!(result.lifecycle, Lifecycle::Failed, "{result:?}");
+        assert_eq!(result.checking, CheckingOutcome::Failed);
+        assert!(
+            result.reason.contains("candidate added executable runner"),
+            "{result:?}"
+        );
+        assert!(result.checks.is_empty());
+        if formal {
+            request.task_id = "formal-config".into();
+            let result = delegate_with_options(request.clone(), options("config")).unwrap();
+            assert_eq!(result.checking, CheckingOutcome::Failed);
+            assert!(
+                result
+                    .reason
+                    .contains("baseline test/config changed or deleted"),
+                "{result:?}"
+            );
+            request.task_id = "formal-authority".into();
+            if let DelegationMode::Formal { contract, .. } = &mut request.mode {
+                contract.checks[0].artifacts.insert(
+                    0,
+                    ContractArtifact {
+                        path: "package.json".into(),
+                        content: "{\"type\":\"module\"}\n".into(),
+                    },
+                );
+            }
+            let result = delegate_with_options(request, options("config")).unwrap();
+            assert_eq!(result.checking, CheckingOutcome::Failed);
+            assert!(
+                result
+                    .reason
+                    .contains("main-owned formal artifact changed: package.json"),
+                "{result:?}"
+            );
+            assert!(result.checks.is_empty());
+        }
+    }
+}
+
+#[test]
+fn delegation_spends_one_wall_clock_budget_across_baseline_and_worker() {
+    let repo = Repository::new();
+    fs::write(repo.0.join("tests/value.test.mjs"), "import {test} from 'node:test'; import assert from 'node:assert/strict'; import {value} from '../src/value.mjs'; test('required value', async () => { await new Promise(resolve => setTimeout(resolve, 550)); assert.equal(value,2); });\n").unwrap();
+    commit_worktree_changes(&repo.0, "baseline with bounded test duration").unwrap();
+    let mut request = repo.request("shared-budget", "tested");
+    request.execution.timeout_secs = 1;
+    let result = delegate_with_options(request, options("budget")).unwrap();
+    assert_eq!(result.lifecycle, Lifecycle::TimedOut, "{result:?}");
+    assert_eq!(result.checking, CheckingOutcome::Failed);
+    assert!(result.worktree_path.is_some());
+}
+
+#[test]
+fn authoritative_untracked_artifacts_cannot_bypass_formal_hygiene() {
+    use verity_runtime::checks::{run_formal, CheckContext};
+    let repo = Repository::new();
+    let evidence = repo.0.join("evidence");
+    fs::create_dir(&evidence).unwrap();
+    let cancelled = AtomicBool::new(false);
+    let context = CheckContext {
+        repo: &repo.0,
+        checkout: &repo.0,
+        evidence: &evidence,
+        timeout: std::time::Duration::from_secs(2),
+        cancelled: &cancelled,
+    };
+    for (index, (adapter, source)) in [
+        (
+            FormalAdapter::Kani,
+            "#[kani::proof] fn required() { kani::assume(false); } // verity:trusted-assume\n",
+        ),
+        (
+            FormalAdapter::Kani,
+            "use kani::assume as restrict;\n#[kani::proof] fn required() { restrict(false); }\n",
+        ),
+        (
+            FormalAdapter::Kani,
+            "#[kani::proof] fn required() { kani::\nassume\n(false); }\n",
+        ),
+        (
+            FormalAdapter::Verus,
+            "verus! { proof fn required() { assume /* bypass */ (false); } }\n",
+        ),
+        (
+            FormalAdapter::Verus,
+            "verus! { #[verifier :: external_body] proof fn required() {} }\n",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        fs::write(repo.0.join("fixed.rs"), source).unwrap();
+        let check = FormalCheck {
+            id: "fixed".into(),
+            adapter,
+            project_dir: ".".into(),
+            targets: vec!["fixed.rs".into()],
+            obligations: vec![Obligation {
+                name: "required".into(),
+                statement: "fixed".into(),
+            }],
+            artifacts: vec![ContractArtifact {
+                path: "fixed.rs".into(),
+                content: source.into(),
+            }],
+            scope: ClaimScope::Code,
+            assumptions: vec![],
+            bounds: vec![],
+            allowed_axioms: vec![],
+        };
+        let result = run_formal(&context, &check, index);
+        assert_eq!(result.outcome, CheckingOutcome::Failed, "{result:?}");
+        assert!(result.reason.contains("hygiene"), "{result:?}");
+        assert!(result.version.is_none());
+    }
+    let source = "#[kani::proof] fn required() { kani::assume(true); }\n";
+    fs::write(repo.0.join("fixed.rs"), source).unwrap();
+    let check = FormalCheck {
+        id: "unsupported".into(),
+        adapter: FormalAdapter::Tlaps,
+        project_dir: ".".into(),
+        targets: vec!["fixed.rs".into()],
+        obligations: vec![Obligation {
+            name: "required".into(),
+            statement: "fixed".into(),
+        }],
+        artifacts: vec![ContractArtifact {
+            path: "fixed.rs".into(),
+            content: source.into(),
+        }],
+        scope: ClaimScope::Code,
+        assumptions: vec![],
+        bounds: vec![],
+        allowed_axioms: vec![],
+    };
+    let result = run_formal(&context, &check, 99);
+    assert!(result.unavailable, "{result:?}");
+    assert_eq!(result.outcome, CheckingOutcome::Failed);
 }
 
 #[test]

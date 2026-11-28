@@ -1,7 +1,8 @@
 use crate::checks::{self, CheckContext};
 use crate::git::{self, GitError};
 use crate::pi_rpc::{run_selected_pi_prompt, PiRpcConfig, PiRpcError};
-use std::collections::BTreeMap;
+use crate::process::Deadline;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -175,6 +176,7 @@ pub fn delegate_with_options(
 ) -> Result<DelegationResult, String> {
     request.validate()?;
     let started = Instant::now();
+    let deadline = Deadline::new(started, Duration::from_secs(request.execution.timeout_secs));
     let repo = repository(Path::new(&request.repo_path))?;
     let directory = task_directory(&repo, &request.task_id)?;
     if crate::orchestrator::handoff_path_for(
@@ -193,7 +195,7 @@ pub fn delegate_with_options(
     let active_path = directory.join("active");
     fs::write(&active_path, std::process::id().to_string()).map_err(io)?;
     let _active = ActiveTask(active_path);
-    let _cancellation = CancellationMonitor::start(&directory, options.cancelled.clone());
+    let cancellation = CancellationMonitor::start(&directory, options.cancelled.clone());
     atomic_write(&directory.join("request.json"), &request.to_json())?;
     let mut result = DelegationResult {
         schema_version: SCHEMA_VERSION, task_id: request.task_id.clone(), mode: request.mode.kind().into(),
@@ -203,7 +205,18 @@ pub fn delegate_with_options(
         checks: vec![], evidence: vec![directory.join("request.json").to_string_lossy().into_owned()], summary: String::new(), elapsed_ms: 0, tool_calls: 0, cleaned_up: false,
         claim_limits: vec!["Native shell commands are cooperative. Dedicated edit/write guards are not OS filesystem isolation.".into(), "Passing tests establish the observed cases, not complete capture of the requested goal.".into(), "Formal scope, assumptions and bounds belong to each required check. A model check does not prove production code.".into(), "No candidate is automatically accepted or merged. Later edits require checking again.".into()],
     };
-    let outcome = execute(&request, &options, &repo, &directory, &mut result);
+    let outcome = execute(
+        &request,
+        &options,
+        &repo,
+        &directory,
+        &deadline,
+        &mut result,
+    );
+    let outcome = deadline
+        .remaining(&options.cancelled)
+        .map(|_| ())
+        .and(outcome);
     if let Err(reason) = outcome {
         result.lifecycle = if options.cancelled.load(Ordering::Relaxed) {
             Lifecycle::Cancelled
@@ -213,6 +226,12 @@ pub fn delegate_with_options(
             Lifecycle::Failed
         };
         result.reason = reason;
+        if matches!(
+            request.mode,
+            DelegationMode::Tested { .. } | DelegationMode::Formal { .. }
+        ) {
+            result.checking = CheckingOutcome::Failed;
+        }
     }
     if result.checked_commit.is_none() {
         if let Some(worktree) = &result.worktree_path {
@@ -232,6 +251,24 @@ pub fn delegate_with_options(
         if path.is_file() && !result.evidence.contains(&text) {
             result.evidence.push(text);
         }
+    }
+    drop(cancellation);
+    if directory.join("cancel-requested").is_file() {
+        options.cancelled.store(true, Ordering::Relaxed);
+    }
+    if let Err(reason) = deadline.remaining(&options.cancelled) {
+        result.lifecycle = if options.cancelled.load(Ordering::Relaxed) {
+            Lifecycle::Cancelled
+        } else {
+            Lifecycle::TimedOut
+        };
+        if matches!(
+            request.mode,
+            DelegationMode::Tested { .. } | DelegationMode::Formal { .. }
+        ) {
+            result.checking = CheckingOutcome::Failed;
+        }
+        result.reason = reason;
     }
     result.elapsed_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
     atomic_write(&directory.join("result.json"), &result.to_json())?;
@@ -338,10 +375,35 @@ fn execute(
     options: &DelegateOptions,
     repo: &Path,
     directory: &Path,
+    deadline: &Deadline,
     result: &mut DelegationResult,
 ) -> Result<(), String> {
     let task = TaskId::parse(&request.task_id).map_err(|e| e.to_string())?;
     let mut frozen = BTreeMap::new();
+    let formal_projects: Vec<_> = match &request.mode {
+        DelegationMode::Formal { contract, .. } => contract
+            .checks
+            .iter()
+            .map(|check| check.project_dir.as_str())
+            .collect(),
+        _ => vec![],
+    };
+    let authoritative: BTreeSet<String> = match &request.mode {
+        DelegationMode::Formal { contract, .. } => contract
+            .checks
+            .iter()
+            .flat_map(|check| {
+                check.artifacts.iter().map(|artifact| {
+                    if check.project_dir == "." {
+                        artifact.path.clone()
+                    } else {
+                        format!("{}/{}", check.project_dir, artifact.path)
+                    }
+                })
+            })
+            .collect(),
+        _ => BTreeSet::new(),
+    };
     let mut baseline_cases: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let cwd = if let Some((base_ref, _, _)) = request.mode.workspace() {
         let base = git::read_ref(repo, &format!("{base_ref}^{{commit}}"))
@@ -349,6 +411,9 @@ fn execute(
             .ok_or("base_ref does not identify a commit")?;
         if let DelegationMode::Tested { checks, .. } = &request.mode {
             frozen = checks::freeze_baseline(repo, &base, checks)?;
+        } else if !formal_projects.is_empty() {
+            frozen = checks::freeze_runner_configs(repo, &base, &formal_projects)?;
+            frozen.retain(|path, _| !authoritative.contains(path));
         }
         atomic_write(
             &directory.join("baseline.json"),
@@ -386,13 +451,6 @@ fn execute(
         };
         let evidence = directory.join("baseline-checks");
         private_directory(&evidence)?;
-        let context = CheckContext {
-            repo,
-            checkout: &baseline.path,
-            evidence: &evidence,
-            timeout: Duration::from_secs(request.execution.timeout_secs),
-            cancelled: &options.cancelled,
-        };
         let mut number = 0;
         for check in required {
             let mut identities = vec![];
@@ -411,7 +469,15 @@ fn execute(
                 }
                 let mut single = check.clone();
                 single.targets = vec![target.clone()];
+                let context = CheckContext {
+                    repo,
+                    checkout: &baseline.path,
+                    evidence: &evidence,
+                    timeout: deadline.remaining(&options.cancelled)?,
+                    cancelled: &options.cancelled,
+                };
                 let discovery = checks::run_test(&context, &single, number);
+                deadline.remaining(&options.cancelled)?;
                 number += 1;
                 if discovery.case_ids.is_empty()
                     || discovery.unavailable
@@ -469,7 +535,7 @@ fn execute(
         cfg.args
             .extend(["--tools".into(), "read,grep,find,ls".into()]);
     }
-    cfg.timeout = Duration::from_secs(request.execution.timeout_secs);
+    cfg.timeout = deadline.remaining(&options.cancelled)?;
     cfg.max_tool_calls = request.execution.max_tool_calls;
     let prompt = if matches!(request.mode, DelegationMode::Audit) {
         format!("Read-only audit. Repository {}. No worktree was created. Do not modify files or Git state. Only inspect and report.\n\n{}", repo.display(), request.goal)
@@ -508,6 +574,7 @@ fn execute(
             .to_string_lossy()
             .into_owned(),
     ]);
+    deadline.remaining(&options.cancelled)?;
     if !worker.settled {
         return Err("worker did not settle".into());
     }
@@ -566,6 +633,11 @@ fn execute(
     };
     check_scope(&changed, &paths(scope)?, &paths(forbidden)?).map_err(|e| e.to_string())?;
     checks::validate_baseline(repo, &head, &frozen)?;
+    if let DelegationMode::Tested { checks, .. } = &request.mode {
+        checks::validate_added_runner_configs(repo, &base, &head, checks)?;
+    } else if !formal_projects.is_empty() {
+        checks::validate_added_configs(repo, &base, &head, &formal_projects, &authoritative)?;
+    }
     if matches!(request.mode, DelegationMode::Unchecked { .. }) {
         result.lifecycle = Lifecycle::Completed;
         result.reason =
@@ -580,16 +652,19 @@ fn execute(
         repo: repo.to_path_buf(),
         path: checker_path,
     };
-    let context = CheckContext {
-        repo,
-        checkout: &checker.path,
-        evidence: directory,
-        timeout: cfg.timeout,
-        cancelled: &options.cancelled,
-    };
+    if let DelegationMode::Formal { contract, .. } = &request.mode {
+        checks::validate_formal_artifacts(&checker.path, &contract.checks)?;
+    }
     match &request.mode {
         DelegationMode::Tested { checks, .. } => {
             for (index, check) in checks.iter().enumerate() {
+                let context = CheckContext {
+                    repo,
+                    checkout: &checker.path,
+                    evidence: directory,
+                    timeout: deadline.remaining(&options.cancelled)?,
+                    cancelled: &options.cancelled,
+                };
                 let mut checked = checks::run_test(&context, check, index);
                 if let Some(required) = baseline_cases.get(&check.id) {
                     if let Some(missing) = required
@@ -602,13 +677,22 @@ fn execute(
                     }
                 }
                 result.checks.push(checked);
+                deadline.remaining(&options.cancelled)?;
             }
         }
         DelegationMode::Formal { contract, .. } => {
             for (index, check) in contract.checks.iter().enumerate() {
+                let context = CheckContext {
+                    repo,
+                    checkout: &checker.path,
+                    evidence: directory,
+                    timeout: deadline.remaining(&options.cancelled)?,
+                    cancelled: &options.cancelled,
+                };
                 result
                     .checks
                     .push(checks::run_formal(&context, check, index));
+                deadline.remaining(&options.cancelled)?;
             }
         }
         _ => unreachable!(),
@@ -628,11 +712,8 @@ fn execute(
     }
     clean_candidate(&cwd)?;
     result.checked_commit = Some(head.as_str().into());
-    result.lifecycle = if options.cancelled.load(Ordering::Relaxed) {
-        Lifecycle::Cancelled
-    } else {
-        Lifecycle::Completed
-    };
+    deadline.remaining(&options.cancelled)?;
+    result.lifecycle = Lifecycle::Completed;
     if !result.checks.is_empty()
         && result
             .checks

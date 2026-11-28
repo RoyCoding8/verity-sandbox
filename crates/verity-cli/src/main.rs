@@ -9,7 +9,7 @@ use verity_runtime::handoff::RunLog;
 use verity_runtime::orchestrator::{approve_and_merge, handoff_to_json, load_handoff, MergeResult};
 
 fn usage() {
-    eprintln!("Verity {}\nCommands:\n  verity delegate <request-json|@request-file|->\n  verity results <repo>\n  verity review <repo> <task-id>\n  verity cleanup <repo> <task-id> <expected-candidate>\n  verity merge <repo> <task-id> <target-ref> <approved-digest>\n  verity capabilities\n  verity schema\n  verity log <repo>\n  verity mcp", env!("CARGO_PKG_VERSION"));
+    eprintln!("Verity {}\nCommands:\n  verity delegate <request-json|@request-file|->\n  verity results <repo>\n  verity review <repo> <task-id>\n  verity cancel <repo> <task-id>\n  verity cleanup <repo> <task-id> <expected-candidate>\n  verity merge <repo> <task-id> <target-ref> <approved-digest>\n  verity capabilities\n  verity schema\n  verity log <repo>\n  verity mcp", env!("CARGO_PKG_VERSION"));
 }
 
 fn fail(error: &str) -> ! {

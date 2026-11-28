@@ -24,8 +24,7 @@ impl std::fmt::Display for VerifierError {
 }
 impl std::error::Error for VerifierError {}
 
-/// A single source line split into executable code (with comments and string
-/// literals replaced by whitespace) and extracted comment text.
+/// A source line with comments and literals replaced by whitespace.
 struct ScannedLine {
     code: String,
 }
@@ -216,15 +215,58 @@ fn strip_rust_comments(source: &str) -> String {
     out
 }
 
-pub(crate) fn formal_rust_code(source: &str) -> String {
-    scan_rust_lines(source)
-        .iter()
-        .map(|line| normalize_rust_path_spaces(&line.code))
-        .collect::<Vec<_>>()
-        .join("\n")
-        .chars()
-        .filter(|c| !c.is_whitespace())
-        .collect()
+fn rust_tokens(source: &str) -> Vec<(String, usize)> {
+    let mut tokens = vec![];
+    for (line, scanned) in scan_rust_lines(source).iter().enumerate() {
+        let mut word = String::new();
+        for ch in scanned.code.replace("r#", "").chars() {
+            if ch.is_alphanumeric() || ch == '_' {
+                word.push(ch);
+            } else {
+                if !word.is_empty() {
+                    tokens.push((std::mem::take(&mut word), line + 1));
+                }
+                if !ch.is_whitespace() {
+                    tokens.push((ch.to_string(), line + 1));
+                }
+            }
+        }
+        if !word.is_empty() {
+            tokens.push((word, line + 1));
+        }
+    }
+    tokens
+}
+
+pub(crate) fn hygiene_lint_verus(rel_path: &str, source: &str) -> HygieneReport {
+    let tokens = rust_tokens(source);
+    let mut violations = Vec::new();
+    for (index, (token, line)) in tokens.iter().enumerate() {
+        let external = token == "external"
+            && index >= 3
+            && tokens[index - 3].0 == "verifier"
+            && tokens[index - 2].0 == ":"
+            && tokens[index - 1].0 == ":";
+        if external
+            || [
+                "assume",
+                "admit",
+                "external_body",
+                "external_fn_specification",
+                "assume_specification",
+                "uninterpreted",
+            ]
+            .contains(&token.as_str())
+        {
+            violations.push(HygieneViolation {
+                rule: "no-verus-admission".into(),
+                path: rel_path.into(),
+                line: *line,
+                detail: "Verus admissions and external specifications are unsupported".into(),
+            });
+        }
+    }
+    HygieneReport { violations }
 }
 
 /// Parses a Rust string literal (`"..."` or `r#"..."#`) at `pos` and returns
@@ -731,10 +773,6 @@ fn collapse_spaces(line: &str) -> String {
     out
 }
 
-/// Layer 1 Rust/Kani escape-hatch lint. Rejects stubbing, should_panic,
-/// disabled unwinding assertions, and unannotated `kani::assume` calls using a
-/// comment- and string-aware scanner so comments never trigger false positives
-/// and block comments cannot smuggle banned constructs.
 fn normalize_rust_path_spaces(line: &str) -> String {
     collapse_spaces(line)
         .replace(" :: ", "::")
@@ -742,95 +780,134 @@ fn normalize_rust_path_spaces(line: &str) -> String {
         .replace(":: ", "::")
 }
 
-fn contains_call(code: &str, target: &str, allow_path_prefix: bool) -> bool {
-    let bytes = code.as_bytes();
-    let target_bytes = target.as_bytes();
-    if target_bytes.is_empty() || bytes.len() < target_bytes.len() {
-        return false;
-    }
-    let mut i = 0;
-    while i + target_bytes.len() <= bytes.len() {
-        if &bytes[i..i + target_bytes.len()] == target_bytes {
-            let prev_ok = i == 0
-                || (!is_ident_byte(bytes[i - 1])
-                    && (allow_path_prefix || (bytes[i - 1] != b':' && bytes[i - 1] != b'.')));
-            if prev_ok {
-                let after = skip_ws(bytes, i + target_bytes.len());
-                if bytes.get(after) == Some(&b'(') {
-                    return true;
-                }
+fn kani_namespaces(tokens: &[(String, usize)]) -> std::collections::BTreeSet<&str> {
+    let mut namespaces = std::collections::BTreeSet::from(["kani"]);
+    loop {
+        let previous = namespaces.len();
+        for triple in tokens.windows(3) {
+            if namespaces.contains(triple[0].0.as_str()) && triple[1].0 == "as" {
+                namespaces.insert(triple[2].0.as_str());
             }
         }
-        i += 1;
-    }
-    false
-}
-
-fn imports_kani_assume(scanned_lines: &[ScannedLine]) -> bool {
-    let mut joined = String::new();
-    for line in scanned_lines {
-        joined.push_str(&line.code);
-        joined.push(' ');
-    }
-    let normalized = normalize_rust_path_spaces(&joined);
-    let bytes = normalized.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if starts_with_ident(bytes, i, b"use") {
-            let start = i + 3;
-            let end = normalized[start..]
-                .find(';')
-                .map(|off| start + off)
-                .unwrap_or(bytes.len());
-            let stmt = &normalized[start..end];
-            let stmt_bytes = stmt.as_bytes();
-            for pos in 0..stmt_bytes.len() {
-                if stmt[pos..].starts_with("kani::assume")
-                    && (pos == 0 || !is_ident_byte(stmt_bytes[pos - 1]))
-                    && stmt_bytes
-                        .get(pos + "kani::assume".len())
-                        .is_none_or(|&b| !is_ident_byte(b))
-                {
-                    return true;
-                }
-                if stmt[pos..].starts_with("kani::*")
-                    && (pos == 0 || !is_ident_byte(stmt_bytes[pos - 1]))
-                {
-                    return true;
-                }
-                if stmt[pos..].starts_with("kani::{")
-                    && (pos == 0 || !is_ident_byte(stmt_bytes[pos - 1]))
-                {
-                    let rest = &stmt[pos + "kani::{".len()..];
-                    if let Some(close) = rest.find('}') {
-                        let items = &rest[..close];
-                        if items.split(',').any(|item| {
-                            let item = item.trim();
-                            item == "assume"
-                                || item == "*"
-                                || item.starts_with("assume ")
-                                || item == "self::assume"
-                        }) {
-                            return true;
-                        }
+        for statement in tokens.split(|(token, _)| token == ";") {
+            if statement.iter().any(|(token, _)| token == "use")
+                && statement
+                    .iter()
+                    .any(|(token, _)| namespaces.contains(token.as_str()))
+            {
+                for triple in statement.windows(3) {
+                    if triple[0].0 == "self" && triple[1].0 == "as" {
+                        namespaces.insert(triple[2].0.as_str());
                     }
                 }
             }
-            i = end;
         }
-        i += 1;
+        if namespaces.len() == previous {
+            break;
+        }
     }
-    false
+    namespaces
+}
+
+fn kani_assumption_lines(
+    tokens: &[(String, usize)],
+) -> (
+    std::collections::BTreeSet<usize>,
+    std::collections::BTreeSet<usize>,
+) {
+    let namespaces = kani_namespaces(tokens);
+    let mut aliases = std::collections::BTreeSet::new();
+    let mut imports = std::collections::BTreeSet::new();
+    for statement in tokens.split(|(token, _)| token == ";") {
+        let Some(start) = statement.iter().position(|(token, _)| token == "use") else {
+            continue;
+        };
+        let import = &statement[start + 1..];
+        if !import
+            .iter()
+            .any(|(token, _)| namespaces.contains(token.as_str()))
+        {
+            continue;
+        }
+        if import
+            .iter()
+            .any(|(token, _)| token == "assume" || token == "*")
+        {
+            imports.insert(statement[start].1);
+            aliases.insert("assume");
+            for triple in import.windows(3) {
+                if triple[0].0 == "assume" && triple[1].0 == "as" {
+                    aliases.insert(triple[2].0.as_str());
+                }
+            }
+        }
+    }
+    let mut lines = std::collections::BTreeSet::new();
+    let mut in_import = false;
+    for (index, (token, line)) in tokens.iter().enumerate() {
+        if token == "use" {
+            in_import = true;
+        }
+        if token == ";" {
+            in_import = false;
+        }
+        let qualified = token == "assume"
+            && index >= 3
+            && tokens[index - 1].0 == ":"
+            && tokens[index - 2].0 == ":"
+            && namespaces.contains(tokens[index - 3].0.as_str());
+        if (qualified || aliases.contains(token.as_str())) && !in_import {
+            lines.insert(*line);
+        }
+    }
+    (lines, imports)
 }
 
 pub fn hygiene_lint_rust(rel_path: &str, source: &str) -> HygieneReport {
     let mut violations = Vec::new();
     let scanned_lines = scan_rust_lines(source);
-    let has_kani_assume_import = imports_kani_assume(&scanned_lines);
+    let tokens = rust_tokens(source);
+    let namespaces = kani_namespaces(&tokens);
+    let (assumption_lines, assumption_imports) = kani_assumption_lines(&tokens);
+    let attribute_lines = |attribute: &str| -> std::collections::BTreeSet<usize> {
+        tokens
+            .windows(4)
+            .filter(|part| {
+                namespaces.contains(part[0].0.as_str())
+                    && part[1].0 == ":"
+                    && part[2].0 == ":"
+                    && part[3].0 == attribute
+            })
+            .map(|part| part[0].1)
+            .chain(
+                tokens
+                    .split(|(token, _)| token == ";")
+                    .filter_map(|statement| {
+                        let start = statement.iter().position(|(token, _)| token == "use")?;
+                        let import = &statement[start + 1..];
+                        (import
+                            .iter()
+                            .any(|(token, _)| namespaces.contains(token.as_str()))
+                            && import.iter().any(|(token, _)| token == attribute))
+                        .then_some(statement[start].1)
+                    }),
+            )
+            .collect()
+    };
+    let stub_lines = attribute_lines("stub");
+    let panic_lines = attribute_lines("should_panic");
     for (idx, scanned) in scanned_lines.into_iter().enumerate() {
         let code = normalize_rust_path_spaces(&scanned.code);
         let line_no = idx + 1;
-        if code.contains("kani::stub") {
+        if assumption_imports.contains(&line_no) {
+            violations.push(HygieneViolation {
+                rule: "no-kani-assume-import".into(),
+                path: rel_path.into(),
+                line: line_no,
+                detail: "Kani assumption imports/reexports are unsupported; use fully qualified calls in main-owned artifacts".into(),
+            });
+        }
+        if stub_lines.contains(&line_no) {
             violations.push(HygieneViolation {
                 rule: "no-kani-stub".to_string(),
                 path: rel_path.to_string(),
@@ -838,7 +915,7 @@ pub fn hygiene_lint_rust(rel_path: &str, source: &str) -> HygieneReport {
                 detail: "kani::stub mocks out real implementation logic".to_string(),
             });
         }
-        if code.contains("kani::should_panic") {
+        if panic_lines.contains(&line_no) {
             violations.push(HygieneViolation {
                 rule: "no-should-panic".to_string(),
                 path: rel_path.to_string(),
@@ -854,9 +931,7 @@ pub fn hygiene_lint_rust(rel_path: &str, source: &str) -> HygieneReport {
                 detail: "disabling unwinding assertions allows vacuous loop bounds".to_string(),
             });
         }
-        let has_assume_call = contains_call(&code, "kani::assume", true)
-            || (has_kani_assume_import && contains_call(&code, "assume", false));
-        if has_assume_call {
+        if assumption_lines.contains(&line_no) {
             violations.push(HygieneViolation {
                 rule: "unreviewed-kani-assume".to_string(),
                 path: rel_path.to_string(),
@@ -878,31 +953,33 @@ pub fn hygiene_lint_lean(rel_path: &str, source: &str) -> HygieneReport {
     let mut violations = Vec::new();
     let banned = [
         ("no-sorry", "sorry", "proof contains sorry"),
+        ("no-sorry", "sorryAx", "proof references sorryAx"),
+        ("no-sorry", "admit", "proof contains admit"),
         (
             "no-custom-axiom",
-            "axiom ",
+            "axiom",
             "custom axiom weakens logical soundness",
         ),
         (
             "no-partial",
-            "partial def",
-            "partial def allows compiled runtime divergence",
+            "partial",
+            "partial allows compiled runtime divergence",
         ),
-        ("no-unsafe", "unsafe ", "unsafe bypasses the Lean kernel"),
+        ("no-unsafe", "unsafe", "unsafe bypasses the Lean kernel"),
         (
             "no-implemented-by",
-            "@[implemented_by",
-            "@[implemented_by] diverges from proved definition",
+            "implemented_by",
+            "implemented_by diverges from proved definition",
         ),
         (
             "no-extern",
-            "@[extern",
-            "@[extern] diverges from proved definition",
+            "extern",
+            "extern diverges from proved definition",
         ),
         (
             "no-csimp",
-            "@[csimp",
-            "@[csimp] rewrites compiled code outside kernel",
+            "csimp",
+            "csimp rewrites compiled code outside kernel",
         ),
         (
             "no-native-decide",
@@ -911,17 +988,17 @@ pub fn hygiene_lint_lean(rel_path: &str, source: &str) -> HygieneReport {
         ),
     ];
 
-    for (idx, raw_code) in scan_lean_lines(source).into_iter().enumerate() {
-        let code = collapse_spaces(&raw_code);
-        let line_no = idx + 1;
-        for (rule, needle, detail) in banned {
-            if code.contains(needle) {
-                violations.push(HygieneViolation {
-                    rule: rule.to_string(),
-                    path: rel_path.to_string(),
-                    line: line_no,
-                    detail: detail.to_string(),
-                });
+    for (idx, code) in scan_lean_lines(source).into_iter().enumerate() {
+        for token in code.split(|ch: char| !ch.is_alphanumeric() && ch != '_' && ch != '\'') {
+            for (rule, needle, detail) in banned {
+                if token == needle {
+                    violations.push(HygieneViolation {
+                        rule: rule.to_string(),
+                        path: rel_path.to_string(),
+                        line: idx + 1,
+                        detail: detail.to_string(),
+                    });
+                }
             }
         }
     }
@@ -1341,19 +1418,16 @@ fn capture_kani_verdict(
         program,
         cargo_kani_env.as_deref(),
     )?;
-    let tool_anchor = if invocation.program.is_absolute() {
-        invocation.program.as_path()
-    } else {
-        program
-    };
-    let _ = tool_anchor;
     let arg_refs: Vec<&str> = invocation.args.iter().map(String::as_str).collect();
     let mut command = std::process::Command::new(&invocation.program);
     command.args(&arg_refs).current_dir(worktree_dir);
     crate::process::clean_environment(&mut command);
     let captured =
         crate::process::capture(&mut command, &run_dir.join("checker"), timeout, cancelled)
-            .map_err(VerifierError::Io)?;
+            .map_err(|reason| match reason.strip_prefix("unavailable: ") {
+                Some(reason) => VerifierError::NotAvailable(reason.into()),
+                None => VerifierError::Io(reason),
+            })?;
     let out = Output {
         status: captured.status,
         stdout: captured.stdout.into_bytes(),
@@ -1421,7 +1495,9 @@ fn independent_checker_file(
     role: &str,
 ) -> Result<PathBuf, VerifierError> {
     if path.is_absolute() {
-        let canonical = canonical_path(path)?;
+        let canonical = path.canonicalize().map_err(|error| {
+            VerifierError::NotAvailable(format!("{role} {}: {error}", path.display()))
+        })?;
         if canonical.is_file() && !canonical.starts_with(worktree_dir) {
             return Ok(canonical);
         }
@@ -1761,9 +1837,10 @@ fn harness() {
 }
 ";
         let imported_report = hygiene_lint_rust("src/imported.rs", imported_src);
-        assert_eq!(imported_report.violations.len(), 1);
-        assert_eq!(imported_report.violations[0].rule, "unreviewed-kani-assume");
-        assert_eq!(imported_report.violations[0].line, 3);
+        assert_eq!(imported_report.violations.len(), 2);
+        assert_eq!(imported_report.violations[0].rule, "no-kani-assume-import");
+        assert_eq!(imported_report.violations[1].rule, "unreviewed-kani-assume");
+        assert_eq!(imported_report.violations[1].line, 3);
 
         let grouped_import_src = "use kani::{any, assume};
 fn harness() {
@@ -1772,9 +1849,74 @@ fn harness() {
 }
 ";
         let grouped_report = hygiene_lint_rust("src/grouped.rs", grouped_import_src);
-        assert_eq!(grouped_report.violations.len(), 1);
-        assert_eq!(grouped_report.violations[0].rule, "unreviewed-kani-assume");
-        assert_eq!(grouped_report.violations[0].line, 4);
+        assert_eq!(grouped_report.violations.len(), 2);
+        assert_eq!(grouped_report.violations[0].rule, "no-kani-assume-import");
+        assert_eq!(grouped_report.violations[1].rule, "unreviewed-kani-assume");
+        assert_eq!(grouped_report.violations[1].line, 4);
+    }
+
+    #[test]
+    fn hygiene_rejects_aliases_multiline_tokens_and_worker_trust_comments() {
+        for source in [
+            "fn required() { kani::\nassume\n(false); }",
+            "use kani::assume as restrict; fn required() { restrict(false); }",
+            "use kani::assume; fn required() { let restrict = assume; restrict(false); }",
+            "use kani as k; fn required() { k::assume(false); }",
+            "use kani as k; use k as alias; fn required() { alias::assume(false); }",
+            "use kani::{self as k, any}; fn required() { k::assume(false); }",
+            "pub use kani::assume as restrict;",
+            "pub use kani::*;",
+            "fn required() { kani::r#assume(false); }",
+            "fn required() { kani::assume(false); } // verity:trusted-assume",
+            "#[kani::\nstub(real, fake)] fn required() {}",
+            "#[kani::\nshould_panic] fn required() {}",
+            "use kani as k; #[k::stub(real, fake)] fn required() {}",
+            "use kani::{stub as s}; #[s(real, fake)] fn required() {}",
+        ] {
+            assert!(
+                !hygiene_lint_rust("proof.rs", source).is_clean(),
+                "{source}"
+            );
+        }
+        assert!(hygiene_lint_rust(
+            "proof.rs",
+            "// kani::assume(false)\nfn required() { let _ = \"kani::assume(false)\"; }"
+        )
+        .is_clean());
+    }
+
+    #[test]
+    fn formal_hygiene_uses_tokens_across_lines_without_matching_substrings() {
+        for source in [
+            "verus! { proof fn required() { assume /* gap */ (false); } }",
+            "verus! { #[verifier ::\n external] proof fn required() {} }",
+            "verus! { #[verifier::\n external_body] proof fn required() {} }",
+            "verus! { proof fn required() { r#assume(false); } }",
+        ] {
+            assert!(
+                !hygiene_lint_verus("proof.rs", source).is_clean(),
+                "{source}"
+            );
+        }
+        assert!(hygiene_lint_verus(
+            "proof.rs",
+            "fn reassume() { let _ = \"assume(false)\"; } // verifier::external\n"
+        )
+        .is_clean());
+        for source in [
+            "axiom\n bad : False",
+            "partial\n def required : Nat := required",
+            "@[\n implemented_by fake]\ndef required := 1",
+            "unsafe\n def required : Nat := 1",
+        ] {
+            assert!(
+                !hygiene_lint_lean("Proof.lean", source).is_clean(),
+                "{source}"
+            );
+        }
+        assert!(
+            hygiene_lint_lean("Proof.lean", "theorem not_sorry : True := True.intro\n").is_clean()
+        );
     }
 
     #[test]

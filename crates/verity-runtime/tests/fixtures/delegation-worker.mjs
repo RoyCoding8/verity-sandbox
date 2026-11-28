@@ -21,12 +21,14 @@ for await (const line of createInterface({ input: process.stdin })) {
     } else {
       if (process.env.VERITY_WORKTREE !== process.cwd() || !request.message.includes(process.cwd())) process.exit(72);
       if (scenario === 'timeout') { await new Promise(() => {}); }
+      if (scenario === 'budget') await new Promise(resolve => setTimeout(resolve, 650));
       if (scenario === 'crash') process.exit(73);
       mkdirSync('src', { recursive: true });
       writeFileSync('src/value.mjs', 'export const value = 2;\n');
       if (scenario === 'weaken') writeFileSync('tests/value.test.mjs', 'import {test} from "node:test"; test("weakened",()=>{});\n');
       if (scenario === 'delete') rmSync('tests/value.test.mjs');
       if (scenario === 'config') writeFileSync('package.json', '{"type":"commonjs"}\n');
+      if (scenario === 'new-config') writeFileSync('tests/conftest.py', 'def pytest_runtest_call(item): pass\n');
       git(['add', '--all']);
       git(['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-m', 'candidate']);
       const candidate = git(['rev-parse', 'HEAD']);

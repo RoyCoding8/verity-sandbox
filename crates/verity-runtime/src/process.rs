@@ -4,6 +4,27 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+pub(crate) struct Deadline {
+    started: Instant,
+    timeout: Duration,
+}
+
+impl Deadline {
+    pub(crate) fn new(started: Instant, timeout: Duration) -> Self {
+        Self { started, timeout }
+    }
+
+    pub(crate) fn remaining(&self, cancelled: &AtomicBool) -> Result<Duration, String> {
+        if cancelled.load(Ordering::Relaxed) {
+            return Err("cancelled".into());
+        }
+        self.timeout
+            .checked_sub(self.started.elapsed())
+            .filter(|remaining| !remaining.is_zero())
+            .ok_or_else(|| "delegation wall-clock timeout".into())
+    }
+}
+
 pub fn terminate(child: &mut Child) {
     #[cfg(unix)]
     {
@@ -82,6 +103,8 @@ pub fn capture(
     timeout: Duration,
     cancelled: &AtomicBool,
 ) -> Result<Capture, String> {
+    let deadline = Deadline::new(Instant::now(), timeout);
+    deadline.remaining(cancelled)?;
     let stdout_path = evidence.with_extension("stdout");
     let stderr_path = evidence.with_extension("stderr");
     let stdout = File::create(&stdout_path).map_err(|e| e.to_string())?;
@@ -89,13 +112,9 @@ pub fn capture(
     command.stdin(Stdio::null()).stdout(stdout).stderr(stderr);
     prepare(command);
     let mut child = command.spawn().map_err(|e| format!("unavailable: {e}"))?;
-    let started = Instant::now();
     let result = loop {
-        if cancelled.load(Ordering::Relaxed) {
-            break Err("cancelled".into());
-        }
-        if started.elapsed() >= timeout {
-            break Err("timed out".into());
+        if let Err(reason) = deadline.remaining(cancelled) {
+            break Err(reason);
         }
         match child.try_wait() {
             Ok(Some(status)) => break Ok(status),
@@ -110,9 +129,59 @@ pub fn capture(
             return Err("checker output exceeds supported 16 MiB capture limit".into());
         }
     }
-    Ok(Capture {
+    let captured = Capture {
         status,
         stdout: fs::read_to_string(stdout_path).map_err(|e| e.to_string())?,
         stderr: fs::read_to_string(stderr_path).map_err(|e| e.to_string())?,
-    })
+    };
+    deadline.remaining(cancelled)?;
+    Ok(captured)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deadline_spends_one_budget_across_phases_and_cancellation_has_precedence() {
+        let cancelled = AtomicBool::new(false);
+        let deadline = Deadline::new(
+            Instant::now() - Duration::from_secs(7),
+            Duration::from_secs(10),
+        );
+        let baseline_remaining = deadline.remaining(&cancelled).unwrap();
+        let worker_remaining = deadline.remaining(&cancelled).unwrap();
+        let check_remaining = deadline.remaining(&cancelled).unwrap();
+        assert!(baseline_remaining <= Duration::from_secs(3));
+        assert!(worker_remaining <= baseline_remaining);
+        assert!(check_remaining <= worker_remaining);
+        let expired = Deadline::new(
+            Instant::now() - Duration::from_secs(11),
+            Duration::from_secs(10),
+        );
+        assert!(expired
+            .remaining(&cancelled)
+            .unwrap_err()
+            .contains("wall-clock timeout"));
+        cancelled.store(true, Ordering::Relaxed);
+        assert_eq!(expired.remaining(&cancelled).unwrap_err(), "cancelled");
+    }
+
+    #[test]
+    fn cancelled_or_expired_capture_does_not_spawn_a_checker() {
+        let evidence = Path::new("this-directory-must-not-be-created/checker");
+        let mut command = Command::new("this-program-must-not-run");
+        let cancelled = AtomicBool::new(true);
+        assert_eq!(
+            capture(&mut command, evidence, Duration::from_secs(1), &cancelled)
+                .err()
+                .unwrap(),
+            "cancelled"
+        );
+        cancelled.store(false, Ordering::Relaxed);
+        assert!(capture(&mut command, evidence, Duration::ZERO, &cancelled)
+            .err()
+            .unwrap()
+            .contains("wall-clock timeout"));
+    }
 }
