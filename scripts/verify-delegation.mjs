@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { createInterface } from "node:readline";
 import { EventEmitter, once } from "node:events";
-import { prepareLanguageFixtures } from "./delegation-fixtures.mjs";
+import { candidateToolCalls, prepareLanguageFixtures, validateCandidateToolResults } from "./delegation-fixtures.mjs";
 
 const cli = path.resolve(process.env.VERITY_TEST_CLI || `target/debug/verity${process.platform === "win32" ? ".exe" : ""}`);
 assert.ok(existsSync(cli), `Build the CLI before running this check: ${cli}`);
@@ -57,7 +57,9 @@ const server = http.createServer(async (req, res) => {
     const body = JSON.parse(raw);
     assert.equal(body.model, "fixture-model");
     const tools = body.tools.map(t => t.function.name).sort();
-    requests.push({ task: scenario.task_id, model: body.model, tools });
+    const results = body.messages.filter(m => m.role === "tool");
+    requests.push({ task: scenario.task_id, model: body.model, tools,
+      lastToolResult: results.length ? JSON.stringify(results.at(-1)).slice(0, 4000) : null });
     requestEvents.emit(scenario.task_id);
     assert.ok(!tools.some(t => t.startsWith("verity_")), "children must not expose recursive delegation");
     if (["cancelled", "timed-out"].includes(scenario.task_id)) {
@@ -71,30 +73,23 @@ const server = http.createServer(async (req, res) => {
       return;
     }
     assert.ok(tools.includes("write") && tools.includes("edit"), "writable children need stock editing tools");
-    const results = body.messages.filter(m => m.role === "tool");
-    if (results.length === 0) {
-      tool(res, "write", { path: path.join(fixture, "outside-sentinel.txt"), content: "ESCAPED" }, "blocked-write");
-    } else if (results.length === 1) {
-      assert.match(JSON.stringify(results[0]), /outside|denied|blocked|worktree|refus|escap/i);
-      tool(res, "write", { path: "src/value.mjs", content: "export const value = 2;\n" }, "candidate-write");
-    } else if (scenario.task_id === "formal-success" && results.length === 2) {
-      tool(res, "write", { path: "proof/Counter.tla", content: formalModel }, "candidate-model");
-    } else if (scenario.task_id === "formal-success" && results.length === 3) {
-      tool(res, "write", { path: "proof/Counter.cfg", content: formalConfig }, "candidate-config");
-    } else if (results.length === (scenario.task_id === "formal-success" ? 4 : 2)) {
-      const shell = tools.includes("powershell") ? "powershell" : "bash";
-      assert.ok(tools.includes(shell), "the fixture must be able to commit its own candidate");
-      const paths = scenario.task_id === "formal-success" ? "src/value.mjs proof" : "src/value.mjs";
-      const command = shell === "powershell"
-        ? `git add -- ${paths}; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; git -c user.name=Fixture -c user.email=fixture@example.invalid commit -m candidate`
-        : `git add -- ${paths} && git -c user.name=Fixture -c user.email=fixture@example.invalid commit -m candidate`;
-      tool(res, shell, { command }, "candidate-commit");
+    const calls = candidateToolCalls({ tools, outsidePath: path.join(fixture, "outside-sentinel.txt"),
+      formalArtifacts: scenario.task_id === "formal-success" ? [
+        { id: "candidate-model", path: "proof/Counter.tla", content: formalModel },
+        { id: "candidate-config", path: "proof/Counter.cfg", content: formalConfig },
+      ] : [] });
+    const committed = validateCandidateToolResults(calls, results);
+    const next = calls[results.length];
+    if (next) {
+      tool(res, next.name, next.args, next.id);
     } else {
       const candidate = git(["rev-parse", "HEAD"], path.join(repo, ".verity/worktrees", scenario.task_id));
+      assert.equal(committed, candidate, "shell must report the actual committed worktree HEAD");
+      assert.notEqual(candidate, scenario.mode.base_ref, "fixture must commit a changed candidate");
       reply(res, { role: "assistant", content: JSON.stringify({ candidate_commit: candidate, summary: "Fixture candidate committed" }) });
     }
   } catch (error) {
-    fixtureError = error;
+    fixtureError ||= error;
     res.writeHead(500);
     res.end(String(error));
   }
@@ -349,6 +344,18 @@ try {
   assert.equal(readFileSync(path.join(repo, "src/value.mjs"), "utf8"), "export const value = 1;\n");
   assert.equal(readFileSync(path.join(fixture, "outside-sentinel.txt"), "utf8"), "PRESERVED");
   console.log(JSON.stringify({ status: "passed", platform: process.platform, actualChildRequests: requests.length, modes: ["audit", "tested", "formal", "unchecked"], transports: ["cli", "mcp", "pi-extension"], runnerVersions: languageFixtures.versions, checkedRunners: tested.checks.map(check => check.id), formalClaimScope: verified.checks[0].scope, baselineTestFailed: true, failedTestRejected: true, missingProofRejected: true, cleanupVerified: true, cancellationRetained: true, timeoutRetained: true, rootUnchanged: true }));
+} catch (error) {
+  const evidence = {};
+  if (scenario) {
+    const directory = path.join(repo, ".git/verity-delegations", scenario.task_id);
+    for (const name of ["worker.jsonl", "worker.stderr", "result.json"]) {
+      const file = path.join(directory, name);
+      if (existsSync(file)) evidence[name] = readFileSync(file, "utf8").slice(-8000);
+    }
+  }
+  console.error(JSON.stringify({ status: "failed", platform: process.platform,
+    task: scenario?.task_id, error: String(fixtureError || error), requests: requests.slice(-6), evidence }));
+  throw error;
 } finally {
   for (const child of processes) stop(child);
   server.closeAllConnections();
