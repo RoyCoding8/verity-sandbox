@@ -4,40 +4,17 @@ use std::env;
 use std::path::PathBuf;
 use std::process;
 use verity_core::json::escape_json_string;
-use verity_core::{RelPath, TaskId};
+use verity_core::TaskId;
 use verity_runtime::handoff::RunLog;
-use verity_runtime::orchestrator::{
-    approve_and_merge, handoff_to_json, load_handoff, parse_verifier_kind, spawn_write_task,
-    MergeResult, WriteTaskRequest,
-};
-use verity_runtime::pi_rpc::{run_readonly_pi_prompt, PiRpcConfig};
+use verity_runtime::orchestrator::{approve_and_merge, handoff_to_json, load_handoff, MergeResult};
 
 fn usage() {
-    eprintln!(
-        "Verity v{}\n\
-         Commands:\n\
-         \tverity run-readonly <repo> <goal> [pi-bin]\n\
-         \tverity spawn <repo> <task-id> <base-ref> <kani|lean> <write-scope-csv> <goal> [pi-bin]\n\
-         \tverity review <repo> <task-id>\n\
-         \tverity merge <repo> <task-id> <target-ref> <approved-digest>\n\
-         \tverity log <repo>\n\
-         \tverity mcp",
-        env!("CARGO_PKG_VERSION")
-    );
+    eprintln!("Verity {}\nCommands:\n  verity delegate <request-json|@request-file|->\n  verity results <repo>\n  verity review <repo> <task-id>\n  verity cleanup <repo> <task-id> <expected-candidate>\n  verity merge <repo> <task-id> <target-ref> <approved-digest>\n  verity capabilities\n  verity schema\n  verity log <repo>\n  verity mcp", env!("CARGO_PKG_VERSION"));
 }
 
-fn parse_csv_paths(raw: &str) -> Result<Vec<RelPath>, String> {
-    let mut out = Vec::new();
-    for part in raw.split(',') {
-        let trimmed = part.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let rel =
-            RelPath::parse(trimmed).map_err(|e| format!("invalid path '{}': {}", trimmed, e))?;
-        out.push(rel);
-    }
-    Ok(out)
+fn fail(error: &str) -> ! {
+    eprintln!("{error}");
+    process::exit(1)
 }
 
 fn main() {
@@ -54,83 +31,41 @@ fn main() {
                 process::exit(1);
             }
         }
-        "run-readonly" => {
-            if !(3..=4).contains(&args.len()) {
-                usage();
-                process::exit(2);
-            }
-            let repo = PathBuf::from(&args[1]);
-            let goal = &args[2];
-            let mut cfg = PiRpcConfig::default_pi(repo.clone(), true);
-            if let Some(bin) = args.get(3) {
-                cfg.program = bin.clone();
-            }
-            match run_readonly_pi_prompt(&cfg, "readonly-1", goal) {
-                Ok(res) => {
-                    if let Ok(log) = RunLog::open(&repo) {
-                        let _ =
-                            log.append_event("readonly-1", "completed_readonly", &res.final_text);
-                    }
-                    println!(
-                        "{{\"status\":\"completed_readonly\",\"settled\":{},\"tool_calls\":{},\"summary\":{}}}",
-                        res.settled,
-                        res.tool_calls,
-                        escape_json_string(&res.final_text)
-                    );
-                }
-                Err(e) => {
-                    eprintln!("run-readonly failed: {}", e);
-                    process::exit(1);
-                }
-            }
+        "capabilities" => println!("{}", verity_core::delegation::capabilities()),
+        "schema" => println!("{}", verity_core::delegation::request_schema()),
+        "delegate" => {
+            if args.len() != 2 { usage(); process::exit(2); }
+            let raw = if args[1] == "-" {
+                use std::io::Read;
+                let mut text = String::new();
+                std::io::stdin().read_to_string(&mut text).unwrap_or_else(|error| fail(&error.to_string()));
+                text
+            } else if let Some(path) = args[1].strip_prefix('@') {
+                std::fs::read_to_string(path).unwrap_or_else(|error| fail(&error.to_string()))
+            } else { args[1].clone() };
+            let request = verity_core::delegation::DelegationRequest::from_json(&raw).unwrap_or_else(|error|fail(&error));
+            let options = verity_runtime::delegation::DelegateOptions::from_environment();
+            let cancelled = options.cancelled.clone();
+            ctrlc::set_handler(move || cancelled.store(true,std::sync::atomic::Ordering::Relaxed)).unwrap_or_else(|error|fail(&format!("cannot install native cancellation handler: {error}")));
+            let result = verity_runtime::delegation::delegate_with_options(request,options).unwrap_or_else(|error|fail(&error));
+            println!("{}",result.to_json());
         }
-        "spawn" => {
-            if !(7..=8).contains(&args.len()) {
-                usage();
-                process::exit(2);
-            }
-            let repo_dir = PathBuf::from(&args[1]);
-            let task_id = TaskId::parse(&args[2]).unwrap_or_else(|e| {
-                eprintln!("invalid task id: {}", e);
-                process::exit(2);
-            });
-            let base_ref = args[3].clone();
-            let verifier = parse_verifier_kind(&args[4]).unwrap_or_else(|e| {
-                eprintln!("{}", e);
-                process::exit(2);
-            });
-            let write_scope = parse_csv_paths(&args[5]).unwrap_or_else(|e| {
-                eprintln!("invalid write scope: {}", e);
-                process::exit(2);
-            });
-            let goal = args[6].clone();
-            let pi_config = args.get(7).map(|bin| {
-                let mut cfg = PiRpcConfig::default_pi(repo_dir.clone(), false);
-                cfg.program = bin.clone();
-                cfg
-            });
-
-            let req = WriteTaskRequest {
-                repo_dir,
-                task_id,
-                base_ref,
-                write_scope,
-                forbidden: Vec::new(),
-                verifier,
-                goal,
-                pi_config,
-            };
-
-            match spawn_write_task(req) {
-                Ok(record) => {
-                    println!("{}", handoff_to_json(&record));
-                }
-                Err(e) => {
-                    eprintln!("spawn failed: {}", e);
-                    process::exit(1);
-                }
-            }
+        "results" | "delegation-results" => {
+            if args.len() != 2 { usage(); process::exit(2); }
+            let results = verity_runtime::delegation::list_results(std::path::Path::new(&args[1])).unwrap_or_else(|error| fail(&error));
+            println!("[{}]", results.iter().map(|result| result.to_json()).collect::<Vec<_>>().join(","));
         }
+        "cleanup" | "delegation-cleanup" => {
+            if args.len() != 4 { usage(); process::exit(2); }
+            let result = verity_runtime::delegation::cleanup(std::path::Path::new(&args[1]), &args[2], &args[3]).unwrap_or_else(|error| fail(&error));
+            println!("{}", result.to_json());
+        }
+        "cancel" | "delegation-cancel" => {
+            if args.len() != 3 { usage(); process::exit(2); }
+            verity_runtime::delegation::cancel(std::path::Path::new(&args[1]),&args[2]).unwrap_or_else(|error|fail(&error));
+            println!("{{\"status\":\"cancellation_requested\",\"task_id\":{}}}",escape_json_string(&args[2]));
+        }
+        "spawn" | "run-readonly" => fail("legacy execution command retired; use verity delegate with an explicit provider, model and four-mode request"),
         "review" => {
             if args.len() != 3 {
                 usage();
@@ -141,6 +76,10 @@ fn main() {
                 eprintln!("invalid task id: {}", e);
                 process::exit(2);
             });
+            if let Ok(result) = verity_runtime::delegation::load_result(&repo_dir, &args[2]) {
+                println!("{}", result.to_json());
+                return;
+            }
             match load_handoff(&repo_dir, &task_id) {
                 Ok(record) => {
                     println!("{}", handoff_to_json(&record));

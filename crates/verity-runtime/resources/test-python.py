@@ -1,0 +1,49 @@
+import importlib.util
+import json
+import os
+import sys
+import unittest
+
+adapter, *targets = sys.argv[1:]
+result = {"executed": 0, "failed": 0, "skipped": 0, "files": [], "case_ids": []}
+if adapter == "pytest":
+    import pytest
+    sys.path.insert(0, os.getcwd())
+
+    class Reporter:
+        def pytest_collection_modifyitems(self, items):
+            result["case_ids"] = [item.nodeid for item in items]
+
+        def pytest_runtest_logreport(self, report):
+            if report.when == "call":
+                result["executed"] += 1
+                result["files"].append(os.path.realpath(report.location[0]))
+            if report.failed:
+                result["failed"] += 1
+            if report.skipped or hasattr(report, "wasxfail"):
+                result["skipped"] += 1
+
+    status = int(pytest.main(["-q", *targets], plugins=[Reporter()]))
+else:
+    sys.path.insert(0, os.getcwd())
+    suite = unittest.TestSuite()
+    for index, target in enumerate(targets):
+        spec = importlib.util.spec_from_file_location("verity_test_" + str(index), target)
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = module
+        spec.loader.exec_module(module)
+        tests = unittest.defaultTestLoader.loadTestsFromModule(module)
+        if tests.countTestCases():
+            result["files"].append(os.path.realpath(target))
+        suite.addTests(tests)
+    class Reporter(unittest.TextTestResult):
+        def startTest(self, test):
+            result["case_ids"].append(test.id())
+            super().startTest(test)
+
+    observed = unittest.TextTestRunner(verbosity=2, resultclass=Reporter).run(suite)
+    result.update(executed=observed.testsRun, failed=len(observed.errors) + len(observed.failures) + len(observed.unexpectedSuccesses), skipped=len(observed.skipped) + len(observed.expectedFailures))
+    status = 0 if observed.wasSuccessful() else 1
+result["files"] = sorted(set(result["files"]))
+print("VERITY_RESULT=" + json.dumps(result), flush=True)
+sys.exit(status or int(not result["executed"] or bool(result["skipped"]) or any(os.path.realpath(t) not in result["files"] for t in targets)))

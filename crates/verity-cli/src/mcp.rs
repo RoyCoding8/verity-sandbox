@@ -1,13 +1,10 @@
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use verity_core::json::{escape_json_string, parse_json, JsonValue};
-use verity_core::{RelPath, TaskId};
-use verity_runtime::handoff::RunLog;
-use verity_runtime::orchestrator::{
-    approve_and_merge, handoff_to_json, parse_verifier_kind, spawn_write_task, MergeResult,
-    WriteTaskRequest,
-};
-use verity_runtime::pi_rpc::{run_readonly_pi_prompt, PiRpcConfig};
+use verity_core::TaskId;
+use verity_runtime::orchestrator::{approve_and_merge, handoff_to_json, load_handoff, MergeResult};
 
 fn jsonrpc_result(id_str: &str, result_json: &str) -> String {
     format!(
@@ -40,92 +37,95 @@ fn arg_str<'a>(args: &'a JsonValue, key: &str) -> Result<&'a str, String> {
         .ok_or_else(|| format!("missing required string argument '{}'", key))
 }
 
-fn parse_optional_string_array(args: &JsonValue, key: &str) -> Result<Vec<String>, String> {
-    match args.get(key) {
-        None | Some(JsonValue::Null) => Ok(Vec::new()),
-        Some(v) => {
-            let arr = v
-                .as_array()
-                .ok_or_else(|| format!("argument '{}' must be an array of strings", key))?;
-            let mut out = Vec::with_capacity(arr.len());
-            for item in arr {
-                let s = item
-                    .as_str()
-                    .ok_or_else(|| format!("argument '{}' elements must be strings", key))?;
-                out.push(s.to_string());
-            }
-            Ok(out)
+fn wire_value(value: &JsonValue) -> serde_json::Value {
+    match value {
+        JsonValue::Null => serde_json::Value::Null,
+        JsonValue::Bool(value) => (*value).into(),
+        JsonValue::String(value) => value.clone().into(),
+        JsonValue::Number(value)
+            if value.fract() == 0.0 && value.abs() <= 9_007_199_254_740_991.0 =>
+        {
+            serde_json::json!(*value as i64)
         }
+        JsonValue::Number(value) => serde_json::json!(value),
+        JsonValue::Array(values) => values.iter().map(wire_value).collect(),
+        JsonValue::Object(values) => serde_json::Value::Object(
+            values
+                .iter()
+                .map(|(key, value)| (key.clone(), wire_value(value)))
+                .collect(),
+        ),
     }
 }
 
-fn parse_rel_paths_array(
-    args: &JsonValue,
-    key: &str,
-    required: bool,
-) -> Result<Vec<RelPath>, String> {
-    if required && args.get(key).and_then(JsonValue::as_array).is_none() {
-        return Err(format!("missing required array argument '{}'", key));
+fn exec_delegate(args: &JsonValue, cancelled: Option<Arc<AtomicBool>>) -> Result<String, String> {
+    let request =
+        verity_core::delegation::DelegationRequest::from_json(&wire_value(args).to_string())?;
+    let mut options = verity_runtime::delegation::DelegateOptions::from_environment();
+    if let Some(token) = cancelled {
+        options.cancelled = token;
     }
-    let raw = parse_optional_string_array(args, key)?;
-    let mut out = Vec::with_capacity(raw.len());
-    for s in raw {
-        let rel = RelPath::parse(&s).map_err(|e| format!("invalid path '{}': {}", s, e))?;
-        out.push(rel);
-    }
-    Ok(out)
+    verity_runtime::delegation::delegate_with_options(request, options)
+        .map(|result| result.to_json())
 }
 
-fn require_controller_pi(args: &JsonValue) -> Result<(), String> {
-    if args.get("pi_bin").is_some() || args.get("pi_args").is_some() {
-        return Err("MCP requests use the controller's Pi command".to_string());
-    }
-    Ok(())
-}
-
-fn exec_run_readonly(args: &JsonValue) -> Result<String, String> {
-    require_controller_pi(args)?;
-    let repo = PathBuf::from(arg_str(args, "repo")?);
-    let goal = arg_str(args, "goal")?;
-    let cfg = PiRpcConfig::default_pi(repo.clone(), true);
-    let res = run_readonly_pi_prompt(&cfg, "readonly-mcp", goal).map_err(|e| e.to_string())?;
-    if let Ok(log) = RunLog::open(&repo) {
-        let _ = log.append_event("readonly-mcp", "completed_readonly", &res.final_text);
-    }
+fn exec_results(args: &JsonValue) -> Result<String, String> {
+    let results = verity_runtime::delegation::list_results(std::path::Path::new(arg_str(
+        args,
+        "repo_path",
+    )?))?;
     Ok(format!(
-        "{{\"status\":\"completed_readonly\",\"settled\":{},\"tool_calls\":{},\"summary\":{}}}",
-        res.settled,
-        res.tool_calls,
-        escape_json_string(&res.final_text)
+        "[{}]",
+        results
+            .iter()
+            .map(|result| result.to_json())
+            .collect::<Vec<_>>()
+            .join(",")
     ))
 }
 
-fn exec_spawn_write(args: &JsonValue) -> Result<String, String> {
-    require_controller_pi(args)?;
-    let repo_dir = PathBuf::from(arg_str(args, "repo")?);
-    let task_id = TaskId::parse(arg_str(args, "task_id")?).map_err(|e| e.to_string())?;
-    let write_scope = parse_rel_paths_array(args, "write_scope", true)?;
-    let forbidden = parse_rel_paths_array(args, "forbidden", false)?;
-    let verifier = parse_verifier_kind(arg_str(args, "verifier")?)?;
-    let goal = arg_str(args, "goal")?.to_string();
-    let base_ref = match args.get("base_ref") {
-        None => "HEAD".to_string(),
-        Some(JsonValue::String(value)) => value.clone(),
-        _ => return Err("base_ref must be a string".to_string()),
-    };
-    let req = WriteTaskRequest {
-        repo_dir,
-        task_id,
-        base_ref,
-        write_scope,
-        forbidden,
-        verifier,
-        goal,
-        pi_config: None,
-    };
+fn exec_review(args: &JsonValue) -> Result<String, String> {
+    let repo = std::path::Path::new(arg_str(args, "repo_path")?);
+    let task = arg_str(args, "task_id")?;
+    if let Ok(result) = verity_runtime::delegation::load_result(repo, task) {
+        return Ok(result.to_json());
+    }
+    let id = TaskId::parse(task).map_err(|e| e.to_string())?;
+    load_handoff(repo, &id)
+        .map(|record| handoff_to_json(&record))
+        .map_err(|e| e.to_string())
+}
 
-    let record = spawn_write_task(req).map_err(|e| e.to_string())?;
-    Ok(handoff_to_json(&record))
+fn exec_cleanup(args: &JsonValue) -> Result<String, String> {
+    verity_runtime::delegation::cleanup(
+        std::path::Path::new(arg_str(args, "repo_path")?),
+        arg_str(args, "task_id")?,
+        arg_str(args, "expected_candidate")?,
+    )
+    .map(|result| result.to_json())
+}
+
+fn exec_cancel(args: &JsonValue) -> Result<String, String> {
+    let task = arg_str(args, "task_id")?;
+    verity_runtime::delegation::cancel(std::path::Path::new(arg_str(args, "repo_path")?), task)?;
+    Ok(serde_json::json!({"status":"cancellation_requested","task_id":task}).to_string())
+}
+
+fn tool_catalog() -> String {
+    use serde_json::json;
+    let text = json!({"type":"string"});
+    let repo = json!({"type":"object","additionalProperties":false,"required":["repo_path"],"properties":{"repo_path":text}});
+    let review = json!({"type":"object","additionalProperties":false,"required":["repo_path","task_id"],"properties":{"repo_path":text,"task_id":text}});
+    let cleanup = json!({"type":"object","additionalProperties":false,"required":["repo_path","task_id","expected_candidate"],"properties":{"repo_path":text,"task_id":text,"expected_candidate":text}});
+    json!({"tools":[
+        {"name":"verity_delegate","description":"Delegate audit, tested, formal, or explicitly unchecked native Pi work. Every writable worker receives a retained worktree. No automatic merge.","inputSchema":verity_core::delegation::request_schema()},
+        {"name":"verity_results","description":"Read four-mode results with exact candidate identities and evidence.","inputSchema":repo},
+        {"name":"verity_review","description":"Read a delegation result or legacy formal handoff without upgrading its claims.","inputSchema":review},
+        {"name":"verity_cleanup","description":"Explicitly remove the matching clean inactive worker and candidate ref, retaining a tombstone.","inputSchema":cleanup},
+        {"name":"verity_cancel","description":"Request cooperative controller cancellation; the running controller stops its worker/checker process tree and persists the outcome.","inputSchema":review},
+        {"name":"verity_capabilities","description":"Describe supported adapters and their limits.","inputSchema":{"type":"object","additionalProperties":false}},
+        {"name":"verity_merge_approved","description":"Strict legacy formal approval with digest and compare-and-swap merge gate. Four-mode results do not authorize this operation.","inputSchema":{"type":"object","required":["repo","task_id","target_ref","approved_digest"],"properties":{"repo":text,"task_id":text,"target_ref":text,"approved_digest":text}}}
+    ]}).to_string()
 }
 
 fn exec_merge_approved(args: &JsonValue) -> Result<(String, bool), String> {
@@ -168,7 +168,7 @@ fn exec_merge_approved(args: &JsonValue) -> Result<(String, bool), String> {
 
 /// Handles a single parsed MCP JSON-RPC 2.0 request. Returns `None` for
 /// notifications that require no response.
-pub fn handle_mcp_request(req: &JsonValue) -> Option<String> {
+pub fn handle_mcp_request(req: &JsonValue, cancelled: Option<Arc<AtomicBool>>) -> Option<String> {
     let Some(method) = req.get("method").and_then(JsonValue::as_str) else {
         return Some(jsonrpc_error("null", -32600, "invalid request"));
     };
@@ -190,14 +190,7 @@ pub fn handle_mcp_request(req: &JsonValue) -> Option<String> {
             "{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"verity-mcp\",\"version\":\"0.2.0\"}}",
         )),
         "ping" => Some(jsonrpc_result(&id_str, "{}")),
-        "tools/list" => Some(jsonrpc_result(
-            &id_str,
-            "{\"tools\":[\
-            {\"name\":\"verity_run_readonly\",\"description\":\"Run a read-only subagent without a worktree and return its summary.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"repo\":{\"type\":\"string\"},\"goal\":{\"type\":\"string\"}},\"required\":[\"repo\",\"goal\"]}},\
-            {\"name\":\"verity_spawn_write\",\"description\":\"Spawn a write subagent in an isolated git worktree to formalize, implement, and prove a contract.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"repo\":{\"type\":\"string\"},\"task_id\":{\"type\":\"string\"},\"base_ref\":{\"type\":\"string\"},\"write_scope\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"forbidden\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"verifier\":{\"type\":\"string\",\"enum\":[\"kani\",\"lean\"]},\"goal\":{\"type\":\"string\"}},\"required\":[\"repo\",\"task_id\",\"write_scope\",\"verifier\",\"goal\"]}},\
-            {\"name\":\"verity_merge_approved\",\"description\":\"Verify approved spec digest, run lock-free git merge-tree, and compare-and-swap update the target ref.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"repo\":{\"type\":\"string\"},\"task_id\":{\"type\":\"string\"},\"target_ref\":{\"type\":\"string\"},\"approved_digest\":{\"type\":\"string\"}},\"required\":[\"repo\",\"task_id\",\"target_ref\",\"approved_digest\"]}}\
-            ]}",
-        )),
+        "tools/list" => Some(jsonrpc_result(&id_str, &tool_catalog())),
         "tools/call" => {
             let Some(params) = req.get("params") else {
                 return Some(jsonrpc_error(&id_str, -32602, "missing params"));
@@ -212,14 +205,21 @@ pub fn handle_mcp_request(req: &JsonValue) -> Option<String> {
             }
 
             match tool_name {
-                "verity_run_readonly" => match exec_run_readonly(tool_args) {
-                    Ok(payload) => Some(tool_text_response(&id_str, &payload, false)),
-                    Err(e) => Some(tool_text_response(&id_str, &e, true)),
+                "verity_delegate" | "verity_results" | "verity_review" | "verity_cleanup" | "verity_cancel" | "verity_capabilities" => {
+                    let result = match tool_name {
+                        "verity_delegate" => exec_delegate(tool_args,cancelled),
+                        "verity_results" => exec_results(tool_args),
+                        "verity_review" => exec_review(tool_args),
+                        "verity_cleanup" => exec_cleanup(tool_args),
+                        "verity_cancel" => exec_cancel(tool_args),
+                        _ => Ok(verity_core::delegation::capabilities().to_string()),
+                    };
+                    match result {
+                        Ok(payload) => Some(tool_text_response(&id_str, &payload, false)),
+                        Err(error) => Some(tool_text_response(&id_str, &error, true)),
+                    }
                 },
-                "verity_spawn_write" => match exec_spawn_write(tool_args) {
-                    Ok(payload) => Some(tool_text_response(&id_str, &payload, false)),
-                    Err(e) => Some(tool_text_response(&id_str, &e, true)),
-                },
+                "verity_run_readonly" | "verity_spawn_write" => Some(tool_text_response(&id_str, "legacy execution tool retired; use verity_delegate with explicit execution and mode", true)),
                 "verity_merge_approved" => match exec_merge_approved(tool_args) {
                     Ok((payload, is_err)) => Some(tool_text_response(&id_str, &payload, is_err)),
                     Err(e) => Some(tool_text_response(&id_str, &e, true)),
@@ -240,7 +240,28 @@ pub fn handle_mcp_request(req: &JsonValue) -> Option<String> {
 /// verified-subagent workflow to any MCP-compatible host coding agent.
 pub fn run_mcp_stdio() -> io::Result<()> {
     let stdin = io::stdin();
-    let mut stdout = io::stdout();
+    let stdout = Arc::new(Mutex::new(io::stdout()));
+    let active = Arc::new(Mutex::new(std::collections::BTreeMap::<
+        String,
+        Arc<AtomicBool>,
+    >::new()));
+    let signal_tasks = active.clone();
+    ctrlc::set_handler(move || {
+        if let Ok(tasks) = signal_tasks.lock() {
+            for token in tasks.values() {
+                token.store(true, Ordering::Relaxed);
+            }
+        }
+    })
+    .map_err(io::Error::other)?;
+    let write = |response: &str| -> io::Result<()> {
+        let mut output = stdout
+            .lock()
+            .map_err(|_| io::Error::other("MCP output lock poisoned"))?;
+        output.write_all(response.as_bytes())?;
+        output.flush()
+    };
+    let mut delegates = vec![];
 
     for line_res in stdin.lock().lines() {
         let line = line_res?;
@@ -252,16 +273,68 @@ pub fn run_mcp_stdio() -> io::Result<()> {
             Ok(v) => v,
             Err(e) => {
                 let err_resp = jsonrpc_error("null", -32700, &e.to_string());
-                stdout.write_all(err_resp.as_bytes())?;
-                stdout.flush()?;
+                write(&err_resp)?;
                 continue;
             }
         };
 
-        if let Some(response) = handle_mcp_request(&req) {
-            stdout.write_all(response.as_bytes())?;
-            stdout.flush()?;
+        if req.get("method").and_then(JsonValue::as_str) == Some("notifications/cancelled") {
+            if let Some(id) = req.get("params").and_then(|params| params.get("requestId")) {
+                if let Some(token) = active
+                    .lock()
+                    .map_err(|_| io::Error::other("MCP task lock poisoned"))?
+                    .get(&wire_value(id).to_string())
+                {
+                    token.store(true, Ordering::Relaxed);
+                }
+            }
+            continue;
         }
+        if req.get("method").and_then(JsonValue::as_str) == Some("tools/call")
+            && req
+                .get("params")
+                .and_then(|params| params.get("name"))
+                .and_then(JsonValue::as_str)
+                == Some("verity_delegate")
+            && req.get("id").is_some()
+        {
+            let id = wire_value(req.get("id").expect("checked id")).to_string();
+            let token = Arc::new(AtomicBool::new(false));
+            {
+                let mut tasks = active
+                    .lock()
+                    .map_err(|_| io::Error::other("MCP task lock poisoned"))?;
+                if tasks.contains_key(&id) {
+                    write(&jsonrpc_error(&id, -32600, "request id is already active"))?;
+                    continue;
+                }
+                tasks.insert(id.clone(), token.clone());
+            }
+            let output = stdout.clone();
+            let tasks = active.clone();
+            delegates.push(std::thread::spawn(move || {
+                if let Some(response) = handle_mcp_request(&req, Some(token)) {
+                    if let Ok(mut stdout) = output.lock() {
+                        let _ = stdout
+                            .write_all(response.as_bytes())
+                            .and_then(|_| stdout.flush());
+                    }
+                }
+                if let Ok(mut tasks) = tasks.lock() {
+                    tasks.remove(&id);
+                }
+            }));
+        } else if let Some(response) = handle_mcp_request(&req, None) {
+            write(&response)?;
+        }
+    }
+    if let Ok(tasks) = active.lock() {
+        for token in tasks.values() {
+            token.store(true, Ordering::Relaxed);
+        }
+    }
+    for delegate in delegates {
+        let _ = delegate.join();
     }
     Ok(())
 }
