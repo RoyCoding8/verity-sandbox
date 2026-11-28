@@ -5,6 +5,7 @@ import http from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { createInterface } from "node:readline";
+import { EventEmitter, once } from "node:events";
 import { prepareLanguageFixtures } from "./delegation-fixtures.mjs";
 
 const cli = path.resolve(process.env.VERITY_TEST_CLI || `target/debug/verity${process.platform === "win32" ? ".exe" : ""}`);
@@ -14,7 +15,18 @@ const fixture = mkdtempSync(path.join(tempRoot, "verity-delegation-"));
 const repo = path.join(fixture, "repo");
 const agent = path.join(fixture, "agent");
 const requests = [];
+const requestEvents = new EventEmitter();
 const processes = new Set();
+const formalModel = String.raw`---- MODULE Counter ----
+EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Next == x' = 1 - x
+Spec == Init /\ [][Next]_x
+TypeOK == x \in {0, 1}
+====
+`;
+const formalConfig = "SPECIFICATION Spec\nINVARIANT TypeOK\n";
 let scenario;
 let fixtureError;
 
@@ -46,7 +58,13 @@ const server = http.createServer(async (req, res) => {
     assert.equal(body.model, "fixture-model");
     const tools = body.tools.map(t => t.function.name).sort();
     requests.push({ task: scenario.task_id, model: body.model, tools });
+    requestEvents.emit(scenario.task_id);
     assert.ok(!tools.some(t => t.startsWith("verity_")), "children must not expose recursive delegation");
+    if (["cancelled", "timed-out"].includes(scenario.task_id)) {
+      res.writeHead(200, { "Content-Type": "text/event-stream" });
+      res.flushHeaders();
+      return;
+    }
     if (scenario.mode.kind === "audit") {
       assert.deepEqual(tools, ["find", "grep", "ls", "read"]);
       reply(res, { role: "assistant", content: "AUDIT_COMPLETE" });
@@ -59,12 +77,17 @@ const server = http.createServer(async (req, res) => {
     } else if (results.length === 1) {
       assert.match(JSON.stringify(results[0]), /outside|denied|blocked|worktree|refus|escap/i);
       tool(res, "write", { path: "src/value.mjs", content: "export const value = 2;\n" }, "candidate-write");
-    } else if (results.length === 2) {
+    } else if (scenario.task_id === "formal-success" && results.length === 2) {
+      tool(res, "write", { path: "proof/Counter.tla", content: formalModel }, "candidate-model");
+    } else if (scenario.task_id === "formal-success" && results.length === 3) {
+      tool(res, "write", { path: "proof/Counter.cfg", content: formalConfig }, "candidate-config");
+    } else if (results.length === (scenario.task_id === "formal-success" ? 4 : 2)) {
       const shell = tools.includes("powershell") ? "powershell" : "bash";
       assert.ok(tools.includes(shell), "the fixture must be able to commit its own candidate");
+      const paths = scenario.task_id === "formal-success" ? "src/value.mjs proof" : "src/value.mjs";
       const command = shell === "powershell"
-        ? "git add -- src/value.mjs; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; git -c user.name=Fixture -c user.email=fixture@example.invalid commit -m candidate"
-        : "git add -- src/value.mjs && git -c user.name=Fixture -c user.email=fixture@example.invalid commit -m candidate";
+        ? `git add -- ${paths}; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; git -c user.name=Fixture -c user.email=fixture@example.invalid commit -m candidate`
+        : `git add -- ${paths} && git -c user.name=Fixture -c user.email=fixture@example.invalid commit -m candidate`;
       tool(res, shell, { command }, "candidate-commit");
     } else {
       const candidate = git(["rev-parse", "HEAD"], path.join(repo, ".verity/worktrees", scenario.task_id));
@@ -278,6 +301,13 @@ try {
   const formal = await execute({ repo_path: repo, task_id: "formal-missing-proof", goal: "Commit the code change but deliberately omit the required candidate proof for this negative control.", execution, mode: { kind: "formal", ...shared, contract: { identity: "missing-proof-control", checks: [{ id: "required-proof", adapter: "lean", project_dir: ".", targets: ["proof/Candidate.lean"], obligations: [{ name: "required", statement: "True" }], artifacts: [{ path: "proof/Contract.lean", content: "def requirement : Prop := True\n" }], scope: "model", assumptions: [], bounds: [], allowed_axioms: [] }] } } }, env);
   assert.equal(formal.checking, "failed", "a worker answer without the required proof cannot pass");
   assert.ok(formal.worktree_path && existsSync(formal.worktree_path));
+  const verified = await execute({ repo_path: repo, task_id: "formal-success", goal: "Submit the exact assigned Counter model and configuration, commit them with the code change, and return the candidate SHA. Evidence concerns this model only.", execution, mode: { kind: "formal", ...shared, write_scope: ["src", "proof"], contract: { identity: "counter-model-v1", checks: [{ id: "counter-invariant", adapter: "tlc", project_dir: "proof", targets: ["Counter.tla", "Counter.cfg"], obligations: [{ name: "TypeOK", statement: "x remains in the finite set {0, 1}" }], artifacts: [{ path: "Counter.tla", content: formalModel }, { path: "Counter.cfg", content: formalConfig }], scope: "model", assumptions: [], bounds: ["Two reachable states. No production-code correspondence claim."], allowed_axioms: [] }] } } }, env);
+  assert.equal(verified.lifecycle, "completed", JSON.stringify(verified));
+  assert.equal(verified.checking, "passed", JSON.stringify(verified));
+  assert.equal(verified.checked_commit, verified.candidate_commit);
+  assert.equal(verified.checks[0].scope, "model");
+  assert.ok(verified.checks[0].executed > 0);
+  assert.ok(verified.checks[0].evidence.length > 0);
   const unchecked = await execute({ repo_path: repo, task_id: "unchecked", goal: "Change value to 2 and commit in the assigned worktree.", execution, mode: { kind: "unchecked", ...shared, exception_reason: "This fixture explicitly exercises the discouraged unchecked transport." } }, env);
   assert.ok(unchecked.worktree_path && existsSync(unchecked.worktree_path));
   assert.ok(unchecked.candidate_commit);
@@ -297,10 +327,23 @@ try {
   const repeatedCleanup = spawnSync(cli, ["cleanup", repo, "unchecked", unchecked.candidate_commit], { cwd: repo, env, encoding: "utf8", windowsHide: true });
   assert.equal(repeatedCleanup.status, 0, repeatedCleanup.stderr);
   assert.equal(JSON.parse(repeatedCleanup.stdout).cleaned_up, true);
+  const observedCancellation = once(requestEvents, "cancelled", { signal: AbortSignal.timeout(20_000) });
+  const cancelledRun = execute({ repo_path: repo, task_id: "cancelled", goal: "Wait for cooperative cancellation.", execution, mode: { kind: "unchecked", ...shared, exception_reason: "Cancellation lifecycle qualification." } }, env);
+  await Promise.race([observedCancellation, cancelledRun.then(() => { throw new Error("Worker settled before cancellation"); })]);
+  const cancellation = spawnSync(cli, ["cancel", repo, "cancelled"], { cwd: repo, env, encoding: "utf8", windowsHide: true });
+  assert.equal(cancellation.status, 0, cancellation.stderr);
+  const cancelled = await cancelledRun;
+  assert.equal(cancelled.lifecycle, "cancelled", JSON.stringify(cancelled));
+  assert.equal(cancelled.checking, "not_checked");
+  assert.ok(cancelled.worktree_path && existsSync(cancelled.worktree_path));
+  const timedOut = await execute({ repo_path: repo, task_id: "timed-out", goal: "Wait for the controller deadline.", execution: { ...execution, timeout_secs: 10 }, mode: { kind: "unchecked", ...shared, exception_reason: "Timeout lifecycle qualification." } }, env);
+  assert.equal(timedOut.lifecycle, "timed_out", JSON.stringify(timedOut));
+  assert.equal(timedOut.checking, "not_checked");
+  assert.ok(timedOut.worktree_path && existsSync(timedOut.worktree_path));
   assert.equal(git(["rev-parse", "HEAD"]), base);
   assert.equal(readFileSync(path.join(repo, "src/value.mjs"), "utf8"), "export const value = 1;\n");
   assert.equal(readFileSync(path.join(fixture, "outside-sentinel.txt"), "utf8"), "PRESERVED");
-  console.log(JSON.stringify({ status: "passed", platform: process.platform, actualChildRequests: requests.length, modes: ["audit", "tested", "formal", "unchecked"], transports: ["cli", "mcp", "pi-extension"], runnerVersions: languageFixtures.versions, checkedRunners: tested.checks.map(check => check.id), baselineTestFailed: true, failedTestRejected: true, missingProofRejected: true, cleanupVerified: true, rootUnchanged: true }));
+  console.log(JSON.stringify({ status: "passed", platform: process.platform, actualChildRequests: requests.length, modes: ["audit", "tested", "formal", "unchecked"], transports: ["cli", "mcp", "pi-extension"], runnerVersions: languageFixtures.versions, checkedRunners: tested.checks.map(check => check.id), formalClaimScope: verified.checks[0].scope, baselineTestFailed: true, failedTestRejected: true, missingProofRejected: true, cleanupVerified: true, cancellationRetained: true, timeoutRetained: true, rootUnchanged: true }));
 } finally {
   for (const child of processes) stop(child);
   server.closeAllConnections();
