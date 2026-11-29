@@ -333,8 +333,21 @@ pub fn build_default_pi_config(
     }
 }
 
-/// Validates an external URL at the boundary, allowing only `http://` or `https://`
-/// with a non-empty host and no whitespace or control characters.
+fn is_loopback_host(host: &str) -> bool {
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    let unbracketed = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    unbracketed
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Validates an external URL at the boundary, allowing `https://` or loopback `http://`
+/// with a non-empty host, no embedded credentials, and no whitespace or control characters.
 pub fn validate_external_open_url(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -346,12 +359,24 @@ pub fn validate_external_open_url(raw: &str) -> Result<String, String> {
     {
         return Err("external URL must not contain whitespace or control characters".to_string());
     }
+    if let Some((_, rest)) = trimmed.split_once("://") {
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        if authority.contains('@') {
+            return Err("external URL must not contain embedded credentials".to_string());
+        }
+    }
     let parsed = tauri::Url::parse(trimmed).map_err(|e| format!("invalid external URL: {e}"))?;
     if !matches!(parsed.scheme(), "http" | "https") {
         return Err("external URL must use http:// or https://".to_string());
     }
-    if parsed.host_str().is_none_or(str::is_empty) {
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("external URL must not contain embedded credentials".to_string());
+    }
+    let Some(host) = parsed.host_str().filter(|h| !h.is_empty()) else {
         return Err("external URL must include a non-empty host".to_string());
+    };
+    if parsed.scheme() == "http" && !is_loopback_host(host) {
+        return Err("cleartext http:// URLs are only allowed for loopback hosts".to_string());
     }
     Ok(parsed.to_string())
 }
@@ -924,13 +949,46 @@ fn validate_queue_mode(field: &str, mode: &str) -> Result<String, String> {
     }
 }
 
-pub fn parse_export_html(val: &JsonValue, fallback_path: Option<&str>) -> ExportHtmlResult {
+fn read_allowed_export_html(raw_path: &str, project_root: Option<&Path>) -> Option<String> {
+    let candidate = Path::new(raw_path);
+    let ext_ok = candidate
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("html") || ext.eq_ignore_ascii_case("htm"));
+    if !ext_ok {
+        return None;
+    }
+    let meta = fs::symlink_metadata(candidate).ok()?;
+    if !meta.file_type().is_file() {
+        return None;
+    }
+    let canonical = fs::canonicalize(candidate).ok()?;
+    let mut allowed_roots = Vec::new();
+    if let Ok(tmp) = fs::canonicalize(env::temp_dir()) {
+        allowed_roots.push(tmp);
+    }
+    if let Some(root) = project_root {
+        if let Ok(canon_root) = fs::canonicalize(root) {
+            allowed_roots.push(canon_root);
+        }
+    }
+    if !allowed_roots.iter().any(|root| canonical.starts_with(root)) {
+        return None;
+    }
+    fs::read_to_string(&canonical).ok()
+}
+
+pub fn parse_export_html(
+    val: &JsonValue,
+    fallback_path: Option<&str>,
+    project_root: Option<&Path>,
+) -> ExportHtmlResult {
     let path = opt_str(val, &["path", "outputPath", "output_path"])
         .or_else(|| fallback_path.map(ToString::to_string))
         .unwrap_or_default();
     let html = opt_str(val, &["html", "content"]).unwrap_or_else(|| {
         if !path.is_empty() {
-            fs::read_to_string(&path).unwrap_or_default()
+            read_allowed_export_html(&path, project_root).unwrap_or_default()
         } else {
             String::new()
         }
@@ -2293,20 +2351,20 @@ impl PiAppState {
             .unwrap_or_default())
     }
 
-    pub fn fork_with_sink(
+    fn branch_session_with_sink(
         &self,
         event_sink: EventSink,
-        entry_id: String,
+        fallback_id: &str,
+        fallback_name: &str,
+        op: impl FnOnce(&PiSessionSupervisor) -> Result<PiRpcResponse, PiSessionError>,
     ) -> Result<SessionWithMessages, String> {
-        let entry_id = require_non_empty("entryId", &entry_id)?;
         let _workspace = self.lock_workspace();
         let sup = self.ensure_supervisor_with_sink(event_sink)?;
-        let resp = sup.fork(&entry_id).map_err(|e| e.to_string())?;
+        let resp = op(&sup).map_err(|e| e.to_string())?;
         if activation_cancelled(&resp) {
             return Err("Pi cancelled the chat operation.".to_string());
         }
-        let result =
-            self.parse_session_with_messages(&sup, &resp, "session-fork", "Forked session")?;
+        let result = self.parse_session_with_messages(&sup, &resp, fallback_id, fallback_name)?;
         let mut active_guard = self
             .inner
             .active_session_id
@@ -2325,35 +2383,25 @@ impl PiAppState {
         Ok(result)
     }
 
+    pub fn fork_with_sink(
+        &self,
+        event_sink: EventSink,
+        entry_id: String,
+    ) -> Result<SessionWithMessages, String> {
+        let entry_id = require_non_empty("entryId", &entry_id)?;
+        self.branch_session_with_sink(event_sink, "session-fork", "Forked session", |sup| {
+            sup.fork(&entry_id)
+        })
+    }
+
     pub fn clone_with_sink(
         &self,
         event_sink: EventSink,
         entry_id: Option<String>,
     ) -> Result<SessionWithMessages, String> {
-        let _workspace = self.lock_workspace();
-        let sup = self.ensure_supervisor_with_sink(event_sink)?;
-        let resp = sup.clone_session(entry_id).map_err(|e| e.to_string())?;
-        if activation_cancelled(&resp) {
-            return Err("Pi cancelled the chat operation.".to_string());
-        }
-        let result =
-            self.parse_session_with_messages(&sup, &resp, "session-clone", "Cloned session")?;
-        let mut active_guard = self
-            .inner
-            .active_session_id
-            .lock()
-            .expect("active_session_id lock poisoned");
-        let prev_session_id = active_guard.replace(result.session.id.clone());
-        drop(active_guard);
-        if let Some(parent_id) = result
-            .session
-            .parent_session_id
-            .as_deref()
-            .or(prev_session_id.as_deref())
-        {
-            self.record_session_parent(&result.session.id, parent_id);
-        }
-        Ok(result)
+        self.branch_session_with_sink(event_sink, "session-clone", "Cloned session", |sup| {
+            sup.clone_session(entry_id)
+        })
     }
 
     pub fn export_html_with_sink(
@@ -2365,8 +2413,9 @@ impl PiAppState {
         let resp = sup
             .export_html(output_path.clone())
             .map_err(|e| e.to_string())?;
+        let project_root = self.project_path();
         Ok(parse_data_json(&resp)
-            .map(|v| parse_export_html(&v, output_path.as_deref()))
+            .map(|v| parse_export_html(&v, output_path.as_deref(), Some(&project_root)))
             .unwrap_or_else(|| ExportHtmlResult {
                 path: output_path.unwrap_or_default(),
                 html: String::new(),
@@ -2604,7 +2653,6 @@ impl PiAppState {
         };
 
         let project_dir = self.project_path();
-        let project_id = project_from_path(&project_dir).id;
 
         let pending_code_outcome = if let (
             true,
@@ -2635,46 +2683,10 @@ impl PiAppState {
                     return Err("Revert was cancelled.".to_string());
                 }
                 let data = parse_data_json(&resp);
-                let has_session_id = data.as_ref().is_some_and(|v| {
-                    let obj = v.get("session").unwrap_or(v);
-                    opt_str(obj, &["id", "sessionId", "session_id"]).is_some()
-                });
-                let summary = if has_session_id {
-                    parse_session_summary(
-                        data.as_ref().unwrap(),
-                        &project_id,
-                        "session-new",
-                        "New session",
-                    )
-                } else if let Ok(state_resp) = sup.get_state() {
-                    parse_data_json(&state_resp)
-                        .map(|v| {
-                            parse_session_summary(&v, &project_id, "session-new", "New session")
-                        })
-                        .unwrap_or_else(|| PiSessionSummary {
-                            id: "session-new".to_string(),
-                            project_id: project_id.clone(),
-                            name: "New session".to_string(),
-                            path: String::new(),
-                            updated_at: "Just now".to_string(),
-                            message_count: 0,
-                            parent_session_id: None,
-                            archived: false,
-                        })
-                } else {
-                    PiSessionSummary {
-                        id: "session-new".to_string(),
-                        project_id: project_id.clone(),
-                        name: "New session".to_string(),
-                        path: String::new(),
-                        updated_at: "Just now".to_string(),
-                        message_count: 0,
-                        parent_session_id: None,
-                        archived: false,
-                    }
-                };
+                let session =
+                    self.resolve_session_summary(sup, data.as_ref(), "session-new", "New session");
                 Ok(SessionWithMessages {
-                    session: summary,
+                    session,
                     messages: Vec::new(),
                 })
             };
@@ -2803,6 +2815,7 @@ impl PiAppState {
 
     pub fn redo_revert_with_sink(&self) -> Result<RedoRevertResult, String> {
         let _workspace = self.lock_workspace();
+        self.require_idle_supervisor()?;
         let project_dir = self.project_path();
         let session_id = self
             .inner
@@ -3189,32 +3202,28 @@ impl PiAppState {
             .unwrap_or_default())
     }
 
-    fn parse_session_with_messages(
+    fn resolve_session_summary(
         &self,
         sup: &PiSessionSupervisor,
-        resp: &PiRpcResponse,
+        data: Option<&JsonValue>,
         fallback_id: &str,
         fallback_name: &str,
-    ) -> Result<SessionWithMessages, String> {
+    ) -> PiSessionSummary {
         let project_id = project_from_path(&self.project_path()).id;
-        let data = parse_data_json(resp);
-        let has_session_id = data.as_ref().is_some_and(|v| {
+        let has_session_id = data.is_some_and(|v| {
             let obj = v.get("session").unwrap_or(v);
             opt_str(obj, &["id", "sessionId", "session_id"]).is_some()
         });
-        let mut session = if has_session_id {
-            parse_session_summary(
-                data.as_ref().unwrap(),
-                &project_id,
-                fallback_id,
-                fallback_name,
-            )
-        } else if let Ok(state_resp) = sup.get_state() {
-            parse_data_json(&state_resp)
+        if has_session_id {
+            parse_session_summary(data.unwrap(), &project_id, fallback_id, fallback_name)
+        } else {
+            sup.get_state()
+                .ok()
+                .and_then(|state_resp| parse_data_json(&state_resp))
                 .map(|v| parse_session_summary(&v, &project_id, fallback_id, fallback_name))
                 .unwrap_or_else(|| PiSessionSummary {
                     id: fallback_id.to_string(),
-                    project_id: project_id.clone(),
+                    project_id,
                     name: fallback_name.to_string(),
                     path: String::new(),
                     updated_at: "Just now".to_string(),
@@ -3222,23 +3231,24 @@ impl PiAppState {
                     parent_session_id: None,
                     archived: false,
                 })
-        } else {
-            PiSessionSummary {
-                id: fallback_id.to_string(),
-                project_id: project_id.clone(),
-                name: fallback_name.to_string(),
-                path: String::new(),
-                updated_at: "Just now".to_string(),
-                message_count: 0,
-                parent_session_id: None,
-                archived: false,
-            }
-        };
+        }
+    }
+
+    fn parse_session_with_messages(
+        &self,
+        sup: &PiSessionSupervisor,
+        resp: &PiRpcResponse,
+        fallback_id: &str,
+        fallback_name: &str,
+    ) -> Result<SessionWithMessages, String> {
+        let data = parse_data_json(resp);
+        let mut session =
+            self.resolve_session_summary(sup, data.as_ref(), fallback_id, fallback_name);
 
         let has_messages = data
             .as_ref()
             .is_some_and(|v| v.get("messages").and_then(JsonValue::as_array).is_some());
-        let mut messages = if has_messages {
+        let messages = if has_messages {
             data.as_ref().map(parse_chat_messages).unwrap_or_default()
         } else if let Ok(msgs_resp) = sup.get_messages() {
             parse_data_json(&msgs_resp)
@@ -3248,13 +3258,6 @@ impl PiAppState {
             Vec::new()
         };
 
-        if messages.is_empty() && !has_messages {
-            if let Ok(msgs_resp) = sup.get_messages() {
-                if let Some(val) = parse_data_json(&msgs_resp) {
-                    messages = parse_chat_messages(&val);
-                }
-            }
-        }
         if session.message_count == 0 {
             session.message_count = messages.len();
         }
@@ -3282,8 +3285,75 @@ fn tauri_event_sink<R: Runtime>(app: &AppHandle<R>) -> EventSink {
 }
 
 // ============================================================
-// 20 Thin Async Tauri v2 IPC Commands (offloaded via spawn_blocking)
+// 40 Thin Async Tauri v2 IPC Commands (offloaded via spawn_blocking)
 // ============================================================
+
+async fn run_blocking<T, F>(f: F) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, String> + Send + 'static,
+{
+    tauri::async_runtime::spawn_blocking(f)
+        .await
+        .map_err(|e| format!("blocking task failed: {}", e))?
+}
+
+macro_rules! pi_sink_commands {
+    ($(
+        $cmd:ident ( $($arg:ident : $arg_ty:ty),* $(,)? ) -> $ret:ty => $method:ident ;
+    )*) => {
+        $(
+            #[tauri::command]
+            pub async fn $cmd(
+                app: AppHandle,
+                state: State<'_, PiAppState>,
+                $($arg: $arg_ty),*
+            ) -> Result<$ret, String> {
+                let app_state = state.inner().clone();
+                let sink = tauri_event_sink(&app);
+                run_blocking(move || app_state.$method(sink $(, $arg)*)).await
+            }
+        )*
+    };
+}
+
+pi_sink_commands! {
+    pi_switch_session(project_id: String, session_id: String) -> Option<SessionWithMessages> => switch_session_with_sink;
+    pi_new_session(project_id: Option<String>, parent_session: Option<String>) -> Option<SessionWithMessages> => new_session_with_sink;
+    pi_set_session_name(project_id: String, session_id: String, name: String) -> PiSessionSummary => set_session_name_with_sink;
+    pi_get_tree() -> Vec<HistoryTreeNode> => get_tree_with_sink;
+    pi_get_fork_messages() -> Vec<ForkCandidate> => get_fork_messages_with_sink;
+    pi_fork(entry_id: String) -> SessionWithMessages => fork_with_sink;
+    pi_clone(entry_id: Option<String>) -> SessionWithMessages => clone_with_sink;
+    pi_export_html(output_path: Option<String>) -> ExportHtmlResult => export_html_with_sink;
+    pi_set_model(provider: String, model_id: String) -> ModelOption => set_model_with_sink;
+    pi_set_thinking_level(level: ThinkingLevel) -> ThinkingLevel => set_thinking_level_with_sink;
+    pi_prompt(message: String, images: Vec<PendingAttachment>, project_id: String, session_id: String) -> () => prompt_with_sink;
+    pi_compact(custom_instructions: Option<String>) -> () => compact_with_sink;
+    pi_steer(message: String, images: Vec<PendingAttachment>) -> () => steer_with_sink;
+    pi_follow_up(message: String, images: Vec<PendingAttachment>) -> () => follow_up_with_sink;
+    pi_clear_queue() -> () => clear_queue_with_sink;
+    pi_abort() -> () => abort_with_sink;
+    pi_abort_retry() -> () => abort_retry_with_sink;
+    pi_extension_ui_response(dialog_id: String, answer: ExtensionUiAnswer) -> () => extension_ui_response_with_sink;
+    pi_add_project(path: String) -> PiBootstrapData => add_project_with_sink;
+    pi_remove_project(path: String) -> PiBootstrapData => remove_project_with_sink;
+    pi_switch_project(path: String) -> PiBootstrapData => switch_project_with_sink;
+    pi_bash(command: String) -> serde_json::Value => bash_with_sink;
+    pi_abort_bash() -> () => abort_bash_with_sink;
+    pi_get_session_stats() -> serde_json::Value => get_session_stats_with_sink;
+    pi_get_last_assistant_text() -> Option<String> => get_last_assistant_text_with_sink;
+    pi_set_auto_compaction(enabled: bool) -> () => set_auto_compaction_with_sink;
+    pi_set_auto_retry(enabled: bool) -> () => set_auto_retry_with_sink;
+    pi_set_steering_mode(mode: String) -> () => set_steering_mode_with_sink;
+    pi_set_follow_up_mode(mode: String) -> () => set_follow_up_mode_with_sink;
+    pi_cycle_model() -> serde_json::Value => cycle_model_with_sink;
+    pi_cycle_thinking_level() -> serde_json::Value => cycle_thinking_level_with_sink;
+    pi_get_commands() -> Vec<PiCommandInfo> => get_commands_with_sink;
+    pi_revert_turn(entry_id: String, revert_code: bool, user_turn_index: Option<usize>, prompt_text: Option<String>) -> RevertTurnResult => revert_turn_with_sink;
+    pi_archive_session(session_id: String, archived: bool) -> PiBootstrapData => archive_session_with_sink;
+    pi_delete_session(session_id: String) -> PiBootstrapData => delete_session_with_sink;
+}
 
 #[tauri::command]
 pub async fn pi_bootstrap(
@@ -3292,274 +3362,22 @@ pub async fn pi_bootstrap(
 ) -> Result<PiBootstrapData, String> {
     let app_state = state.inner().clone();
     let sink = tauri_event_sink(&app);
-    tauri::async_runtime::spawn_blocking(move || {
+    run_blocking(move || {
         let _workspace = app_state.lock_workspace();
         Ok(app_state.bootstrap_with_sink(sink))
     })
     .await
-    .map_err(|e| format!("blocking task failed: {}", e))?
-}
-
-#[tauri::command]
-pub async fn pi_switch_session(
-    app: AppHandle,
-    state: State<'_, PiAppState>,
-    project_id: String,
-    session_id: String,
-) -> Result<Option<SessionWithMessages>, String> {
-    let app_state = state.inner().clone();
-    let sink = tauri_event_sink(&app);
-    tauri::async_runtime::spawn_blocking(move || {
-        app_state.switch_session_with_sink(sink, project_id, session_id)
-    })
-    .await
-    .map_err(|e| format!("blocking task failed: {}", e))?
-}
-
-#[tauri::command]
-pub async fn pi_new_session(
-    app: AppHandle,
-    state: State<'_, PiAppState>,
-    project_id: Option<String>,
-    parent_session: Option<String>,
-) -> Result<Option<SessionWithMessages>, String> {
-    let app_state = state.inner().clone();
-    let sink = tauri_event_sink(&app);
-    tauri::async_runtime::spawn_blocking(move || {
-        app_state.new_session_with_sink(sink, project_id, parent_session)
-    })
-    .await
-    .map_err(|e| format!("blocking task failed: {}", e))?
-}
-
-#[tauri::command]
-pub async fn pi_set_session_name(
-    app: AppHandle,
-    state: State<'_, PiAppState>,
-    project_id: String,
-    session_id: String,
-    name: String,
-) -> Result<PiSessionSummary, String> {
-    let app_state = state.inner().clone();
-    let sink = tauri_event_sink(&app);
-    tauri::async_runtime::spawn_blocking(move || {
-        app_state.set_session_name_with_sink(sink, project_id, session_id, name)
-    })
-    .await
-    .map_err(|e| format!("blocking task failed: {}", e))?
-}
-
-#[tauri::command]
-pub async fn pi_get_tree(
-    app: AppHandle,
-    state: State<'_, PiAppState>,
-) -> Result<Vec<HistoryTreeNode>, String> {
-    let app_state = state.inner().clone();
-    let sink = tauri_event_sink(&app);
-    tauri::async_runtime::spawn_blocking(move || app_state.get_tree_with_sink(sink))
-        .await
-        .map_err(|e| format!("blocking task failed: {}", e))?
-}
-
-#[tauri::command]
-pub async fn pi_get_fork_messages(
-    app: AppHandle,
-    state: State<'_, PiAppState>,
-) -> Result<Vec<ForkCandidate>, String> {
-    let app_state = state.inner().clone();
-    let sink = tauri_event_sink(&app);
-    tauri::async_runtime::spawn_blocking(move || app_state.get_fork_messages_with_sink(sink))
-        .await
-        .map_err(|e| format!("blocking task failed: {}", e))?
-}
-
-#[tauri::command]
-pub async fn pi_fork(
-    app: AppHandle,
-    state: State<'_, PiAppState>,
-    entry_id: String,
-) -> Result<SessionWithMessages, String> {
-    let app_state = state.inner().clone();
-    let sink = tauri_event_sink(&app);
-    tauri::async_runtime::spawn_blocking(move || app_state.fork_with_sink(sink, entry_id))
-        .await
-        .map_err(|e| format!("blocking task failed: {}", e))?
-}
-
-#[tauri::command]
-pub async fn pi_clone(
-    app: AppHandle,
-    state: State<'_, PiAppState>,
-    entry_id: Option<String>,
-) -> Result<SessionWithMessages, String> {
-    let app_state = state.inner().clone();
-    let sink = tauri_event_sink(&app);
-    tauri::async_runtime::spawn_blocking(move || app_state.clone_with_sink(sink, entry_id))
-        .await
-        .map_err(|e| format!("blocking task failed: {}", e))?
-}
-
-#[tauri::command]
-pub async fn pi_export_html(
-    app: AppHandle,
-    state: State<'_, PiAppState>,
-    output_path: Option<String>,
-) -> Result<ExportHtmlResult, String> {
-    let app_state = state.inner().clone();
-    let sink = tauri_event_sink(&app);
-    tauri::async_runtime::spawn_blocking(move || app_state.export_html_with_sink(sink, output_path))
-        .await
-        .map_err(|e| format!("blocking task failed: {}", e))?
-}
-
-#[tauri::command]
-pub async fn pi_set_model(
-    app: AppHandle,
-    state: State<'_, PiAppState>,
-    provider: String,
-    model_id: String,
-) -> Result<ModelOption, String> {
-    let app_state = state.inner().clone();
-    let sink = tauri_event_sink(&app);
-    tauri::async_runtime::spawn_blocking(move || {
-        app_state.set_model_with_sink(sink, provider, model_id)
-    })
-    .await
-    .map_err(|e| format!("blocking task failed: {}", e))?
-}
-
-#[tauri::command]
-pub async fn pi_set_thinking_level(
-    app: AppHandle,
-    state: State<'_, PiAppState>,
-    level: ThinkingLevel,
-) -> Result<ThinkingLevel, String> {
-    let app_state = state.inner().clone();
-    let sink = tauri_event_sink(&app);
-    tauri::async_runtime::spawn_blocking(move || {
-        app_state.set_thinking_level_with_sink(sink, level)
-    })
-    .await
-    .map_err(|e| format!("blocking task failed: {}", e))?
-}
-
-#[tauri::command]
-pub async fn pi_prompt(
-    app: AppHandle,
-    state: State<'_, PiAppState>,
-    message: String,
-    images: Vec<PendingAttachment>,
-    project_id: String,
-    session_id: String,
-) -> Result<(), String> {
-    let app_state = state.inner().clone();
-    let sink = tauri_event_sink(&app);
-    tauri::async_runtime::spawn_blocking(move || {
-        app_state.prompt_with_sink(sink, message, images, project_id, session_id)
-    })
-    .await
-    .map_err(|e| format!("blocking task failed: {}", e))?
-}
-
-#[tauri::command]
-pub async fn pi_compact(
-    app: AppHandle,
-    state: State<'_, PiAppState>,
-    custom_instructions: Option<String>,
-) -> Result<(), String> {
-    let app_state = state.inner().clone();
-    let sink = tauri_event_sink(&app);
-    tauri::async_runtime::spawn_blocking(move || {
-        app_state.compact_with_sink(sink, custom_instructions)
-    })
-    .await
-    .map_err(|e| format!("blocking task failed: {}", e))?
-}
-
-#[tauri::command]
-pub async fn pi_steer(
-    app: AppHandle,
-    state: State<'_, PiAppState>,
-    message: String,
-    images: Vec<PendingAttachment>,
-) -> Result<(), String> {
-    let app_state = state.inner().clone();
-    let sink = tauri_event_sink(&app);
-    tauri::async_runtime::spawn_blocking(move || app_state.steer_with_sink(sink, message, images))
-        .await
-        .map_err(|e| format!("blocking task failed: {}", e))?
-}
-
-#[tauri::command]
-pub async fn pi_follow_up(
-    app: AppHandle,
-    state: State<'_, PiAppState>,
-    message: String,
-    images: Vec<PendingAttachment>,
-) -> Result<(), String> {
-    let app_state = state.inner().clone();
-    let sink = tauri_event_sink(&app);
-    tauri::async_runtime::spawn_blocking(move || {
-        app_state.follow_up_with_sink(sink, message, images)
-    })
-    .await
-    .map_err(|e| format!("blocking task failed: {}", e))?
-}
-
-#[tauri::command]
-pub async fn pi_clear_queue(app: AppHandle, state: State<'_, PiAppState>) -> Result<(), String> {
-    let app_state = state.inner().clone();
-    let sink = tauri_event_sink(&app);
-    tauri::async_runtime::spawn_blocking(move || app_state.clear_queue_with_sink(sink))
-        .await
-        .map_err(|e| format!("blocking task failed: {}", e))?
-}
-
-#[tauri::command]
-pub async fn pi_abort(app: AppHandle, state: State<'_, PiAppState>) -> Result<(), String> {
-    let app_state = state.inner().clone();
-    let sink = tauri_event_sink(&app);
-    tauri::async_runtime::spawn_blocking(move || app_state.abort_with_sink(sink))
-        .await
-        .map_err(|e| format!("blocking task failed: {}", e))?
-}
-
-#[tauri::command]
-pub async fn pi_abort_retry(app: AppHandle, state: State<'_, PiAppState>) -> Result<(), String> {
-    let app_state = state.inner().clone();
-    let sink = tauri_event_sink(&app);
-    tauri::async_runtime::spawn_blocking(move || app_state.abort_retry_with_sink(sink))
-        .await
-        .map_err(|e| format!("blocking task failed: {}", e))?
-}
-
-#[tauri::command]
-pub async fn pi_extension_ui_response(
-    app: AppHandle,
-    state: State<'_, PiAppState>,
-    dialog_id: String,
-    answer: ExtensionUiAnswer,
-) -> Result<(), String> {
-    let app_state = state.inner().clone();
-    let sink = tauri_event_sink(&app);
-    tauri::async_runtime::spawn_blocking(move || {
-        app_state.extension_ui_response_with_sink(sink, dialog_id, answer)
-    })
-    .await
-    .map_err(|e| format!("blocking task failed: {}", e))?
 }
 
 #[tauri::command]
 pub async fn pi_open_external_url(url: String) -> Result<(), String> {
     let validated = validate_external_open_url(&url)?;
-    tauri::async_runtime::spawn_blocking(move || launch_os_browser(&validated))
-        .await
-        .map_err(|e| format!("blocking task failed: {}", e))?
+    run_blocking(move || launch_os_browser(&validated)).await
 }
 
 #[tauri::command]
 pub async fn pi_pick_project_folder(app: AppHandle) -> Result<Option<String>, String> {
-    tauri::async_runtime::spawn_blocking(move || {
+    run_blocking(move || {
         use tauri_plugin_dialog::DialogExt;
         let picked = app.dialog().file().blocking_pick_folder();
         Ok(picked
@@ -3567,182 +3385,6 @@ pub async fn pi_pick_project_folder(app: AppHandle) -> Result<Option<String>, St
             .map(|p| p.to_string_lossy().to_string()))
     })
     .await
-    .map_err(|e| format!("blocking task failed: {}", e))?
-}
-
-#[tauri::command]
-pub async fn pi_add_project(
-    app: AppHandle,
-    state: State<'_, PiAppState>,
-    path: String,
-) -> Result<PiBootstrapData, String> {
-    let app_state = state.inner().clone();
-    let sink = tauri_event_sink(&app);
-    tauri::async_runtime::spawn_blocking(move || app_state.add_project_with_sink(sink, path))
-        .await
-        .map_err(|e| format!("blocking task failed: {}", e))?
-}
-
-#[tauri::command]
-pub async fn pi_remove_project(
-    app: AppHandle,
-    state: State<'_, PiAppState>,
-    path: String,
-) -> Result<PiBootstrapData, String> {
-    let app_state = state.inner().clone();
-    let sink = tauri_event_sink(&app);
-    tauri::async_runtime::spawn_blocking(move || app_state.remove_project_with_sink(sink, path))
-        .await
-        .map_err(|e| format!("blocking task failed: {}", e))?
-}
-
-#[tauri::command]
-pub async fn pi_switch_project(
-    app: AppHandle,
-    state: State<'_, PiAppState>,
-    path: String,
-) -> Result<PiBootstrapData, String> {
-    let app_state = state.inner().clone();
-    let sink = tauri_event_sink(&app);
-    tauri::async_runtime::spawn_blocking(move || app_state.switch_project_with_sink(sink, path))
-        .await
-        .map_err(|e| format!("blocking task failed: {}", e))?
-}
-
-#[tauri::command]
-pub async fn pi_bash(
-    app: AppHandle,
-    state: State<'_, PiAppState>,
-    command: String,
-) -> Result<serde_json::Value, String> {
-    let app_state = state.inner().clone();
-    let sink = tauri_event_sink(&app);
-    tauri::async_runtime::spawn_blocking(move || app_state.bash_with_sink(sink, command))
-        .await
-        .map_err(|e| format!("blocking task failed: {}", e))?
-}
-
-#[tauri::command]
-pub async fn pi_abort_bash(app: AppHandle, state: State<'_, PiAppState>) -> Result<(), String> {
-    let app_state = state.inner().clone();
-    let sink = tauri_event_sink(&app);
-    tauri::async_runtime::spawn_blocking(move || app_state.abort_bash_with_sink(sink))
-        .await
-        .map_err(|e| format!("blocking task failed: {}", e))?
-}
-
-#[tauri::command]
-pub async fn pi_get_session_stats(
-    app: AppHandle,
-    state: State<'_, PiAppState>,
-) -> Result<serde_json::Value, String> {
-    let app_state = state.inner().clone();
-    let sink = tauri_event_sink(&app);
-    tauri::async_runtime::spawn_blocking(move || app_state.get_session_stats_with_sink(sink))
-        .await
-        .map_err(|e| format!("blocking task failed: {}", e))?
-}
-
-#[tauri::command]
-pub async fn pi_get_last_assistant_text(
-    app: AppHandle,
-    state: State<'_, PiAppState>,
-) -> Result<Option<String>, String> {
-    let app_state = state.inner().clone();
-    let sink = tauri_event_sink(&app);
-    tauri::async_runtime::spawn_blocking(move || app_state.get_last_assistant_text_with_sink(sink))
-        .await
-        .map_err(|e| format!("blocking task failed: {}", e))?
-}
-
-#[tauri::command]
-pub async fn pi_set_auto_compaction(
-    app: AppHandle,
-    state: State<'_, PiAppState>,
-    enabled: bool,
-) -> Result<(), String> {
-    let app_state = state.inner().clone();
-    let sink = tauri_event_sink(&app);
-    tauri::async_runtime::spawn_blocking(move || {
-        app_state.set_auto_compaction_with_sink(sink, enabled)
-    })
-    .await
-    .map_err(|e| format!("blocking task failed: {}", e))?
-}
-
-#[tauri::command]
-pub async fn pi_set_auto_retry(
-    app: AppHandle,
-    state: State<'_, PiAppState>,
-    enabled: bool,
-) -> Result<(), String> {
-    let app_state = state.inner().clone();
-    let sink = tauri_event_sink(&app);
-    tauri::async_runtime::spawn_blocking(move || app_state.set_auto_retry_with_sink(sink, enabled))
-        .await
-        .map_err(|e| format!("blocking task failed: {}", e))?
-}
-
-#[tauri::command]
-pub async fn pi_set_steering_mode(
-    app: AppHandle,
-    state: State<'_, PiAppState>,
-    mode: String,
-) -> Result<(), String> {
-    let app_state = state.inner().clone();
-    let sink = tauri_event_sink(&app);
-    tauri::async_runtime::spawn_blocking(move || app_state.set_steering_mode_with_sink(sink, mode))
-        .await
-        .map_err(|e| format!("blocking task failed: {}", e))?
-}
-
-#[tauri::command]
-pub async fn pi_set_follow_up_mode(
-    app: AppHandle,
-    state: State<'_, PiAppState>,
-    mode: String,
-) -> Result<(), String> {
-    let app_state = state.inner().clone();
-    let sink = tauri_event_sink(&app);
-    tauri::async_runtime::spawn_blocking(move || app_state.set_follow_up_mode_with_sink(sink, mode))
-        .await
-        .map_err(|e| format!("blocking task failed: {}", e))?
-}
-
-#[tauri::command]
-pub async fn pi_cycle_model(
-    app: AppHandle,
-    state: State<'_, PiAppState>,
-) -> Result<serde_json::Value, String> {
-    let app_state = state.inner().clone();
-    let sink = tauri_event_sink(&app);
-    tauri::async_runtime::spawn_blocking(move || app_state.cycle_model_with_sink(sink))
-        .await
-        .map_err(|e| format!("blocking task failed: {}", e))?
-}
-
-#[tauri::command]
-pub async fn pi_cycle_thinking_level(
-    app: AppHandle,
-    state: State<'_, PiAppState>,
-) -> Result<serde_json::Value, String> {
-    let app_state = state.inner().clone();
-    let sink = tauri_event_sink(&app);
-    tauri::async_runtime::spawn_blocking(move || app_state.cycle_thinking_level_with_sink(sink))
-        .await
-        .map_err(|e| format!("blocking task failed: {}", e))?
-}
-
-#[tauri::command]
-pub async fn pi_get_commands(
-    app: AppHandle,
-    state: State<'_, PiAppState>,
-) -> Result<Vec<PiCommandInfo>, String> {
-    let app_state = state.inner().clone();
-    let sink = tauri_event_sink(&app);
-    tauri::async_runtime::spawn_blocking(move || app_state.get_commands_with_sink(sink))
-        .await
-        .map_err(|e| format!("blocking task failed: {}", e))?
 }
 
 #[tauri::command]
@@ -3750,27 +3392,7 @@ pub async fn pi_list_checkpoints(
     state: State<'_, PiAppState>,
 ) -> Result<Vec<TurnCheckpointView>, String> {
     let app_state = state.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || app_state.list_checkpoints())
-        .await
-        .map_err(|e| format!("blocking task failed: {}", e))?
-}
-
-#[tauri::command]
-pub async fn pi_revert_turn(
-    app: AppHandle,
-    state: State<'_, PiAppState>,
-    entry_id: String,
-    revert_code: bool,
-    user_turn_index: Option<usize>,
-    prompt_text: Option<String>,
-) -> Result<RevertTurnResult, String> {
-    let app_state = state.inner().clone();
-    let sink = tauri_event_sink(&app);
-    tauri::async_runtime::spawn_blocking(move || {
-        app_state.revert_turn_with_sink(sink, entry_id, revert_code, user_turn_index, prompt_text)
-    })
-    .await
-    .map_err(|e| format!("blocking task failed: {}", e))?
+    run_blocking(move || app_state.list_checkpoints()).await
 }
 
 #[tauri::command]
@@ -3779,40 +3401,7 @@ pub async fn pi_redo_revert(
     state: State<'_, PiAppState>,
 ) -> Result<RedoRevertResult, String> {
     let app_state = state.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || app_state.redo_revert_with_sink())
-        .await
-        .map_err(|e| format!("blocking task failed: {}", e))?
-}
-
-#[tauri::command]
-pub async fn pi_archive_session(
-    app: AppHandle,
-    state: State<'_, PiAppState>,
-    session_id: String,
-    archived: bool,
-) -> Result<PiBootstrapData, String> {
-    let app_state = state.inner().clone();
-    let sink = tauri_event_sink(&app);
-    tauri::async_runtime::spawn_blocking(move || {
-        app_state.archive_session_with_sink(sink, session_id, archived)
-    })
-    .await
-    .map_err(|e| format!("blocking task failed: {}", e))?
-}
-
-#[tauri::command]
-pub async fn pi_delete_session(
-    app: AppHandle,
-    state: State<'_, PiAppState>,
-    session_id: String,
-) -> Result<PiBootstrapData, String> {
-    let app_state = state.inner().clone();
-    let sink = tauri_event_sink(&app);
-    tauri::async_runtime::spawn_blocking(move || {
-        app_state.delete_session_with_sink(sink, session_id)
-    })
-    .await
-    .map_err(|e| format!("blocking task failed: {}", e))?
+    run_blocking(move || app_state.redo_revert_with_sink()).await
 }
 
 #[cfg(test)]
@@ -4703,9 +4292,95 @@ lines.on("line", (line) => {
 
         let export_val =
             parse_json(r#"{"path":"/tmp/export.html","html":"<html>ok</html>"}"#).unwrap();
-        let exported = parse_export_html(&export_val, None);
+        let exported = parse_export_html(&export_val, None, None);
         assert_eq!(exported.path, "/tmp/export.html");
         assert_eq!(exported.html, "<html>ok</html>");
+    }
+
+    #[test]
+    fn parse_export_html_restricts_disk_reads_to_regular_html_in_allowed_roots() {
+        let dir = unique_temp_dir("export-html-guard");
+        let valid_html = dir.join("session.html");
+        let valid_htm = dir.join("session.HTM");
+        let non_html = dir.join("secret.txt");
+        fs::write(&valid_html, "<html>temp-ok</html>").unwrap();
+        fs::write(&valid_htm, "<html>htm-ok</html>").unwrap();
+        fs::write(&non_html, "not-html-secret").unwrap();
+
+        let from_temp = parse_export_html(
+            &parse_json(&format!(
+                r#"{{"path":{}}}"#,
+                serde_json::to_string(&valid_html.to_string_lossy()).unwrap()
+            ))
+            .unwrap(),
+            None,
+            Some(&dir),
+        );
+        assert_eq!(from_temp.html, "<html>temp-ok</html>");
+
+        let from_htm = parse_export_html(
+            &parse_json(&format!(
+                r#"{{"path":{}}}"#,
+                serde_json::to_string(&valid_htm.to_string_lossy()).unwrap()
+            ))
+            .unwrap(),
+            None,
+            Some(&dir),
+        );
+        assert_eq!(from_htm.html, "<html>htm-ok</html>");
+
+        // Reject /etc/passwd
+        let passwd = parse_export_html(
+            &parse_json(r#"{"path":"/etc/passwd"}"#).unwrap(),
+            None,
+            Some(&dir),
+        );
+        assert!(passwd.html.is_empty());
+
+        // Reject non-HTML extension even inside allowed root
+        let rejected_non_html = parse_export_html(
+            &parse_json(&format!(
+                r#"{{"path":{}}}"#,
+                serde_json::to_string(&non_html.to_string_lossy()).unwrap()
+            ))
+            .unwrap(),
+            None,
+            Some(&dir),
+        );
+        assert!(rejected_non_html.html.is_empty());
+
+        // Reject symlinks even when pointing to a valid .html file inside allowed root
+        #[cfg(unix)]
+        {
+            let link_path = dir.join("link.html");
+            std::os::unix::fs::symlink(&valid_html, &link_path).unwrap();
+            let rejected_link = parse_export_html(
+                &parse_json(&format!(
+                    r#"{{"path":{}}}"#,
+                    serde_json::to_string(&link_path.to_string_lossy()).unwrap()
+                ))
+                .unwrap(),
+                None,
+                Some(&dir),
+            );
+            assert!(rejected_link.html.is_empty());
+        }
+
+        // Reject real .html files outside both temp_dir() and project_root
+        let outside_html = Path::new(env!("CARGO_MANIFEST_DIR")).join("../ui/index.html");
+        assert!(outside_html.is_file());
+        let rejected_outside = parse_export_html(
+            &parse_json(&format!(
+                r#"{{"path":{}}}"#,
+                serde_json::to_string(&outside_html.to_string_lossy()).unwrap()
+            ))
+            .unwrap(),
+            None,
+            Some(&dir),
+        );
+        assert!(rejected_outside.html.is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -4718,20 +4393,37 @@ lines.on("line", (line) => {
             validate_external_open_url("http://localhost:3000/login").unwrap(),
             "http://localhost:3000/login"
         );
+        assert_eq!(
+            validate_external_open_url("http://127.0.0.1:8080/callback?code=1#ok").unwrap(),
+            "http://127.0.0.1:8080/callback?code=1#ok"
+        );
+        assert_eq!(
+            validate_external_open_url("http://[::1]:3000/callback").unwrap(),
+            "http://[::1]:3000/callback"
+        );
+        assert_eq!(
+            validate_external_open_url("https://example.com/@verity/docs?email=a@b.test#top")
+                .unwrap(),
+            "https://example.com/@verity/docs?email=a@b.test#top"
+        );
         assert!(validate_external_open_url("file:///etc/passwd").is_err());
         assert!(validate_external_open_url("javascript:alert(1)").is_err());
         assert!(validate_external_open_url("https://").is_err());
         assert!(validate_external_open_url("https://example.com/a b").is_err());
-        for malformed in [
+        for rejected in [
             "https://:443/path",
             "https://[broken]/",
             "https://example.com:bad/",
             "https://a%00b/",
+            "http://example.com/login",
+            "http://192.168.1.10:8080/",
+            "http://localhost.evil.test/",
+            "https://user:pass@example.com/",
+            "https://user@example.com/path",
+            "https://@example.com/path",
+            "http://user:pass@localhost:3000/",
         ] {
-            assert!(
-                validate_external_open_url(malformed).is_err(),
-                "{malformed}"
-            );
+            assert!(validate_external_open_url(rejected).is_err(), "{rejected}");
         }
         let query = "https://example.test/auth?a=1&echo(VERITY_SHELL_MARKER&b=%22ok%22#done";
         assert_eq!(validate_external_open_url(query).unwrap(), query);
@@ -6659,5 +6351,30 @@ done
         assert_eq!(nodes[1].role, "assistant");
         assert_eq!(nodes[1].preview, "Hi there");
         assert_eq!(nodes[1].depth, 1);
+    }
+
+    #[test]
+    fn redo_revert_rejects_while_supervisor_is_streaming() {
+        let dir = unique_temp_dir("redo-revert-streaming");
+        let store_path = dir.join("providers.json");
+        let script = r#"
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+  typ=$(printf '%s' "$line" | sed -n 's/.*"type":"\([^"]*\)".*/\1/p')
+  printf '{"type":"response","id":"%s","command":"%s","success":true}\n' "$id" "$typ"
+done
+"#;
+        let state =
+            PiAppState::with_config(dir.clone(), store_path, mock_sh_config(dir.clone(), script));
+        let sink: EventSink = Arc::new(|_| {});
+        let sup = state.ensure_supervisor_with_sink(sink).unwrap();
+        sup.prompt("still streaming", vec![]).unwrap();
+        assert!(!sup.activity().is_idle());
+
+        let err = state.redo_revert_with_sink().unwrap_err();
+        assert!(err.contains("Wait for Pi to finish"), "{err}");
+
+        state.shutdown();
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -4,10 +4,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tauri::State;
 use verity_core::delegation::{DelegationRequest, DelegationResult};
 use verity_core::{TaskId, VerdictStatus};
 use verity_desktop::pi_ipc::PiAppState;
+use verity_desktop::projects::normalize_project_path;
 use verity_runtime::delegation::{self, DelegateOptions};
 use verity_runtime::handoff::RunLog;
 use verity_runtime::orchestrator::{
@@ -15,6 +17,15 @@ use verity_runtime::orchestrator::{
 };
 
 type DelegationTokens = HashMap<(String, String), Arc<AtomicBool>>;
+
+const DELEGATION_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn normalize_delegation_key(repo_path: &str, task_id: &str) -> (String, String) {
+    let norm_repo = normalize_project_path(Path::new(repo_path.trim()))
+        .to_string_lossy()
+        .into_owned();
+    (norm_repo, task_id.trim().to_string())
+}
 
 #[derive(Clone, Default)]
 pub struct ActiveDelegations {
@@ -24,10 +35,15 @@ pub struct ActiveDelegations {
 
 impl ActiveDelegations {
     pub fn shutdown(&self) {
+        self.shutdown_with_timeout(DELEGATION_SHUTDOWN_TIMEOUT);
+    }
+
+    fn shutdown_with_timeout(&self, timeout: Duration) {
         self.closing.store(true, Ordering::Release);
+        let deadline = Instant::now() + timeout;
         loop {
             {
-                let tasks = self.tasks.lock().expect("delegation lock poisoned");
+                let tasks = self.tasks.lock().unwrap_or_else(|p| p.into_inner());
                 if tasks.is_empty() {
                     break;
                 }
@@ -35,7 +51,10 @@ impl ActiveDelegations {
                     token.store(true, Ordering::Release);
                 }
             }
-            std::thread::sleep(std::time::Duration::from_millis(50));
+            if Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
         }
     }
 }
@@ -50,7 +69,7 @@ impl Drop for ActiveDelegation {
         self.active
             .tasks
             .lock()
-            .expect("delegation lock poisoned")
+            .unwrap_or_else(|p| p.into_inner())
             .remove(&self.key);
     }
 }
@@ -248,7 +267,7 @@ pub async fn delegate_subagent(
 ) -> Result<DelegationResult, String> {
     let app_state = state.inner().clone();
     let active = active.inner().clone();
-    let key = (input.repo_path.clone(), input.task_id.clone());
+    let key = normalize_delegation_key(&input.repo_path, &input.task_id);
     let cancelled = Arc::new(AtomicBool::new(false));
     {
         let mut tasks = active
@@ -289,11 +308,12 @@ pub async fn cancel_delegation(
     repo_path: String,
     task_id: String,
 ) -> Result<(), String> {
+    let key = normalize_delegation_key(&repo_path, &task_id);
     let token = active
         .tasks
         .lock()
         .map_err(|_| "Delegation state unavailable")?
-        .get(&(repo_path.clone(), task_id.clone()))
+        .get(&key)
         .cloned();
     if let Some(token) = &token {
         token.store(true, Ordering::Release);
@@ -616,6 +636,26 @@ mod tests {
 
         // Invalid task IDs are rejected at the boundary.
         assert!(load_handoff_view(&repo, "../escape").is_err());
+
+        let _ = fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn delegation_keys_normalize_paths_and_shutdown_is_bounded() {
+        let repo = unique_temp_repo("deleg-key");
+        let k1 = normalize_delegation_key(&repo.to_string_lossy(), "task-1");
+        let k2 = normalize_delegation_key(&repo.join(".").to_string_lossy(), " task-1 ");
+        assert_eq!(k1, k2);
+
+        let active = ActiveDelegations::default();
+        let token = Arc::new(AtomicBool::new(false));
+        active.tasks.lock().unwrap().insert(k1, Arc::clone(&token));
+
+        let start = Instant::now();
+        active.shutdown_with_timeout(Duration::from_millis(120));
+        assert!(token.load(Ordering::Acquire));
+        assert!(active.closing.load(Ordering::Acquire));
+        assert!(start.elapsed() < Duration::from_secs(2));
 
         let _ = fs::remove_dir_all(&repo);
     }

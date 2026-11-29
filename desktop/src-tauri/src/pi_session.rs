@@ -58,37 +58,7 @@ pub struct PiSessionConfig {
     pub no_session: bool,
 }
 
-/// Resolves the Pi CLI executable name across platforms.
-/// On Windows, npm global shims are `.cmd` files, so the default `"pi"` program
-/// resolves to `pi.exe` / `pi.cmd` on `PATH` or `%APPDATA%\npm\pi.cmd` before
-/// falling back to `"pi.cmd"`.
-pub fn resolve_pi_program(program: &str) -> String {
-    #[cfg(windows)]
-    {
-        if program == "pi" {
-            if let Some(paths) = std::env::var_os("PATH") {
-                for dir in std::env::split_paths(&paths) {
-                    let exe = dir.join("pi.exe");
-                    if exe.is_file() {
-                        return exe.to_string_lossy().to_string();
-                    }
-                    let cmd = dir.join("pi.cmd");
-                    if cmd.is_file() {
-                        return cmd.to_string_lossy().to_string();
-                    }
-                }
-            }
-            if let Some(appdata) = std::env::var_os("APPDATA") {
-                let npm_cmd = PathBuf::from(appdata).join("npm").join("pi.cmd");
-                if npm_cmd.is_file() {
-                    return npm_cmd.to_string_lossy().to_string();
-                }
-            }
-            return "pi.cmd".to_string();
-        }
-    }
-    program.to_string()
-}
+pub use verity_runtime::pi_rpc::resolve_pi_program;
 
 impl PiSessionConfig {
     /// Standard long-lived Pi RPC configuration (`pi --mode rpc`), persisting sessions per project `cwd`.
@@ -207,7 +177,7 @@ pub struct PiRpcResponse {
     pub error: Option<String>,
 }
 
-/// All 34 typed Pi JSONL RPC stdin commands.
+/// All 33 typed Pi JSONL RPC stdin commands.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PiRpcCommand {
     GetState,
@@ -280,7 +250,6 @@ pub enum PiRpcCommand {
     CycleModel,
     CycleThinkingLevel,
     GetLastAssistantText,
-    GetEntries,
     ExtensionUiResponse(ExtensionUiResponse),
 }
 
@@ -320,7 +289,6 @@ impl PiRpcCommand {
             Self::CycleModel => "cycle_model",
             Self::CycleThinkingLevel => "cycle_thinking_level",
             Self::GetLastAssistantText => "get_last_assistant_text",
-            Self::GetEntries => "get_entries",
             Self::ExtensionUiResponse(_) => "extension_ui_response",
         }
     }
@@ -353,8 +321,7 @@ impl PiRpcCommand {
             | Self::AbortBash
             | Self::CycleModel
             | Self::CycleThinkingLevel
-            | Self::GetLastAssistantText
-            | Self::GetEntries => {}
+            | Self::GetLastAssistantText => {}
 
             Self::SetModel { provider, model_id } => {
                 map.insert("provider".to_string(), JsonValue::String(provider.clone()));
@@ -1252,38 +1219,6 @@ fn delegation_is_inactive(task: &TrackedDelegation) -> bool {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound)
 }
 
-#[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
-#[cfg(windows)]
-fn apply_no_window(cmd: &mut Command) {
-    use std::os::windows::process::CommandExt;
-    cmd.creation_flags(CREATE_NO_WINDOW);
-}
-
-fn kill_tree(pid: u32) {
-    #[cfg(unix)]
-    {
-        let pgid_arg = format!("-{}", pid);
-        let pid_str = pid.to_string();
-        let _ = Command::new("kill").args(["-9", "--", &pgid_arg]).status();
-        let _ = Command::new("pkill").args(["-9", "-P", &pid_str]).status();
-        let _ = Command::new("kill").args(["-9", &pid_str]).status();
-    }
-    #[cfg(windows)]
-    {
-        let pid_str = pid.to_string();
-        let mut cmd = Command::new("taskkill");
-        cmd.args(["/PID", &pid_str, "/T", "/F"]);
-        apply_no_window(&mut cmd);
-        let _ = cmd.status();
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        let _ = pid;
-    }
-}
-
 /// Long-lived supervisor managing a `pi --mode rpc --no-session` child process.
 pub struct PiSessionSupervisor {
     config: PiSessionConfig,
@@ -1323,13 +1258,7 @@ impl PiSessionSupervisor {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            cmd.process_group(0);
-        }
-        #[cfg(windows)]
-        apply_no_window(&mut cmd);
+        verity_runtime::process::prepare(&mut cmd);
         let mut child = cmd
             .spawn()
             .map_err(|e| PiSessionError::SpawnFailed(e.to_string()))?;
@@ -1370,9 +1299,7 @@ impl PiSessionSupervisor {
             })
             .map_err(|e| {
                 if let Some(mut c) = child_arc.lock().expect("child lock poisoned").take() {
-                    kill_tree(c.id());
-                    let _ = c.kill();
-                    let _ = c.wait();
+                    verity_runtime::process::terminate(&mut c);
                 }
                 PiSessionError::SpawnFailed(e.to_string())
             })?;
@@ -1566,9 +1493,7 @@ impl PiSessionSupervisor {
             Ok(h) => h,
             Err(e) => {
                 if let Some(mut c) = child_arc.lock().expect("child lock poisoned").take() {
-                    kill_tree(c.id());
-                    let _ = c.kill();
-                    let _ = c.wait();
+                    verity_runtime::process::terminate(&mut c);
                 }
                 let _ = stderr_handle.join();
                 return Err(PiSessionError::SpawnFailed(e.to_string()));
@@ -1643,14 +1568,6 @@ impl PiSessionSupervisor {
         format_stderr_tail(&self.stderr_buf)
     }
 
-    /// Returns the number of currently open Extension UI dialogs.
-    pub fn open_dialog_count(&self) -> usize {
-        self.extension_ui
-            .lock()
-            .expect("extension_ui lock poisoned")
-            .open_count()
-    }
-
     /// Requests a provider reload: runs immediately if `Idle`, defers until `agent_settled`/`abort`
     /// if `Streaming`, or returns `SessionError::Busy` while compacting/switching.
     pub fn request_provider_reload(&self) -> Result<ReloadDisposition, PiSessionError> {
@@ -1678,21 +1595,6 @@ impl PiSessionSupervisor {
         } else {
             Ok(ReloadDisposition::DeferredUntilSettled)
         }
-    }
-
-    /// Purges expired Extension UI dialogs and sends `cancelled` responses to Pi.
-    pub fn purge_expired_dialogs(&self) -> Result<Vec<ExtensionUiResponse>, PiSessionError> {
-        let expired = {
-            let mut tracker = self
-                .extension_ui
-                .lock()
-                .expect("extension_ui lock poisoned");
-            tracker.purge_expired()
-        };
-        for resp in &expired {
-            self.write_jsonl(&resp.to_jsonl())?;
-        }
-        Ok(expired)
     }
 
     /// Rolls back a pre-send state transition on error without clobbering `Idle` or `reload_deferred`.
@@ -1999,7 +1901,7 @@ impl PiSessionSupervisor {
         }
     }
 
-    // --- Typed convenience methods for all 24 Pi RPC stdin commands ---
+    // --- Typed convenience methods for all 33 Pi RPC stdin commands ---
 
     pub fn get_state(&self) -> Result<PiRpcResponse, PiSessionError> {
         self.send_expect_response(PiRpcCommand::GetState)
@@ -2191,10 +2093,6 @@ impl PiSessionSupervisor {
         self.send_expect_response(PiRpcCommand::GetLastAssistantText)
     }
 
-    pub fn get_entries(&self) -> Result<PiRpcResponse, PiSessionError> {
-        self.send_expect_response(PiRpcCommand::GetEntries)
-    }
-
     /// Validates an answer against the tracked Extension UI dialog and writes
     /// `extension_ui_response` to Pi stdin.
     pub fn extension_ui_response(
@@ -2301,9 +2199,7 @@ impl PiSessionSupervisor {
         {
             let mut child_guard = self.child.lock().expect("child lock poisoned");
             if let Some(mut child) = child_guard.take() {
-                kill_tree(child.id());
-                let _ = child.kill();
-                let _ = child.wait();
+                verity_runtime::process::terminate(&mut child);
             }
         }
 
@@ -3193,7 +3089,7 @@ done
     }
 
     #[test]
-    fn serializes_all_10_new_rpc_commands_with_exact_wire_types() {
+    fn serializes_all_9_new_rpc_commands_with_exact_wire_types() {
         let req_id = RequestId::parse("req-99").unwrap();
         let new_cmds: Vec<(PiRpcCommand, &str)> = vec![
             (
@@ -3229,10 +3125,9 @@ done
                 PiRpcCommand::GetLastAssistantText,
                 "get_last_assistant_text",
             ),
-            (PiRpcCommand::GetEntries, "get_entries"),
         ];
 
-        assert_eq!(new_cmds.len(), 10);
+        assert_eq!(new_cmds.len(), 9);
         for (cmd, expected_type) in new_cmds {
             assert_eq!(cmd.command_type(), expected_type);
             let parsed = parse_json(&cmd.to_jsonl(&req_id)).expect("valid jsonl");

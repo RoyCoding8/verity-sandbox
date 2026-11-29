@@ -4,6 +4,8 @@
 #[cfg(kani)]
 mod check_policy_laws;
 #[cfg(kani)]
+mod desktop_core_laws;
+#[cfg(kani)]
 mod hygiene_laws;
 #[cfg(kani)]
 mod json_laws;

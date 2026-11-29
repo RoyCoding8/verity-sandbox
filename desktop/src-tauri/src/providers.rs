@@ -1,16 +1,14 @@
+use crate::fs_util::{atomic_write_bytes, default_verity_home, resolve_verity_home_from_env};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::env;
-use std::fs::{self, OpenOptions};
-use std::io::{Read, Write};
+use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 use verity_core::json::{parse_json, to_json_string, JsonValue};
 use verity_core::provider::{validate_external_sign_in_url, validate_provider_url};
 
-static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 static STORE_WRITE_LOCK: Mutex<()> = Mutex::new(());
 
 pub const VERITY_PI_EXTENSION_FILENAME: &str = "verity-extension.ts";
@@ -258,36 +256,17 @@ pub fn provider_env_key_name(id: &str) -> String {
     format!("VERITY_DESKTOP_KEY_{}", suffix)
 }
 
-fn non_empty_env(value: Option<&str>) -> Option<&str> {
-    value.map(str::trim).filter(|v| !v.is_empty())
-}
-
 pub fn resolve_verity_dir_from_env(
     home: Option<&str>,
     userprofile: Option<&str>,
     homedrive: Option<&str>,
     homepath: Option<&str>,
 ) -> PathBuf {
-    if let Some(dir) = non_empty_env(home).or_else(|| non_empty_env(userprofile)) {
-        return PathBuf::from(dir).join(".verity");
-    }
-    if let (Some(drive), Some(path)) = (non_empty_env(homedrive), non_empty_env(homepath)) {
-        return PathBuf::from(format!("{}{}", drive, path)).join(".verity");
-    }
-    PathBuf::from(".verity")
+    resolve_verity_home_from_env(None, home, userprofile, homedrive, homepath)
 }
 
 pub fn default_verity_dir() -> PathBuf {
-    let home = env::var("HOME").ok();
-    let userprofile = env::var("USERPROFILE").ok();
-    let homedrive = env::var("HOMEDRIVE").ok();
-    let homepath = env::var("HOMEPATH").ok();
-    resolve_verity_dir_from_env(
-        home.as_deref(),
-        userprofile.as_deref(),
-        homedrive.as_deref(),
-        homepath.as_deref(),
-    )
+    default_verity_home()
 }
 
 pub fn resolve_store_path_from_env(
@@ -330,59 +309,7 @@ pub fn ensure_verity_pi_extension_at(path: &Path) -> Result<PathBuf, String> {
         }
     }
 
-    let parent = path
-        .parent()
-        .ok_or_else(|| format!("extension path has no parent: {}", path.display()))?;
-    fs::create_dir_all(parent).map_err(|e| {
-        format!(
-            "failed to create extension directory {}: {}",
-            parent.display(),
-            e
-        )
-    })?;
-
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or_else(|| format!("invalid extension filename: {}", path.display()))?;
-    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = parent.join(format!(".{}.tmp.{}.{}", file_name, std::process::id(), seq));
-
-    let write_result = (|| -> Result<(), String> {
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
-        let mut file = opts.open(&tmp_path).map_err(|e| {
-            format!(
-                "failed to create temp extension {}: {}",
-                tmp_path.display(),
-                e
-            )
-        })?;
-        file.write_all(VERITY_PI_EXTENSION_SOURCE.as_bytes())
-            .and_then(|_| file.sync_all())
-            .map_err(|e| {
-                format!(
-                    "failed to write temp extension {}: {}",
-                    tmp_path.display(),
-                    e
-                )
-            })?;
-        drop(file);
-
-        fs::rename(&tmp_path, path).map_err(|e| {
-            format!(
-                "failed to rename {} -> {}: {}",
-                tmp_path.display(),
-                path.display(),
-                e
-            )
-        })
-    })();
-
-    if write_result.is_err() {
-        let _ = fs::remove_file(&tmp_path);
-    }
-    write_result?;
+    atomic_write_bytes(path, VERITY_PI_EXTENSION_SOURCE.as_bytes(), false)?;
     Ok(path.to_path_buf())
 }
 
@@ -448,9 +375,25 @@ impl ProviderStore {
             .and_then(JsonValue::as_array)
             .ok_or_else(|| "provider store missing 'profiles' array".to_string())?;
 
-        let mut profiles = Vec::with_capacity(arr.len());
+        let mut profiles: Vec<StoredProviderProfile> = Vec::with_capacity(arr.len());
         for item in arr {
             let id = validate_provider_id(require_str(item, "id")?)?;
+            if profiles.iter().any(|existing| existing.id == id) {
+                return Err(format!(
+                    "provider store contains duplicate provider id '{}'",
+                    id
+                ));
+            }
+            let env_key = provider_env_key_name(&id);
+            if let Some(conflict) = profiles
+                .iter()
+                .find(|existing| provider_env_key_name(&existing.id) == env_key)
+            {
+                return Err(format!(
+                    "provider id '{}' collides with existing provider '{}' environment key '{}'",
+                    id, conflict.id, env_key
+                ));
+            }
             let name = require_str(item, "name")?.trim().to_string();
             if name.is_empty() {
                 return Err(format!("provider '{}' has empty name", id));
@@ -540,63 +483,8 @@ impl ProviderStore {
     /// directory followed by `rename` so secrets are never world-readable and
     /// interrupted writes never corrupt the existing file.
     pub fn save_atomic(&self, path: &Path) -> Result<(), String> {
-        let parent = path
-            .parent()
-            .ok_or_else(|| format!("provider store path has no parent: {}", path.display()))?;
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("failed to create directory {}: {}", parent.display(), e))?;
-
-        let file_name = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .ok_or_else(|| format!("invalid provider store filename: {}", path.display()))?;
-        let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let tmp_path = parent.join(format!(".{}.tmp.{}.{}", file_name, std::process::id(), seq));
-
-        let write_result = (|| -> Result<(), String> {
-            let mut opts = OpenOptions::new();
-            opts.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                opts.mode(0o600);
-            }
-
-            let mut file = opts
-                .open(&tmp_path)
-                .map_err(|e| format!("failed to create temp file {}: {}", tmp_path.display(), e))?;
-            let payload = self.to_json();
-            file.write_all(payload.as_bytes())
-                .and_then(|_| file.sync_all())
-                .map_err(|e| format!("failed to write temp file {}: {}", tmp_path.display(), e))?;
-            drop(file);
-
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600)).map_err(|e| {
-                    format!(
-                        "failed to enforce 0o600 permissions on {}: {}",
-                        tmp_path.display(),
-                        e
-                    )
-                })?;
-            }
-
-            fs::rename(&tmp_path, path).map_err(|e| {
-                format!(
-                    "failed to rename {} -> {}: {}",
-                    tmp_path.display(),
-                    path.display(),
-                    e
-                )
-            })
-        })();
-
-        if write_result.is_err() {
-            let _ = fs::remove_file(&tmp_path);
-        }
-        write_result
+        let payload = self.to_json();
+        atomic_write_bytes(path, payload.as_bytes(), true)
     }
 
     pub fn public_profiles(&self) -> Vec<PublicProviderProfile> {
@@ -811,6 +699,8 @@ pub async fn validate_provider_sign_in_url(url: String) -> Result<String, String
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::env;
+    use std::io::Write;
     use std::net::TcpListener;
     use std::thread;
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -1430,5 +1320,22 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn from_json_rejects_duplicate_ids_and_env_key_collisions() {
+        let dup_json = r#"{"version":1,"profiles":[
+            {"id":"alpha","name":"A1","api":"openai-completions","base_url":"https://a.example.com/v1"},
+            {"id":"alpha","name":"A2","api":"openai-completions","base_url":"https://b.example.com/v1"}
+        ]}"#;
+        let dup_err = ProviderStore::from_json(dup_json).unwrap_err();
+        assert!(dup_err.contains("duplicate"), "{dup_err}");
+
+        let collide_json = r#"{"version":1,"profiles":[
+            {"id":"my-gemini","name":"G1","api":"google-generative-ai","base_url":"https://a.example.com/v1"},
+            {"id":"my_gemini","name":"G2","api":"google-generative-ai","base_url":"https://b.example.com/v1"}
+        ]}"#;
+        let collide_err = ProviderStore::from_json(collide_json).unwrap_err();
+        assert!(collide_err.contains("collides"), "{collide_err}");
     }
 }

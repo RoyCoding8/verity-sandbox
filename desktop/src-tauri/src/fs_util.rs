@@ -1,0 +1,205 @@
+use std::env;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static ATOMIC_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn non_empty_env_str(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|v| !v.is_empty())
+}
+
+/// Resolves the Verity config directory from explicit environment values, respecting
+/// `VERITY_HOME` first, then `HOME` / `USERPROFILE` / `HOMEDRIVE`+`HOMEPATH` + `.verity`,
+/// and finally falling back to relative `.verity`.
+pub fn resolve_verity_home_from_env(
+    verity_home: Option<&str>,
+    home: Option<&str>,
+    userprofile: Option<&str>,
+    homedrive: Option<&str>,
+    homepath: Option<&str>,
+) -> PathBuf {
+    if let Some(vh) = non_empty_env_str(verity_home) {
+        return PathBuf::from(vh);
+    }
+    if let Some(dir) = non_empty_env_str(home).or_else(|| non_empty_env_str(userprofile)) {
+        return PathBuf::from(dir).join(".verity");
+    }
+    if let (Some(drive), Some(path)) = (non_empty_env_str(homedrive), non_empty_env_str(homepath)) {
+        return PathBuf::from(format!("{drive}{path}")).join(".verity");
+    }
+    PathBuf::from(".verity")
+}
+
+/// Resolves the Verity config directory from the process environment, respecting `VERITY_HOME`
+/// first for deterministic tests, otherwise falling back to `~/.verity`.
+pub fn default_verity_home() -> PathBuf {
+    let verity_home = env::var("VERITY_HOME").ok();
+    let home = env::var("HOME").ok();
+    let userprofile = env::var("USERPROFILE").ok();
+    let homedrive = env::var("HOMEDRIVE").ok();
+    let homepath = env::var("HOMEPATH").ok();
+    resolve_verity_home_from_env(
+        verity_home.as_deref(),
+        home.as_deref(),
+        userprofile.as_deref(),
+        homedrive.as_deref(),
+        homepath.as_deref(),
+    )
+}
+
+/// Atomically writes `bytes` to `path` via an explicit unique temp path (`create_new` + `sync_all`
+/// + `rename`), enforcing `0o600` permissions on Unix when `owner_only_unix` is `true` and
+///   cleaning up the temp file on any write/rename error.
+pub fn atomic_write_bytes_with_tmp(
+    path: &Path,
+    tmp_path: &Path,
+    bytes: &[u8],
+    owner_only_unix: bool,
+) -> Result<(), String> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create directory {}: {e}", parent.display()))?;
+    }
+
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    if owner_only_unix {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+
+    let mut file = opts
+        .open(tmp_path)
+        .map_err(|e| format!("failed to create temp file {}: {e}", tmp_path.display()))?;
+
+    let write_result = (|| -> Result<(), String> {
+        file.write_all(bytes)
+            .and_then(|_| file.sync_all())
+            .map_err(|e| format!("failed to write temp file {}: {e}", tmp_path.display()))?;
+        drop(file);
+
+        #[cfg(unix)]
+        if owner_only_unix {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(tmp_path, fs::Permissions::from_mode(0o600)).map_err(|e| {
+                format!(
+                    "failed to enforce 0o600 permissions on {}: {e}",
+                    tmp_path.display()
+                )
+            })?;
+        }
+
+        fs::rename(tmp_path, path).map_err(|e| {
+            format!(
+                "failed to rename {} -> {}: {e}",
+                tmp_path.display(),
+                path.display()
+            )
+        })
+    })();
+
+    if write_result.is_err() {
+        let _ = fs::remove_file(tmp_path);
+    }
+    write_result
+}
+
+/// Atomically writes `bytes` to `path` using a unique temp file in the target directory
+/// (`create_new` + `sync_all` + `rename` + cleanup on error).
+pub fn atomic_write_bytes(path: &Path, bytes: &[u8], owner_only_unix: bool) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| format!("invalid target filename: {}", path.display()))?;
+    let seq = ATOMIC_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
+    atomic_write_bytes_with_tmp(path, &tmp_path, bytes, owner_only_unix)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn unique_temp_dir(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = env::temp_dir().join(format!(
+            "verity-fs-util-{label}-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn resolve_verity_home_prefers_verity_home_then_home_then_windows_fallbacks() {
+        assert_eq!(
+            resolve_verity_home_from_env(
+                Some("/custom/verity"),
+                Some("/Users/alice"),
+                Some("C:\\Users\\alice"),
+                Some("C:"),
+                Some("\\Users\\bob"),
+            ),
+            PathBuf::from("/custom/verity")
+        );
+        assert_eq!(
+            resolve_verity_home_from_env(Some("  "), Some("/Users/alice"), None, None, None),
+            PathBuf::from("/Users/alice").join(".verity")
+        );
+        assert_eq!(
+            resolve_verity_home_from_env(None, None, Some("C:\\Users\\alice"), None, None),
+            PathBuf::from("C:\\Users\\alice").join(".verity")
+        );
+        assert_eq!(
+            resolve_verity_home_from_env(None, None, None, Some("C:"), Some("\\Users\\alice")),
+            PathBuf::from("C:\\Users\\alice").join(".verity")
+        );
+        assert_eq!(
+            resolve_verity_home_from_env(None, None, None, None, None),
+            PathBuf::from(".verity")
+        );
+    }
+
+    #[test]
+    fn atomic_write_bytes_creates_file_enforces_owner_only_and_cleans_up_on_error() {
+        let dir = unique_temp_dir("atomic");
+        let target = dir.join("nested").join("secret.json");
+        atomic_write_bytes(&target, b"{\"ok\":true}", true).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"{\"ok\":true}");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        // Renaming onto an existing directory fails and cleans up the temp file.
+        let blocking_dir = dir.join("is-a-dir");
+        fs::create_dir_all(&blocking_dir).unwrap();
+        let err = atomic_write_bytes(&blocking_dir, b"data", false).unwrap_err();
+        assert!(!err.is_empty());
+        let leftovers: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "temp file must be cleaned up on error"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

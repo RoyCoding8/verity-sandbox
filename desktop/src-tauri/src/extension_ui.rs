@@ -2,6 +2,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::time::{Duration, Instant};
+use verity_core::extension_ui_core::{
+    parse_timeout_ms_f64, validate_dialog_answer_kind, DialogAnswerKind, DialogKindCore,
+};
 use verity_core::json::{to_json_string, JsonValue};
 
 /// Branded identifier for an Extension UI dialog request.
@@ -41,21 +44,25 @@ pub enum DialogKind {
 
 impl DialogKind {
     pub fn parse(raw: &str) -> Result<Self, ExtensionUiError> {
-        match raw {
-            "select" => Ok(Self::Select),
-            "confirm" => Ok(Self::Confirm),
-            "input" => Ok(Self::Input),
-            "editor" => Ok(Self::Editor),
-            other => Err(ExtensionUiError::UnsupportedKind(other.to_string())),
+        match DialogKindCore::parse(raw) {
+            Some(DialogKindCore::Select) => Ok(Self::Select),
+            Some(DialogKindCore::Confirm) => Ok(Self::Confirm),
+            Some(DialogKindCore::Input) => Ok(Self::Input),
+            Some(DialogKindCore::Editor) => Ok(Self::Editor),
+            None => Err(ExtensionUiError::UnsupportedKind(raw.to_string())),
         }
     }
 
     pub fn as_str(&self) -> &'static str {
+        self.to_core().as_str()
+    }
+
+    fn to_core(self) -> DialogKindCore {
         match self {
-            Self::Select => "select",
-            Self::Confirm => "confirm",
-            Self::Input => "input",
-            Self::Editor => "editor",
+            Self::Select => DialogKindCore::Select,
+            Self::Confirm => DialogKindCore::Confirm,
+            Self::Input => DialogKindCore::Input,
+            Self::Editor => DialogKindCore::Editor,
         }
     }
 }
@@ -77,6 +84,16 @@ pub enum ExtensionUiAnswer {
     Cancelled,
     Confirmed(bool),
     Value(String),
+}
+
+impl ExtensionUiAnswer {
+    fn answer_kind(&self) -> DialogAnswerKind {
+        match self {
+            Self::Cancelled => DialogAnswerKind::Cancelled,
+            Self::Confirmed(_) => DialogAnswerKind::Confirmed,
+            Self::Value(_) => DialogAnswerKind::Value,
+        }
+    }
 }
 
 /// Validated response ready to be serialized as a Pi `extension_ui_response` JSONL line.
@@ -203,11 +220,11 @@ pub fn parse_extension_ui_request(
         .or_else(|| val.get("timeoutMs"))
         .or_else(|| val.get("timeout"))
         .and_then(|v| match v {
-            JsonValue::Number(n) if *n > 0.0 && n.is_finite() => Some(*n as u64),
+            JsonValue::Number(n) => parse_timeout_ms_f64(*n),
             _ => None,
         });
 
-    let deadline = timeout_ms.map(|ms| now + Duration::from_millis(ms));
+    let deadline = timeout_ms.and_then(|ms| now.checked_add(Duration::from_millis(ms)));
 
     Ok(PendingDialog {
         id,
@@ -443,24 +460,21 @@ fn validate_answer(
     dialog: &PendingDialog,
     answer: &ExtensionUiAnswer,
 ) -> Result<(), ExtensionUiError> {
-    match (dialog.kind, answer) {
-        (_, ExtensionUiAnswer::Cancelled) => Ok(()),
-        (DialogKind::Confirm, ExtensionUiAnswer::Confirmed(_)) => Ok(()),
-        (DialogKind::Select, ExtensionUiAnswer::Value(val)) => {
-            if !dialog.options.is_empty() && !dialog.options.iter().any(|opt| opt == val) {
-                return Err(ExtensionUiError::InvalidSelection {
-                    id: dialog.id.clone(),
-                    value: val.clone(),
-                });
-            }
-            Ok(())
-        }
-        (DialogKind::Input | DialogKind::Editor, ExtensionUiAnswer::Value(_)) => Ok(()),
-        (kind, _) => Err(ExtensionUiError::InvalidAnswerForKind {
+    if !validate_dialog_answer_kind(dialog.kind.to_core(), answer.answer_kind()) {
+        return Err(ExtensionUiError::InvalidAnswerForKind {
             id: dialog.id.clone(),
-            kind,
-        }),
+            kind: dialog.kind,
+        });
     }
+    if let (DialogKind::Select, ExtensionUiAnswer::Value(val)) = (dialog.kind, answer) {
+        if !dialog.options.is_empty() && !dialog.options.iter().any(|opt| opt == val) {
+            return Err(ExtensionUiError::InvalidSelection {
+                id: dialog.id.clone(),
+                value: val.clone(),
+            });
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -660,6 +674,18 @@ mod tests {
         assert_eq!(dialog.title.as_deref(), Some("Choose"));
         assert_eq!(dialog.options, vec!["a".to_string(), "b".to_string()]);
         assert!(dialog.deadline.is_some());
+    }
+
+    #[test]
+    fn huge_timeout_does_not_panic_and_clears_deadline() {
+        let now = Instant::now();
+        let raw = parse_json(
+            r#"{"type":"extension_ui_request","id":"req-huge","method":"confirm","title":"Huge","timeout":1e20}"#,
+        )
+        .unwrap();
+        let dialog = parse_extension_ui_request(&raw, now).unwrap();
+        assert_eq!(dialog.id.as_str(), "req-huge");
+        assert_eq!(dialog.deadline, None);
     }
 
     #[test]

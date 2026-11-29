@@ -1,12 +1,14 @@
 pub mod check_policy;
 #[cfg(not(verus_only))]
 pub mod delegation;
+pub mod extension_ui_core;
 pub mod git_parse;
 pub mod handoff;
 pub mod hygiene;
 pub mod json;
 pub mod mcp;
 pub mod provider;
+pub mod restore_policy;
 pub mod scope;
 pub mod session;
 pub mod types;

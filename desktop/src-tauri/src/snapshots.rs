@@ -1,4 +1,5 @@
-use crate::projects::{default_verity_home, normalize_project_path};
+use crate::fs_util::{atomic_write_bytes_with_tmp, default_verity_home};
+use crate::projects::normalize_project_path;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -8,13 +9,16 @@ use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
+use verity_core::restore_policy::{
+    collect_ancestors as collect_ancestor_strings, is_legacy_checkpoint, paths_overlap,
+    resolved_session_id,
+};
 use verity_core::types::sha256_bytes;
 
 static SNAPSHOT_GIT_LOCK: Mutex<()> = Mutex::new(());
 static CHECKPOINT_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 const SHADOW_GIT_EXCLUDE: &str = ".git/\ntarget/\nnode_modules/\n.worktrees/\ndist/\n";
-const UNRESOLVED_SESSION_ID: &str = "default-session";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -149,21 +153,16 @@ fn meta_opt(path: &Path, ctx: &str) -> Result<Option<fs::Metadata>, String> {
 }
 
 fn collect_ancestors(rel_path: &str) -> Vec<(String, PathBuf)> {
-    let parts: Vec<&str> = rel_path.split('/').collect();
-    if parts.len() <= 1 {
-        return Vec::new();
-    }
-    let mut out = Vec::with_capacity(parts.len() - 1);
-    let (mut rel, mut buf) = (String::new(), PathBuf::new());
-    for part in &parts[..parts.len() - 1] {
-        if !rel.is_empty() {
-            rel.push('/');
-        }
-        rel.push_str(part);
-        buf.push(part);
-        out.push((rel.clone(), buf.clone()));
-    }
-    out
+    collect_ancestor_strings(rel_path)
+        .into_iter()
+        .map(|anc| {
+            let mut buf = PathBuf::new();
+            for seg in anc.split('/') {
+                buf.push(seg);
+            }
+            (anc, buf)
+        })
+        .collect()
 }
 
 fn clean_git_command() -> Command {
@@ -611,19 +610,13 @@ fn check_stale_redo(
     shadow: &Path,
     expected_tree_oid: &str,
     affected: &HashSet<String>,
-    affected_ancestors: &HashSet<String>,
 ) -> Result<(), String> {
     let expected = validate_tree_oid(expected_tree_oid)?;
     verify_tree_exists(shadow, &expected)?;
     let current = capture_snapshot_in(project, shadow)?;
     for (_, changed) in diff_trees(shadow, &expected, &current)? {
         let key = fs_key(&changed);
-        if affected.contains(&key)
-            || affected_ancestors.contains(&key)
-            || collect_ancestors(&changed)
-                .iter()
-                .any(|(anc, _)| affected.contains(&fs_key(anc)))
-        {
+        if affected.iter().any(|path| paths_overlap(path, &key)) {
             return Err(format!(
                 "stale redo: affected path '{changed}' changed after revert"
             ));
@@ -640,27 +633,20 @@ fn redo_targeted_revert_locked(
     expected_tree_oid: Option<&str>,
 ) -> Result<Vec<String>, String> {
     let redo_tree_oid = validate_tree_oid(redo_tree_oid)?;
-    if files.is_empty() {
-        return Ok(Vec::new());
-    }
     verify_tree_exists(shadow, &redo_tree_oid)?;
 
-    let (mut seen, mut validated, mut affected_ancestors) = (
-        HashSet::new(),
-        Vec::with_capacity(files.len()),
-        HashSet::new(),
-    );
+    let (mut seen, mut validated) = (HashSet::new(), Vec::with_capacity(files.len()));
     for f in files {
         let buf = validate_rel_path(f)?;
         if seen.insert(fs_key(f)) {
-            for (anc, _) in collect_ancestors(f) {
-                affected_ancestors.insert(fs_key(&anc));
-            }
             validated.push((f.clone(), buf));
         }
     }
     if let Some(expected) = expected_tree_oid {
-        check_stale_redo(project, shadow, expected, &seen, &affected_ancestors)?;
+        check_stale_redo(project, shadow, expected, &seen)?;
+    }
+    if validated.is_empty() {
+        return Ok(Vec::new());
     }
 
     let redo_entries = list_tree_entries(shadow, &redo_tree_oid)?;
@@ -708,10 +694,6 @@ pub fn redo_targeted_revert_checked(
     files: &[String],
     expected_tree_oid: Option<&str>,
 ) -> Result<Vec<String>, String> {
-    if files.is_empty() {
-        validate_tree_oid(redo_tree_oid)?;
-        return Ok(Vec::new());
-    }
     let _guard = SNAPSHOT_GIT_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let (project, shadow) = ensure_shadow_git_dir(project_dir)?;
     redo_targeted_revert_locked(&project, &shadow, redo_tree_oid, files, expected_tree_oid)
@@ -742,33 +724,32 @@ fn now_epoch_secs_string() -> String {
         .unwrap_or_else(|_| "0".into())
 }
 
-fn load_checkpoint_store_unlocked(project_dir: &Path) -> CheckpointStore {
-    fs::read_to_string(checkpoints_path_for_project(project_dir))
-        .ok()
-        .and_then(|raw| serde_json::from_str(&raw).ok())
-        .unwrap_or_default()
+fn load_checkpoint_store_unlocked(project_dir: &Path) -> Result<CheckpointStore, String> {
+    let path = checkpoints_path_for_project(project_dir);
+    match fs::read_to_string(&path) {
+        Ok(raw) => serde_json::from_str(&raw)
+            .map_err(|e| format!("failed to parse checkpoints file {}: {e}", path.display())),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(CheckpointStore::default()),
+        Err(e) => Err(format!(
+            "failed to read checkpoints file {}: {e}",
+            path.display()
+        )),
+    }
 }
 
 pub fn load_checkpoint_store(project_dir: &Path) -> CheckpointStore {
     let _guard = SNAPSHOT_GIT_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-    load_checkpoint_store_unlocked(project_dir)
+    load_checkpoint_store_unlocked(project_dir).unwrap_or_default()
 }
 
 pub fn save_checkpoint_store(project_dir: &Path, store: &CheckpointStore) -> Result<(), String> {
     let path = checkpoints_path_for_project(project_dir);
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("failed to create checkpoint directory: {e}"))?;
-    }
     let json = serde_json::to_string_pretty(store)
         .map_err(|e| format!("failed to serialize checkpoints: {e}"))?;
     let seq = CHECKPOINT_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let tmp = path.with_extension(format!("json.tmp.{}.{seq}", std::process::id()));
-    fs::write(&tmp, json).map_err(|e| format!("failed to write temp checkpoints file: {e}"))?;
-    fs::rename(&tmp, &path).map_err(|e| {
-        let _ = fs::remove_file(&tmp);
-        format!("failed to commit checkpoints file: {e}")
-    })
+    atomic_write_bytes_with_tmp(&path, &tmp, json.as_bytes(), false)
+        .map_err(|e| format!("failed to write temp checkpoints file: {e}"))
 }
 
 pub fn record_turn_checkpoint(
@@ -781,7 +762,7 @@ pub fn record_turn_checkpoint(
 ) -> Result<TurnCheckpoint, String> {
     let tree_oid = validate_tree_oid(&tree_oid)?;
     let _guard = SNAPSHOT_GIT_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-    let mut store = load_checkpoint_store_unlocked(project_dir);
+    let mut store = load_checkpoint_store_unlocked(project_dir)?;
     let cp = TurnCheckpoint {
         session_id,
         entry_id,
@@ -810,7 +791,7 @@ pub fn save_last_redo(
             .to_string(),
     );
     let _guard = SNAPSHOT_GIT_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-    let mut store = load_checkpoint_store_unlocked(project_dir);
+    let mut store = load_checkpoint_store_unlocked(project_dir)?;
     store.last_redo = Some(LastRedoState {
         redo_tree_oid,
         files,
@@ -825,7 +806,7 @@ pub fn redo_last_revert(
     session_id: Option<&str>,
 ) -> Result<Vec<String>, String> {
     let _guard = SNAPSHOT_GIT_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-    let mut store = load_checkpoint_store_unlocked(project_dir);
+    let mut store = load_checkpoint_store_unlocked(project_dir)?;
     let redo = store
         .last_redo
         .as_ref()
@@ -857,20 +838,6 @@ pub fn redo_last_revert(
     Ok(restored)
 }
 
-fn resolved_session_id(session_id: &str) -> Option<&str> {
-    let trimmed = session_id.trim();
-    (!trimmed.is_empty() && trimmed != UNRESOLVED_SESSION_ID).then_some(trimmed)
-}
-
-fn is_legacy_checkpoint(checkpoint: &TurnCheckpoint) -> bool {
-    checkpoint
-        .entry_id
-        .strip_prefix("turn-")
-        .is_some_and(|number| {
-            !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit())
-        })
-}
-
 /// Match Pi's entry identity across the lineage. Older checkpoints stored local ordinals, so
 /// their prompt previews can identify a possible missing binding but cannot select a snapshot.
 pub fn find_checkpoint_with_lineage(
@@ -885,9 +852,9 @@ pub fn find_checkpoint_with_lineage(
             .any(|id| id == checkpoint.session_id.trim())
             && validate_tree_oid(&checkpoint.tree_oid).is_ok()
     });
-    let mut exact = checkpoints
-        .clone()
-        .filter(|checkpoint| !is_legacy_checkpoint(checkpoint) && checkpoint.entry_id == entry_id);
+    let mut exact = checkpoints.clone().filter(|checkpoint| {
+        !is_legacy_checkpoint(&checkpoint.entry_id) && checkpoint.entry_id == entry_id
+    });
     if let Some(checkpoint) = exact.next() {
         return if exact.next().is_none() {
             Ok(Some(checkpoint.clone()))
@@ -897,7 +864,7 @@ pub fn find_checkpoint_with_lineage(
     }
 
     if checkpoints.into_iter().any(|checkpoint| {
-        is_legacy_checkpoint(checkpoint)
+        is_legacy_checkpoint(&checkpoint.entry_id)
             && prompt_preview.is_none_or(|prompt| {
                 checkpoint.prompt_preview.is_empty() || checkpoint.prompt_preview == prompt
             })
@@ -1458,5 +1425,37 @@ pub(crate) mod tests {
         assert!(cmd
             .get_envs()
             .any(|(k, v)| k == "GIT_TERMINAL_PROMPT" && v == Some(std::ffi::OsStr::new("0"))));
+    }
+
+    #[test]
+    fn mutating_checkpoint_ops_propagate_corrupt_store_without_overwriting() {
+        let env = TestEnv::new("corrupt-store", false);
+        env.write("a.txt", "v1");
+        let oid = env.capture();
+        let cp_path = checkpoints_path_for_project(&env.project);
+        fs::create_dir_all(cp_path.parent().unwrap()).unwrap();
+        fs::write(&cp_path, "{not valid json").unwrap();
+
+        assert!(record_turn_checkpoint(
+            &env.project,
+            "sess-1".into(),
+            "e-1".into(),
+            Some(0),
+            "prompt".into(),
+            oid.clone(),
+        )
+        .is_err());
+        assert!(save_last_redo(&env.project, oid.clone(), vec![], oid, "sess-1").is_err());
+        assert!(redo_last_revert(&env.project, Some("sess-1")).is_err());
+        assert_eq!(fs::read_to_string(&cp_path).unwrap(), "{not valid json");
+    }
+
+    #[test]
+    fn empty_files_redo_still_verifies_tree_oid_exists() {
+        let env = TestEnv::new("empty-redo-check", false);
+        env.write("a.txt", "v1");
+        let _ = env.capture();
+        let missing_oid = "a".repeat(40);
+        assert!(redo_targeted_revert_checked(&env.project, &missing_oid, &[], None).is_err());
     }
 }

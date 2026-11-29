@@ -1,0 +1,161 @@
+//! Pure restore-policy helpers shared between the desktop snapshot engine and Kani proofs.
+
+/// Unresolved placeholder session IDs that must never own a revert/redo checkpoint.
+pub const UNRESOLVED_SESSION_IDS: &[&str] = &["default-session", "session-new", "session-revert"];
+
+/// Returns `Some(trimmed)` if `session_id` represents a real resolved session identity,
+/// or `None` if it is empty/whitespace or one of the unresolved placeholder IDs.
+pub fn resolved_session_id(session_id: &str) -> Option<&str> {
+    let trimmed = session_id.trim_ascii();
+    match trimmed {
+        "" | "default-session" | "session-new" | "session-revert" => None,
+        _ => Some(trimmed),
+    }
+}
+
+/// Collects all strict ancestor directory paths of `rel_path`, splitting on both `/` and `\`
+/// and normalizing output separators to `/`.
+pub fn collect_ancestors(rel_path: &str) -> Vec<String> {
+    let parts: Vec<&str> = rel_path
+        .split(['/', '\\'])
+        .filter(|segment| !segment.is_empty())
+        .collect();
+    if parts.len() <= 1 {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(parts.len() - 1);
+    let mut rel = String::new();
+    for part in &parts[..parts.len() - 1] {
+        if !rel.is_empty() {
+            rel.push('/');
+        }
+        rel.push_str(part);
+        out.push(rel.clone());
+    }
+    out
+}
+
+/// Returns `true` iff `a` and `b` refer to the same relative path or one is an ancestor of the
+/// other, comparing component-wise across both `/` and `\` separators with zero allocations.
+///
+/// Empty or separator-only paths never overlap any path.
+pub fn paths_overlap(a: &str, b: &str) -> bool {
+    paths_overlap_bytes(a.as_bytes(), b.as_bytes())
+}
+
+fn is_path_sep(b: u8) -> bool {
+    b == b'/' || b == b'\\'
+}
+
+/// Zero-allocation single-loop byte-slice core of [`paths_overlap`].
+/// Safe for UTF-8 because ASCII `/` (`0x2F`) and `\` (`0x5C`) never appear inside multibyte
+/// UTF-8 sequences.
+pub fn paths_overlap_bytes(a: &[u8], b: &[u8]) -> bool {
+    let mut ia = 0usize;
+    let mut ib = 0usize;
+    let mut in_seg = false;
+    let mut matched_any = false;
+
+    // Upper bound: skipping separators + matching bytes + closing matched segments
+    // takes at most `a.len() + b.len()` steps, plus 1 final step to observe EOF.
+    let max_steps = a.len().saturating_add(b.len()).saturating_add(1);
+    for _ in 0..max_steps {
+        if !in_seg {
+            if ia < a.len() && is_path_sep(a[ia]) {
+                ia += 1;
+                continue;
+            }
+            if ib < b.len() && is_path_sep(b[ib]) {
+                ib += 1;
+                continue;
+            }
+            if ia >= a.len() || ib >= b.len() {
+                return matched_any;
+            }
+            if a[ia] != b[ib] {
+                return false;
+            }
+            ia += 1;
+            ib += 1;
+            in_seg = true;
+        } else {
+            let end_a = ia >= a.len() || is_path_sep(a[ia]);
+            let end_b = ib >= b.len() || is_path_sep(b[ib]);
+            if end_a && end_b {
+                matched_any = true;
+                in_seg = false;
+            } else if end_a || end_b {
+                return false;
+            } else {
+                if a[ia] != b[ib] {
+                    return false;
+                }
+                ia += 1;
+                ib += 1;
+            }
+        }
+    }
+    matched_any
+}
+
+/// Returns `true` iff `entry_id` uses the legacy ordinal format `turn-<digits>`.
+pub fn is_legacy_checkpoint(entry_id: &str) -> bool {
+    entry_id
+        .strip_prefix("turn-")
+        .is_some_and(|number| !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolved_session_id_rejects_empty_and_placeholders() {
+        for bad in [
+            "",
+            "   ",
+            "default-session",
+            " default-session ",
+            "session-new",
+            "session-revert",
+        ] {
+            assert_eq!(resolved_session_id(bad), None, "should reject {bad:?}");
+        }
+        assert_eq!(resolved_session_id("sess-1"), Some("sess-1"));
+        assert_eq!(resolved_session_id("  Parent  "), Some("Parent"));
+    }
+
+    #[test]
+    fn collect_ancestors_handles_forward_and_backslashes() {
+        assert_eq!(collect_ancestors(""), Vec::<String>::new());
+        assert_eq!(collect_ancestors("file.txt"), Vec::<String>::new());
+        assert_eq!(collect_ancestors("a/b/c.txt"), vec!["a", "a/b"]);
+        assert_eq!(collect_ancestors("a\\b\\c.txt"), vec!["a", "a/b"]);
+        assert_eq!(collect_ancestors("a\\b/c\\d.rs"), vec!["a", "a/b", "a/b/c"]);
+    }
+
+    #[test]
+    fn paths_overlap_is_reflexive_symmetric_and_separator_invariant() {
+        assert!(!paths_overlap("", ""));
+        assert!(!paths_overlap("", "a"));
+        assert!(!paths_overlap("/", "a"));
+        assert!(!paths_overlap("a/b", "a/bc"));
+        assert!(!paths_overlap("a/b", "a/c"));
+
+        assert!(paths_overlap("a/b", "a/b"));
+        assert!(paths_overlap("a/b", "a\\b"));
+        assert!(paths_overlap("a/b", "a\\b\\c.txt"));
+        assert!(paths_overlap("a\\b\\c.txt", "a/b"));
+        assert!(paths_overlap("a", "a/b/c"));
+    }
+
+    #[test]
+    fn is_legacy_checkpoint_matches_only_turn_digits() {
+        assert!(is_legacy_checkpoint("turn-0"));
+        assert!(is_legacy_checkpoint("turn-123"));
+        assert!(!is_legacy_checkpoint("turn-"));
+        assert!(!is_legacy_checkpoint("turn-1a"));
+        assert!(!is_legacy_checkpoint("entry-1"));
+        assert!(!is_legacy_checkpoint(""));
+    }
+}

@@ -1,15 +1,15 @@
+use crate::fs_util::atomic_write_bytes;
+pub use crate::fs_util::default_verity_home;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::env;
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, ErrorKind};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::UNIX_EPOCH;
 use verity_core::json::{parse_json, JsonValue};
 
-static PROJECTS_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 static PROJECTS_WRITE_LOCK: Mutex<()> = Mutex::new(());
 static SESSION_META_WRITE_LOCK: Mutex<()> = Mutex::new(());
 
@@ -59,21 +59,6 @@ fn non_empty_env(var: &str) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-/// Resolves the Verity config directory, respecting `VERITY_HOME` first for deterministic tests,
-/// otherwise falling back to `~/.verity`.
-pub fn default_verity_home() -> PathBuf {
-    if let Some(vh) = non_empty_env("VERITY_HOME") {
-        return PathBuf::from(vh);
-    }
-    if let Some(home) = non_empty_env("HOME").or_else(|| non_empty_env("USERPROFILE")) {
-        return PathBuf::from(home).join(".verity");
-    }
-    if let (Some(drive), Some(path)) = (non_empty_env("HOMEDRIVE"), non_empty_env("HOMEPATH")) {
-        return PathBuf::from(format!("{}{}", drive, path)).join(".verity");
-    }
-    PathBuf::from(".verity")
-}
-
 /// Default path for the persistent project registry (`~/.verity/projects.json` or `$VERITY_HOME/projects.json`).
 pub fn default_projects_store_path() -> PathBuf {
     default_verity_home().join("projects.json")
@@ -107,11 +92,6 @@ pub fn load_archived_session_ids_from(meta_path: &Path) -> HashSet<String> {
         .unwrap_or_default()
 }
 
-/// Loads archived session IDs from `~/.verity/session-meta.json` (respecting `VERITY_HOME`).
-pub fn load_archived_session_ids() -> HashSet<String> {
-    load_archived_session_ids_from(&default_session_meta_path())
-}
-
 /// Atomically updates the archived flag for `session_id` at an explicit `session-meta.json` path.
 pub fn set_session_archived_at(
     meta_path: &Path,
@@ -139,54 +119,33 @@ pub fn set_session_archived_at(
         archived_session_ids: sorted,
     };
 
-    if let Some(parent) = meta_path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("failed to create session meta dir: {}", e))?;
-    }
     let json = serde_json::to_string_pretty(&store)
         .map_err(|e| format!("failed to serialize session meta: {}", e))?;
-    let n = PROJECTS_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp_name = format!(
-        ".{}.tmp.{}.{}",
-        meta_path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("session-meta.json"),
-        std::process::id(),
-        n
-    );
-    let tmp_path = meta_path.with_file_name(tmp_name);
-    fs::write(&tmp_path, json.as_bytes())
-        .map_err(|e| format!("failed to write temporary session meta: {}", e))?;
-    fs::rename(&tmp_path, meta_path).map_err(|e| {
-        let _ = fs::remove_file(&tmp_path);
-        format!("failed to commit session meta: {}", e)
-    })?;
+    atomic_write_bytes(meta_path, json.as_bytes(), false)
+        .map_err(|e| format!("failed to persist session meta: {}", e))?;
     Ok(set)
 }
 
-/// Persists the archived flag for `session_id` in `~/.verity/session-meta.json` (respecting `VERITY_HOME`).
-pub fn set_session_archived(session_id: &str, archived: bool) -> Result<(), String> {
-    set_session_archived_at(&default_session_meta_path(), session_id, archived).map(|_| ())
-}
-
-fn is_in_project_local_pi_sessions(canon_file: &Path) -> bool {
-    let Some(parent) = canon_file.parent() else {
-        return false;
-    };
-    let Some(grandparent) = parent.parent() else {
-        return false;
-    };
-    parent.file_name().and_then(|n| n.to_str()) == Some("sessions")
-        && grandparent.file_name().and_then(|n| n.to_str()) == Some(".pi")
+fn project_local_pi_sessions_owner(canon_parent: &Path) -> Option<&Path> {
+    let dot_pi = canon_parent.parent()?;
+    let project_dir = dot_pi.parent()?;
+    if canon_parent.file_name().and_then(|n| n.to_str()) == Some("sessions")
+        && dot_pi.file_name().and_then(|n| n.to_str()) == Some(".pi")
+    {
+        Some(project_dir)
+    } else {
+        None
+    }
 }
 
 /// Safely deletes a Pi `.jsonl` session file after verifying it resides inside Pi's sessions
-/// directory or a project-local `.pi/sessions/` directory. Returns `Ok(true)` if deleted,
+/// directory or a registered project's `.pi/sessions/` directory. Symlinks are unlinked
+/// directly without following or deleting their targets. Returns `Ok(true)` if deleted,
 /// `Ok(false)` if the file did not exist or `session_path` was empty.
 pub fn delete_session_file_with_root(
     session_path: &str,
     pi_sessions_root: Option<&Path>,
+    registry: Option<&ProjectRegistry>,
 ) -> Result<bool, String> {
     let trimmed = session_path.trim();
     if trimmed.is_empty() {
@@ -203,35 +162,53 @@ pub fn delete_session_file_with_root(
             trimmed
         ));
     }
-    if !path.exists() {
-        return Ok(false);
-    }
-    if !path.is_file() {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(format!("failed to inspect session file path: {}", e)),
+    };
+    let is_symlink = meta.file_type().is_symlink();
+    if !is_symlink && !meta.is_file() {
         return Err(format!("session path is not a regular file: {}", trimmed));
     }
-    let canon_file = fs::canonicalize(path)
-        .map_err(|e| format!("failed to canonicalize session file path: {}", e))?;
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| format!("session path has no filename: {}", trimmed))?;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let canon_parent = fs::canonicalize(parent)
+        .map_err(|e| format!("failed to canonicalize session parent directory: {}", e))?;
+    let target = canon_parent.join(file_name);
 
     let in_global_root = pi_sessions_root
         .and_then(|root| fs::canonicalize(root).ok())
-        .is_some_and(|canon_root| canon_file.starts_with(&canon_root));
-    let in_project_local = is_in_project_local_pi_sessions(&canon_file);
+        .is_some_and(|canon_root| canon_parent.starts_with(&canon_root));
+    let in_project_local =
+        project_local_pi_sessions_owner(&canon_parent).is_some_and(|owner| match registry {
+            Some(reg) => reg
+                .projects
+                .iter()
+                .any(|p| normalize_project_path(Path::new(&p.path)) == owner),
+            None => true,
+        });
 
     if !in_global_root && !in_project_local {
         return Err(format!(
             "refusing to delete file outside Pi sessions directory: {}",
-            canon_file.display()
+            target.display()
         ));
     }
 
-    fs::remove_file(&canon_file).map_err(|e| format!("failed to delete session file: {}", e))?;
+    fs::remove_file(&target).map_err(|e| format!("failed to delete session file: {}", e))?;
     Ok(true)
 }
 
 /// Safely deletes a Pi `.jsonl` session file using the default Pi sessions root.
 pub fn delete_session_file(session_path: &str) -> Result<bool, String> {
     let global_root = default_pi_sessions_root();
-    delete_session_file_with_root(session_path, global_root.as_deref())
+    delete_session_file_with_root(session_path, global_root.as_deref(), None)
 }
 
 /// Canonicalizes a path if possible, falling back to the original path if it cannot be canonicalized.
@@ -322,29 +299,10 @@ impl ProjectRegistry {
         let _guard = PROJECTS_WRITE_LOCK
             .lock()
             .expect("projects write lock poisoned");
-        if let Some(parent) = store_path.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("failed to create projects store dir: {}", e))?;
-        }
         let json = serde_json::to_string_pretty(self)
             .map_err(|e| format!("failed to serialize projects store: {}", e))?;
-        let n = PROJECTS_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let tmp_name = format!(
-            ".{}.tmp.{}.{}",
-            store_path
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("projects.json"),
-            std::process::id(),
-            n
-        );
-        let tmp_path = store_path.with_file_name(tmp_name);
-        fs::write(&tmp_path, json.as_bytes())
-            .map_err(|e| format!("failed to write temporary projects store: {}", e))?;
-        fs::rename(&tmp_path, store_path).map_err(|e| {
-            let _ = fs::remove_file(&tmp_path);
-            format!("failed to commit projects store: {}", e)
-        })
+        atomic_write_bytes(store_path, json.as_bytes(), false)
+            .map_err(|e| format!("failed to persist projects store: {}", e))
     }
 
     /// Returns the currently active `PiProject`, if any.
@@ -455,36 +413,6 @@ pub fn load_or_init_projects(store_path: &Path, default_cwd: &Path) -> ProjectRe
     registry
 }
 
-/// Convenience wrapper for `add_project` that loads, mutates, and persists `store_path`.
-pub fn add_project(store_path: &Path, path: &Path) -> Result<(ProjectRegistry, PiProject), String> {
-    let mut reg = ProjectRegistry::load(store_path).unwrap_or_default();
-    let project = reg.add_project(path)?;
-    reg.save_atomic(store_path)?;
-    Ok((reg, project))
-}
-
-/// Convenience wrapper for `remove_project` that loads, mutates, and persists `store_path`.
-pub fn remove_project(
-    store_path: &Path,
-    path: &Path,
-) -> Result<(ProjectRegistry, Option<PiProject>), String> {
-    let mut reg = ProjectRegistry::load(store_path).unwrap_or_default();
-    let (_, _, next_active) = reg.remove_project(path)?;
-    reg.save_atomic(store_path)?;
-    Ok((reg, next_active))
-}
-
-/// Convenience wrapper for `set_active_project` that loads, mutates, and persists `store_path`.
-pub fn set_active_project(
-    store_path: &Path,
-    path: &Path,
-) -> Result<(ProjectRegistry, PiProject), String> {
-    let mut reg = ProjectRegistry::load(store_path).unwrap_or_default();
-    let project = reg.set_active_project(path)?;
-    reg.save_atomic(store_path)?;
-    Ok((reg, project))
-}
-
 // ============================================================
 // Pi Disk Session Scanner & Live Session Merging
 // ============================================================
@@ -523,18 +451,6 @@ pub fn default_pi_sessions_root() -> Option<PathBuf> {
         })
 }
 
-/// Scans Pi `.jsonl` session files on disk for a specific project `cwd`, tagging archived state.
-pub fn scan_project_sessions(project_id: &str, project_cwd: &Path) -> Vec<PiSessionSummary> {
-    let global_root = default_pi_sessions_root();
-    let archived_ids = load_archived_session_ids();
-    scan_project_sessions_with_root_and_archived(
-        project_id,
-        project_cwd,
-        global_root.as_deref(),
-        &archived_ids,
-    )
-}
-
 /// Scans Pi `.jsonl` session files on disk for a specific project `cwd` with an explicit archived set.
 pub fn scan_project_sessions_with_archived(
     project_id: &str,
@@ -547,22 +463,6 @@ pub fn scan_project_sessions_with_archived(
         project_cwd,
         global_root.as_deref(),
         archived_ids,
-    )
-}
-
-/// Scans Pi `.jsonl` session files from `<project>/.pi/sessions/` and `<pi_sessions_root>/<encoded-cwd>/`
-/// (plus any other `<pi_sessions_root>/*/` subdirectories whose session header `cwd` matches `project_cwd`).
-pub fn scan_project_sessions_with_root(
-    project_id: &str,
-    project_cwd: &Path,
-    pi_sessions_root: Option<&Path>,
-) -> Vec<PiSessionSummary> {
-    let archived_ids = load_archived_session_ids();
-    scan_project_sessions_with_root_and_archived(
-        project_id,
-        project_cwd,
-        pi_sessions_root,
-        &archived_ids,
     )
 }
 
@@ -793,50 +693,54 @@ mod tests {
         fs::create_dir_all(&proj_a).unwrap();
         fs::create_dir_all(&proj_b).unwrap();
 
-        let reg = load_or_init_projects(&store_path, &proj_a);
+        let mut reg = load_or_init_projects(&store_path, &proj_a);
         assert_eq!(reg.projects.len(), 1);
         assert_eq!(reg.projects[0].name, "alpha");
         assert!(store_path.is_file());
 
         // Adding the same project again (even via non-canonical path) deduplicates.
         let non_canonical_a = proj_a.join(".").join("../alpha");
-        let (reg2, added_a) = add_project(&store_path, &non_canonical_a).unwrap();
-        assert_eq!(reg2.projects.len(), 1);
+        let added_a = reg.add_project(&non_canonical_a).unwrap();
+        reg.save_atomic(&store_path).unwrap();
+        assert_eq!(reg.projects.len(), 1);
         assert_eq!(added_a.id, reg.projects[0].id);
 
         // Adding a second project persists both and activates beta.
-        let (reg3, added_b) = add_project(&store_path, &proj_b).unwrap();
-        assert_eq!(reg3.projects.len(), 2);
+        let added_b = reg.add_project(&proj_b).unwrap();
+        reg.save_atomic(&store_path).unwrap();
+        assert_eq!(reg.projects.len(), 2);
         assert_eq!(
-            reg3.active_project_path.as_deref(),
+            reg.active_project_path.as_deref(),
             Some(added_b.path.as_str())
         );
 
         // Non-existent directory is rejected.
-        assert!(add_project(&store_path, &root.join("does-not-exist")).is_err());
+        assert!(reg.add_project(&root.join("does-not-exist")).is_err());
 
         // Switching active project persists across reload.
-        let (reg4, switched) = set_active_project(&store_path, &proj_a).unwrap();
+        let switched = reg.set_active_project(&proj_a).unwrap();
+        reg.save_atomic(&store_path).unwrap();
         assert_eq!(switched.id, added_a.id);
         assert_eq!(
-            reg4.active_project_path.as_deref(),
+            reg.active_project_path.as_deref(),
             Some(added_a.path.as_str())
         );
-        let reloaded = ProjectRegistry::load(&store_path).unwrap();
+        let mut reloaded = ProjectRegistry::load(&store_path).unwrap();
         assert_eq!(
             reloaded.active_project_path.as_deref(),
             Some(added_a.path.as_str())
         );
 
         // Removing the active project switches active to the remaining project (beta).
-        let (reg5, next_active) = remove_project(&store_path, &proj_a).unwrap();
-        assert_eq!(reg5.projects.len(), 1);
+        let (_, _, next_active) = reloaded.remove_project(&proj_a).unwrap();
+        reloaded.save_atomic(&store_path).unwrap();
+        assert_eq!(reloaded.projects.len(), 1);
         assert_eq!(
             next_active.as_ref().map(|p| p.id.as_str()),
             Some(added_b.id.as_str())
         );
         assert_eq!(
-            reg5.active_project_path.as_deref(),
+            reloaded.active_project_path.as_deref(),
             Some(added_b.path.as_str())
         );
 
@@ -919,8 +823,12 @@ mod tests {
         )
         .unwrap();
 
-        let scanned =
-            scan_project_sessions_with_root("proj-1", &canon_proj, Some(&pi_sessions_root));
+        let scanned = scan_project_sessions_with_root_and_archived(
+            "proj-1",
+            &canon_proj,
+            Some(&pi_sessions_root),
+            &HashSet::new(),
+        );
         assert_eq!(scanned.len(), 2);
         assert_eq!(scanned[0].id, "sess-2");
         assert_eq!(scanned[0].name, "Local Scratch");
@@ -1043,35 +951,77 @@ mod tests {
         )
         .unwrap();
 
+        let empty_registry = ProjectRegistry::default();
+        let mut registered = ProjectRegistry::default();
+        registered.add_project(&proj).unwrap();
+
         // Rejects non-jsonl files even inside .pi/sessions/
-        assert!(
-            delete_session_file_with_root(&non_jsonl.to_string_lossy(), Some(&pi_root)).is_err()
-        );
+        assert!(delete_session_file_with_root(
+            &non_jsonl.to_string_lossy(),
+            Some(&pi_root),
+            Some(&registered),
+        )
+        .is_err());
         assert!(non_jsonl.exists());
 
         // Rejects .jsonl files outside Pi sessions directories
-        assert!(
-            delete_session_file_with_root(&outside_jsonl.to_string_lossy(), Some(&pi_root))
-                .is_err()
-        );
+        assert!(delete_session_file_with_root(
+            &outside_jsonl.to_string_lossy(),
+            Some(&pi_root),
+            Some(&registered),
+        )
+        .is_err());
         assert!(outside_jsonl.exists());
 
+        // Rejects project-local .pi/sessions/*.jsonl when project is not registered
+        assert!(delete_session_file_with_root(
+            &local_sess.to_string_lossy(),
+            Some(&pi_root),
+            Some(&empty_registry),
+        )
+        .is_err());
+        assert!(local_sess.exists());
+
         // Allows deleting .jsonl inside global Pi sessions root
-        assert!(
-            delete_session_file_with_root(&global_sess.to_string_lossy(), Some(&pi_root)).unwrap()
-        );
+        assert!(delete_session_file_with_root(
+            &global_sess.to_string_lossy(),
+            Some(&pi_root),
+            Some(&registered),
+        )
+        .unwrap());
         assert!(!global_sess.exists());
 
-        // Allows deleting .jsonl inside project-local .pi/sessions/
-        assert!(
-            delete_session_file_with_root(&local_sess.to_string_lossy(), Some(&pi_root)).unwrap()
-        );
+        // Allows deleting .jsonl inside registered project-local .pi/sessions/
+        assert!(delete_session_file_with_root(
+            &local_sess.to_string_lossy(),
+            Some(&pi_root),
+            Some(&registered),
+        )
+        .unwrap());
         assert!(!local_sess.exists());
 
         // Deleting an already-deleted file is idempotent Ok(false)
-        assert!(
-            !delete_session_file_with_root(&local_sess.to_string_lossy(), Some(&pi_root)).unwrap()
-        );
+        assert!(!delete_session_file_with_root(
+            &local_sess.to_string_lossy(),
+            Some(&pi_root),
+            Some(&registered),
+        )
+        .unwrap());
+
+        // Symlink inside sessions dir is unlinked directly without deleting its target
+        #[cfg(unix)]
+        {
+            let link_path = local_dir.join("linked.jsonl");
+            std::os::unix::fs::symlink(&outside_jsonl, &link_path).unwrap();
+            assert!(delete_session_file_with_root(
+                &link_path.to_string_lossy(),
+                Some(&pi_root),
+                Some(&registered),
+            )
+            .unwrap());
+            assert!(fs::symlink_metadata(&link_path).is_err());
+            assert!(outside_jsonl.exists(), "symlink target must not be deleted");
+        }
 
         let _ = fs::remove_dir_all(&root);
     }
