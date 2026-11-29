@@ -16,16 +16,22 @@ adapter, *targets = sys.argv[1:]
 result = {"executed": 0, "failed": 0, "skipped": 0, "files": [], "case_ids": []}
 if adapter == "pytest":
     import pytest
+    project_root = identity_path(os.getcwd())
     sys.path.insert(0, os.getcwd())
 
     class Reporter:
         def pytest_collection_modifyitems(self, items):
-            result["case_ids"] = [item.nodeid for item in items]
+            self.files = {item.nodeid: identity_path(item.path) for item in items}
+            result["case_ids"] = [
+                "::".join([os.path.relpath(self.files[item.nodeid], project_root).replace(os.sep, "/"),
+                            *item.nodeid.split("::")[1:]])
+                for item in items
+            ]
 
         def pytest_runtest_logreport(self, report):
             if report.when == "call":
                 result["executed"] += 1
-                result["files"].append(identity_path(report.location[0]))
+                result["files"].append(self.files[report.nodeid])
             if report.failed:
                 result["failed"] += 1
             if report.skipped or hasattr(report, "wasxfail"):

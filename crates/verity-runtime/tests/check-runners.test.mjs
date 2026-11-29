@@ -215,6 +215,7 @@ test('pytest rejects failures, zero cases, skipped or unexecuted targets, and no
     ['fail', 'def test_required():\n    assert False\n', 1, 1, 1, 0],
     ['empty', '', 5, 0, 0, 0],
     ['skip', 'import pytest\n@pytest.mark.skip\ndef test_required():\n    pass\n', 1, 0, 0, 1],
+    ['missing', 'def test_required():\n    pass\n', 4, 0, 0, 0],
     ['incomplete', 'def test_required():\n    pass\n', 1, 1, 0, 0],
     ['exit', 'def test_required():\n    pass\n', 7, 1, 0, 0],
   ];
@@ -225,6 +226,7 @@ test('pytest rejects failures, zero cases, skipped or unexecuted targets, and no
       const file = path.join(root, 'test_required.py');
       writeFileSync(file, source);
       const targets = [path.toNamespacedPath(file)];
+      if (name === 'missing') targets.push(path.toNamespacedPath(path.join(root, 'missing.py')));
       if (name === 'incomplete') {
         const empty = path.join(root, 'test_empty.py');
         writeFileSync(empty, '');
@@ -237,6 +239,60 @@ test('pytest rejects failures, zero cases, skipped or unexecuted targets, and no
       const result = JSON.parse(output.stdout.split('VERITY_RESULT=')[1]);
       assert.deepEqual([result.executed, result.failed, result.skipped], [executed, failed, skipped], name);
     }
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('pytest file and case identities survive different pytest roots and directory aliases', () => {
+  const directory = mkdtempSync(path.join(tmpdir(), 'verity-pytest-roots with spaces-'));
+  const targets = ['left/test_same.py', 'right/test_same.py'];
+  const expected = targets.flatMap(target => ['plain', 'with::separator'].map(parameter =>
+    `${target}::TestCases::test_required[${parameter}]`)).sort();
+  try {
+    writeFileSync(path.join(directory, 'pytest.ini'), '[pytest]\naddopts = --import-mode=importlib\n');
+    for (const checkout of ['baseline', 'candidate']) {
+      const root = path.join(directory, checkout);
+      for (const target of targets) {
+        const file = path.join(root, target);
+        mkdirSync(path.dirname(file), { recursive: true });
+        writeFileSync(file, 'import pytest\nclass TestCases:\n    @pytest.mark.parametrize("value", [1, 2], ids=["plain", "with::separator"])\n    def test_required(self, value):\n        assert value in (1, 2)\n');
+      }
+      const alias = path.join(directory, `${checkout}-alias`);
+      symlinkSync(root, alias, process.platform === 'win32' ? 'junction' : 'dir');
+      const canonicalFiles = targets.map(target => path.toNamespacedPath(realpathSync.native(path.join(root, target)))).sort();
+      for (const pytestRoot of [directory, root]) {
+        if (pytestRoot === root) writeFileSync(path.join(root, 'pytest.ini'), '[pytest]\naddopts = --import-mode=importlib\n');
+        for (const [cwd, files] of [[root, targets], [path.toNamespacedPath(alias), canonicalFiles]]) {
+          const output = runPython(cwd, 'pytest', files);
+          assert.equal(output.status, 0, `${checkout}, ${pytestRoot}, ${cwd}: ${output.stderr}\n${output.stdout}`);
+          const result = JSON.parse(output.stdout.split('VERITY_RESULT=')[1]);
+          assert.deepEqual([result.executed, result.failed, result.skipped], [4, 0, 0]);
+          assert.deepEqual(result.files, canonicalFiles);
+          assert.deepEqual(result.case_ids.sort(), expected);
+        }
+      }
+    }
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('pytest credits collected targets when test source is outside the pytest root', () => {
+  const directory = mkdtempSync(path.join(tmpdir(), 'verity-pytest-source-'));
+  const root = path.join(directory, 'checkout');
+  try {
+    mkdirSync(root);
+    writeFileSync(path.join(root, 'pytest.ini'), '[pytest]\n');
+    writeFileSync(path.join(directory, 'shared_cases.py'), 'def test_required():\n    assert True\n');
+    const file = path.join(root, 'test_required.py');
+    writeFileSync(file, 'import importlib.util\nfrom pathlib import Path\nspec = importlib.util.spec_from_file_location("shared_cases", Path(__file__).resolve().parent.parent / "shared_cases.py")\nmodule = importlib.util.module_from_spec(spec)\nspec.loader.exec_module(module)\ntest_required = module.test_required\n');
+    const output = runPython(root, 'pytest', [file]);
+    assert.equal(output.status, 0, `${output.stderr}\n${output.stdout}`);
+    const result = JSON.parse(output.stdout.split('VERITY_RESULT=')[1]);
+    assert.deepEqual([result.executed, result.failed, result.skipped], [1, 0, 0]);
+    assert.deepEqual(result.files, [path.toNamespacedPath(realpathSync.native(file))]);
+    assert.deepEqual(result.case_ids, ['test_required.py::test_required']);
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }
