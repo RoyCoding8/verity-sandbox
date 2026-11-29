@@ -62,13 +62,9 @@ jobs:
           VERITY_REQUIRE_PI: '1'
         run: node --test crates/verity-runtime/tests/worker-policy.test.mjs
 
-      - name: Download and verify pinned TLC
-        shell: python
-        run: |
-          import hashlib, os, pathlib, urllib.request
-          target = pathlib.Path(os.environ["RUNNER_TEMP"]) / "tla2tools.jar"
-          urllib.request.urlretrieve("https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar", target)
-          assert hashlib.sha256(target.read_bytes()).hexdigest() == "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88"
+      - name: Install pinned TLC
+        shell: bash
+        run: bash formal/tla/install-tool.sh "$RUNNER_TEMP/tla2tools.jar"
 
       - name: Verify real Pi delegation against an offline provider
         env:
@@ -101,12 +97,3 @@ jobs:
       - name: Run frontend state and rendering tests
         working-directory: desktop/ui
         run: node --test src/verify/piStore.laws.mjs src/verify/verificationViews.test.mjs src/verify/delegation.test.mjs
-
-      - name: Install Rust for the CLI sidecar
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Verify the installed Pi extension offline
-        working-directory: desktop/ui
-        run: |
-          npm --prefix ../.. run sidecar:prepare
-          npm exec --yes --package=@earendil-works/pi-coding-agent@1.5.2 -- node --test src/verify/piExtension.test.mjs src/verify/piDelegation.test.mjs

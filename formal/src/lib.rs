@@ -1,11 +1,21 @@
-#[cfg(not(kani))]
-use verity_core as _;
+//! Kani formal verification proof drivers for `verity-core`.
+//! Run with: `cargo kani -p verity-formal`
 
-pub mod json_laws;
 #[cfg(kani)]
-pub mod scope_policy;
+mod check_policy_laws;
 #[cfg(kani)]
-pub mod session_laws;
-pub mod types_laws;
+mod hygiene_laws;
 #[cfg(kani)]
-pub mod verdict_gate;
+mod json_laws;
+#[cfg(kani)]
+mod provider_laws;
+#[cfg(kani)]
+mod runtime_core_laws;
+#[cfg(kani)]
+mod scope_policy;
+#[cfg(kani)]
+mod session_laws;
+#[cfg(kani)]
+mod types_laws;
+#[cfg(kani)]
+mod verdict_gate;

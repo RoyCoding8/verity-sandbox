@@ -26,6 +26,11 @@ pub fn prove_utf16_surrogate_pair_and_hex4_laws() {
         assert!((0x10000..=0x10FFFF).contains(&scalar));
         let expected = 0x10000 + ((((hi as u32) - 0xD800) << 10) | ((lo as u32) - 0xDC00));
         assert_eq!(scalar, expected);
+        let mut encoded = [0u16; 2];
+        let units = ch.encode_utf16(&mut encoded);
+        assert_eq!(units.len(), 2);
+        assert_eq!(units[0], hi);
+        assert_eq!(units[1], lo);
     }
 
     kani::cover!(decoded.is_some(), "surrogate_valid_pair");

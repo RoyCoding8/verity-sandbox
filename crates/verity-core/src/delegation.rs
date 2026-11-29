@@ -246,6 +246,7 @@ impl DelegationRequest {
                     ) {
                         return Err(format!("unsupported language/adapter for {}", check.id));
                     }
+                    let mut seen_targets = BTreeSet::new();
                     for target in &check.targets {
                         if check.adapter == TestAdapter::Cargo {
                             if target != "lib"
@@ -256,7 +257,10 @@ impl DelegationRequest {
                                 );
                             }
                         } else {
-                            relative(target, false)?;
+                            let norm = parse_rel(target)?;
+                            if !seen_targets.insert(norm) {
+                                return Err("duplicate target".into());
+                            }
                         }
                     }
                 }
@@ -273,14 +277,18 @@ impl DelegationRequest {
                     }
                     let mut paths = BTreeSet::new();
                     for artifact in &check.artifacts {
-                        relative(&artifact.path, false)?;
+                        let norm = parse_rel(&artifact.path)?;
                         nonempty(&artifact.content, "artifact.content")?;
-                        if !paths.insert(&artifact.path) {
+                        if !paths.insert(norm) {
                             return Err("duplicate contract artifact".into());
                         }
                     }
+                    let mut target_paths = BTreeSet::new();
                     for target in &check.targets {
-                        relative(target, false)?;
+                        let norm = parse_rel(target)?;
+                        if !target_paths.insert(norm) {
+                            return Err("duplicate target".into());
+                        }
                     }
                     for obligation in &check.obligations {
                         if !qualified_identifier(&obligation.name) {
@@ -289,7 +297,7 @@ impl DelegationRequest {
                         nonempty(&obligation.statement, "obligation.statement")?;
                     }
                     if check.adapter != FormalAdapter::Lean
-                        && !check.targets.iter().all(|t| paths.contains(t))
+                        && !target_paths.iter().all(|t| paths.contains(t))
                     {
                         return Err(
                             "formal checker targets must be bound to main-owned artifacts".into(),
@@ -310,13 +318,15 @@ fn nonempty(value: &str, field: &str) -> Result<(), String> {
     }
 }
 
+fn parse_rel(path: &str) -> Result<RelPath, String> {
+    RelPath::parse(path).map_err(|e| format!("invalid path {path}: {e}"))
+}
+
 pub fn relative(path: &str, allow_root: bool) -> Result<(), String> {
     if allow_root && path == "." {
         return Ok(());
     }
-    RelPath::parse(path)
-        .map(|_| ())
-        .map_err(|e| format!("invalid path {path}: {e}"))
+    parse_rel(path).map(|_| ())
 }
 
 fn identifier(value: &str) -> bool {
@@ -486,4 +496,99 @@ pub fn request_schema() -> serde_json::Value {
             writable("tested",("checks",json!({"type":"array","minItems":1,"items":test})),true),
             writable("formal",("contract",json!({"type":"object","additionalProperties":false,"required":["identity","checks"],"properties":{"identity":text,"checks":{"type":"array","minItems":1,"items":formal}}})),false),
             writable("unchecked",("exception_reason",text.clone()),false)]}}})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn base_execution() -> Execution {
+        Execution {
+            provider: "openai".into(),
+            model: "gpt-5".into(),
+            thinking: None,
+            timeout_secs: 60,
+            max_tool_calls: 10,
+        }
+    }
+
+    fn formal_request(targets: Vec<&str>, artifacts: Vec<&str>) -> DelegationRequest {
+        DelegationRequest {
+            repo_path: "/repo".into(),
+            task_id: "task-1".into(),
+            retry_of: None,
+            goal: "verify".into(),
+            execution: base_execution(),
+            mode: DelegationMode::Formal {
+                base_ref: "HEAD".into(),
+                write_scope: vec!["src".into()],
+                forbidden: vec![],
+                contract: FormalContract {
+                    identity: "contract-1".into(),
+                    checks: vec![FormalCheck {
+                        id: "check-1".into(),
+                        adapter: FormalAdapter::Kani,
+                        project_dir: ".".into(),
+                        targets: targets.into_iter().map(String::from).collect(),
+                        obligations: vec![Obligation {
+                            name: "prove_ok".into(),
+                            statement: "holds".into(),
+                        }],
+                        artifacts: artifacts
+                            .into_iter()
+                            .map(|path| ContractArtifact {
+                                path: path.into(),
+                                content: "fn main() {}".into(),
+                            })
+                            .collect(),
+                        scope: ClaimScope::Code,
+                        assumptions: vec![],
+                        bounds: vec![],
+                        allowed_axioms: vec![],
+                    }],
+                },
+            },
+        }
+    }
+
+    #[test]
+    fn normalizes_trailing_slashes_for_artifact_duplicates_and_binding() {
+        let dup_artifact = formal_request(vec!["foo"], vec!["foo", "foo/"]);
+        assert_eq!(
+            dup_artifact.validate(),
+            Err("duplicate contract artifact".into())
+        );
+
+        let dup_formal_target = formal_request(vec!["foo", "foo/"], vec!["foo"]);
+        assert_eq!(dup_formal_target.validate(), Err("duplicate target".into()));
+
+        let bound_target_slash = formal_request(vec!["foo/"], vec!["foo"]);
+        assert!(bound_target_slash.validate().is_ok());
+
+        let bound_artifact_slash = formal_request(vec!["foo"], vec!["foo/"]);
+        assert!(bound_artifact_slash.validate().is_ok());
+
+        let dup_tested_target = DelegationRequest {
+            repo_path: "/repo".into(),
+            task_id: "task-2".into(),
+            retry_of: None,
+            goal: "test".into(),
+            execution: base_execution(),
+            mode: DelegationMode::Tested {
+                base_ref: "HEAD".into(),
+                write_scope: vec!["src".into()],
+                forbidden: vec![],
+                acceptance: "passes".into(),
+                checks: vec![TestCheck {
+                    id: "check-1".into(),
+                    language: Language::Python,
+                    adapter: TestAdapter::Pytest,
+                    project_dir: ".".into(),
+                    targets: vec!["foo".into(), "foo/".into()],
+                    protected_paths: vec![],
+                }],
+            },
+        };
+        assert_eq!(dup_tested_target.validate(), Err("duplicate target".into()));
+    }
 }

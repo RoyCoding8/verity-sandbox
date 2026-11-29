@@ -1,13 +1,6 @@
 use std::fmt;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ProviderApi {
-    OpenAiCompletions,
-    OpenAiResponses,
-    AnthropicMessages,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProviderError {
     EmptyUrl,
     WhitespaceNotAllowed,
@@ -57,82 +50,6 @@ impl fmt::Display for ProviderError {
 
 impl std::error::Error for ProviderError {}
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct ProviderUrl(String);
-
-impl ProviderUrl {
-    pub fn parse(raw: &str) -> Result<Self, ProviderError> {
-        validate_provider_url(raw)?;
-        Ok(Self(raw.to_string()))
-    }
-
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct ExternalSignInUrl(String);
-
-impl ExternalSignInUrl {
-    pub fn parse(raw: &str) -> Result<Self, ProviderError> {
-        validate_external_sign_in_url(raw)?;
-        Ok(Self(raw.to_string()))
-    }
-
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ProviderProfile {
-    pub api: ProviderApi,
-    pub base_url: ProviderUrl,
-}
-
-fn starts_with_bytes(haystack: &[u8], prefix: &[u8]) -> bool {
-    if haystack.len() < prefix.len() {
-        return false;
-    }
-    let mut i = 0usize;
-    while i < prefix.len() {
-        if haystack[i] != prefix[i] {
-            return false;
-        }
-        i += 1;
-    }
-    true
-}
-
-fn eq_bytes(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut i = 0usize;
-    while i < a.len() {
-        if a[i] != b[i] {
-            return false;
-        }
-        i += 1;
-    }
-    true
-}
-
-fn eq_ignore_ascii_case_bytes(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut i = 0usize;
-    while i < a.len() {
-        if !a[i].eq_ignore_ascii_case(&b[i]) {
-            return false;
-        }
-        i += 1;
-    }
-    true
-}
-
 fn is_ascii_whitespace_byte(b: u8) -> bool {
     matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c)
 }
@@ -151,7 +68,7 @@ fn is_valid_port_bytes(port: &[u8]) -> bool {
         if !b.is_ascii_digit() {
             return false;
         }
-        value = value * 10 + (b - b'0') as u32;
+        value = (value << 3) + (value << 1) + (b - b'0') as u32;
         p += 1;
     }
     (1..=65535).contains(&value)
@@ -167,6 +84,8 @@ fn is_valid_reg_host_bytes(host: &[u8]) -> bool {
         return false;
     }
     let mut prev = b'.';
+    let mut has_dot = false;
+    let mut all_digits_or_dots = true;
     let mut i = 0usize;
     while i < host.len() {
         let b = host[i];
@@ -179,8 +98,16 @@ fn is_valid_reg_host_bytes(host: &[u8]) -> bool {
         if b == b'-' && prev == b'.' {
             return false;
         }
+        if b == b'.' {
+            has_dot = true;
+        } else if !b.is_ascii_digit() {
+            all_digits_or_dots = false;
+        }
         prev = b;
         i += 1;
+    }
+    if has_dot && all_digits_or_dots {
+        return parse_ipv4_octets(host).is_some();
     }
     true
 }
@@ -190,41 +117,41 @@ fn parse_ipv4_octets(host: &[u8]) -> Option<[u8; 4]> {
         return None;
     }
     let mut octets = [0u8; 4];
-    let mut idx = 0usize;
     let mut part = 0usize;
-    while part < 4 {
-        let start = idx;
-        let mut val = 0u32;
-        let mut digits = 0usize;
-        while idx < host.len() && host[idx] != b'.' {
-            let b = host[idx];
-            if !b.is_ascii_digit() {
+    let mut val = 0u16;
+    let mut digits = 0usize;
+    let mut leading_zero = false;
+    let mut idx = 0usize;
+    while idx < host.len() {
+        let b = host[idx];
+        if b == b'.' {
+            if digits == 0 || (digits > 1 && leading_zero) || val > 255 || part >= 3 {
                 return None;
+            }
+            octets[part] = val as u8;
+            part += 1;
+            val = 0;
+            digits = 0;
+            leading_zero = false;
+        } else if b.is_ascii_digit() {
+            if digits == 0 {
+                leading_zero = b == b'0';
             }
             digits += 1;
             if digits > 3 {
                 return None;
             }
-            val = val * 10 + (b - b'0') as u32;
-            idx += 1;
-        }
-        if digits == 0 || (digits > 1 && host[start] == b'0') || val > 255 {
+            val = (val << 3) + (val << 1) + (b - b'0') as u16;
+        } else {
             return None;
         }
-        octets[part] = val as u8;
-        part += 1;
-        if part < 4 {
-            if idx >= host.len() || host[idx] != b'.' {
-                return None;
-            }
-            idx += 1;
-        }
+        idx += 1;
     }
-    if idx == host.len() {
-        Some(octets)
-    } else {
-        None
+    if part != 3 || digits == 0 || (digits > 1 && leading_zero) || val > 255 {
+        return None;
     }
+    octets[3] = val as u8;
+    Some(octets)
 }
 
 fn is_valid_ipv6_literal_inner(inner: &[u8]) -> bool {
@@ -233,6 +160,9 @@ fn is_valid_ipv6_literal_inner(inner: &[u8]) -> bool {
     }
     let mut has_double_colon = false;
     let mut groups = 0usize;
+    let mut seg_start = 0usize;
+    let mut seg_len = 0usize;
+    let mut ipv4_tail_start: Option<usize> = None;
     let mut i = 0usize;
 
     if inner[0] == b':' {
@@ -241,58 +171,65 @@ fn is_valid_ipv6_literal_inner(inner: &[u8]) -> bool {
         }
         has_double_colon = true;
         i = 2;
+        seg_start = 2;
     }
 
     while i < inner.len() {
-        let mut j = i;
-        let mut saw_dot = false;
-        while j < inner.len() && inner[j] != b':' {
-            let b = inner[j];
-            if b == b'.' {
-                saw_dot = true;
-                break;
-            }
-            if !b.is_ascii_hexdigit() {
+        let b = inner[i];
+        if b == b'.' {
+            if groups + 2 > 8 {
                 return false;
             }
-            j += 1;
-        }
-
-        if saw_dot {
-            if groups + 2 > 8 || parse_ipv4_octets(&inner[i..]).is_none() {
-                return false;
-            }
+            ipv4_tail_start = Some(seg_start);
             groups += 2;
+            seg_len = 0;
             break;
         }
-
-        let seg_len = j - i;
-        if seg_len == 0 || seg_len > 4 {
+        if b == b':' {
+            if seg_len == 0 {
+                return false;
+            }
+            groups += 1;
+            if groups > 8 {
+                return false;
+            }
+            seg_len = 0;
+            if i + 1 < inner.len() && inner[i + 1] == b':' {
+                if has_double_colon {
+                    return false;
+                }
+                has_double_colon = true;
+                i += 2;
+                if i < inner.len() && inner[i] == b':' {
+                    return false;
+                }
+                seg_start = i;
+                continue;
+            }
+            i += 1;
+            if i == inner.len() {
+                return false;
+            }
+            seg_start = i;
+            continue;
+        }
+        if !b.is_ascii_hexdigit() || seg_len >= 4 {
             return false;
         }
+        seg_len += 1;
+        i += 1;
+    }
+
+    if seg_len > 0 {
         groups += 1;
         if groups > 8 {
             return false;
         }
+    }
 
-        if j == inner.len() {
-            break;
-        }
-
-        if j + 1 < inner.len() && inner[j + 1] == b':' {
-            if has_double_colon {
-                return false;
-            }
-            has_double_colon = true;
-            i = j + 2;
-            if i < inner.len() && inner[i] == b':' {
-                return false;
-            }
-        } else {
-            i = j + 1;
-            if i == inner.len() {
-                return false;
-            }
+    if let Some(start) = ipv4_tail_start {
+        if parse_ipv4_octets(&inner[start..]).is_none() {
+            return false;
         }
     }
 
@@ -310,9 +247,7 @@ fn is_ipv4_loopback_bytes(host: &[u8]) -> bool {
 /// Allocation-free loopback host predicate verified directly by Kani.
 /// Matches `localhost` (ASCII case-insensitive), IPv4 `127.0.0.0/8`, and IPv6 `[::1]`.
 pub fn is_loopback_host_bytes(host: &[u8]) -> bool {
-    eq_ignore_ascii_case_bytes(host, b"localhost")
-        || eq_bytes(host, b"[::1]")
-        || is_ipv4_loopback_bytes(host)
+    host.eq_ignore_ascii_case(b"localhost") || host == b"[::1]" || is_ipv4_loopback_bytes(host)
 }
 
 /// Allocation-free byte-level URL validator verified directly by Kani.
@@ -336,8 +271,8 @@ pub fn validate_provider_url_bytes(bytes: &[u8], require_https: bool) -> Result<
         i += 1;
     }
 
-    let is_https = starts_with_bytes(bytes, b"https://");
-    let is_http = starts_with_bytes(bytes, b"http://");
+    let is_https = bytes.starts_with(b"https://");
+    let is_http = bytes.starts_with(b"http://");
     let scheme_len = if require_https {
         if is_https {
             8
@@ -522,5 +457,24 @@ mod tests {
             validate_provider_url("https://api.example.com/@org/v1"),
             Err(ProviderError::EmbeddedCredentials)
         );
+    }
+
+    #[test]
+    fn rejects_invalid_all_numeric_dotted_hosts_and_accepts_valid_ipv4() {
+        assert!(validate_provider_url("https://127.0.0.1/v1").is_ok());
+        assert!(validate_provider_url("http://127.0.0.1/v1").is_ok());
+        for invalid in [
+            "https://999.999.999.999/v1",
+            "https://1.2.3/v1",
+            "https://1.2.3.4.5/v1",
+            "https://01.2.3.4/v1",
+            "https://127.0.0.256/v1",
+        ] {
+            assert_eq!(
+                validate_provider_url(invalid),
+                Err(ProviderError::InvalidHost),
+                "expected InvalidHost for {invalid}"
+            );
+        }
     }
 }

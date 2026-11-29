@@ -78,6 +78,63 @@ jobs:
           cargo test --locked -p verity-runtime --test delegation_formal_live \
             live_formal_tlc_checks_candidate_and_rejects_invalid_controls -- --exact --ignored --nocapture
 
+  tla-restore:
+    name: TLA+ restore model and native traces
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Install pinned TLC
+        run: bash formal/tla/install-tool.sh "$RUNNER_TEMP/tla2tools.jar"
+
+      - name: Check the restore model
+        working-directory: formal/tla/restore
+        run: |
+          java -XX:+UseParallelGC -jar "$RUNNER_TEMP/tla2tools.jar" \
+            -metadir "$RUNNER_TEMP/tlc-restore" -workers 1 -config Restore.cfg Restore.tla
+
+      - name: Select extended restore checks
+        id: affected
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          if [ "$EVENT_NAME" = pull_request ] && [ -n "$BASE_SHA" ] && \
+            git diff --quiet "$BASE_SHA" HEAD -- desktop/ crates/ formal/ .github/workflows/ Cargo.toml Cargo.lock; then
+            echo 'run=false' >> "$GITHUB_OUTPUT"
+          else
+            echo 'run=true' >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install Rust toolchain
+        if: steps.affected.outputs.run == 'true'
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Setup Node.js
+        if: steps.affected.outputs.run == 'true'
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+
+      - name: Install Linux Tauri prerequisites
+        if: steps.affected.outputs.run == 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
+
+      - name: Stage CLI sidecar for desktop trace tests
+        if: steps.affected.outputs.run == 'true'
+        run: |
+          mkdir -p desktop/ui/dist
+          npm run sidecar:prepare
+
+      - name: Validate production restore traces
+        if: steps.affected.outputs.run == 'true'
+        run: python3 formal/tla/restore/check_traces.py "$RUNNER_TEMP/tla2tools.jar"
+
   kani:
     name: Kani proofs (formal/)
     runs-on: ubuntu-latest

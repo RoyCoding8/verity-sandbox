@@ -137,10 +137,8 @@ pub struct RunLog {
 
 impl RunLog {
     pub fn open(repo_dir: &Path) -> Result<Self, std::io::Error> {
-        let dir = repo_dir.join(".verity");
-        fs::create_dir_all(&dir)?;
         Ok(Self {
-            path: dir.join("run-log.jsonl"),
+            path: repo_dir.join(".verity").join("run-log.jsonl"),
         })
     }
 
@@ -150,6 +148,9 @@ impl RunLog {
         kind: &str,
         detail: &str,
     ) -> Result<(), std::io::Error> {
+        if let Some(parent) = self.path.parent() {
+            fs::create_dir_all(parent)?;
+        }
         let mut file = OpenOptions::new()
             .create(true)
             .append(true)

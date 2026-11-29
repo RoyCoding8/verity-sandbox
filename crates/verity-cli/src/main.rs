@@ -34,36 +34,74 @@ fn main() {
         "capabilities" => println!("{}", verity_core::delegation::capabilities()),
         "schema" => println!("{}", verity_core::delegation::request_schema()),
         "delegate" => {
-            if args.len() != 2 { usage(); process::exit(2); }
+            if args.len() != 2 {
+                usage();
+                process::exit(2);
+            }
             let raw = if args[1] == "-" {
                 use std::io::Read;
                 let mut text = String::new();
-                std::io::stdin().read_to_string(&mut text).unwrap_or_else(|error| fail(&error.to_string()));
+                std::io::stdin()
+                    .read_to_string(&mut text)
+                    .unwrap_or_else(|error| fail(&error.to_string()));
                 text
             } else if let Some(path) = args[1].strip_prefix('@') {
                 std::fs::read_to_string(path).unwrap_or_else(|error| fail(&error.to_string()))
-            } else { args[1].clone() };
-            let request = verity_core::delegation::DelegationRequest::from_json(&raw).unwrap_or_else(|error|fail(&error));
+            } else {
+                args[1].clone()
+            };
+            let request = verity_core::delegation::DelegationRequest::from_json(&raw)
+                .unwrap_or_else(|error| fail(&error));
             let options = verity_runtime::delegation::DelegateOptions::from_environment();
             let cancelled = options.cancelled.clone();
-            ctrlc::set_handler(move || cancelled.store(true,std::sync::atomic::Ordering::Relaxed)).unwrap_or_else(|error|fail(&format!("cannot install native cancellation handler: {error}")));
-            let result = verity_runtime::delegation::delegate_with_options(request,options).unwrap_or_else(|error|fail(&error));
-            println!("{}",result.to_json());
+            ctrlc::set_handler(move || {
+                cancelled.store(true, std::sync::atomic::Ordering::Relaxed)
+            })
+            .unwrap_or_else(|error| fail(&format!("cannot install native cancellation handler: {error}")));
+            let result = verity_runtime::delegation::delegate_with_options(request, options)
+                .unwrap_or_else(|error| fail(&error));
+            println!("{}", result.to_json());
         }
         "results" | "delegation-results" => {
-            if args.len() != 2 { usage(); process::exit(2); }
-            let results = verity_runtime::delegation::list_results(std::path::Path::new(&args[1])).unwrap_or_else(|error| fail(&error));
-            println!("[{}]", results.iter().map(|result| result.to_json()).collect::<Vec<_>>().join(","));
+            if args.len() != 2 {
+                usage();
+                process::exit(2);
+            }
+            let results = verity_runtime::delegation::list_results(std::path::Path::new(&args[1]))
+                .unwrap_or_else(|error| fail(&error));
+            println!(
+                "[{}]",
+                results
+                    .iter()
+                    .map(|result| result.to_json())
+                    .collect::<Vec<_>>()
+                    .join(",")
+            );
         }
         "cleanup" | "delegation-cleanup" => {
-            if args.len() != 4 { usage(); process::exit(2); }
-            let result = verity_runtime::delegation::cleanup(std::path::Path::new(&args[1]), &args[2], &args[3]).unwrap_or_else(|error| fail(&error));
+            if args.len() != 4 {
+                usage();
+                process::exit(2);
+            }
+            let result = verity_runtime::delegation::cleanup(
+                std::path::Path::new(&args[1]),
+                &args[2],
+                &args[3],
+            )
+            .unwrap_or_else(|error| fail(&error));
             println!("{}", result.to_json());
         }
         "cancel" | "delegation-cancel" => {
-            if args.len() != 3 { usage(); process::exit(2); }
-            verity_runtime::delegation::cancel(std::path::Path::new(&args[1]),&args[2]).unwrap_or_else(|error|fail(&error));
-            println!("{{\"status\":\"cancellation_requested\",\"task_id\":{}}}",escape_json_string(&args[2]));
+            if args.len() != 3 {
+                usage();
+                process::exit(2);
+            }
+            verity_runtime::delegation::cancel(std::path::Path::new(&args[1]), &args[2])
+                .unwrap_or_else(|error| fail(&error));
+            println!(
+                "{{\"status\":\"cancellation_requested\",\"task_id\":{}}}",
+                escape_json_string(&args[2])
+            );
         }
         "spawn" | "run-readonly" => fail("legacy execution command retired; use verity delegate with an explicit provider, model and four-mode request"),
         "review" => {
@@ -76,9 +114,16 @@ fn main() {
                 eprintln!("invalid task id: {}", e);
                 process::exit(2);
             });
-            if let Ok(result) = verity_runtime::delegation::load_result(&repo_dir, &args[2]) {
-                println!("{}", result.to_json());
-                return;
+            match verity_runtime::delegation::try_load_result(&repo_dir, &args[2]) {
+                Ok(Some(result)) => {
+                    println!("{}", result.to_json());
+                    return;
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    eprintln!("review failed: {}", e);
+                    process::exit(1);
+                }
             }
             match load_handoff(&repo_dir, &task_id) {
                 Ok(record) => {

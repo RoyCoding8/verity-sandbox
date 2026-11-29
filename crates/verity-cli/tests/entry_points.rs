@@ -77,6 +77,15 @@ fn cli_rejects_legacy_execution_and_exposes_shared_schema() {
 }
 
 #[test]
+fn cli_log_on_clean_repo_does_not_create_verity_dir() {
+    let temp = TempDir::new("clean-log");
+    let log = verity(&["log", temp.0.to_str().unwrap()]);
+    assert!(log.status.success());
+    assert!(log.stdout.is_empty());
+    assert!(!temp.0.join(".verity").exists());
+}
+
+#[test]
 fn cli_routes_review_approval_and_checkout_errors() {
     let temp = TempDir::new("approval");
     let repo = temp.0.join("repo");
@@ -258,6 +267,7 @@ fn mcp_stdio_routes_protocol_and_tool_errors_and_continues_after_invalid_input()
         r#"{"jsonrpc":"1.0","method":"ping","id":1}"#.into(),
         r#"{"jsonrpc":"2.0","method":"ping","id":null}"#.into(),
         r#"{"jsonrpc":"2.0","method":"ping","id":9007199254740993}"#.into(),
+        r#"{"jsonrpc":"2.0","method":"tools/call","params":{"name":"verity_delegate","arguments":{}},"id":null}"#.into(),
         r#"{"jsonrpc":"2.0","method":"other","id":2}"#.into(),
         call(3, "verity_run_readonly", "[]"),
         call(
@@ -290,6 +300,16 @@ fn mcp_stdio_routes_protocol_and_tool_errors_and_continues_after_invalid_input()
         replies[0].get("id").and_then(JsonValue::as_str),
         Some("init")
     );
+    assert_eq!(
+        replies[0]
+            .get("result")
+            .unwrap()
+            .get("serverInfo")
+            .unwrap()
+            .get("version")
+            .and_then(JsonValue::as_str),
+        Some(env!("CARGO_PKG_VERSION"))
+    );
     assert!(replies[0]
         .get("result")
         .unwrap()
@@ -297,16 +317,17 @@ fn mcp_stdio_routes_protocol_and_tool_errors_and_continues_after_invalid_input()
         .unwrap()
         .get("tools")
         .is_some());
-    for (reply, expected) in replies[1..7]
+    for (reply, expected) in replies[1..8]
         .iter()
-        .zip([-32700, -32600, -32600, -32600, -32601, -32602])
+        .zip([-32700, -32600, -32600, -32600, -32600, -32601, -32602])
     {
         assert_eq!(
             reply.get("error").unwrap().get("code"),
             Some(&JsonValue::Number(f64::from(expected)))
         );
     }
-    for (reply, expected) in replies[7..11].iter().zip([
+    assert_eq!(replies[5].get("id"), Some(&JsonValue::Null));
+    for (reply, expected) in replies[8..12].iter().zip([
         "legacy execution tool retired",
         "legacy execution tool retired",
         "legacy execution tool retired",
@@ -315,7 +336,7 @@ fn mcp_stdio_routes_protocol_and_tool_errors_and_continues_after_invalid_input()
         let message = tool_text(reply, true);
         assert!(message.contains(expected), "{message}");
     }
-    let tools = replies[11]
+    let tools = replies[12]
         .get("result")
         .unwrap()
         .get("tools")
@@ -339,8 +360,8 @@ fn mcp_stdio_routes_protocol_and_tool_errors_and_continues_after_invalid_input()
         ]
     );
     assert_eq!(
-        replies[12].get("id").and_then(JsonValue::as_str),
+        replies[13].get("id").and_then(JsonValue::as_str),
         Some("check")
     );
-    assert!(replies[12].get("result").is_some());
+    assert!(replies[13].get("result").is_some());
 }

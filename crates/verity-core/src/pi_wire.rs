@@ -1,4 +1,11 @@
-//! Pi message tags parsed by the RPC client.
+//! Pure Pi RPC wire parsing, state verification, and prompt-turn state machine.
+
+use crate::json::JsonValue;
+use std::collections::BTreeSet;
+use std::fmt;
+
+pub const MAX_RPC_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_RPC_DEPTH: usize = 128;
 
 /// Message role parsed at the Pi RPC wire boundary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,9 +53,352 @@ impl WireStopReason {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PiWireError {
+    ToolCallBudgetExceeded { used: usize, limit: usize },
+    Protocol(String),
+}
+
+impl fmt::Display for PiWireError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            PiWireError::ToolCallBudgetExceeded { used, limit } => {
+                write!(f, "tool call budget exceeded ({}/{})", used, limit)
+            }
+            PiWireError::Protocol(m) => write!(f, "pi rpc protocol error: {}", m),
+        }
+    }
+}
+
+impl std::error::Error for PiWireError {}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PiTurnResult {
+    pub final_text: String,
+    pub tool_calls: usize,
+    pub settled: bool,
+}
+
+/// Checks that JSON container nesting depth in `bytes` never exceeds `max_depth`,
+/// ignoring brackets inside quoted strings (with backslash escape handling).
+pub fn check_record_depth_bytes(bytes: &[u8], max_depth: usize) -> bool {
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let byte = bytes[i];
+        if escaped {
+            escaped = false;
+        } else {
+            match byte {
+                b'\\' if in_string => escaped = true,
+                b'"' => in_string = !in_string,
+                b'[' | b'{' if !in_string => {
+                    depth += 1;
+                    if depth > max_depth {
+                        return false;
+                    }
+                }
+                b']' | b'}' if !in_string => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Validates that a single JSONL RPC record does not exceed `MAX_RPC_DEPTH`.
+pub fn check_record_depth(line: &str) -> Result<(), PiWireError> {
+    if check_record_depth_bytes(line.as_bytes(), MAX_RPC_DEPTH) {
+        Ok(())
+    } else {
+        Err(PiWireError::Protocol(
+            "RPC record exceeds nesting limit".into(),
+        ))
+    }
+}
+
+/// Extracts text delta from either nested Pi `assistantMessageEvent` (`text_delta`)
+/// or top-level `delta` fields on a `message_update` event.
+pub fn extract_text_delta(val: &JsonValue) -> Option<&str> {
+    if let Some(ame) = val.get("assistantMessageEvent") {
+        return match ame.get("type").and_then(JsonValue::as_str) {
+            Some("text_delta") => ame
+                .get("delta")
+                .or_else(|| ame.get("text"))
+                .and_then(JsonValue::as_str),
+            _ => None,
+        };
+    }
+    val.get("delta").and_then(JsonValue::as_str)
+}
+
+/// Verifies that the Pi RPC `get_state` response matches the requested provider,
+/// model, and optional thinking level with no silent fallback.
+pub fn verify_selected_state(
+    state: &JsonValue,
+    expected_provider: &str,
+    expected_model: &str,
+    expected_thinking: Option<&str>,
+) -> Result<(), PiWireError> {
+    let data = state
+        .get("data")
+        .ok_or_else(|| PiWireError::Protocol("missing state data".into()))?;
+    let model = data
+        .get("model")
+        .ok_or_else(|| PiWireError::Protocol("missing selected model".into()))?;
+    if model.get("provider").and_then(JsonValue::as_str) != Some(expected_provider)
+        || model
+            .get("id")
+            .or_else(|| model.get("modelId"))
+            .and_then(JsonValue::as_str)
+            != Some(expected_model)
+    {
+        return Err(PiWireError::Protocol(
+            "selected model/provider mismatch; no fallback allowed".into(),
+        ));
+    }
+    if expected_thinking
+        .is_some_and(|level| data.get("thinkingLevel").and_then(JsonValue::as_str) != Some(level))
+    {
+        return Err(PiWireError::Protocol(
+            "selected thinking level mismatch".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Pure state machine tracking one Pi RPC prompt turn until settlement.
+#[derive(Debug, Default)]
+pub struct PromptTurn {
+    text: String,
+    tool_calls: usize,
+    assistant_failure: Option<String>,
+    seen_tool_call_ids: BTreeSet<String>,
+    pending_unnamed_tool_calls: usize,
+}
+
+impl PromptTurn {
+    pub fn accept(
+        &mut self,
+        event: &JsonValue,
+        prompt_id: &str,
+        tool_limit: usize,
+    ) -> Result<bool, PiWireError> {
+        let event_type = event
+            .get("type")
+            .and_then(JsonValue::as_str)
+            .ok_or_else(|| PiWireError::Protocol("missing RPC event type".into()))?;
+        match event_type {
+            "response" if event.get("id").and_then(JsonValue::as_str) == Some(prompt_id) => {
+                if event.get("command").and_then(JsonValue::as_str) != Some("prompt") {
+                    return Err(PiWireError::Protocol(
+                        "unexpected command in prompt response".into(),
+                    ));
+                }
+                match event.get("success").and_then(JsonValue::as_bool) {
+                    Some(true) => {
+                        if event
+                            .get("data")
+                            .and_then(|data| data.get("disposition"))
+                            .and_then(JsonValue::as_str)
+                            == Some("handled")
+                        {
+                            return Err(PiWireError::Protocol(
+                                "worker handled the prompt without starting a run".into(),
+                            ));
+                        }
+                    }
+                    Some(false) => {
+                        return Err(protocol_error(event, "error", "prompt rejected"));
+                    }
+                    None => {
+                        return Err(PiWireError::Protocol(
+                            "missing prompt response status".into(),
+                        ));
+                    }
+                }
+            }
+            "error" => return Err(protocol_error(event, "error", "worker error")),
+            "agent_settled" if event.get("aborted").and_then(JsonValue::as_bool) == Some(true) => {
+                return Err(PiWireError::Protocol("prompt aborted".into()));
+            }
+            "agent_start" => {
+                self.assistant_failure = None;
+                self.text.clear();
+                self.pending_unnamed_tool_calls = 0;
+            }
+            "message_start" if event.get("message").is_some_and(is_assistant) => {
+                self.text.clear();
+                self.pending_unnamed_tool_calls = 0;
+            }
+            "message_update" => {
+                if let Some(delta) = extract_text_delta(event) {
+                    if self.text.len().saturating_add(delta.len()) > MAX_RPC_BYTES {
+                        return Err(PiWireError::Protocol(
+                            "RPC answer exceeds size limit".into(),
+                        ));
+                    }
+                    self.text.push_str(delta);
+                }
+            }
+            "message_end" => {
+                if let Some(message) = event.get("message").filter(|message| is_assistant(message))
+                {
+                    self.record_message(message);
+                }
+            }
+            "tool_call" => {
+                let counted = if let Some(call_id) = extract_tool_call_id(event) {
+                    self.seen_tool_call_ids.insert(call_id.to_string())
+                } else {
+                    self.pending_unnamed_tool_calls += 1;
+                    true
+                };
+                if counted {
+                    self.count_tool_call(tool_limit)?;
+                }
+            }
+            "tool_execution_start" => {
+                let counted = if let Some(call_id) = extract_tool_call_id(event) {
+                    self.seen_tool_call_ids.insert(call_id.to_string())
+                } else if self.pending_unnamed_tool_calls > 0 {
+                    self.pending_unnamed_tool_calls -= 1;
+                    false
+                } else {
+                    true
+                };
+                if counted {
+                    self.count_tool_call(tool_limit)?;
+                }
+            }
+            "auto_retry_end"
+                if event.get("success").and_then(JsonValue::as_bool) == Some(false) =>
+            {
+                return Err(protocol_error(
+                    event,
+                    "finalError",
+                    "automatic retry failed",
+                ));
+            }
+            "agent_end" => {
+                self.pending_unnamed_tool_calls = 0;
+                if let Some(message) = event
+                    .get("messages")
+                    .and_then(JsonValue::as_array)
+                    .and_then(|messages| {
+                        messages.iter().rev().find(|message| is_assistant(message))
+                    })
+                {
+                    self.record_message(message);
+                }
+                match event.get("willRetry").and_then(JsonValue::as_bool) {
+                    Some(true) => {
+                        self.text.clear();
+                        self.assistant_failure = None;
+                    }
+                    Some(false) => {}
+                    None => return Ok(self.settle(event)),
+                }
+            }
+            "agent_settled" => return Ok(self.settle(event)),
+            _ => {}
+        }
+        Ok(false)
+    }
+
+    fn count_tool_call(&mut self, tool_limit: usize) -> Result<(), PiWireError> {
+        self.tool_calls += 1;
+        if self.tool_calls > tool_limit {
+            return Err(PiWireError::ToolCallBudgetExceeded {
+                used: self.tool_calls,
+                limit: tool_limit,
+            });
+        }
+        Ok(())
+    }
+
+    fn record_message(&mut self, message: &JsonValue) {
+        let reason = message
+            .get("stopReason")
+            .or_else(|| message.get("stop_reason"))
+            .and_then(JsonValue::as_str)
+            .map(WireStopReason::parse_str);
+        let error = message
+            .get("errorMessage")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.is_empty());
+        self.assistant_failure = match reason {
+            Some(WireStopReason::Error) => Some(error.unwrap_or("assistant failed").into()),
+            Some(WireStopReason::Aborted) => Some(error.unwrap_or("prompt aborted").into()),
+            Some(WireStopReason::Length) => {
+                Some(error.unwrap_or("assistant reached the token limit").into())
+            }
+            _ => error.map(str::to_string),
+        };
+        if let Some(parts) = message.get("content").and_then(JsonValue::as_array) {
+            self.text = parts
+                .iter()
+                .filter(|part| part.get("type").and_then(JsonValue::as_str) == Some("text"))
+                .filter_map(|part| part.get("text").and_then(JsonValue::as_str))
+                .collect();
+        }
+    }
+
+    fn settle(&mut self, event: &JsonValue) -> bool {
+        if self.text.is_empty() {
+            if let Some(summary) = event.get("summary").and_then(JsonValue::as_str) {
+                self.text.push_str(summary);
+            }
+        }
+        true
+    }
+
+    pub fn finish(self) -> Result<PiTurnResult, PiWireError> {
+        if let Some(error) = self.assistant_failure {
+            return Err(PiWireError::Protocol(error));
+        }
+        Ok(PiTurnResult {
+            final_text: self.text,
+            tool_calls: self.tool_calls,
+            settled: true,
+        })
+    }
+}
+
+fn extract_tool_call_id(event: &JsonValue) -> Option<&str> {
+    event
+        .get("toolCallId")
+        .or_else(|| event.get("tool_call_id"))
+        .or_else(|| event.get("id"))
+        .and_then(JsonValue::as_str)
+        .filter(|s| !s.is_empty())
+}
+
+fn is_assistant(message: &JsonValue) -> bool {
+    message
+        .get("role")
+        .and_then(JsonValue::as_str)
+        .map(WireRole::parse_str)
+        == Some(WireRole::Assistant)
+}
+
+pub fn protocol_error(event: &JsonValue, key: &str, fallback: &str) -> PiWireError {
+    PiWireError::Protocol(
+        event
+            .get(key)
+            .and_then(JsonValue::as_str)
+            .unwrap_or(fallback)
+            .into(),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::json::parse_json;
 
     #[test]
     fn boundary_parsers_handle_known_and_unknown_wire_strings() {
@@ -68,5 +418,98 @@ mod tests {
             WireStopReason::Aborted
         );
         assert_eq!(WireStopReason::parse_str("other"), WireStopReason::Unknown);
+    }
+
+    #[test]
+    fn limits_rpc_record_nesting() {
+        assert!(check_record_depth(r#"{"summary":"[\"{]"}"#).is_ok());
+        let deep = format!(
+            "{}{}",
+            "[".repeat(MAX_RPC_DEPTH + 1),
+            "]".repeat(MAX_RPC_DEPTH + 1)
+        );
+        assert!(matches!(
+            check_record_depth(&deep),
+            Err(PiWireError::Protocol(_))
+        ));
+    }
+
+    #[test]
+    fn extracts_nested_assistant_message_event_text_deltas_only() {
+        let nested = parse_json(
+            r#"{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"hello"}}"#,
+        )
+        .unwrap();
+        assert_eq!(extract_text_delta(&nested), Some("hello"));
+
+        let thinking = parse_json(
+            r#"{"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","delta":"secret"}}"#,
+        )
+        .unwrap();
+        assert_eq!(extract_text_delta(&thinking), None);
+
+        let flat = parse_json(r#"{"type":"message_update","delta":"world"}"#).unwrap();
+        assert_eq!(extract_text_delta(&flat), Some("world"));
+
+        let malformed =
+            parse_json(r#"{"type":"message_update","delta":"bad","assistantMessageEvent":{}}"#)
+                .unwrap();
+        assert_eq!(extract_text_delta(&malformed), None);
+    }
+
+    #[test]
+    fn will_retry_clears_prior_assistant_failure() {
+        let mut turn = PromptTurn::default();
+        for raw in [
+            r#"{"type":"message_end","message":{"role":"assistant","stopReason":"error","errorMessage":"transient 502"}}"#,
+            r#"{"type":"agent_end","willRetry":true}"#,
+            r#"{"type":"message_update","delta":"recovered"}"#,
+            r#"{"type":"agent_end","willRetry":false}"#,
+            r#"{"type":"agent_settled","aborted":false}"#,
+        ] {
+            let ev = parse_json(raw).unwrap();
+            let settled = turn.accept(&ev, "p1", 4).unwrap();
+            if raw.contains("agent_settled") {
+                assert!(settled);
+            } else {
+                assert!(!settled);
+            }
+        }
+        let out = turn.finish().unwrap();
+        assert_eq!(out.final_text, "recovered");
+    }
+
+    #[test]
+    fn paired_tool_call_and_execution_start_are_not_double_counted() {
+        let mut turn = PromptTurn::default();
+        // Named pair with toolCallId
+        for raw in [
+            r#"{"type":"tool_call","toolCallId":"tc-1","name":"read"}"#,
+            r#"{"type":"tool_execution_start","toolCallId":"tc-1","name":"read"}"#,
+            // Unnamed pair
+            r#"{"type":"tool_call","name":"grep"}"#,
+            r#"{"type":"tool_execution_start","name":"grep"}"#,
+            // Standalone tool_execution_start
+            r#"{"type":"tool_execution_start","name":"ls"}"#,
+            r#"{"type":"agent_settled"}"#,
+        ] {
+            let ev = parse_json(raw).unwrap();
+            let _ = turn.accept(&ev, "p1", 3).unwrap();
+        }
+        let out = turn.finish().unwrap();
+        assert_eq!(out.tool_calls, 3);
+    }
+
+    #[test]
+    fn verify_selected_state_enforces_provider_model_and_thinking() {
+        let ok = parse_json(
+            r#"{"data":{"model":{"provider":"openai","id":"gpt-5"},"thinkingLevel":"high"}}"#,
+        )
+        .unwrap();
+        assert!(verify_selected_state(&ok, "openai", "gpt-5", Some("high")).is_ok());
+        assert!(verify_selected_state(&ok, "openai", "gpt-5", None).is_ok());
+        assert!(verify_selected_state(&ok, "anthropic", "gpt-5", Some("high")).is_err());
+        assert!(verify_selected_state(&ok, "openai", "gpt-4", Some("high")).is_err());
+        assert!(verify_selected_state(&ok, "openai", "gpt-5", Some("low")).is_err());
     }
 }

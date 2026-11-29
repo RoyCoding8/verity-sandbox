@@ -424,7 +424,9 @@ impl Fixture {
                 };
                 ("tree", vec![result])
             }
-            ["commit-tree", _, "-p", base, "-p", actual_candidate, "-m", _] if ok => {
+            ["-c", "user.name=Verity", "-c", "user.email=verity@local", "commit-tree", _, "-p", base, "-p", actual_candidate, "-m", _]
+                if ok =>
+            {
                 assert_eq!(*base, self.base.as_str());
                 let candidate = candidate.unwrap().as_str();
                 assert_eq!(*actual_candidate, candidate);
@@ -802,6 +804,12 @@ fn replay_output(output: &Output) -> String {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     )
+}
+
+#[test]
+fn approval_production_traces_enforce_git_invariants() {
+    let traces = production_traces();
+    assert_eq!(traces.len(), 11);
 }
 
 #[test]

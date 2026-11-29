@@ -68,7 +68,7 @@ pub fn validate_task_id_bytes(bytes: &[u8]) -> Result<(), TypeError> {
     while dot_trim > 0 && bytes[dot_trim - 1] == b'.' {
         dot_trim -= 1;
     }
-    if eq_ignore_ascii_case(&bytes[..dot_trim], b".git") {
+    if eq_ci_4(&bytes[..dot_trim], b".GIT") {
         return Err(TypeError::DotGitSegment);
     }
     if is_windows_reserved_bytes(bytes) {
@@ -119,18 +119,44 @@ fn hex_nibble(b: u8) -> u8 {
     }
 }
 
-fn eq_ignore_ascii_case(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut i = 0;
-    while i < a.len() {
-        if !a[i].eq_ignore_ascii_case(&b[i]) {
-            return false;
-        }
-        i += 1;
-    }
-    true
+#[inline]
+fn eq_ci_3(s: &[u8], lit: &[u8; 3]) -> bool {
+    s.len() == 3
+        && s[0].to_ascii_uppercase() == lit[0]
+        && s[1].to_ascii_uppercase() == lit[1]
+        && s[2].to_ascii_uppercase() == lit[2]
+}
+
+#[inline]
+fn eq_ci_4(s: &[u8], lit: &[u8; 4]) -> bool {
+    s.len() == 4
+        && s[0].to_ascii_uppercase() == lit[0]
+        && s[1].to_ascii_uppercase() == lit[1]
+        && s[2].to_ascii_uppercase() == lit[2]
+        && s[3].to_ascii_uppercase() == lit[3]
+}
+
+#[inline]
+fn eq_ci_6(s: &[u8], lit: &[u8; 6]) -> bool {
+    s.len() == 6
+        && s[0].to_ascii_uppercase() == lit[0]
+        && s[1].to_ascii_uppercase() == lit[1]
+        && s[2].to_ascii_uppercase() == lit[2]
+        && s[3].to_ascii_uppercase() == lit[3]
+        && s[4].to_ascii_uppercase() == lit[4]
+        && s[5].to_ascii_uppercase() == lit[5]
+}
+
+#[inline]
+fn eq_ci_7(s: &[u8], lit: &[u8; 7]) -> bool {
+    s.len() == 7
+        && s[0].to_ascii_uppercase() == lit[0]
+        && s[1].to_ascii_uppercase() == lit[1]
+        && s[2].to_ascii_uppercase() == lit[2]
+        && s[3].to_ascii_uppercase() == lit[3]
+        && s[4].to_ascii_uppercase() == lit[4]
+        && s[5].to_ascii_uppercase() == lit[5]
+        && s[6].to_ascii_uppercase() == lit[6]
 }
 
 fn is_windows_reserved_bytes(segment: &[u8]) -> bool {
@@ -143,16 +169,17 @@ fn is_windows_reserved_bytes(segment: &[u8]) -> bool {
     }
     let stem = &segment[..stem_len];
     if stem.len() == 3 {
-        eq_ignore_ascii_case(stem, b"CON")
-            || eq_ignore_ascii_case(stem, b"PRN")
-            || eq_ignore_ascii_case(stem, b"AUX")
-            || eq_ignore_ascii_case(stem, b"NUL")
+        eq_ci_3(stem, b"CON")
+            || eq_ci_3(stem, b"PRN")
+            || eq_ci_3(stem, b"AUX")
+            || eq_ci_3(stem, b"NUL")
     } else if stem.len() == 4 || stem.len() == 5 {
         matches!(&stem[3..], [b'1'..=b'9'] | [0xc2, 0xb2 | 0xb3 | 0xb9])
-            && (eq_ignore_ascii_case(&stem[..3], b"COM")
-                || eq_ignore_ascii_case(&stem[..3], b"LPT"))
-    } else if matches!(stem.len(), 6 | 7) {
-        eq_ignore_ascii_case(stem, b"CONIN$") || eq_ignore_ascii_case(stem, b"CONOUT$")
+            && (eq_ci_3(&stem[..3], b"COM") || eq_ci_3(&stem[..3], b"LPT"))
+    } else if stem.len() == 6 {
+        eq_ci_6(stem, b"CONIN$")
+    } else if stem.len() == 7 {
+        eq_ci_7(stem, b"CONOUT$")
     } else {
         false
     }
@@ -211,7 +238,7 @@ pub fn validate_rel_path_bytes(raw: &[u8]) -> Result<usize, TypeError> {
             if win_norm.is_empty() {
                 return Err(TypeError::TraversalSegment);
             }
-            if eq_ignore_ascii_case(win_norm, b".git") {
+            if eq_ci_4(win_norm, b".GIT") {
                 return Err(TypeError::DotGitSegment);
             }
             if is_windows_reserved_bytes(segment) {

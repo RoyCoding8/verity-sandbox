@@ -1,15 +1,16 @@
 use crate::git::{
-    commit_tree, integrate_branch, merge_tree, read_ref, run_git, GitError, MergeOutcome,
+    commit_tree, integrate_branch, is_ancestor, merge_tree, read_ref, run_git, GitError,
+    MergeOutcome,
 };
 use crate::handoff::{candidate_spec_digest, RunLog};
-use crate::pi_rpc::PiRpcError;
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
+use verity_core::git_parse::{decide_merge_action, normalize_branch_ref, MergeAction};
 use verity_core::json::{escape_json_string, parse_json, JsonValue};
 use verity_core::{
     can_approve, CheckerVerdict, CommitOid, GateError, HygieneReport, HygieneViolation, RelPath,
-    ScopeError, SpecDigest, SpecHandoff, TaskId, VerdictStatus, VerifierKind,
+    SpecDigest, SpecHandoff, TaskId, VerdictStatus, VerifierKind,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,12 +34,9 @@ pub enum MergeResult {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OrchestratorError {
-    EmptyWriteScope,
     RefNotFound(String),
     TargetMoved,
     Git(GitError),
-    PiRpc(PiRpcError),
-    ScopeViolation(ScopeError),
     GateFailed(GateError),
     DigestMismatch { expected: String, actual: String },
     InvalidDigest(String),
@@ -50,14 +48,12 @@ pub enum OrchestratorError {
 impl fmt::Display for OrchestratorError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            OrchestratorError::EmptyWriteScope => {
-                write!(f, "write task requires at least one write_scope path")
-            }
             OrchestratorError::RefNotFound(r) => write!(f, "git ref not found: {}", r),
-            OrchestratorError::TargetMoved => write!(f, "target branch differs from the verified base; rerun verification on the current target"),
+            OrchestratorError::TargetMoved => write!(
+                f,
+                "target branch differs from the verified base; rerun verification on the current target"
+            ),
             OrchestratorError::Git(e) => write!(f, "git error: {}", e),
-            OrchestratorError::PiRpc(e) => write!(f, "pi rpc error: {}", e),
-            OrchestratorError::ScopeViolation(e) => write!(f, "scope violation: {}", e),
             OrchestratorError::GateFailed(e) => write!(f, "gate failed: {}", e),
             OrchestratorError::DigestMismatch { expected, actual } => write!(
                 f,
@@ -79,12 +75,6 @@ impl std::error::Error for OrchestratorError {}
 impl From<GitError> for OrchestratorError {
     fn from(err: GitError) -> Self {
         OrchestratorError::Git(err)
-    }
-}
-
-impl From<PiRpcError> for OrchestratorError {
-    fn from(err: PiRpcError) -> Self {
-        OrchestratorError::PiRpc(err)
     }
 }
 
@@ -117,33 +107,6 @@ pub fn verifier_kind_str(verifier: VerifierKind) -> &'static str {
     match verifier {
         VerifierKind::RustKani => "kani",
         VerifierKind::Lean4Comparator => "lean",
-    }
-}
-
-pub fn parse_spec_digest_hex(hex: &str) -> Result<SpecDigest, OrchestratorError> {
-    if hex.len() != 64 {
-        return Err(OrchestratorError::InvalidDigest(format!(
-            "expected 64 lowercase hex chars, got {}",
-            hex.len()
-        )));
-    }
-    let bytes = hex.as_bytes();
-    let mut out = [0u8; 32];
-    for i in 0..32 {
-        let hi = decode_hex_nibble(bytes[i * 2])?;
-        let lo = decode_hex_nibble(bytes[i * 2 + 1])?;
-        out[i] = (hi << 4) | lo;
-    }
-    Ok(SpecDigest::from_bytes(out))
-}
-
-fn decode_hex_nibble(b: u8) -> Result<u8, OrchestratorError> {
-    match b {
-        b'0'..=b'9' => Ok(b - b'0'),
-        b'a'..=b'f' => Ok(b - b'a' + 10),
-        _ => Err(OrchestratorError::InvalidDigest(
-            "digest must be lowercase hex".to_string(),
-        )),
     }
 }
 
@@ -308,7 +271,7 @@ pub fn parse_handoff_json(raw: &str) -> Result<PersistedHandoff, OrchestratorErr
         probes_satisfied: require_usize(verdict_obj, "probes_satisfied")?,
     };
 
-    let spec_digest = parse_spec_digest_hex(require_str(&root, "spec_digest")?)
+    let spec_digest = SpecDigest::parse_hex(require_str(&root, "spec_digest")?)
         .map_err(|e| OrchestratorError::CorruptHandoff(e.to_string()))?;
 
     if candidate_spec_digest(
@@ -359,31 +322,6 @@ pub fn load_handoff(
     Ok(record)
 }
 
-fn is_ancestor(
-    repo_dir: &Path,
-    ancestor: &CommitOid,
-    descendant: &CommitOid,
-) -> Result<bool, GitError> {
-    let out = run_git(
-        repo_dir,
-        &[
-            "merge-base",
-            "--is-ancestor",
-            ancestor.as_str(),
-            descendant.as_str(),
-        ],
-    )?;
-    match out.status.code() {
-        Some(0) => Ok(true),
-        Some(1) => Ok(false),
-        code => Err(GitError::CommandFailed {
-            args: vec!["merge-base".to_string(), "--is-ancestor".to_string()],
-            code,
-            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-        }),
-    }
-}
-
 /// Merges the approved candidate if the target still points to the verified base.
 /// A repeat approval succeeds when the target already includes the candidate.
 pub fn approve_and_merge(
@@ -393,7 +331,8 @@ pub fn approve_and_merge(
     approved_digest: &str,
 ) -> Result<MergeResult, OrchestratorError> {
     let record = load_handoff(repo_dir, task_id)?;
-    let approved = parse_spec_digest_hex(approved_digest)?;
+    let approved = SpecDigest::parse_hex(approved_digest)
+        .map_err(|e| OrchestratorError::InvalidDigest(e.to_string()))?;
 
     if record.handoff.spec_digest != approved {
         return Err(OrchestratorError::DigestMismatch {
@@ -404,11 +343,7 @@ pub fn approve_and_merge(
 
     can_approve(&record.handoff).map_err(OrchestratorError::GateFailed)?;
 
-    let target_ref = if target_ref.starts_with("refs/heads/") {
-        target_ref.to_string()
-    } else {
-        format!("refs/heads/{target_ref}")
-    };
+    let target_ref = normalize_branch_ref(target_ref);
     if !run_git(repo_dir, &["check-ref-format", &target_ref])?
         .status
         .success()
@@ -418,15 +353,16 @@ pub fn approve_and_merge(
     let target_oid = read_ref(repo_dir, &target_ref)?
         .ok_or_else(|| OrchestratorError::RefNotFound(target_ref.clone()))?;
 
-    if is_ancestor(repo_dir, &record.handoff.candidate_commit, &target_oid)? {
-        return Ok(MergeResult::Merged {
-            commit: target_oid,
-            already_merged: true,
-        });
-    }
-
-    if target_oid != record.base_commit {
-        return Err(OrchestratorError::TargetMoved);
+    let already = is_ancestor(repo_dir, &record.handoff.candidate_commit, &target_oid)?;
+    match decide_merge_action(already, target_oid == record.base_commit) {
+        MergeAction::AlreadyMerged => {
+            return Ok(MergeResult::Merged {
+                commit: target_oid,
+                already_merged: true,
+            });
+        }
+        MergeAction::TargetMoved => return Err(OrchestratorError::TargetMoved),
+        MergeAction::ProceedToMerge => {}
     }
 
     match merge_tree(repo_dir, &target_oid, &record.handoff.candidate_commit)? {

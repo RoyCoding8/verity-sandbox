@@ -1,7 +1,9 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
+use verity_core::delegation::Execution;
 use verity_core::{CheckerVerdict, CommitOid, RelPath, TaskId, VerdictStatus, VerifierKind};
 use verity_runtime::git::{
     commit_tree, commit_worktree_changes, create_worktree, read_ref, remove_worktree, run_git,
@@ -12,7 +14,7 @@ use verity_runtime::orchestrator::{
     approve_and_merge, handoff_path_for, handoff_to_json, worktree_path_for, MergeResult,
     OrchestratorError, PersistedHandoff,
 };
-use verity_runtime::pi_rpc::{run_pi_prompt, PiRpcConfig, PiRpcError};
+use verity_runtime::pi_rpc::{run_selected_pi_prompt, PiRpcConfig, PiRpcError};
 
 fn temp_dir(label: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("verity_p3_{}_{}", label, std::process::id()));
@@ -60,23 +62,45 @@ fn init_git_repo(dir: &Path) {
 #[test]
 fn pi_rpc_handles_jsonl_stream_and_enforces_tool_budget_and_timeout() {
     let dir = temp_dir("pi_rpc");
+    let execution = Execution {
+        provider: "openai".into(),
+        model: "gpt-5".into(),
+        thinking: None,
+        timeout_secs: 5,
+        max_tool_calls: 5,
+    };
+    let cancelled = AtomicBool::new(false);
+    let handshake = r#"read -r m
+printf '{"type":"response","id":"verity-model","success":true}\n'
+read -r s
+printf '{"type":"response","id":"verity-state","success":true,"data":{"model":{"provider":"openai","id":"gpt-5"}}}\n'"#;
 
     // 1. Happy path mock Pi RPC responder.
     let ok_cfg = PiRpcConfig {
         program: "sh".to_string(),
         args: vec![
             "-c".to_string(),
-            r#"read line
-printf '{"type":"message_update","delta":"Found 2 invariants."}\n'
-printf '{"type":"tool_call","name":"read"}\n'
-printf '{"type":"agent_settled"}\n'"#
-                .to_string(),
+            format!(
+                r#"{handshake}
+read line
+printf '{{"type":"message_update","delta":"Found 2 invariants."}}\n'
+printf '{{"type":"tool_call","name":"read"}}\n'
+printf '{{"type":"agent_settled"}}\n'"#
+            ),
         ],
         cwd: dir.clone(),
         timeout: Duration::from_secs(5),
         max_tool_calls: 5,
     };
-    let res = run_pi_prompt(&ok_cfg, "t-1", "inspect src/").unwrap();
+    let res = run_selected_pi_prompt(
+        &ok_cfg,
+        &execution,
+        &[],
+        "inspect src/",
+        &cancelled,
+        &dir.join("ok"),
+    )
+    .unwrap();
     assert!(res.settled);
     assert_eq!(res.tool_calls, 1);
     assert_eq!(res.final_text, "Found 2 invariants.");
@@ -86,17 +110,27 @@ printf '{"type":"agent_settled"}\n'"#
         program: "sh".to_string(),
         args: vec![
             "-c".to_string(),
-            r#"read line
-printf '{"type":"tool_call","name":"read"}\n'
-printf '{"type":"tool_call","name":"read"}\n'
-printf '{"type":"tool_call","name":"read"}\n'"#
-                .to_string(),
+            format!(
+                r#"{handshake}
+read line
+printf '{{"type":"tool_call","name":"read"}}\n'
+printf '{{"type":"tool_call","name":"read"}}\n'
+printf '{{"type":"tool_call","name":"read"}}\n'"#
+            ),
         ],
         cwd: dir.clone(),
         timeout: Duration::from_secs(5),
         max_tool_calls: 2,
     };
-    let err = run_pi_prompt(&cap_cfg, "t-2", "loop").unwrap_err();
+    let err = run_selected_pi_prompt(
+        &cap_cfg,
+        &execution,
+        &[],
+        "loop",
+        &cancelled,
+        &dir.join("cap"),
+    )
+    .unwrap_err();
     assert_eq!(
         err,
         PiRpcError::ToolCallBudgetExceeded { used: 3, limit: 2 }
@@ -105,13 +139,24 @@ printf '{"type":"tool_call","name":"read"}\n'"#
     // 3. Hard wall-clock timeout kills hung worker.
     let timeout_cfg = PiRpcConfig {
         program: "sh".to_string(),
-        args: vec!["-c".to_string(), "read line; sleep 10".to_string()],
+        args: vec![
+            "-c".to_string(),
+            format!("{handshake}\nread line; sleep 10"),
+        ],
         cwd: dir.clone(),
-        timeout: Duration::from_millis(120),
+        timeout: Duration::from_millis(200),
         max_tool_calls: 5,
     };
     assert_eq!(
-        run_pi_prompt(&timeout_cfg, "t-3", "hang").unwrap_err(),
+        run_selected_pi_prompt(
+            &timeout_cfg,
+            &execution,
+            &[],
+            "hang",
+            &cancelled,
+            &dir.join("timeout"),
+        )
+        .unwrap_err(),
         PiRpcError::Timeout
     );
 

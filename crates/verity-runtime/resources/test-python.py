@@ -57,8 +57,9 @@ else:
             super().startTest(test)
 
     observed = unittest.TextTestRunner(verbosity=2, resultclass=Reporter).run(suite)
-    result.update(executed=observed.testsRun, failed=len(observed.errors) + len(observed.failures) + len(observed.unexpectedSuccesses), skipped=len(observed.skipped) + len(observed.expectedFailures))
+    skipped = len(observed.skipped) + len(observed.expectedFailures)
+    result.update(executed=max(0, observed.testsRun - skipped), failed=len(observed.errors) + len(observed.failures) + len(observed.unexpectedSuccesses), skipped=skipped)
     status = 0 if observed.wasSuccessful() else 1
 result["files"] = sorted(set(result["files"]))
-print("VERITY_RESULT=" + json.dumps(result), flush=True)
+print("\nVERITY_RESULT=" + json.dumps(result), flush=True)
 sys.exit(status or int(not result["executed"] or bool(result["skipped"]) or any(identity_path(t) not in result["files"] for t in targets)))

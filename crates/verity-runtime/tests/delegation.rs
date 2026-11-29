@@ -181,18 +181,9 @@ fn baseline_tests_cannot_be_deleted_weakened_or_reconfigured() {
 
 #[test]
 fn candidates_cannot_add_runner_configs_or_hooks_but_can_add_production_and_tests() {
-    for path in [
-        "conftest.py",
-        "tests/conftest.py",
-        "pytest.ini",
-        "vitest.config.ts",
-        "vitest.config.mts",
-        "vite.config.js",
-        "build.rs",
-        ".cargo/config.toml",
-        "tests/__init__.py",
-        "sitecustomize.py",
-    ] {
+    // Full runner_config filename matrix is formally checked in verity-core::check_policy;
+    // exercise representative root and nested config paths across the real Git boundary.
+    for path in ["conftest.py", ".cargo/config.toml"] {
         let repo = Repository::new();
         let base = read_ref(&repo.0, "HEAD").unwrap().unwrap();
         let checks = match repo.request("freeze", "tested").mode {

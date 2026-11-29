@@ -12,11 +12,13 @@ for await (const event of stream) {
   const data = event.data;
   if (event.type === 'test:pass' || event.type === 'test:fail') {
     if (event.type === 'test:fail') {
-      result.failed++;
       process.stderr.write(`${data.file ?? ''}: ${data.name}: ${inspect(data.details?.error ?? 'test failed')}\n`);
     }
     const synthetic = data.file && data.name === data.file && data.line === 1 && data.column === 1;
     if (synthetic || data.details?.type === 'suite') continue;
+    if (event.type === 'test:fail') {
+      result.failed++;
+    }
     if (data.file) {
       const file = realpathSync.native(data.file);
       observed.add(file);

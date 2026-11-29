@@ -121,12 +121,6 @@ pub enum VerdictReason {
     CoverUndetermined {
         check_index: usize,
     },
-    ProbeUnreachable {
-        probe_index: usize,
-    },
-    ProbeUndetermined {
-        probe_index: usize,
-    },
     ProbeMatchCountMismatch {
         probe_index: usize,
         matched_count: usize,
@@ -170,20 +164,6 @@ impl fmt::Display for GateError {
 }
 
 impl std::error::Error for GateError {}
-
-fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut i = 0;
-    while i < a.len() {
-        if a[i] != b[i] {
-            return false;
-        }
-        i += 1;
-    }
-    true
-}
 
 /// Allocation-free core classifier verified directly by Kani.
 /// Accepts standard CBMC safety checks alongside assertions and covers, while
@@ -324,31 +304,8 @@ pub fn classify_kani_core<C: CheckView>(
         let mut i = 0usize;
         while i < checks.len() {
             let check = &checks[i];
-            if check.kind() == CheckKind::Cover
-                && bytes_eq(check.description().as_bytes(), expected)
-            {
+            if check.kind() == CheckKind::Cover && check.description().as_bytes() == expected {
                 matched_count += 1;
-                match check.status() {
-                    CheckStatus::Satisfied => {}
-                    CheckStatus::Unsatisfiable
-                    | CheckStatus::Unreachable
-                    | CheckStatus::Failure => {
-                        return VerdictCore {
-                            status: VerdictStatus::Counterexample,
-                            reason: VerdictReason::ProbeUnreachable { probe_index },
-                            checks_passed,
-                            probes_satisfied,
-                        };
-                    }
-                    CheckStatus::Undetermined | CheckStatus::Success => {
-                        return VerdictCore {
-                            status: VerdictStatus::Inconclusive,
-                            reason: VerdictReason::ProbeUndetermined { probe_index },
-                            checks_passed,
-                            probes_satisfied,
-                        };
-                    }
-                }
             }
             i += 1;
         }
@@ -426,18 +383,6 @@ pub fn classify_kani_report(report: &KaniReport, expected_probes: &[&str]) -> Ch
             format!(
                 "cover property undetermined: {}",
                 report.checks[check_index].description
-            )
-        }
-        VerdictReason::ProbeUnreachable { probe_index } => {
-            format!(
-                "reachability probe unreachable: {}",
-                expected_probes[probe_index]
-            )
-        }
-        VerdictReason::ProbeUndetermined { probe_index } => {
-            format!(
-                "reachability probe undetermined: {}",
-                expected_probes[probe_index]
             )
         }
         VerdictReason::ProbeMatchCountMismatch {

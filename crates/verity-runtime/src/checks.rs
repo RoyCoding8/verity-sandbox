@@ -6,7 +6,17 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
+use verity_core::check_policy::{
+    accept_counts, baseline_file, relevant_config, tlc_help_version, validate_tlc_obligations,
+};
+pub use verity_core::check_policy::{
+    parse_libtest, validate_lean_axioms, validate_tlc, validate_verus,
+};
 use verity_core::delegation::*;
+use verity_core::hygiene::{
+    extract_rust_include_paths, hygiene_lint_lean, hygiene_lint_rust, hygiene_lint_tlc,
+    hygiene_lint_verus, validate_lean_elaboration_boundary,
+};
 use verity_core::{CommitOid, RelPath, VerdictStatus};
 
 pub struct CheckContext<'a> {
@@ -93,96 +103,6 @@ fn blob(repo: &Path, commit: &CommitOid, path: &str) -> Result<String, String> {
         ],
     )?;
     Ok(String::from_utf8_lossy(&bytes).trim().to_string())
-}
-
-fn runner_config(path: &str) -> bool {
-    let lower = path.to_ascii_lowercase();
-    let name = lower.rsplit('/').next().unwrap_or(&lower);
-    let parent = lower.rsplit_once('/').map(|(parent, _)| parent);
-    [
-        "conftest.py",
-        "pytest.ini",
-        ".pytest.ini",
-        "pyproject.toml",
-        "tox.ini",
-        "setup.cfg",
-        "setup.py",
-        "sitecustomize.py",
-        "usercustomize.py",
-        "package.json",
-        "package-lock.json",
-        "npm-shrinkwrap.json",
-        "pnpm-lock.yaml",
-        "yarn.lock",
-        "cargo.toml",
-        "cargo.lock",
-        "requirements.txt",
-        "rust-toolchain",
-        "rust-toolchain.toml",
-        ".npmrc",
-        ".yarnrc",
-        ".yarnrc.yml",
-        ".pnp.cjs",
-        "build.rs",
-        "lakefile.lean",
-        "lakefile.toml",
-        "lake-manifest.json",
-        "lean-toolchain",
-        ".gitattributes",
-        ".gitignore",
-    ]
-    .contains(&name)
-        || (["config", "config.toml"].contains(&name)
-            && parent.is_some_and(|parent| parent == ".cargo" || parent.ends_with("/.cargo")))
-        || (["vitest.config.", "vitest.workspace.", "vite.config."]
-            .iter()
-            .any(|prefix| {
-                name.strip_prefix(prefix).is_some_and(|extension| {
-                    ["js", "ts", "mjs", "mts", "cjs", "cts"].contains(&extension)
-                })
-            }))
-        || (name == "tsconfig.json" || (name.starts_with("tsconfig.") && name.ends_with(".json")))
-        || (name == "__init__.py"
-            && lower
-                .split('/')
-                .any(|part| ["test", "tests"].contains(&part)))
-}
-
-fn relevant_config(path: &str, project: &str) -> bool {
-    if !runner_config(path) {
-        return false;
-    }
-    project == "."
-        || path.starts_with(&format!("{project}/"))
-        || path.rsplit_once('/').is_none_or(|(parent, _)| {
-            project == parent
-                || project.starts_with(&format!("{parent}/"))
-                || parent
-                    .strip_suffix("/.cargo")
-                    .is_some_and(|root| project == root || project.starts_with(&format!("{root}/")))
-                || parent == ".cargo"
-        })
-}
-
-fn baseline_file(path: &str, content: &str) -> bool {
-    let name = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
-    let lower = path.to_ascii_lowercase();
-    lower
-        .split('/')
-        .any(|part| ["test", "tests", "__tests__", "spec", "specs"].contains(&part))
-        || name.contains(".test.")
-        || name.contains(".spec.")
-        || name.starts_with("test_")
-        || name.ends_with("_test.py")
-        || runner_config(path)
-        || ["#[test]", "#[cfg(test)]", "node:test", "unittest.TestCase"]
-            .iter()
-            .any(|pattern| content.contains(pattern))
-        || content.lines().any(|line| {
-            ["def test_", "async def test_", "test(", "it(", "describe("]
-                .iter()
-                .any(|pattern| line.trim_start().starts_with(pattern))
-        })
 }
 
 pub fn freeze_baseline(
@@ -393,18 +313,6 @@ fn python_report(output: &Capture) -> Result<Value, String> {
     serde_json::from_str(reports[0]).map_err(|e| format!("malformed Python report: {e}"))
 }
 
-fn accept_counts(
-    executed: usize,
-    failed: usize,
-    skipped: usize,
-    success: bool,
-) -> Result<(), String> {
-    if !success || executed == 0 || failed != 0 || skipped != 0 {
-        return Err(format!("required tests did not pass: executed={executed}, failed={failed}, skipped={skipped}, process_success={success}"));
-    }
-    Ok(())
-}
-
 fn accept_files(report: &Value, targets: &[PathBuf]) -> Result<(), String> {
     let files = report["files"]
         .as_array()
@@ -432,6 +340,9 @@ pub fn run_test(context: &CheckContext<'_>, check: &TestCheck, index: usize) -> 
     let outcome = (|| -> Result<(), String> {
         let project = inside(context.checkout, &check.project_dir, true)?;
         if check.adapter == TestAdapter::Cargo {
+            if check.targets.is_empty() {
+                return Err("Cargo test check requires at least one target".into());
+            }
             result.version = Some(version(
                 context,
                 &project,
@@ -449,7 +360,10 @@ pub fn run_test(context: &CheckContext<'_>, check: &TestCheck, index: usize) -> 
                 if target == "lib" {
                     args.push("--lib".into());
                 } else {
-                    args.extend(["--test".into(), target.trim_start_matches("test:").into()]);
+                    args.extend([
+                        "--test".into(),
+                        target.strip_prefix("test:").unwrap_or(target).into(),
+                    ]);
                 }
                 let list = run(
                     context,
@@ -650,37 +564,6 @@ pub fn run_test(context: &CheckContext<'_>, check: &TestCheck, index: usize) -> 
     result
 }
 
-pub fn parse_libtest(
-    output: &str,
-    required: &BTreeSet<String>,
-) -> Result<(usize, usize, usize), String> {
-    let mut observed = BTreeSet::new();
-    let mut failed = 0;
-    let mut skipped = 0;
-    for line in output.lines() {
-        let Some(case) = line.strip_prefix("test ") else {
-            continue;
-        };
-        let Some((name, status)) = case.rsplit_once(" ... ") else {
-            continue;
-        };
-        let name = name.strip_suffix(" - should panic").unwrap_or(name);
-        if !required.contains(name) || !observed.insert(name.to_string()) {
-            return Err("unexpected or duplicate libtest case".into());
-        }
-        match status {
-            "ok" => {}
-            "FAILED" => failed += 1,
-            value if value.starts_with("ignored") => skipped += 1,
-            _ => return Err("unsupported libtest status".into()),
-        }
-    }
-    if observed != *required || !output.lines().any(|line| line.starts_with("test result: ")) {
-        return Err("libtest omitted required cases or final summary".into());
-    }
-    Ok((observed.len() - skipped, failed, skipped))
-}
-
 fn normalize_vitest(value: &Value, targets: &[PathBuf], project: &Path) -> Result<Value, String> {
     let suites = value["testResults"]
         .as_array()
@@ -800,6 +683,7 @@ pub fn run_formal(context: &CheckContext<'_>, check: &FormalCheck, index: usize)
     result.bounds = check.bounds.clone();
     let outcome = (|| -> Result<(), String> {
         let project = inside(context.checkout, &check.project_dir, true)?;
+        let checkout_root = context.checkout.canonicalize().map_err(|e| e.to_string())?;
         validate_formal_artifacts(context.checkout, std::slice::from_ref(check))?;
         if check.adapter == FormalAdapter::Tlaps {
             return Err("unavailable: TLAPS adapter is not implemented".into());
@@ -827,8 +711,9 @@ pub fn run_formal(context: &CheckContext<'_>, check: &FormalCheck, index: usize)
                 }),
         );
         let mut lean_sources = Vec::new();
-        for path in paths {
-            let source_path = inside(context.checkout, &path, false)?;
+        let mut pending_rust: Vec<(String, PathBuf)> = Vec::new();
+        for path in &paths {
+            let source_path = inside(context.checkout, path, false)?;
             if check.adapter == FormalAdapter::Lean
                 && source_path
                     .file_name()
@@ -845,7 +730,13 @@ pub fn run_formal(context: &CheckContext<'_>, check: &FormalCheck, index: usize)
                 .extension()
                 .and_then(|v| v.to_str())
                 .unwrap_or_default();
-            if !["rs", "lean", "tla"].contains(&extension) {
+            if extension == "rs"
+                && matches!(check.adapter, FormalAdapter::Kani | FormalAdapter::Verus)
+            {
+                pending_rust.push((path.clone(), source_path));
+                continue;
+            }
+            if !["lean", "tla"].contains(&extension) {
                 continue;
             }
             let source = fs::read_to_string(&source_path).map_err(|e| e.to_string())?;
@@ -853,10 +744,42 @@ pub fn run_formal(context: &CheckContext<'_>, check: &FormalCheck, index: usize)
                 path.as_str()
             } else {
                 path.strip_prefix(&format!("{}/", check.project_dir))
-                    .unwrap_or(&path)
+                    .unwrap_or(path)
             };
-            if check.adapter == FormalAdapter::Kani && extension == "rs" {
-                for violation in crate::verifiers::hygiene_lint_rust(&path, &source).violations {
+            if check.adapter == FormalAdapter::Lean && extension == "lean" {
+                if !hygiene_lint_lean(path, &source).is_clean() {
+                    return Err(format!("Lean admission/axiom hygiene rejected {path}"));
+                }
+                validate_lean_elaboration_boundary(&source)
+                    .map_err(|reason| format!("{reason}: {path}"))?;
+                if local != "lakefile.lean" {
+                    lean_sources.push(source_path.clone());
+                }
+            }
+            if check.adapter == FormalAdapter::Tlc
+                && extension == "tla"
+                && !hygiene_lint_tlc(path, &source).is_clean()
+            {
+                return Err(format!(
+                    "unavailable: TLC module assumptions require a separately qualified policy: {path}"
+                ));
+            }
+        }
+        let mut scanned_rust = BTreeSet::new();
+        while let Some((rel_path, source_path)) = pending_rust.pop() {
+            if !scanned_rust.insert(source_path.clone()) {
+                continue;
+            }
+            let source = fs::read_to_string(&source_path).map_err(|e| e.to_string())?;
+            let local = if check.project_dir == "." {
+                rel_path.as_str()
+            } else {
+                rel_path
+                    .strip_prefix(&format!("{}/", check.project_dir))
+                    .unwrap_or(&rel_path)
+            };
+            if check.adapter == FormalAdapter::Kani {
+                for violation in hygiene_lint_rust(&rel_path, &source).violations {
                     let authorized = violation.rule == "unreviewed-kani-assume"
                         && check
                             .artifacts
@@ -872,36 +795,36 @@ pub fn run_formal(context: &CheckContext<'_>, check: &FormalCheck, index: usize)
                     if !authorized {
                         return Err(format!(
                             "formal hygiene {}:{} {}",
-                            path, violation.line, violation.detail
+                            rel_path, violation.line, violation.detail
                         ));
                     }
                 }
             }
-            if check.adapter == FormalAdapter::Lean && extension == "lean" {
-                if !crate::verifiers::hygiene_lint_lean(&path, &source).is_clean() {
-                    return Err(format!("Lean admission/axiom hygiene rejected {path}"));
-                }
-                validate_lean_elaboration_boundary(&source)
-                    .map_err(|reason| format!("{reason}: {path}"))?;
-                if local != "lakefile.lean" {
-                    lean_sources.push(source_path.clone());
-                }
-            }
             if check.adapter == FormalAdapter::Verus
-                && extension == "rs"
-                && !crate::verifiers::hygiene_lint_verus(&path, &source).is_clean()
+                && !hygiene_lint_verus(&rel_path, &source).is_clean()
             {
                 return Err(format!(
-                    "Verus admission/assumption hygiene rejected {path}"
+                    "Verus admission/assumption hygiene rejected {rel_path}"
                 ));
             }
-            if check.adapter == FormalAdapter::Tlc
-                && extension == "tla"
-                && tla_code(&source)
-                    .split(|ch: char| !ch.is_alphanumeric() && ch != '_')
-                    .any(|token| ["ASSUME", "ASSUMPTION"].contains(&token))
-            {
-                return Err(format!("unavailable: TLC module assumptions require a separately qualified policy: {path}"));
+            if let Some(parent) = source_path.parent() {
+                for inc in extract_rust_include_paths(&source) {
+                    let candidate = parent.join(&inc);
+                    let Ok(canonical) = candidate.canonicalize() else {
+                        continue;
+                    };
+                    if canonical.starts_with(&checkout_root)
+                        && canonical.is_file()
+                        && !scanned_rust.contains(&canonical)
+                    {
+                        let inc_rel = canonical
+                            .strip_prefix(&checkout_root)
+                            .unwrap_or(&canonical)
+                            .to_string_lossy()
+                            .replace('\\', "/");
+                        pending_rust.push((inc_rel, canonical));
+                    }
+                }
             }
         }
         match check.adapter {
@@ -952,6 +875,9 @@ pub fn run_formal(context: &CheckContext<'_>, check: &FormalCheck, index: usize)
                 }
             }
             FormalAdapter::Lean => {
+                if check.targets.is_empty() {
+                    return Err("Lean requires at least one .lean target".into());
+                }
                 result.version = Some(version(
                     context,
                     &project,
@@ -1024,6 +950,7 @@ pub fn run_formal(context: &CheckContext<'_>, check: &FormalCheck, index: usize)
                 if !parsed.status.success() {
                     return Err(format!("unavailable: Lean candidate syntax outside supported declaration subset: {}{}", parsed.stdout, parsed.stderr));
                 }
+                let mut imported_modules = Vec::with_capacity(check.targets.len());
                 for (number, target) in check.targets.iter().enumerate() {
                     let target_path = inside(&project, target, false)?;
                     let module = target
@@ -1058,39 +985,42 @@ pub fn run_formal(context: &CheckContext<'_>, check: &FormalCheck, index: usize)
                     if !compiled.status.success() {
                         return Err("Lean candidate module did not compile".into());
                     }
-                    let allowed =
-                        serde_json::to_string(&check.allowed_axioms).map_err(|e| e.to_string())?;
-                    let mut source = format!("import VerityTrustedCheck\nimport {module}\n");
-                    for obligation in &check.obligations {
-                        source.push_str(&format!(
-                            r#"run_elab VerityTrustedCheck.check ``{name} (<- `({statement})) {allowed}
-"#,
-                            statement = obligation.statement,
-                            name = obligation.name
-                        ));
-                    }
-                    let trusted = context.evidence.join(format!("{stem}-{number}.lean"));
-                    fs::write(&trusted, source).map_err(|e| e.to_string())?;
-                    let output = run(
-                        context,
-                        command("lean", &project).envs(&environment).arg(&trusted),
-                        &format!("{stem}-{number}-check"),
-                    )?;
-                    if !output.status.success() {
-                        return Err(format!(
-                            "Lean statement check failed: {}{}",
-                            output.stdout, output.stderr
-                        ));
-                    }
-                    validate_lean_axioms(
-                        &output.stdout,
-                        &check.obligations,
-                        &check.allowed_axioms,
-                    )?;
-                    result.executed += check.obligations.len();
+                    imported_modules.push(module);
                 }
+                let allowed =
+                    serde_json::to_string(&check.allowed_axioms).map_err(|e| e.to_string())?;
+                let mut source = String::from("import VerityTrustedCheck\n");
+                for module in &imported_modules {
+                    source.push_str(&format!("import {module}\n"));
+                }
+                for obligation in &check.obligations {
+                    source.push_str(&format!(
+                        r#"run_elab VerityTrustedCheck.check ``{name} (<- `({statement})) {allowed}
+"#,
+                        statement = obligation.statement,
+                        name = obligation.name
+                    ));
+                }
+                let trusted = context.evidence.join(format!("{stem}-check.lean"));
+                fs::write(&trusted, source).map_err(|e| e.to_string())?;
+                let output = run(
+                    context,
+                    command("lean", &project).envs(&environment).arg(&trusted),
+                    &format!("{stem}-check"),
+                )?;
+                if !output.status.success() {
+                    return Err(format!(
+                        "Lean statement check failed: {}{}",
+                        output.stdout, output.stderr
+                    ));
+                }
+                validate_lean_axioms(&output.stdout, &check.obligations, &check.allowed_axioms)?;
+                result.executed = check.obligations.len();
             }
             FormalAdapter::Verus => {
+                if check.targets.is_empty() {
+                    return Err("Verus requires at least one target".into());
+                }
                 let program = std::env::var("VERITY_VERUS").unwrap_or_else(|_| "verus".into());
                 result.version = Some(version(
                     context,
@@ -1099,18 +1029,60 @@ pub fn run_formal(context: &CheckContext<'_>, check: &FormalCheck, index: usize)
                     &["--version"],
                     &format!("{stem}-version"),
                 )?);
-                for (number, target) in check.targets.iter().enumerate() {
-                    for (obligation_number, obligation) in check.obligations.iter().enumerate() {
+                let target_paths: Vec<PathBuf> = check
+                    .targets
+                    .iter()
+                    .map(|target| inside(&project, target, false))
+                    .collect::<Result<Vec<_>, _>>()?;
+                for (obligation_number, obligation) in check.obligations.iter().enumerate() {
+                    let mut verified_count = 0usize;
+                    let mut last_error = None;
+                    for (target_number, target_path) in target_paths.iter().enumerate() {
                         let output = run(
                             context,
-                            command(&program, &project)
-                                .arg(inside(&project, target, false)?)
-                                .args(["--verify-root", "--verify-function", &obligation.name]),
-                            &format!("{stem}-{number}-{obligation_number}"),
+                            command(&program, &project).arg(target_path).args([
+                                "--verify-root",
+                                "--verify-function",
+                                &obligation.name,
+                            ]),
+                            &format!("{stem}-{target_number}-{obligation_number}"),
                         )?;
-                        validate_verus(&output.stdout, output.status.success())?;
-                        result.executed += 1;
+                        match validate_verus(&output.stdout, output.status.success()) {
+                            Ok(()) => verified_count += 1,
+                            Err(err) => {
+                                if let Some(summary) = output
+                                    .stdout
+                                    .lines()
+                                    .find_map(|line| line.strip_prefix("verification results:: "))
+                                {
+                                    if let Some((_, errors)) = summary.split_once(" verified, ") {
+                                        let errors = errors
+                                            .trim()
+                                            .strip_suffix(
+                                                " (partial verification with `--verify-*`)",
+                                            )
+                                            .unwrap_or(errors.trim());
+                                        if errors != "0 errors" {
+                                            return Err(format!(
+                                                "Verus obligation {} failed in {}: {}",
+                                                obligation.name, check.targets[target_number], err
+                                            ));
+                                        }
+                                    }
+                                }
+                                last_error = Some(err);
+                            }
+                        }
                     }
+                    if verified_count != 1 {
+                        return Err(format!(
+                            "Verus obligation {} missing or ambiguous across targets (verified in {}): {}",
+                            obligation.name,
+                            verified_count,
+                            last_error.unwrap_or_else(|| "no target verified the obligation".into())
+                        ));
+                    }
+                    result.executed += 1;
                 }
             }
             FormalAdapter::Tlc => {
@@ -1212,204 +1184,6 @@ def check (name : Name) (statement : Syntax) (allowed : List String) : TermElabM
 end VerityTrustedCheck
 "#;
 
-fn validate_lean_elaboration_boundary(source: &str) -> Result<(), String> {
-    let code = crate::verifiers::scan_lean_lines(source).join("\n");
-    let tokens: Vec<_> = code
-        .split(|ch: char| !ch.is_alphanumeric() && ch != '_' && ch != '\'')
-        .filter(|token| !token.is_empty())
-        .collect();
-    for token in &tokens {
-        if [
-            "macro",
-            "macro_rules",
-            "syntax",
-            "declare_syntax_cat",
-            "elab",
-            "elab_rules",
-            "notation",
-            "infix",
-            "infixl",
-            "infixr",
-            "prefix",
-            "postfix",
-            "mixfix",
-            "initialize",
-            "builtin_initialize",
-            "run_cmd",
-            "run_elab",
-            "run_meta",
-            "run_tac",
-            "deriving",
-            "attribute",
-            "export",
-        ]
-        .contains(token)
-        {
-            return Err(format!(
-                "unavailable: Lean candidate elaborator/syntax hooks are unsupported ({token})"
-            ));
-        }
-    }
-    let mut characters = code.chars().filter(|ch| !ch.is_whitespace()).peekable();
-    while let Some(character) = characters.next() {
-        if character == '#' || (character == '@' && characters.peek() == Some(&'[')) {
-            return Err("unavailable: Lean candidate elaborator/syntax hooks are unsupported (command or attribute)".into());
-        }
-    }
-    Ok(())
-}
-
-pub fn validate_lean_axioms(
-    stdout: &str,
-    obligations: &[Obligation],
-    allowed: &[String],
-) -> Result<(), String> {
-    for obligation in obligations {
-        let prefix = format!("'{}' ", obligation.name);
-        let line = stdout
-            .lines()
-            .find(|line| line.starts_with(&prefix))
-            .ok_or_else(|| format!("Lean did not report axioms for {}", obligation.name))?;
-        if line.contains("does not depend on any axioms") {
-            continue;
-        }
-        let axioms = line
-            .split_once('[')
-            .and_then(|(_, rest)| rest.split_once(']'))
-            .map(|(inside, _)| inside)
-            .ok_or("malformed Lean axiom report")?;
-        for axiom in axioms
-            .split(',')
-            .map(str::trim)
-            .filter(|name| !name.is_empty())
-        {
-            if axiom == "sorryAx" || !allowed.iter().any(|name| name == axiom) {
-                return Err(format!("unauthorized Lean axiom {axiom}"));
-            }
-        }
-    }
-    Ok(())
-}
-
-pub fn validate_verus(stdout: &str, success: bool) -> Result<(), String> {
-    if !success {
-        return Err("Verus rejected the obligation".into());
-    }
-    let summary = stdout
-        .lines()
-        .find_map(|line| line.strip_prefix("verification results:: "))
-        .ok_or("missing Verus verification summary")?;
-    let (verified, errors) = summary
-        .split_once(" verified, ")
-        .ok_or("malformed Verus summary")?;
-    let errors = errors
-        .trim()
-        .strip_suffix(" (partial verification with `--verify-*`)")
-        .unwrap_or(errors.trim());
-    if verified.parse::<usize>().ok().filter(|n| *n > 0).is_none() || errors != "0 errors" {
-        return Err("Verus executed zero obligations or reported errors".into());
-    }
-    Ok(())
-}
-
-fn tla_code(source: &str) -> String {
-    let mut chars = source.chars().peekable();
-    let mut code = String::new();
-    let mut depth = 0;
-    let mut string = false;
-    while let Some(ch) = chars.next() {
-        let next = chars.peek().copied();
-        if depth == 0 && !string && ch == '\\' && next == Some('*') {
-            for ch in chars.by_ref() {
-                if ch == '\n' {
-                    break;
-                }
-            }
-            code.push('\n');
-        } else if !string && ch == '(' && next == Some('*') {
-            depth += 1;
-            chars.next();
-            code.push(' ');
-        } else if depth > 0 && ch == '*' && next == Some(')') {
-            depth -= 1;
-            chars.next();
-        } else if depth > 0 {
-            if ch == '\n' {
-                code.push(ch);
-            }
-        } else if string && ch == '\\' {
-            chars.next();
-        } else if ch == '"' {
-            string = !string;
-            code.push(' ');
-        } else if !string {
-            code.push(ch);
-        }
-    }
-    code
-}
-
-fn validate_tlc_obligations(config: &str, obligations: &[Obligation]) -> Result<(), String> {
-    let code = tla_code(config);
-    let headers = [
-        "INIT",
-        "NEXT",
-        "SPECIFICATION",
-        "CONSTANT",
-        "CONSTANTS",
-        "CONSTRAINT",
-        "CONSTRAINTS",
-        "ACTION_CONSTRAINT",
-        "ACTION_CONSTRAINTS",
-        "SYMMETRY",
-        "VIEW",
-        "CHECK_DEADLOCK",
-        "POSTCONDITION",
-        "ALIAS",
-        "INVARIANT",
-        "INVARIANTS",
-        "PROPERTY",
-        "PROPERTIES",
-    ];
-    let mut checking = false;
-    let mut names = BTreeSet::new();
-    for token in code.split_whitespace() {
-        if headers.contains(&token) {
-            checking = ["INVARIANT", "INVARIANTS", "PROPERTY", "PROPERTIES"].contains(&token);
-        } else if checking {
-            names.insert(token);
-        }
-    }
-    if obligations.is_empty() {
-        return Err("TLC requires nonempty fixed obligations".into());
-    }
-    for obligation in obligations {
-        if !names.contains(obligation.name.as_str()) {
-            return Err(format!(
-                "TLC configuration omits required obligation {}",
-                obligation.name
-            ));
-        }
-    }
-    Ok(())
-}
-
-fn tlc_help_version(output: &str, exit_code: Option<i32>) -> Result<String, String> {
-    let version = output.lines().find_map(|line| {
-        line.trim()
-            .strip_prefix("TLC - ")?
-            .split_once(" - Version ")
-            .map(|(_, version)| version.trim())
-            .filter(|version| !version.is_empty())
-    });
-    match (exit_code, version) {
-        (Some(0 | 1), Some(version)) => Ok(format!("TLC Version {version}")),
-        _ => Err(format!(
-            "unavailable: TLC help/version query failed (exit {exit_code:?}): {output}"
-        )),
-    }
-}
-
 fn validate_tlc_capture(output: &Capture) -> Result<(), String> {
     validate_tlc(&output.stdout, output.status.success()).map_err(|reason| {
         format!(
@@ -1419,21 +1193,6 @@ fn validate_tlc_capture(output: &Capture) -> Result<(), String> {
             output.stderr.chars().take(4096).collect::<String>()
         )
     })
-}
-
-pub fn validate_tlc(stdout: &str, success: bool) -> Result<(), String> {
-    if !success
-        || !stdout.contains("Model checking completed. No error has been found.")
-        || !stdout.lines().any(|line| {
-            line.split_once(" distinct states found")
-                .and_then(|(before, _)| before.split_whitespace().last())
-                .and_then(|count| count.replace(',', "").parse::<u64>().ok())
-                .is_some_and(|count| count > 0)
-        })
-    {
-        return Err("TLC did not finish a nonempty exhaustive exploration".into());
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -1458,6 +1217,196 @@ mod tests {
         ));
         fs::create_dir(&directory).unwrap();
         directory
+    }
+
+    #[test]
+    fn formal_kani_rejects_non_rs_include_with_unreviewed_assume() {
+        let directory = evidence_directory();
+        let repo = directory.join("repo");
+        let evidence = directory.join("evidence");
+        fs::create_dir_all(repo.join("src")).unwrap();
+        fs::create_dir(&evidence).unwrap();
+
+        let git_ok = |args: &[&str]| {
+            let out = crate::git::run_git(&repo, args).unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        git_ok(&["init"]);
+        git_ok(&["config", "user.email", "test@example.com"]);
+        git_ok(&["config", "user.name", "Test"]);
+        fs::write(
+            repo.join("src/lib.rs"),
+            "#[kani::proof]\nfn verify_it() {\n    include!(\"payload.inc\");\n}\n",
+        )
+        .unwrap();
+        fs::write(repo.join("src/payload.inc"), "kani::assume(false);\n").unwrap();
+        git_ok(&["add", "."]);
+        git_ok(&["commit", "-m", "init"]);
+
+        let repo = repo.canonicalize().unwrap();
+        let evidence = evidence.canonicalize().unwrap();
+        let cancelled = AtomicBool::new(false);
+        let context = CheckContext {
+            repo: &repo,
+            checkout: &repo,
+            evidence: &evidence,
+            timeout: Duration::from_secs(15),
+            cancelled: &cancelled,
+        };
+        let check = FormalCheck {
+            id: "kani-include".into(),
+            adapter: FormalAdapter::Kani,
+            project_dir: ".".into(),
+            targets: vec!["src/lib.rs".into()],
+            artifacts: vec![],
+            obligations: vec![obligation("verify_it")],
+            allowed_axioms: vec![],
+            scope: ClaimScope::Code,
+            assumptions: vec![],
+            bounds: vec![],
+        };
+        let result = run_formal(&context, &check, 0);
+        assert_eq!(result.outcome, CheckingOutcome::Failed, "{result:?}");
+        assert!(
+            result.reason.contains("formal hygiene") && result.reason.contains("payload.inc"),
+            "expected formal hygiene rejection on payload.inc, got: {}",
+            result.reason
+        );
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn normalize_vitest_accepts_passing_and_rejects_empty_or_undeclared_targets() {
+        let dir = evidence_directory();
+        let target = dir.join("tests/sample.test.ts");
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+        fs::write(&target, "export {};\n").unwrap();
+        let canon_project = dir.canonicalize().unwrap();
+        let canon_target = target.canonicalize().unwrap();
+        let passing = serde_json::json!({
+            "success": true,
+            "testResults": [{
+                "name": canon_target.to_string_lossy(),
+                "assertionResults": [
+                    { "fullName": "adds numbers", "status": "passed" }
+                ]
+            }]
+        });
+        let report = normalize_vitest(
+            &passing,
+            std::slice::from_ref(&canon_target),
+            &canon_project,
+        )
+        .unwrap();
+        assert_eq!(report["executed"], 1);
+        assert_eq!(report["failed"], 0);
+        assert_eq!(report["skipped"], 0);
+
+        let empty = serde_json::json!({
+            "success": true,
+            "testResults": [{
+                "name": canon_target.to_string_lossy(),
+                "assertionResults": []
+            }]
+        });
+        let err = normalize_vitest(&empty, std::slice::from_ref(&canon_target), &canon_project)
+            .unwrap_err();
+        assert!(err.contains("zero tests"), "{err}");
+
+        let undeclared = dir.join("tests/other.test.ts");
+        fs::write(&undeclared, "export {};\n").unwrap();
+        let wrong = serde_json::json!({
+            "success": true,
+            "testResults": [{
+                "name": undeclared.canonicalize().unwrap().to_string_lossy(),
+                "assertionResults": [{ "fullName": "x", "status": "passed" }]
+            }]
+        });
+        let err = normalize_vitest(&wrong, std::slice::from_ref(&canon_target), &canon_project)
+            .unwrap_err();
+        assert!(err.contains("undeclared target"), "{err}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn python_unittest_runner_passes_real_test_and_rejects_skipped_case() {
+        let dir = evidence_directory();
+        let checkout = dir.join("proj");
+        let evidence = dir.join("evidence");
+        fs::create_dir(&checkout).unwrap();
+        fs::create_dir(&evidence).unwrap();
+        let test_file = checkout.join("test_sample.py");
+        fs::write(
+            &test_file,
+            "import unittest\nclass S(unittest.TestCase):\n    def test_ok(self):\n        self.assertEqual(2 + 2, 4)\n",
+        )
+        .unwrap();
+        let check = TestCheck {
+            id: "py-unit".into(),
+            language: Language::Python,
+            adapter: TestAdapter::Unittest,
+            project_dir: ".".into(),
+            targets: vec!["test_sample.py".into()],
+            protected_paths: vec![],
+        };
+        let cancelled = AtomicBool::new(false);
+        let context = CheckContext {
+            repo: &checkout,
+            checkout: &checkout,
+            evidence: &evidence,
+            timeout: Duration::from_secs(30),
+            cancelled: &cancelled,
+        };
+        let res = run_test(&context, &check, 0);
+        assert_eq!(res.outcome, CheckingOutcome::Passed, "{res:?}");
+        assert_eq!(res.executed, 1);
+        assert_eq!(res.failed, 0);
+        assert_eq!(res.skipped, 0);
+
+        fs::write(
+            &test_file,
+            "import unittest\nclass S(unittest.TestCase):\n    @unittest.skip('later')\n    def test_skip(self):\n        self.assertTrue(True)\n",
+        )
+        .unwrap();
+        let skipped = run_test(&context, &check, 1);
+        assert_eq!(skipped.outcome, CheckingOutcome::Failed, "{skipped:?}");
+        assert_eq!(skipped.executed, 0);
+        assert_eq!(skipped.skipped, 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cargo_test_check_rejects_empty_targets() {
+        let directory = evidence_directory();
+        let checkout = directory.join("proj");
+        let evidence = directory.join("evidence");
+        fs::create_dir(&checkout).unwrap();
+        fs::create_dir(&evidence).unwrap();
+        let cancelled = AtomicBool::new(false);
+        let context = CheckContext {
+            repo: &checkout,
+            checkout: &checkout,
+            evidence: &evidence,
+            timeout: Duration::from_secs(5),
+            cancelled: &cancelled,
+        };
+        let check = TestCheck {
+            id: "empty-cargo".into(),
+            language: Language::Rust,
+            adapter: TestAdapter::Cargo,
+            project_dir: ".".into(),
+            targets: vec![],
+            protected_paths: vec![],
+        };
+        let result = run_test(&context, &check, 0);
+        assert_eq!(result.outcome, CheckingOutcome::Failed, "{result:?}");
+        assert!(result.reason.contains("at least one target"), "{result:?}");
+        fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]

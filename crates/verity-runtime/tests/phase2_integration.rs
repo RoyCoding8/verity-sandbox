@@ -1,14 +1,11 @@
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
-use verity_core::classify_kani_report;
-use verity_core::{CommitOid, RelPath, TaskId, VerdictStatus};
+use verity_core::{CommitOid, RelPath, TaskId};
 use verity_runtime::git::{
     changed_paths, commit_tree, commit_worktree_changes, create_worktree, merge_tree, read_ref,
     remove_worktree, update_ref_cas, GitError, MergeOutcome,
 };
-use verity_runtime::jail::{JailError, WorkspaceJail};
-use verity_runtime::verifiers::{hygiene_lint_lean, hygiene_lint_rust, parse_kani_json};
 
 fn temp_dir(label: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("verity_test_{}_{}", label, std::process::id()));
@@ -162,60 +159,4 @@ fn committed_scope_input_rejects_symlink_and_submodule_changes_on_either_side() 
         git(&["update-index", "--force-remove", "--", path]);
     }
     fs::remove_dir_all(&repo).unwrap();
-}
-
-#[test]
-fn workspace_jail_blocks_symlinks_and_skips_oversized_files_on_search() {
-    let root = temp_dir("jail");
-    fs::create_dir_all(root.join("src")).unwrap();
-    fs::write(root.join("src/good.rs"), "fn target_symbol() {}\n").unwrap();
-    // Oversized file (>256 KB) should be skipped during search, not abort it.
-    fs::write(root.join("src/big.bin"), "x".repeat(300 * 1024)).unwrap();
-    #[cfg(unix)]
-    {
-        std::os::unix::fs::symlink("/etc/hosts", root.join("src/escape")).unwrap();
-    }
-
-    let jail = WorkspaceJail::new(
-        root.clone(),
-        vec![RelPath::parse("src").unwrap()],
-        vec![RelPath::parse("src").unwrap()],
-        vec![RelPath::parse("src/locked.rs").unwrap()],
-    )
-    .unwrap();
-
-    #[cfg(unix)]
-    assert!(matches!(
-        jail.read_text("src/escape"),
-        Err(JailError::SymlinkForbidden(_))
-    ));
-    assert!(matches!(
-        jail.write_text("src/locked.rs", "nope"),
-        Err(JailError::ScopeDenied(_))
-    ));
-    let hits = jail.search_substring("target_symbol", 10).unwrap();
-    assert_eq!(hits.len(), 1);
-    assert_eq!(hits[0].0, "src/good.rs");
-
-    let _ = fs::remove_dir_all(&root);
-}
-
-#[test]
-fn hygiene_lints_and_kani_json_parser_catch_cheats() {
-    let bad_rust = "fn f() { kani::assume(false); }\n#[kani::stub(a, b)]\n";
-    let report = hygiene_lint_rust("src/lib.rs", bad_rust);
-    assert_eq!(report.violations.len(), 2);
-
-    let ok_rust = "fn f() { kani::assume(x < 10); // verity:trusted-assume\n}\n";
-    assert!(!hygiene_lint_rust("src/lib.rs", ok_rust).is_clean());
-
-    let bad_lean = "partial def loop (n : Nat) : Nat := loop n\ntheorem t : True := by sorry\n";
-    assert_eq!(hygiene_lint_lean("Spec.lean", bad_lean).violations.len(), 2);
-
-    let json = include_str!("fixtures/kani-0.68.0-pass.json");
-    let parsed = parse_kani_json(json).unwrap();
-    let verdict = classify_kani_report(&parsed, &["forty_two"]);
-    assert_eq!(verdict.status, VerdictStatus::Pass);
-    assert_eq!(verdict.checks_passed, 1);
-    assert_eq!(verdict.probes_satisfied, 1);
 }

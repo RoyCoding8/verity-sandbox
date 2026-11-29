@@ -1,7 +1,10 @@
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use verity_core::git_parse::{parse_merge_tree_z, parse_raw_diff_z};
 use verity_core::{CommitOid, RelPath, TaskId};
+
+pub use verity_core::git_parse::MergeOutcome;
 
 #[cfg(test)]
 mod approval_trace;
@@ -36,12 +39,6 @@ impl fmt::Display for GitError {
 }
 
 impl std::error::Error for GitError {}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum MergeOutcome {
-    Clean { tree_oid: CommitOid },
-    Conflict { conflicted_paths: Vec<RelPath> },
-}
 
 /// Runs git with scrubbed environment variables and disabled hooks/prompts.
 pub fn run_git(repo_dir: &Path, args: &[&str]) -> Result<Output, GitError> {
@@ -127,6 +124,31 @@ pub fn read_ref(repo_dir: &Path, ref_name: &str) -> Result<Option<CommitOid>, Gi
         .map_err(|e| GitError::InvalidOutput(e.to_string()))
 }
 
+pub fn is_ancestor(
+    repo_dir: &Path,
+    ancestor: &CommitOid,
+    descendant: &CommitOid,
+) -> Result<bool, GitError> {
+    let out = run_git(
+        repo_dir,
+        &[
+            "merge-base",
+            "--is-ancestor",
+            ancestor.as_str(),
+            descendant.as_str(),
+        ],
+    )?;
+    match out.status.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        code => Err(GitError::CommandFailed {
+            args: vec!["merge-base".to_string(), "--is-ancestor".to_string()],
+            code,
+            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        }),
+    }
+}
+
 /// Creates a locked detached worktree. Git rejects a path already in use.
 pub fn create_worktree(
     repo_dir: &Path,
@@ -210,38 +232,7 @@ pub fn changed_paths(
             head.as_str(),
         ],
     )?;
-    let mut out = Vec::new();
-    if bytes.is_empty() {
-        return Ok(out);
-    }
-    let records = bytes
-        .strip_suffix(&[0])
-        .ok_or_else(|| GitError::InvalidOutput("unterminated raw git diff".into()))?;
-    let mut fields = records.split(|&b| b == 0);
-    while let Some(header) = fields.next() {
-        let name = fields
-            .next()
-            .ok_or_else(|| GitError::InvalidOutput("missing path in raw git diff".into()))?;
-        let s = std::str::from_utf8(name)
-            .map_err(|_| GitError::InvalidOutput("non-utf8 path in git diff".to_string()))?;
-        let rel = RelPath::parse(s).map_err(|e| GitError::InvalidOutput(e.to_string()))?;
-        let mut mode_fields = header.split(|&b| b == b' ');
-        let old_mode = mode_fields
-            .next()
-            .and_then(|field| field.strip_prefix(b":"));
-        let new_mode = mode_fields.next();
-        if ![old_mode, new_mode]
-            .into_iter()
-            .all(|mode| matches!(mode, Some(b"000000" | b"100644" | b"100755")))
-        {
-            return Err(GitError::InvalidOutput(format!(
-                "non-regular file in committed diff: {}",
-                rel.as_str()
-            )));
-        }
-        out.push(rel);
-    }
-    Ok(out)
+    parse_raw_diff_z(&bytes).map_err(GitError::InvalidOutput)
 }
 
 /// Lock-free 3-way merge via `git merge-tree --write-tree` (Git 2.38+).
@@ -274,22 +265,7 @@ pub fn merge_tree(
             });
         }
     };
-    let stdout = std::str::from_utf8(&out.stdout)
-        .map_err(|_| GitError::InvalidOutput("non-UTF-8 merge-tree output".to_string()))?;
-    let mut fields = stdout.split_terminator('\0');
-    let first = fields
-        .next()
-        .ok_or_else(|| GitError::InvalidOutput("empty merge-tree output".to_string()))?;
-    let tree_oid = CommitOid::parse(first)
-        .map_err(|e| GitError::InvalidOutput(format!("bad tree oid: {}", e)))?;
-
-    if !conflicted {
-        return Ok(MergeOutcome::Clean { tree_oid });
-    }
-    let conflicted_paths = fields
-        .map(|path| RelPath::parse(path).map_err(|e| GitError::InvalidOutput(e.to_string())))
-        .collect::<Result<_, _>>()?;
-    Ok(MergeOutcome::Conflict { conflicted_paths })
+    parse_merge_tree_z(conflicted, &out.stdout).map_err(GitError::InvalidOutput)
 }
 
 pub fn commit_tree(
@@ -298,7 +274,14 @@ pub fn commit_tree(
     parents: &[&CommitOid],
     message: &str,
 ) -> Result<CommitOid, GitError> {
-    let mut args: Vec<String> = vec!["commit-tree".to_string(), tree_oid.as_str().to_string()];
+    let mut args: Vec<String> = vec![
+        "-c".to_string(),
+        "user.name=Verity".to_string(),
+        "-c".to_string(),
+        "user.email=verity@local".to_string(),
+        "commit-tree".to_string(),
+        tree_oid.as_str().to_string(),
+    ];
     for p in parents {
         args.push("-p".to_string());
         args.push(p.as_str().to_string());

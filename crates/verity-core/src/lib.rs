@@ -1,17 +1,29 @@
+pub mod check_policy;
 #[cfg(not(verus_only))]
 pub mod delegation;
+pub mod git_parse;
 pub mod handoff;
+pub mod hygiene;
 pub mod json;
+pub mod mcp;
 pub mod provider;
 pub mod scope;
 pub mod session;
 pub mod types;
 pub mod verdict;
 
+pub use git_parse::{
+    decide_merge_action, is_regular_git_mode, normalize_branch_ref, parse_merge_tree_z,
+    parse_raw_diff_z, MergeAction, MergeOutcome,
+};
 pub use handoff::{can_approve, SpecHandoff};
+pub use mcp::{
+    is_valid_jsonrpc_number_id, parse_mcp_envelope, validate_jsonrpc_id, McpEnvelope,
+    McpEnvelopeError,
+};
 pub use provider::{
     validate_external_sign_in_url, validate_provider_url, validate_provider_url_bytes,
-    ExternalSignInUrl, ProviderApi, ProviderError, ProviderProfile, ProviderUrl,
+    ProviderError,
 };
 pub use scope::{
     check_scope, check_scope_core, within, within_str, ScopeError, ScopeViolationKind,

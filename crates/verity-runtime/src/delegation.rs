@@ -95,16 +95,25 @@ fn private_directory(path: &Path) -> Result<(), String> {
 }
 
 fn atomic_write(path: &Path, text: &str) -> Result<(), String> {
-    let temporary = path.with_extension(format!("tmp-{}", std::process::id()));
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&temporary)
-        .map_err(io)?;
-    file.write_all(text.as_bytes())
-        .and_then(|_| file.sync_all())
-        .map_err(io)?;
-    fs::rename(&temporary, path).map_err(io)
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = NEXT.fetch_add(1, Ordering::Relaxed);
+    let temporary = path.with_extension(format!("tmp-{}-{seq}", std::process::id()));
+    let write_result = (|| -> Result<(), String> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)
+            .map_err(io)?;
+        file.write_all(text.as_bytes())
+            .and_then(|_| file.sync_all())
+            .map_err(io)?;
+        drop(file);
+        fs::rename(&temporary, path).map_err(io)
+    })();
+    if write_result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    write_result
 }
 
 struct ActiveTask(PathBuf);
@@ -164,10 +173,6 @@ pub fn candidate_ref(task_id: &str) -> Result<String, String> {
 
 pub fn delegate(request: DelegationRequest) -> Result<DelegationResult, String> {
     delegate_with_options(request, DelegateOptions::from_environment())
-}
-
-pub fn delegate_json(raw: &str) -> Result<String, String> {
-    delegate(DelegationRequest::from_json(raw)?).map(|result| result.to_json())
 }
 
 pub fn delegate_with_options(
@@ -613,12 +618,7 @@ fn execute(
         return Err("worker did not commit a candidate".into());
     }
     clean_candidate(&cwd)?;
-    let ancestor = git::run_git(
-        repo,
-        &["merge-base", "--is-ancestor", base.as_str(), head.as_str()],
-    )
-    .map_err(ge)?;
-    if !ancestor.status.success() {
+    if !git::is_ancestor(repo, &base, &head).map_err(ge)? {
         return Err("candidate is not descended from the assigned base".into());
     }
     git::update_ref_cas(repo, &candidate_ref(&request.task_id)?, &head, Some(&base)).map_err(ge)?;
@@ -733,6 +733,21 @@ fn execute(
             .join("; ");
     }
     Ok(())
+}
+
+pub fn try_load_result(repo: &Path, task_id: &str) -> Result<Option<DelegationResult>, String> {
+    let repo = repository(repo)?;
+    let path = task_directory(&repo, task_id)?.join("result.json");
+    let raw = match fs::read_to_string(&path) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(io(error)),
+    };
+    let result = DelegationResult::from_json(&raw)?;
+    if result.task_id != task_id {
+        return Err("result task identity mismatch".into());
+    }
+    Ok(Some(result))
 }
 
 pub fn load_result(repo: &Path, task_id: &str) -> Result<DelegationResult, String> {

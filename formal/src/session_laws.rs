@@ -205,11 +205,17 @@ pub fn prove_session_exclusivity_and_queue_laws() {
             let t = res.expect("Abort must succeed from any state");
             assert_eq!(t.activity, SessionActivity::Idle);
             assert_eq!(t.run_provider_reload, activity.reload_deferred());
+            let t2 = transition_session(t.activity, SessionCommand::Abort)
+                .expect("repeated Abort must succeed");
+            assert!(t2.activity == t.activity && !t2.run_provider_reload);
         }
         SessionCommand::ProcessExited => {
             let t = res.expect("ProcessExited must succeed from any state");
             assert_eq!(t.activity, SessionActivity::Idle);
             assert!(!t.run_provider_reload);
+            let t2 = transition_session(t.activity, SessionCommand::ProcessExited)
+                .expect("repeated ProcessExited must succeed");
+            assert!(t2.activity == t.activity && !t2.run_provider_reload);
         }
     }
 
