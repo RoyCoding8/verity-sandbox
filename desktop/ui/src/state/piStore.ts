@@ -508,9 +508,7 @@ export type PiAction =
   | { readonly type: "bootstrap_loaded"; readonly data: PiBootstrapData }
   | { readonly type: "set_error"; readonly error: string | null }
   | { readonly type: "event_stream_failed"; readonly error: string }
-  | { readonly type: "set_connection_state"; readonly connectionState: ConnectionState }
   | { readonly type: "toggle_theme" }
-  | { readonly type: "select_project"; readonly projectId: string }
   | {
       readonly type: "session_switched" | "session_created";
       readonly session: PiSessionSummary;
@@ -529,7 +527,12 @@ export type PiAction =
   | { readonly type: "add_attachment"; readonly attachment: PendingAttachment }
   | { readonly type: "remove_attachment"; readonly filename: string }
   | { readonly type: "prompt_submitted"; readonly message: PiChatMessage }
-  | { readonly type: "prompt_failed" }
+  | {
+      readonly type: "prompt_failed";
+      readonly messageId?: string;
+      readonly draft?: string;
+      readonly attachments?: readonly PendingAttachment[];
+    }
   | { readonly type: "turn_aborted" }
   | { readonly type: "model_selected"; readonly model: ModelOption }
   | { readonly type: "thinking_selected"; readonly level: ThinkingLevel }
@@ -583,8 +586,11 @@ const TERMINAL_ASSISTANT_STOP_REASONS = new Set<string>([
   "stop",
   "end_turn",
   "length",
+  "max_tokens",
   "error",
   "aborted",
+  "cancelled",
+  "canceled",
 ]);
 
 function isNonAssistantMessageRole(role: string | null | undefined): boolean {
@@ -1594,31 +1600,8 @@ export function piReducer(state: PiWorkspaceState, action: PiAction): PiWorkspac
       };
     }
 
-    case "set_connection_state":
-      return { ...state, connectionState: action.connectionState };
-
     case "toggle_theme":
       return { ...state, theme: state.theme === "dark" ? "light" : "dark" };
-
-    case "select_project": {
-      const activeBelongsToProject = state.sessions.some(
-        (s) => s.id === state.activeSessionId && s.projectId === action.projectId
-      );
-      if (activeBelongsToProject) {
-        return { ...state, activeProjectId: action.projectId };
-      }
-      return {
-        ...state,
-        activeProjectId: action.projectId,
-        activeSessionId: "",
-        messages: [],
-        isStreaming: false,
-        ignoreStaleTurnEvents: true,
-        liveTools: [],
-        retryBanner: null,
-        pendingQueueCount: 0,
-      };
-    }
 
     case "session_switched":
     case "session_created": {
@@ -1722,13 +1705,21 @@ export function piReducer(state: PiWorkspaceState, action: PiAction): PiWorkspac
 
     case "prompt_failed": {
       const nowMs = Date.now();
+      const filteredMessages = action.messageId
+        ? state.messages.filter((m) => m.id !== action.messageId)
+        : state.messages;
       return {
         ...state,
         isStreaming: false,
         liveTools: [],
         retryBanner: null,
         pendingQueueCount: 0,
-        messages: state.messages.map((m) => finalizeMessageThinking(m, nowMs)),
+        messages: filteredMessages.map((m) => finalizeMessageThinking(m, nowMs)),
+        ...(action.draft !== undefined ? { draft: action.draft } : {}),
+        ...(action.attachments !== undefined ? { attachments: action.attachments } : {}),
+        ...(action.draft !== undefined || action.attachments !== undefined
+          ? { recall: { ...state.recall, index: null } }
+          : {}),
       };
     }
 
@@ -1950,6 +1941,8 @@ export function usePiWorkspace() {
   const modelRequestIdRef = useRef(0);
   const thinkingRequestIdRef = useRef(0);
   const providerRequestIdRef = useRef(0);
+  const settingRequestIdsRef = useRef<Record<string, number>>({});
+  const lastConfirmedSettingsRef = useRef<Record<string, unknown>>({});
   const submittingRef = useRef(false);
   const changingWorkspaceRef = useRef(false);
 
@@ -1986,6 +1979,7 @@ export function usePiWorkspace() {
           type: "event_stream_failed",
           error: formatErrorMessage(err),
         });
+        return;
       }
 
       try {
@@ -2324,60 +2318,86 @@ export function usePiWorkspace() {
     }
   }, [notify]);
 
-  const setAutoCompaction = useCallback(
-    async (enabled: boolean) => {
-      const prev = stateRef.current.autoCompactionEnabled;
-      dispatch({ type: "set_auto_compaction", enabled });
+  const updateOptimisticSetting = useCallback(
+    async <T,>(
+      key: string,
+      value: T,
+      readCurrent: () => T,
+      apply: (next: T) => void,
+      persist: (next: T) => Promise<void>,
+      label: string
+    ) => {
+      if (!(key in lastConfirmedSettingsRef.current)) {
+        lastConfirmedSettingsRef.current[key] = readCurrent();
+      }
+      const reqId = (settingRequestIdsRef.current[key] ?? 0) + 1;
+      settingRequestIdsRef.current[key] = reqId;
+      apply(value);
       try {
-        await tauriApi.piSetAutoCompaction(enabled);
+        await persist(value);
+        if (reqId === settingRequestIdsRef.current[key]) {
+          lastConfirmedSettingsRef.current[key] = value;
+        }
       } catch (err: unknown) {
-        dispatch({ type: "set_auto_compaction", enabled: prev });
-        notify(`Failed to update auto-compaction: ${formatErrorMessage(err)}`, "error");
+        if (reqId === settingRequestIdsRef.current[key]) {
+          apply(lastConfirmedSettingsRef.current[key] as T);
+          notify(`Failed to update ${label}: ${formatErrorMessage(err)}`, "error");
+        }
       }
     },
     [notify]
+  );
+
+  const setAutoCompaction = useCallback(
+    (enabled: boolean) =>
+      updateOptimisticSetting(
+        "autoCompaction",
+        enabled,
+        () => stateRef.current.autoCompactionEnabled,
+        (next) => dispatch({ type: "set_auto_compaction", enabled: next }),
+        (next) => tauriApi.piSetAutoCompaction(next),
+        "auto-compaction"
+      ),
+    [updateOptimisticSetting]
   );
 
   const setAutoRetry = useCallback(
-    async (enabled: boolean) => {
-      const prev = stateRef.current.autoRetryEnabled;
-      dispatch({ type: "set_auto_retry", enabled });
-      try {
-        await tauriApi.piSetAutoRetry(enabled);
-      } catch (err: unknown) {
-        dispatch({ type: "set_auto_retry", enabled: prev });
-        notify(`Failed to update auto-retry: ${formatErrorMessage(err)}`, "error");
-      }
-    },
-    [notify]
+    (enabled: boolean) =>
+      updateOptimisticSetting(
+        "autoRetry",
+        enabled,
+        () => stateRef.current.autoRetryEnabled,
+        (next) => dispatch({ type: "set_auto_retry", enabled: next }),
+        (next) => tauriApi.piSetAutoRetry(next),
+        "auto-retry"
+      ),
+    [updateOptimisticSetting]
   );
 
   const setSteeringMode = useCallback(
-    async (mode: PiQueueMode) => {
-      const prev = stateRef.current.steeringMode;
-      dispatch({ type: "set_steering_mode", mode });
-      try {
-        await tauriApi.piSetSteeringMode(mode);
-      } catch (err: unknown) {
-        dispatch({ type: "set_steering_mode", mode: prev });
-        notify(`Failed to update steering mode: ${formatErrorMessage(err)}`, "error");
-      }
-    },
-    [notify]
+    (mode: PiQueueMode) =>
+      updateOptimisticSetting(
+        "steeringMode",
+        mode,
+        () => stateRef.current.steeringMode,
+        (next) => dispatch({ type: "set_steering_mode", mode: next }),
+        (next) => tauriApi.piSetSteeringMode(next),
+        "steering mode"
+      ),
+    [updateOptimisticSetting]
   );
 
   const setFollowUpMode = useCallback(
-    async (mode: PiQueueMode) => {
-      const prev = stateRef.current.followUpMode;
-      dispatch({ type: "set_follow_up_mode", mode });
-      try {
-        await tauriApi.piSetFollowUpMode(mode);
-      } catch (err: unknown) {
-        dispatch({ type: "set_follow_up_mode", mode: prev });
-        notify(`Failed to update follow-up mode: ${formatErrorMessage(err)}`, "error");
-      }
-    },
-    [notify]
+    (mode: PiQueueMode) =>
+      updateOptimisticSetting(
+        "followUpMode",
+        mode,
+        () => stateRef.current.followUpMode,
+        (next) => dispatch({ type: "set_follow_up_mode", mode: next }),
+        (next) => tauriApi.piSetFollowUpMode(next),
+        "follow-up mode"
+      ),
+    [updateOptimisticSetting]
   );
 
   const selectModel = useCallback(
@@ -2427,8 +2447,10 @@ export function usePiWorkspace() {
   );
 
   const cycleModel = useCallback(async () => {
+    const reqId = ++modelRequestIdRef.current;
     try {
       const cycled = await tauriApi.piCycleModel();
+      if (reqId !== modelRequestIdRef.current) return;
       const current = stateRef.current;
       const resolution = resolveCycledModel(current.models, current.selectedModel, cycled);
       switch (resolution.kind) {
@@ -2436,6 +2458,7 @@ export function usePiWorkspace() {
           lastConfirmedModelRef.current = resolution.model;
           dispatch({ type: "model_selected", model: resolution.model });
           if (resolution.thinkingLevel) {
+            thinkingRequestIdRef.current += 1;
             lastConfirmedThinkingRef.current = resolution.thinkingLevel;
             dispatch({ type: "thinking_selected", level: resolution.thinkingLevel });
           }
@@ -2462,13 +2485,17 @@ export function usePiWorkspace() {
         }
       }
     } catch (err: unknown) {
-      notify(`Failed to cycle model: ${formatErrorMessage(err)}`, "error");
+      if (reqId === modelRequestIdRef.current) {
+        notify(`Failed to cycle model: ${formatErrorMessage(err)}`, "error");
+      }
     }
   }, [notify, pushToast, selectModel]);
 
   const cycleThinkingLevel = useCallback(async () => {
+    const reqId = ++thinkingRequestIdRef.current;
     try {
       const cycled = await tauriApi.piCycleThinkingLevel();
+      if (reqId !== thinkingRequestIdRef.current) return;
       const current = stateRef.current;
       const resolution = resolveCycledThinkingLevel(
         current.thinkingLevels,
@@ -2495,7 +2522,9 @@ export function usePiWorkspace() {
         }
       }
     } catch (err: unknown) {
-      notify(`Failed to cycle thinking level: ${formatErrorMessage(err)}`, "error");
+      if (reqId === thinkingRequestIdRef.current) {
+        notify(`Failed to cycle thinking level: ${formatErrorMessage(err)}`, "error");
+      }
     }
   }, [notify, pushToast, selectThinkingLevel]);
 
@@ -2704,7 +2733,8 @@ export function usePiWorkspace() {
       notify("Wait for the current chat operation to finish.", "error");
       return;
     }
-    const text = stateRef.current.draft.trim();
+    const prevDraft = stateRef.current.draft;
+    const text = prevDraft.trim();
     const attachments = stateRef.current.attachments;
     if (!text && attachments.length === 0) return;
 
@@ -2822,7 +2852,12 @@ export function usePiWorkspace() {
         sessionId: stateRef.current.activeSessionId,
       });
     } catch (err: unknown) {
-      dispatch({ type: "prompt_failed" });
+      dispatch({
+        type: "prompt_failed",
+        messageId: optimisticMsg.id,
+        draft: prevDraft,
+        attachments,
+      });
       notify(`Failed to send prompt: ${formatErrorMessage(err)}`, "error");
     } finally {
       submittingRef.current = false;

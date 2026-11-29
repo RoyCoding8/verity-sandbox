@@ -430,7 +430,7 @@ async function main() {
     // Scenario 3: Terminal vs non-terminal stop_reason handling
     // ------------------------------------------------------------
     scenarios.push(["Terminal stop_reasons settle isStreaming; toolUse keeps streaming", () => {
-      for (const stopReason of ["stop", "end_turn", "length", "error", "aborted"]) {
+      for (const stopReason of ["stop", "end_turn", "length", "max_tokens", "error", "aborted", "cancelled", "canceled"]) {
         let s = createInitialPiState();
         s = dispatchAction(
           s,
@@ -1635,6 +1635,100 @@ async function main() {
       },
     ]);
 
+    scenarios.push([
+      "compaction_end prefers result field over summary and falls back to summary",
+      () => {
+        const withResult = parsePiUiEventPayload({
+          type: "compaction_end",
+          aborted: false,
+          will_retry: false,
+          error_message: null,
+          result: "Compacted via result",
+          summary: "Legacy summary",
+        });
+        assert.ok(withResult && withResult.type === "compaction_end");
+        assert.equal(withResult.summary, "Compacted via result");
+
+        const withSummaryOnly = parsePiUiEventPayload({
+          type: "compaction_end",
+          aborted: false,
+          will_retry: false,
+          error_message: null,
+          summary: "Fallback summary",
+        });
+        assert.ok(withSummaryOnly && withSummaryOnly.type === "compaction_end");
+        assert.equal(withSummaryOnly.summary, "Fallback summary");
+
+        let s = createInitialPiState();
+        s = dispatchEvent(s, { type: "compaction_start", reason: "manual" }, "S22.start");
+        assert.equal(s.isCompacting, true);
+        s = dispatchEvent(
+          s,
+          { type: "compaction_end", aborted: false, will_retry: false, result: "Compacted via result" },
+          "S22.end"
+        );
+        assert.equal(s.isCompacting, false);
+      },
+    ]);
+
+    scenarios.push([
+      "prompt_failed removes orphaned optimistic message and restores draft and attachments",
+      () => {
+        const attachment = {
+          filename: "diagram.png",
+          mime_type: "image/png",
+          base64_data: "iVBORw0KGgo=",
+          size_bytes: 12,
+        };
+        let s = createInitialPiState();
+        s = dispatchAction(
+          s,
+          {
+            type: "prompt_submitted",
+            message: { id: "u-existing", role: "user", content: "Prior message", timestamp: "10:00" },
+          },
+          "S23.existing"
+        );
+        s = dispatchEvent(
+          s,
+          { type: "message_end", message_id: "a-existing", role: "assistant", stop_reason: "stop", text: "Prior reply" },
+          "S23.existing_reply"
+        );
+        s = dispatchAction(s, { type: "set_draft", draft: "  Retry this prompt  " }, "S23.draft");
+        s = dispatchAction(s, { type: "add_attachment", attachment }, "S23.attach");
+
+        const optimisticMsg = {
+          id: "local-orphan-1",
+          role: "user",
+          content: "Retry this prompt",
+          timestamp: "10:05",
+          attachments: [attachment],
+        };
+        s = dispatchAction(s, { type: "prompt_submitted", message: optimisticMsg }, "S23.submit");
+        assert.equal(s.isStreaming, true);
+        assert.equal(s.draft, "");
+        assert.deepEqual(s.attachments, []);
+        assert.ok(s.messages.some((m) => m.id === "local-orphan-1"));
+
+        s = dispatchAction(
+          s,
+          {
+            type: "prompt_failed",
+            messageId: optimisticMsg.id,
+            draft: "  Retry this prompt  ",
+            attachments: [attachment],
+          },
+          "S23.failed"
+        );
+        assert.equal(s.isStreaming, false);
+        assert.equal(s.messages.some((m) => m.id === "local-orphan-1"), false);
+        assert.equal(s.messages.some((m) => m.id === "u-existing"), true);
+        assert.equal(s.messages.some((m) => m.id === "a-existing"), true);
+        assert.equal(s.draft, "  Retry this prompt  ");
+        assert.deepEqual(s.attachments, [attachment]);
+      },
+    ]);
+
     let scenariosPassed = 0;
     for (const [name, fn] of scenarios) {
       await fn();
@@ -1650,7 +1744,7 @@ async function main() {
     const msgIdPool = ["m-1", "m-2", "m-3", "u-1", null];
     const toolIdPool = ["tc-1", "tc-2", "tc-3", "tc-4", null];
     const toolNamePool = ["read", "write", "bash", "grep"];
-    const stopReasons = ["stop", "end_turn", "length", "error", "aborted", "toolUse", null];
+    const stopReasons = ["stop", "end_turn", "length", "max_tokens", "error", "aborted", "cancelled", "canceled", "toolUse", null];
     const roles = ["assistant", "user", "toolResult", "system", null];
     const textPool = ["hello ", "🌍✨", "chunk ", "", null];
 

@@ -238,13 +238,22 @@ export function App() {
     [state.extensionToasts]
   );
 
+  const unmirroredSnackbars = useMemo(() => {
+    if (state.extensionToasts.length === 0) return state.extensionSnackbars;
+    const toastIds = new Set(state.extensionToasts.map((toast) => toast.id));
+    return state.extensionSnackbars.filter((snackbar) => !toastIds.has(snackbar.id));
+  }, [state.extensionSnackbars, state.extensionToasts]);
+
   const toastLayerWidgets = useMemo<Record<string, string[]>>(() => {
+    const renderedWidgetIds = new Set(state.extensionWidgets.map((widget) => widget.id));
     const out: Record<string, string[]> = {};
     for (const [key, lines] of Object.entries(state.extensionWidgetLines)) {
-      out[key] = [...lines];
+      if (!renderedWidgetIds.has(key)) {
+        out[key] = [...lines];
+      }
     }
     return out;
-  }, [state.extensionWidgetLines]);
+  }, [state.extensionWidgetLines, state.extensionWidgets]);
 
   const extensionStatusEntries = useMemo(
     () => Object.entries(state.extensionStatus),
@@ -846,7 +855,7 @@ export function App() {
       />
       <ExtensionUiLayer
         dialogs={state.extensionDialogs}
-        snackbars={state.extensionSnackbars}
+        snackbars={unmirroredSnackbars}
         widgets={state.extensionWidgets}
         onRespond={handleRespondExtensionDialog}
         onDismissSnackbar={actions.dismissSnackbar}
