@@ -91,6 +91,10 @@ fn clean_environment_from(
         "ProgramFiles",
         #[cfg(windows)]
         "ProgramFiles(x86)",
+        #[cfg(windows)]
+        "ProgramData",
+        #[cfg(windows)]
+        "ALLUSERSPROFILE",
     ] {
         if let Some(value) = get_env(key) {
             command.env(key, value);
@@ -165,6 +169,8 @@ mod tests {
             ("RUSTUP_HOME", "host-rustup"),
             ("ProgramFiles", "host-programs"),
             ("ProgramFiles(x86)", "host-programs-x86"),
+            ("ProgramData", "host-program-data"),
+            ("ALLUSERSPROFILE", "host-all-users"),
             ("OPENAI_API_KEY", "secret"),
             ("ANTHROPIC_API_KEY", "secret"),
             ("GITHUB_TOKEN", "secret"),
@@ -178,6 +184,7 @@ mod tests {
             ("LIB", "untrusted"),
             ("INCLUDE", "untrusted"),
             ("VSINSTALLDIR", "untrusted"),
+            ("VCINSTALLDIR", "untrusted"),
         ]);
         let mut command = Command::new("not-spawned");
         command.envs(host.iter());
@@ -198,6 +205,8 @@ mod tests {
         if cfg!(windows) {
             expected.insert("ProgramFiles", "host-programs");
             expected.insert("ProgramFiles(x86)", "host-programs-x86");
+            expected.insert("ProgramData", "host-program-data");
+            expected.insert("ALLUSERSPROFILE", "host-all-users");
         }
         assert_eq!(selected, expected);
 
