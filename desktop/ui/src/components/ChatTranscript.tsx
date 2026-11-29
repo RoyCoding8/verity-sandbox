@@ -1132,7 +1132,7 @@ export const STARTER_SUGGESTIONS: readonly StarterSuggestion[] = [
     id: "scope-diff",
     label: "Review this diff for scope violations",
     prompt:
-      "Review this diff for scope violations and audit bubblewrap read-only .git bind mounts in sandbox.rs.",
+      "Review this diff for scope violations and inspect the dedicated edit/write guards in crates/verity-runtime/resources/worker-policy.mjs.",
     icon: <GitBranchIcon size={15} />,
   },
   {

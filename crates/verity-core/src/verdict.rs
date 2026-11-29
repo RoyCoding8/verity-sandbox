@@ -384,7 +384,6 @@ pub fn classify_kani_core<C: CheckView>(
     }
 }
 
-/// Ported and fixed from archive/verity-prototype/src/kani-judge.mjs (lines 56-200).
 /// Delegates classification to `classify_kani_core` and formats human-readable reasons.
 pub fn classify_kani_report(report: &KaniReport, expected_probes: &[&str]) -> CheckerVerdict {
     let core = classify_kani_core(

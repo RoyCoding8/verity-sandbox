@@ -42,10 +42,13 @@ The desktop dev and release builds automatically build and bundle the Verity CLI
 
 Before running desktop Cargo commands directly, run `npm run sidecar:prepare` from the repository root. Use `-- --release` for a release CLI or `-- --target <triple>` for a cross build. The helper also honors Tauri's target and debug settings and Cargo's `CARGO_BUILD_TARGET` and `CARGO_TARGET_DIR` environment variables.
 
+In **Provider settings**, choose **Scan for models** to fetch the configured endpoint's model catalog, select an ID, and add it to the provider. Scanning does not save the provider. Google Generative AI requires manual model IDs.
+
 ## Limitations
 
 - **Checker availability depends on your host.** Workers run natively on Linux, macOS, and Windows. An unavailable checker fails the required check with its reason. Verity does not switch the task to unchecked mode.
 - **Checks have a defined scope.** Passing tests establish the results of those tests. Formal results state their obligations, assumptions, bounds, and whether they concern code or a model. A model proof does not automatically verify production code.
+- **Workers cannot delegate further.** Subagent delegation tools are disabled in worker sessions.
 - **Kani checks bounded properties.** Verity requires at least one passing assertion check rather than implicit safety or `cover!` checks alone. Review the extracted spec, unwind bounds, and any `kani::assume` lines in the handoff before approving.
 - **Branch changes affect approval.** A new merge requires the target branch to still point to the task's base commit. If the target already includes the candidate, approval reports that it was merged earlier. Otherwise, rerun against the new base.
 - **Turn revert and redo are separate.** Reverting a turn restores files only when a matching snapshot checkpoint exists. Redo restores only the files from the last revert in that session and refuses to run if affected paths changed afterward.

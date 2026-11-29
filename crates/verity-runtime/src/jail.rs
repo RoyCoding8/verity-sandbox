@@ -29,8 +29,8 @@ impl fmt::Display for JailError {
 
 impl std::error::Error for JailError {}
 
-/// Standalone workspace path jail salvaged from archive/verity-prototype/src/pi-worker.mjs
-/// (lines 112-195) with O_NOFOLLOW, component-wise symlink checks, and safe search skipping.
+/// Scope-checked file operations with component-wise symlink checks.
+/// Linux and macOS opens additionally use O_NOFOLLOW; this is not an OS sandbox.
 #[derive(Debug, Clone)]
 pub struct WorkspaceJail {
     root: PathBuf,
@@ -149,8 +149,7 @@ impl WorkspaceJail {
             .map_err(|e| JailError::Io(e.to_string()))
     }
 
-    /// Searches files in scope, safely skipping oversized or binary files
-    /// (fixes archive/verity-prototype/src/pi-worker.mjs line 244).
+    /// Searches files in scope, skipping oversized or binary files.
     pub fn search_substring(
         &self,
         needle: &str,

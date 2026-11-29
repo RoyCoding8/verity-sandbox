@@ -1634,8 +1634,8 @@ class BrowserPreviewRuntime {
       this.emit({
         type: "extension_widget",
         id: "w-verity-status",
-        title: "Verity Sandbox",
-        body: "Read-only bubblewrap active · 0 scope violations",
+        title: "Verity preview",
+        body: "Extension widget demo · no worker is running",
       });
       this.emit({
         type: "extension_ui_request",

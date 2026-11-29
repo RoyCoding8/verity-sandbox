@@ -43,8 +43,7 @@ pub enum MergeOutcome {
     Conflict { conflicted_paths: Vec<RelPath> },
 }
 
-/// Runs git with scrubbed environment variables and disabled hooks/prompts,
-/// salvaged and hardened from archive/verity-prototype/src/git.mjs.
+/// Runs git with scrubbed environment variables and disabled hooks/prompts.
 pub fn run_git(repo_dir: &Path, args: &[&str]) -> Result<Output, GitError> {
     let mut cmd = Command::new("git");
     cmd.current_dir(repo_dir)

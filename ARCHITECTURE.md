@@ -137,7 +137,14 @@ Baseline protection freezes whole files. Tested mode therefore rejects changes t
 
 Formal checks name the adapter, project directory, targets, obligations, authoritative artifact contents, claim scope, assumptions, bounds, and allowed axioms. The controller checks an exact committed candidate and records those limits with the verdict. Kani checks bounded Rust properties, Lean checks the requested statements and allowed axioms, Verus checks named proof obligations, and TLC checks an explicit finite model. TLC evidence concerns the model. Production-code verification requires a code claim or a checked correspondence. TLAPS is unavailable until its acceptance policy is qualified.
 
-Configure trusted checker paths outside worker worktrees. Kani uses `VERITY_KANI` and, for Cargo projects, `VERITY_CARGO_KANI`. Lean requires trusted `lake` and `lean` executables on `PATH`. Verus and TLC use their configured executable or JAR paths. `verity capabilities` reports adapter requirements.
+Configure trusted checker paths outside worker worktrees:
+
+- **Kani:** set `VERITY_KANI` to the checker executable. For Cargo targets, also set `VERITY_CARGO_KANI` to the absolute `cargo-kani` executable path, or point `VERITY_KANI` itself at `cargo-kani`.
+- **Lean:** provide trusted `lake` and `lean` executables on `PATH`.
+- **Verus:** set `VERITY_VERUS` to the executable, or provide `verus` on `PATH`.
+- **TLC:** set `VERITY_TLC_JAR` to the TLA+ tools JAR and provide `java` on `PATH`.
+
+`verity capabilities` lists supported adapter types and test-runner requirements. It does not probe installed checkers; a required tool that is missing at execution time produces an unavailable check.
 
 The hygiene scanners reject recognized admissions and bypasses. A worker comment cannot authorize `kani::assume`. Lean admissions and unauthorized axioms cannot pass. The initial Lean adapter supports declarations importing only `Init`, `Lean`, or `Std`; custom syntax, elaborator hooks, attributes, precompiled candidate modules, and local-module imports return unavailable. Its statement and axiom comparator is compiled before candidate imports. Hygiene checks supplement the actual checker and fixed contract; they do not establish security against hostile native processes.
 
@@ -145,7 +152,7 @@ The hygiene scanners reject recognized admissions and bypasses. A worker comment
 
 Project proof CI verifies Verity's own codebase independently of the app checkers that run on user write tasks. Verity's verification suite has three layers:
 
-1. **Formal verification.** Kani `0.68.0` harnesses in [`formal/src/`](formal/src) check bounded properties for scope policy, paths, Pi session transitions, verifier verdicts, provider URLs, and JSON helpers. A Verus proof in [`crates/verity-core/src/scope/proof.rs`](crates/verity-core/src/scope/proof.rs) verifies the shared Rust scope decision across all supported input lengths. TLA+ models in [`formal/tla/approval/`](formal/tla/approval) and [`formal/tla/restore/`](formal/tla/restore) check approval and desktop restore state machines, and CI validates recorded production traces against them.
+1. **Formal verification.** Kani `0.68.0` harnesses in [`formal/src/`](formal/src) check bounded properties for scope policy, paths, Pi session transitions, verifier verdicts, provider URLs, and JSON helpers. A Verus proof in [`crates/verity-core/src/scope/proof.rs`](crates/verity-core/src/scope/proof.rs) verifies the shared Rust scope decision across all supported input lengths, assuming stable, non-unwinding `AsRef` path views as specified in that proof. TLA+ models in [`formal/tla/approval/`](formal/tla/approval) and [`formal/tla/restore/`](formal/tla/restore) check approval and desktop restore state machines, and CI validates recorded production traces against them.
 2. **Runtime and desktop backend tests.** Tests in [`crates/verity-runtime/tests/`](crates/verity-runtime/tests) and [`desktop/src-tauri/`](desktop/src-tauri) exercise real Git worktrees and `merge-tree`, native worker lifecycle and dedicated editing restrictions, handoff digests, Kani and Lean export parsing, targeted snapshot restore and redo, and Pi JSONL commands.
 3. **Frontend and Pi extension tests.** Tests in [`desktop/ui/src/verify/`](desktop/ui/src/verify) check the TypeScript event parser and store laws, render approval and merge views, and exercise the bundled Pi extension offline.
 
@@ -155,7 +162,6 @@ Run the Rust workspace and Tauri backend tests, formatting checks, and Clippy li
 
 ```sh
 npm test
-cargo test --manifest-path desktop/src-tauri/Cargo.toml
 cargo fmt --all -- --check
 cargo fmt --manifest-path desktop/src-tauri/Cargo.toml -- --check
 cargo clippy --workspace --all-targets -- -D warnings
@@ -166,8 +172,10 @@ Run the frontend build, state tests, and offline Pi extension test (after `npm r
 
 ```sh
 npm --prefix desktop/ui run build
-node --test desktop/ui/src/verify/piStore.laws.mjs desktop/ui/src/verify/verificationViews.test.mjs
-(cd desktop/ui && npm exec --yes --package=@earendil-works/pi-coding-agent@1.5.2 -- node --test src/verify/piExtension.test.mjs)
+node --test desktop/ui/src/verify/piStore.laws.mjs desktop/ui/src/verify/verificationViews.test.mjs desktop/ui/src/verify/delegation.test.mjs
+cd desktop/ui
+npm exec --yes --package=@earendil-works/pi-coding-agent@1.5.2 -- node --test src/verify/piExtension.test.mjs src/verify/piDelegation.test.mjs
+cd ../..
 ```
 
 Run the Kani `0.68.0` proofs in `formal/`:
@@ -180,4 +188,4 @@ The workflows in [`.github/workflows/formal.yml`](.github/workflows/formal.yml),
 
 ### Validate a local branch on GitHub
 
-Repository workflows run on pull requests and on pushes to `main` and `ci/verify/**`. To test a local commit in CI without opening a pull request, push it to a temporary branch under `ci/verify/`, check the workflow results for that commit, and delete the temporary branch after it finishes.
+Repository workflows run on pull requests and on pushes to `main`. Open a pull request from your branch to run the native harness, desktop builds, and formal gates. Check results for the pull request's current commit; pushing a branch alone does not trigger these workflows. The formal workflow also supports manual dispatch and runs daily.
