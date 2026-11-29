@@ -4,11 +4,10 @@ use std::process::Command;
 use verity_core::classify_kani_report;
 use verity_core::{CommitOid, RelPath, TaskId, VerdictStatus};
 use verity_runtime::git::{
-    changed_paths, commit_tree, commit_worktree_changes, create_worktree, git_common_dir,
-    merge_tree, read_ref, remove_worktree, update_ref_cas, GitError, MergeOutcome,
+    changed_paths, commit_tree, commit_worktree_changes, create_worktree, merge_tree, read_ref,
+    remove_worktree, update_ref_cas, GitError, MergeOutcome,
 };
 use verity_runtime::jail::{JailError, WorkspaceJail};
-use verity_runtime::sandbox::{bwrap_available, default_offline_config, run_sandboxed};
 use verity_runtime::verifiers::{hygiene_lint_lean, hygiene_lint_rust, parse_kani_json};
 
 fn temp_dir(label: &str) -> PathBuf {
@@ -166,39 +165,6 @@ fn committed_scope_input_rejects_symlink_and_submodule_changes_on_either_side() 
 }
 
 #[test]
-fn sandbox_enforces_readonly_git_dir_and_writable_worktree() {
-    if !bwrap_available() {
-        return;
-    }
-    let root = temp_dir("sandbox");
-    let repo = root.join("repo");
-    fs::create_dir_all(&repo).unwrap();
-    init_test_repo(&repo);
-    let base = read_ref(&repo, "refs/heads/main").unwrap().unwrap();
-    let wt = root.join("wt");
-    create_worktree(&repo, &wt, &TaskId::parse("sb-1").unwrap(), &base).unwrap();
-    let common_git = git_common_dir(&repo).unwrap();
-
-    let cfg = default_offline_config(&wt, Some(common_git.clone()));
-    // Writing inside worktree succeeds.
-    let ok = run_sandboxed(&cfg, "/bin/sh", &["-c", "echo hi > sandbox_ok.txt"]).unwrap();
-    assert!(ok.status.success());
-
-    // Writing to $GIT_COMMON_DIR/hooks is blocked by read-only bind mount.
-    let hook_target = format!("{}/hooks/evil", common_git.display());
-    let blocked = run_sandboxed(
-        &cfg,
-        "/bin/sh",
-        &["-c", &format!("echo evil > '{}'", hook_target)],
-    )
-    .unwrap();
-    assert!(!blocked.status.success());
-
-    remove_worktree(&repo, &wt).unwrap();
-    let _ = fs::remove_dir_all(&root);
-}
-
-#[test]
 fn workspace_jail_blocks_symlinks_and_skips_oversized_files_on_search() {
     let root = temp_dir("jail");
     fs::create_dir_all(root.join("src")).unwrap();
@@ -241,7 +207,7 @@ fn hygiene_lints_and_kani_json_parser_catch_cheats() {
     assert_eq!(report.violations.len(), 2);
 
     let ok_rust = "fn f() { kani::assume(x < 10); // verity:trusted-assume\n}\n";
-    assert!(hygiene_lint_rust("src/lib.rs", ok_rust).is_clean());
+    assert!(!hygiene_lint_rust("src/lib.rs", ok_rust).is_clean());
 
     let bad_lean = "partial def loop (n : Nat) : Nat := loop n\ntheorem t : True := by sorry\n";
     assert_eq!(hygiene_lint_lean("Spec.lean", bad_lean).violations.len(), 2);

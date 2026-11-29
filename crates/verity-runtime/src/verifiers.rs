@@ -1,4 +1,3 @@
-use crate::sandbox::{default_offline_config, run_sandboxed, SandboxConfig, SandboxError};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::Output;
@@ -10,11 +9,24 @@ use verity_core::{
     KaniCheck, KaniReport, RelPath, VerdictStatus,
 };
 
-/// A single source line split into executable code (with comments and string
-/// literals replaced by whitespace) and extracted comment text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VerifierError {
+    NotAvailable(String),
+    Io(String),
+}
+impl std::fmt::Display for VerifierError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotAvailable(reason) => write!(f, "unavailable: {reason}"),
+            Self::Io(reason) => write!(f, "checker execution failed: {reason}"),
+        }
+    }
+}
+impl std::error::Error for VerifierError {}
+
+/// A source line with comments and literals replaced by whitespace.
 struct ScannedLine {
     code: String,
-    comments: String,
 }
 
 fn is_ident_byte(b: u8) -> bool {
@@ -201,6 +213,60 @@ fn strip_rust_comments(source: &str) -> String {
     }
 
     out
+}
+
+fn rust_tokens(source: &str) -> Vec<(String, usize)> {
+    let mut tokens = vec![];
+    for (line, scanned) in scan_rust_lines(source).iter().enumerate() {
+        let mut word = String::new();
+        for ch in scanned.code.replace("r#", "").chars() {
+            if ch.is_alphanumeric() || ch == '_' {
+                word.push(ch);
+            } else {
+                if !word.is_empty() {
+                    tokens.push((std::mem::take(&mut word), line + 1));
+                }
+                if !ch.is_whitespace() {
+                    tokens.push((ch.to_string(), line + 1));
+                }
+            }
+        }
+        if !word.is_empty() {
+            tokens.push((word, line + 1));
+        }
+    }
+    tokens
+}
+
+pub(crate) fn hygiene_lint_verus(rel_path: &str, source: &str) -> HygieneReport {
+    let tokens = rust_tokens(source);
+    let mut violations = Vec::new();
+    for (index, (token, line)) in tokens.iter().enumerate() {
+        let external = token == "external"
+            && index >= 3
+            && tokens[index - 3].0 == "verifier"
+            && tokens[index - 2].0 == ":"
+            && tokens[index - 1].0 == ":";
+        if external
+            || [
+                "assume",
+                "admit",
+                "external_body",
+                "external_fn_specification",
+                "assume_specification",
+                "uninterpreted",
+            ]
+            .contains(&token.as_str())
+        {
+            violations.push(HygieneViolation {
+                rule: "no-verus-admission".into(),
+                path: rel_path.into(),
+                line: *line,
+                detail: "Verus admissions and external specifications are unsupported".into(),
+            });
+        }
+    }
+    HygieneReport { violations }
 }
 
 /// Parses a Rust string literal (`"..."` or `r#"..."#`) at `pos` and returns
@@ -477,19 +543,17 @@ pub(crate) fn discover_kani_proofs(files: &[(RelPath, String)]) -> Vec<KaniTarge
 
 /// Strips Rust line comments (`//`), nested block comments (`/* ... */`),
 /// string literals (`"..."`, `b"..."`, `c"..."`, `r#"..."#`), and char literals
-/// while preserving 1-to-1 line numbering and retaining comment text per line.
+/// while preserving 1-to-1 line numbering.
 fn scan_rust_lines(source: &str) -> Vec<ScannedLine> {
     let bytes = source.as_bytes();
     let len = bytes.len();
     let mut i = 0usize;
     let mut lines: Vec<ScannedLine> = Vec::new();
     let mut code = String::new();
-    let mut comments = String::new();
 
-    let flush_line = |lines: &mut Vec<ScannedLine>, code: &mut String, comments: &mut String| {
+    let flush_line = |lines: &mut Vec<ScannedLine>, code: &mut String| {
         lines.push(ScannedLine {
             code: std::mem::take(code),
-            comments: std::mem::take(comments),
         });
     };
 
@@ -497,11 +561,9 @@ fn scan_rust_lines(source: &str) -> Vec<ScannedLine> {
         // Line comment: // ... \n
         if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'/') {
             i += 2;
-            let start = i;
             while i < len && bytes[i] != b'\n' {
                 i += 1;
             }
-            comments.push_str(&source[start..i]);
             code.push(' ');
             continue;
         }
@@ -519,11 +581,10 @@ fn scan_rust_lines(source: &str) -> Vec<ScannedLine> {
                     depth -= 1;
                     i += 2;
                 } else if bytes[i] == b'\n' {
-                    flush_line(&mut lines, &mut code, &mut comments);
+                    flush_line(&mut lines, &mut code);
                     i += 1;
                 } else {
                     let ch = source[i..].chars().next().unwrap();
-                    comments.push(ch);
                     i += ch.len_utf8();
                 }
             }
@@ -547,7 +608,7 @@ fn scan_rust_lines(source: &str) -> Vec<ScannedLine> {
                     }
                 }
                 if bytes[i] == b'\n' {
-                    flush_line(&mut lines, &mut code, &mut comments);
+                    flush_line(&mut lines, &mut code);
                 }
                 i += 1;
             }
@@ -564,7 +625,7 @@ fn scan_rust_lines(source: &str) -> Vec<ScannedLine> {
                     i += 1;
                     if i < len {
                         if bytes[i] == b'\n' {
-                            flush_line(&mut lines, &mut code, &mut comments);
+                            flush_line(&mut lines, &mut code);
                         }
                         i += 1;
                     }
@@ -572,7 +633,7 @@ fn scan_rust_lines(source: &str) -> Vec<ScannedLine> {
                     i += 1;
                     break;
                 } else if bytes[i] == b'\n' {
-                    flush_line(&mut lines, &mut code, &mut comments);
+                    flush_line(&mut lines, &mut code);
                     i += 1;
                 } else {
                     i += 1;
@@ -590,7 +651,7 @@ fn scan_rust_lines(source: &str) -> Vec<ScannedLine> {
         }
 
         if bytes[i] == b'\n' {
-            flush_line(&mut lines, &mut code, &mut comments);
+            flush_line(&mut lines, &mut code);
             i += 1;
             continue;
         }
@@ -600,15 +661,15 @@ fn scan_rust_lines(source: &str) -> Vec<ScannedLine> {
         i += ch.len_utf8();
     }
 
-    if !code.is_empty() || !comments.is_empty() || lines.is_empty() {
-        flush_line(&mut lines, &mut code, &mut comments);
+    if !code.is_empty() || lines.is_empty() {
+        flush_line(&mut lines, &mut code);
     }
     lines
 }
 
 /// Strips Lean 4 line comments (`--`), nested block comments (`/- ... -/`),
 /// and string literals (`"..."`) while preserving 1-to-1 line numbering.
-fn scan_lean_lines(source: &str) -> Vec<String> {
+pub(crate) fn scan_lean_lines(source: &str) -> Vec<String> {
     let bytes = source.as_bytes();
     let len = bytes.len();
     let mut i = 0usize;
@@ -712,10 +773,6 @@ fn collapse_spaces(line: &str) -> String {
     out
 }
 
-/// Layer 1 Rust/Kani escape-hatch lint. Rejects stubbing, should_panic,
-/// disabled unwinding assertions, and unannotated `kani::assume` calls using a
-/// comment- and string-aware scanner so comments never trigger false positives
-/// and block comments cannot smuggle banned constructs.
 fn normalize_rust_path_spaces(line: &str) -> String {
     collapse_spaces(line)
         .replace(" :: ", "::")
@@ -723,95 +780,134 @@ fn normalize_rust_path_spaces(line: &str) -> String {
         .replace(":: ", "::")
 }
 
-fn contains_call(code: &str, target: &str, allow_path_prefix: bool) -> bool {
-    let bytes = code.as_bytes();
-    let target_bytes = target.as_bytes();
-    if target_bytes.is_empty() || bytes.len() < target_bytes.len() {
-        return false;
-    }
-    let mut i = 0;
-    while i + target_bytes.len() <= bytes.len() {
-        if &bytes[i..i + target_bytes.len()] == target_bytes {
-            let prev_ok = i == 0
-                || (!is_ident_byte(bytes[i - 1])
-                    && (allow_path_prefix || (bytes[i - 1] != b':' && bytes[i - 1] != b'.')));
-            if prev_ok {
-                let after = skip_ws(bytes, i + target_bytes.len());
-                if bytes.get(after) == Some(&b'(') {
-                    return true;
-                }
+fn kani_namespaces(tokens: &[(String, usize)]) -> std::collections::BTreeSet<&str> {
+    let mut namespaces = std::collections::BTreeSet::from(["kani"]);
+    loop {
+        let previous = namespaces.len();
+        for triple in tokens.windows(3) {
+            if namespaces.contains(triple[0].0.as_str()) && triple[1].0 == "as" {
+                namespaces.insert(triple[2].0.as_str());
             }
         }
-        i += 1;
-    }
-    false
-}
-
-fn imports_kani_assume(scanned_lines: &[ScannedLine]) -> bool {
-    let mut joined = String::new();
-    for line in scanned_lines {
-        joined.push_str(&line.code);
-        joined.push(' ');
-    }
-    let normalized = normalize_rust_path_spaces(&joined);
-    let bytes = normalized.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if starts_with_ident(bytes, i, b"use") {
-            let start = i + 3;
-            let end = normalized[start..]
-                .find(';')
-                .map(|off| start + off)
-                .unwrap_or(bytes.len());
-            let stmt = &normalized[start..end];
-            let stmt_bytes = stmt.as_bytes();
-            for pos in 0..stmt_bytes.len() {
-                if stmt[pos..].starts_with("kani::assume")
-                    && (pos == 0 || !is_ident_byte(stmt_bytes[pos - 1]))
-                    && stmt_bytes
-                        .get(pos + "kani::assume".len())
-                        .is_none_or(|&b| !is_ident_byte(b))
-                {
-                    return true;
-                }
-                if stmt[pos..].starts_with("kani::*")
-                    && (pos == 0 || !is_ident_byte(stmt_bytes[pos - 1]))
-                {
-                    return true;
-                }
-                if stmt[pos..].starts_with("kani::{")
-                    && (pos == 0 || !is_ident_byte(stmt_bytes[pos - 1]))
-                {
-                    let rest = &stmt[pos + "kani::{".len()..];
-                    if let Some(close) = rest.find('}') {
-                        let items = &rest[..close];
-                        if items.split(',').any(|item| {
-                            let item = item.trim();
-                            item == "assume"
-                                || item == "*"
-                                || item.starts_with("assume ")
-                                || item == "self::assume"
-                        }) {
-                            return true;
-                        }
+        for statement in tokens.split(|(token, _)| token == ";") {
+            if statement.iter().any(|(token, _)| token == "use")
+                && statement
+                    .iter()
+                    .any(|(token, _)| namespaces.contains(token.as_str()))
+            {
+                for triple in statement.windows(3) {
+                    if triple[0].0 == "self" && triple[1].0 == "as" {
+                        namespaces.insert(triple[2].0.as_str());
                     }
                 }
             }
-            i = end;
         }
-        i += 1;
+        if namespaces.len() == previous {
+            break;
+        }
     }
-    false
+    namespaces
+}
+
+fn kani_assumption_lines(
+    tokens: &[(String, usize)],
+) -> (
+    std::collections::BTreeSet<usize>,
+    std::collections::BTreeSet<usize>,
+) {
+    let namespaces = kani_namespaces(tokens);
+    let mut aliases = std::collections::BTreeSet::new();
+    let mut imports = std::collections::BTreeSet::new();
+    for statement in tokens.split(|(token, _)| token == ";") {
+        let Some(start) = statement.iter().position(|(token, _)| token == "use") else {
+            continue;
+        };
+        let import = &statement[start + 1..];
+        if !import
+            .iter()
+            .any(|(token, _)| namespaces.contains(token.as_str()))
+        {
+            continue;
+        }
+        if import
+            .iter()
+            .any(|(token, _)| token == "assume" || token == "*")
+        {
+            imports.insert(statement[start].1);
+            aliases.insert("assume");
+            for triple in import.windows(3) {
+                if triple[0].0 == "assume" && triple[1].0 == "as" {
+                    aliases.insert(triple[2].0.as_str());
+                }
+            }
+        }
+    }
+    let mut lines = std::collections::BTreeSet::new();
+    let mut in_import = false;
+    for (index, (token, line)) in tokens.iter().enumerate() {
+        if token == "use" {
+            in_import = true;
+        }
+        if token == ";" {
+            in_import = false;
+        }
+        let qualified = token == "assume"
+            && index >= 3
+            && tokens[index - 1].0 == ":"
+            && tokens[index - 2].0 == ":"
+            && namespaces.contains(tokens[index - 3].0.as_str());
+        if (qualified || aliases.contains(token.as_str())) && !in_import {
+            lines.insert(*line);
+        }
+    }
+    (lines, imports)
 }
 
 pub fn hygiene_lint_rust(rel_path: &str, source: &str) -> HygieneReport {
     let mut violations = Vec::new();
     let scanned_lines = scan_rust_lines(source);
-    let has_kani_assume_import = imports_kani_assume(&scanned_lines);
+    let tokens = rust_tokens(source);
+    let namespaces = kani_namespaces(&tokens);
+    let (assumption_lines, assumption_imports) = kani_assumption_lines(&tokens);
+    let attribute_lines = |attribute: &str| -> std::collections::BTreeSet<usize> {
+        tokens
+            .windows(4)
+            .filter(|part| {
+                namespaces.contains(part[0].0.as_str())
+                    && part[1].0 == ":"
+                    && part[2].0 == ":"
+                    && part[3].0 == attribute
+            })
+            .map(|part| part[0].1)
+            .chain(
+                tokens
+                    .split(|(token, _)| token == ";")
+                    .filter_map(|statement| {
+                        let start = statement.iter().position(|(token, _)| token == "use")?;
+                        let import = &statement[start + 1..];
+                        (import
+                            .iter()
+                            .any(|(token, _)| namespaces.contains(token.as_str()))
+                            && import.iter().any(|(token, _)| token == attribute))
+                        .then_some(statement[start].1)
+                    }),
+            )
+            .collect()
+    };
+    let stub_lines = attribute_lines("stub");
+    let panic_lines = attribute_lines("should_panic");
     for (idx, scanned) in scanned_lines.into_iter().enumerate() {
         let code = normalize_rust_path_spaces(&scanned.code);
         let line_no = idx + 1;
-        if code.contains("kani::stub") {
+        if assumption_imports.contains(&line_no) {
+            violations.push(HygieneViolation {
+                rule: "no-kani-assume-import".into(),
+                path: rel_path.into(),
+                line: line_no,
+                detail: "Kani assumption imports/reexports are unsupported; use fully qualified calls in main-owned artifacts".into(),
+            });
+        }
+        if stub_lines.contains(&line_no) {
             violations.push(HygieneViolation {
                 rule: "no-kani-stub".to_string(),
                 path: rel_path.to_string(),
@@ -819,7 +915,7 @@ pub fn hygiene_lint_rust(rel_path: &str, source: &str) -> HygieneReport {
                 detail: "kani::stub mocks out real implementation logic".to_string(),
             });
         }
-        if code.contains("kani::should_panic") {
+        if panic_lines.contains(&line_no) {
             violations.push(HygieneViolation {
                 rule: "no-should-panic".to_string(),
                 path: rel_path.to_string(),
@@ -835,15 +931,13 @@ pub fn hygiene_lint_rust(rel_path: &str, source: &str) -> HygieneReport {
                 detail: "disabling unwinding assertions allows vacuous loop bounds".to_string(),
             });
         }
-        let has_assume_call = contains_call(&code, "kani::assume", true)
-            || (has_kani_assume_import && contains_call(&code, "assume", false));
-        if has_assume_call && !scanned.comments.contains("verity:trusted-assume") {
+        if assumption_lines.contains(&line_no) {
             violations.push(HygieneViolation {
                 rule: "unreviewed-kani-assume".to_string(),
                 path: rel_path.to_string(),
                 line: line_no,
                 detail:
-                    "kani::assume must be marked with '// verity:trusted-assume' for spec review"
+                    "kani::assume requires a frozen main-owned assumption; comments cannot authorize it"
                         .to_string(),
             });
         }
@@ -859,31 +953,33 @@ pub fn hygiene_lint_lean(rel_path: &str, source: &str) -> HygieneReport {
     let mut violations = Vec::new();
     let banned = [
         ("no-sorry", "sorry", "proof contains sorry"),
+        ("no-sorry", "sorryAx", "proof references sorryAx"),
+        ("no-sorry", "admit", "proof contains admit"),
         (
             "no-custom-axiom",
-            "axiom ",
+            "axiom",
             "custom axiom weakens logical soundness",
         ),
         (
             "no-partial",
-            "partial def",
-            "partial def allows compiled runtime divergence",
+            "partial",
+            "partial allows compiled runtime divergence",
         ),
-        ("no-unsafe", "unsafe ", "unsafe bypasses the Lean kernel"),
+        ("no-unsafe", "unsafe", "unsafe bypasses the Lean kernel"),
         (
             "no-implemented-by",
-            "@[implemented_by",
-            "@[implemented_by] diverges from proved definition",
+            "implemented_by",
+            "implemented_by diverges from proved definition",
         ),
         (
             "no-extern",
-            "@[extern",
-            "@[extern] diverges from proved definition",
+            "extern",
+            "extern diverges from proved definition",
         ),
         (
             "no-csimp",
-            "@[csimp",
-            "@[csimp] rewrites compiled code outside kernel",
+            "csimp",
+            "csimp rewrites compiled code outside kernel",
         ),
         (
             "no-native-decide",
@@ -892,17 +988,17 @@ pub fn hygiene_lint_lean(rel_path: &str, source: &str) -> HygieneReport {
         ),
     ];
 
-    for (idx, raw_code) in scan_lean_lines(source).into_iter().enumerate() {
-        let code = collapse_spaces(&raw_code);
-        let line_no = idx + 1;
-        for (rule, needle, detail) in banned {
-            if code.contains(needle) {
-                violations.push(HygieneViolation {
-                    rule: rule.to_string(),
-                    path: rel_path.to_string(),
-                    line: line_no,
-                    detail: detail.to_string(),
-                });
+    for (idx, code) in scan_lean_lines(source).into_iter().enumerate() {
+        for token in code.split(|ch: char| !ch.is_alphanumeric() && ch != '_' && ch != '\'') {
+            for (rule, needle, detail) in banned {
+                if token == needle {
+                    violations.push(HygieneViolation {
+                        rule: rule.to_string(),
+                        path: rel_path.to_string(),
+                        line: idx + 1,
+                        detail: detail.to_string(),
+                    });
+                }
             }
         }
     }
@@ -1169,10 +1265,13 @@ fn classify_kani_export_with_crate(
 const KANI_CRATE: &str = "verity_candidate";
 static NEXT_KANI_RUN: AtomicUsize = AtomicUsize::new(0);
 
-pub(crate) fn run_kani_proof_sandboxed(
+pub(crate) fn run_kani_proof_native(
     worktree_dir: &Path,
     target: &KaniTarget,
-) -> Result<CheckerVerdict, SandboxError> {
+    evidence: &Path,
+    timeout: std::time::Duration,
+    cancelled: &std::sync::atomic::AtomicBool,
+) -> Result<CheckerVerdict, VerifierError> {
     let worktree_dir = canonical_path(worktree_dir)?;
     let program = configured_checker_path("VERITY_KANI", &worktree_dir)?;
     let source_path = worktree_dir.join(target.source.as_str());
@@ -1183,15 +1282,21 @@ pub(crate) fn run_kani_proof_sandboxed(
         ));
     }
 
-    let run_dir = worktree_dir.join(format!(
-        ".verity-kani-{}-{}",
+    let run_dir = evidence.join(format!(
+        "formal-kani-{}-{}",
         std::process::id(),
         NEXT_KANI_RUN.fetch_add(1, Ordering::Relaxed),
     ));
-    fs::create_dir(&run_dir).map_err(sandbox_io)?;
-    let verdict = capture_kani_verdict(&program, &worktree_dir, &source_path, &run_dir, target);
-    fs::remove_dir_all(&run_dir).map_err(sandbox_io)?;
-    verdict
+    fs::create_dir(&run_dir).map_err(checker_io)?;
+    capture_kani_verdict(
+        &program,
+        &worktree_dir,
+        &source_path,
+        &run_dir,
+        target,
+        timeout,
+        cancelled,
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1223,10 +1328,11 @@ fn build_kani_invocation(
     target: &KaniTarget,
     kani_program: &Path,
     cargo_kani_env: Option<&str>,
-) -> Result<KaniInvocation, SandboxError> {
+) -> Result<KaniInvocation, VerifierError> {
     let manifest_path = worktree_dir.join("Cargo.toml");
     let has_cargo_manifest = manifest_path.is_file();
-    let in_src = target.source.as_str().starts_with("src/");
+    let in_src =
+        target.source.as_str().starts_with("src/") || target.source.as_str().starts_with("tests/");
     let is_cargo_kani_bin = binary_name_matches(kani_program, "cargo-kani");
     let cargo_env_enabled = cargo_kani_env
         .is_some_and(|v| !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("false"));
@@ -1263,6 +1369,9 @@ fn build_kani_invocation(
             "--export-json".to_string(),
             path_arg(report_path)?.to_string(),
         ]);
+        if target.source.as_str().starts_with("tests/") {
+            args.push("--tests".into());
+        }
         return Ok(KaniInvocation {
             mode: KaniMode::Cargo,
             program,
@@ -1295,7 +1404,9 @@ fn capture_kani_verdict(
     source_path: &Path,
     run_dir: &Path,
     target: &KaniTarget,
-) -> Result<CheckerVerdict, SandboxError> {
+    timeout: std::time::Duration,
+    cancelled: &std::sync::atomic::AtomicBool,
+) -> Result<CheckerVerdict, VerifierError> {
     let report_path = run_dir.join("report.json");
     let cargo_kani_env = env::var("VERITY_CARGO_KANI").ok();
     let invocation = build_kani_invocation(
@@ -1307,21 +1418,28 @@ fn capture_kani_verdict(
         program,
         cargo_kani_env.as_deref(),
     )?;
-    let tool_anchor = if invocation.program.is_absolute() {
-        invocation.program.as_path()
-    } else {
-        program
-    };
-    let cfg = checker_sandbox(worktree_dir, tool_anchor)?;
     let arg_refs: Vec<&str> = invocation.args.iter().map(String::as_str).collect();
-    let out = run_sandboxed(&cfg, path_arg(&invocation.program)?, &arg_refs)?;
+    let mut command = std::process::Command::new(&invocation.program);
+    command.args(&arg_refs).current_dir(worktree_dir);
+    crate::process::clean_environment(&mut command);
+    let captured =
+        crate::process::capture(&mut command, &run_dir.join("checker"), timeout, cancelled)
+            .map_err(|reason| match reason.strip_prefix("unavailable: ") {
+                Some(reason) => VerifierError::NotAvailable(reason.into()),
+                None => VerifierError::Io(reason),
+            })?;
+    let out = Output {
+        status: captured.status,
+        stdout: captured.stdout.into_bytes(),
+        stderr: captured.stderr.into_bytes(),
+    };
     let expected_crate = match invocation.mode {
         KaniMode::Standalone => Some(KANI_CRATE),
         KaniMode::Cargo => None,
     };
     match fs::symlink_metadata(&report_path) {
         Ok(metadata) if metadata.is_file() => {
-            let raw = fs::read_to_string(&report_path).map_err(sandbox_io)?;
+            let raw = fs::read_to_string(&report_path).map_err(checker_io)?;
             Ok(classify_kani_export_with_crate(
                 &raw,
                 out.status.code(),
@@ -1342,7 +1460,7 @@ fn capture_kani_verdict(
                 checker_diagnostic(&out),
             ),
         )),
-        Err(error) => Err(sandbox_io(error)),
+        Err(error) => Err(checker_io(error)),
     }
 }
 
@@ -1357,67 +1475,49 @@ fn checker_diagnostic(out: &Output) -> String {
     output.trim().chars().take(1024).collect()
 }
 
-fn sandbox_io(error: std::io::Error) -> SandboxError {
-    SandboxError::Io(error.to_string())
+fn checker_io(error: std::io::Error) -> VerifierError {
+    VerifierError::Io(error.to_string())
 }
 
-fn canonical_path(path: &Path) -> Result<PathBuf, SandboxError> {
+fn canonical_path(path: &Path) -> Result<PathBuf, VerifierError> {
     path.canonicalize()
-        .map_err(|error| SandboxError::Io(format!("{}: {error}", path.display())))
+        .map_err(|error| VerifierError::Io(format!("{}: {error}", path.display())))
 }
 
-fn path_arg(path: &Path) -> Result<&str, SandboxError> {
+fn path_arg(path: &Path) -> Result<&str, VerifierError> {
     path.to_str()
-        .ok_or_else(|| SandboxError::Io("checker path is not UTF-8".to_string()))
+        .ok_or_else(|| VerifierError::Io("checker path is not UTF-8".to_string()))
 }
 
 fn independent_checker_file(
     path: &Path,
     worktree_dir: &Path,
     role: &str,
-) -> Result<PathBuf, SandboxError> {
+) -> Result<PathBuf, VerifierError> {
     if path.is_absolute() {
-        let canonical = canonical_path(path)?;
+        let canonical = path.canonicalize().map_err(|error| {
+            VerifierError::NotAvailable(format!("{role} {}: {error}", path.display()))
+        })?;
         if canonical.is_file() && !canonical.starts_with(worktree_dir) {
             return Ok(canonical);
         }
     }
-    Err(SandboxError::NotAvailable(format!(
+    Err(VerifierError::NotAvailable(format!(
         "{role} must be an absolute path to a regular file outside the candidate worktree"
     )))
 }
 
-fn configured_checker_path(variable: &str, worktree_dir: &Path) -> Result<PathBuf, SandboxError> {
+fn configured_checker_path(variable: &str, worktree_dir: &Path) -> Result<PathBuf, VerifierError> {
     let path = env::var_os(variable)
-        .ok_or_else(|| SandboxError::NotAvailable(format!("{variable} is unset")))?;
+        .ok_or_else(|| VerifierError::NotAvailable(format!("{variable} is unset")))?;
     independent_checker_file(Path::new(&path), worktree_dir, variable)
 }
 
-fn checker_sandbox(worktree_dir: &Path, program: &Path) -> Result<SandboxConfig, SandboxError> {
-    let bin_dir = program
-        .parent()
-        .ok_or_else(|| SandboxError::Io("checker has no tool directory".to_string()))?;
-    let tool_path = env::join_paths([
-        bin_dir,
-        Path::new("/usr/local/bin"),
-        Path::new("/usr/bin"),
-        Path::new("/bin"),
-    ])
-    .map_err(|error| SandboxError::Io(error.to_string()))?;
-    let mut cfg = default_offline_config(worktree_dir, None);
-    cfg.read_only_paths.push(program.to_path_buf());
-    cfg.env_passthrough.push((
-        "PATH".to_string(),
-        path_arg(Path::new(&tool_path))?.to_string(),
-    ));
-    Ok(cfg)
-}
-
 /// Runs a trusted Lake comparator against an independently maintained configuration and export.
-pub fn run_lean_comparator_sandboxed(
+pub fn run_lean_comparator_native(
     worktree_dir: &Path,
     challenge_export: &Path,
-) -> Result<CheckerVerdict, SandboxError> {
+) -> Result<CheckerVerdict, VerifierError> {
     let worktree_dir = canonical_path(worktree_dir)?;
     let program = configured_checker_path("VERITY_LEAN_COMPARATOR", &worktree_dir)?;
     let config = configured_checker_path("VERITY_LEAN_COMPARATOR_CONFIG", &worktree_dir)?;
@@ -1425,13 +1525,15 @@ pub fn run_lean_comparator_sandboxed(
         independent_checker_file(challenge_export, &worktree_dir, "Lean challenge export")?;
     let config_flag = format!("--config={}", path_arg(&config)?);
     let challenge_flag = format!("--challenge-from-export={}", path_arg(&challenge_export)?);
-    let mut sandbox = checker_sandbox(&worktree_dir, &program)?;
-    sandbox.read_only_paths.extend([config, challenge_export]);
-    let out = run_sandboxed(
-        &sandbox,
-        path_arg(&program)?,
-        &["comparator", &config_flag, &challenge_flag, "--paranoid"],
-    )?;
+    let mut command = std::process::Command::new(&program);
+    command.current_dir(&worktree_dir).args([
+        "comparator",
+        &config_flag,
+        &challenge_flag,
+        "--paranoid",
+    ]);
+    crate::process::clean_environment(&mut command);
+    let out = command.output().map_err(checker_io)?;
     if out.status.success() {
         return Ok(CheckerVerdict {
             status: VerdictStatus::Pass,
@@ -1735,9 +1837,10 @@ fn harness() {
 }
 ";
         let imported_report = hygiene_lint_rust("src/imported.rs", imported_src);
-        assert_eq!(imported_report.violations.len(), 1);
-        assert_eq!(imported_report.violations[0].rule, "unreviewed-kani-assume");
-        assert_eq!(imported_report.violations[0].line, 3);
+        assert_eq!(imported_report.violations.len(), 2);
+        assert_eq!(imported_report.violations[0].rule, "no-kani-assume-import");
+        assert_eq!(imported_report.violations[1].rule, "unreviewed-kani-assume");
+        assert_eq!(imported_report.violations[1].line, 3);
 
         let grouped_import_src = "use kani::{any, assume};
 fn harness() {
@@ -1746,9 +1849,74 @@ fn harness() {
 }
 ";
         let grouped_report = hygiene_lint_rust("src/grouped.rs", grouped_import_src);
-        assert_eq!(grouped_report.violations.len(), 1);
-        assert_eq!(grouped_report.violations[0].rule, "unreviewed-kani-assume");
-        assert_eq!(grouped_report.violations[0].line, 4);
+        assert_eq!(grouped_report.violations.len(), 2);
+        assert_eq!(grouped_report.violations[0].rule, "no-kani-assume-import");
+        assert_eq!(grouped_report.violations[1].rule, "unreviewed-kani-assume");
+        assert_eq!(grouped_report.violations[1].line, 4);
+    }
+
+    #[test]
+    fn hygiene_rejects_aliases_multiline_tokens_and_worker_trust_comments() {
+        for source in [
+            "fn required() { kani::\nassume\n(false); }",
+            "use kani::assume as restrict; fn required() { restrict(false); }",
+            "use kani::assume; fn required() { let restrict = assume; restrict(false); }",
+            "use kani as k; fn required() { k::assume(false); }",
+            "use kani as k; use k as alias; fn required() { alias::assume(false); }",
+            "use kani::{self as k, any}; fn required() { k::assume(false); }",
+            "pub use kani::assume as restrict;",
+            "pub use kani::*;",
+            "fn required() { kani::r#assume(false); }",
+            "fn required() { kani::assume(false); } // verity:trusted-assume",
+            "#[kani::\nstub(real, fake)] fn required() {}",
+            "#[kani::\nshould_panic] fn required() {}",
+            "use kani as k; #[k::stub(real, fake)] fn required() {}",
+            "use kani::{stub as s}; #[s(real, fake)] fn required() {}",
+        ] {
+            assert!(
+                !hygiene_lint_rust("proof.rs", source).is_clean(),
+                "{source}"
+            );
+        }
+        assert!(hygiene_lint_rust(
+            "proof.rs",
+            "// kani::assume(false)\nfn required() { let _ = \"kani::assume(false)\"; }"
+        )
+        .is_clean());
+    }
+
+    #[test]
+    fn formal_hygiene_uses_tokens_across_lines_without_matching_substrings() {
+        for source in [
+            "verus! { proof fn required() { assume /* gap */ (false); } }",
+            "verus! { #[verifier ::\n external] proof fn required() {} }",
+            "verus! { #[verifier::\n external_body] proof fn required() {} }",
+            "verus! { proof fn required() { r#assume(false); } }",
+        ] {
+            assert!(
+                !hygiene_lint_verus("proof.rs", source).is_clean(),
+                "{source}"
+            );
+        }
+        assert!(hygiene_lint_verus(
+            "proof.rs",
+            "fn reassume() { let _ = \"assume(false)\"; } // verifier::external\n"
+        )
+        .is_clean());
+        for source in [
+            "axiom\n bad : False",
+            "partial\n def required : Nat := required",
+            "@[\n implemented_by fake]\ndef required := 1",
+            "unsafe\n def required : Nat := 1",
+        ] {
+            assert!(
+                !hygiene_lint_lean("Proof.lean", source).is_clean(),
+                "{source}"
+            );
+        }
+        assert!(
+            hygiene_lint_lean("Proof.lean", "theorem not_sorry : True := True.intro\n").is_clean()
+        );
     }
 
     #[test]

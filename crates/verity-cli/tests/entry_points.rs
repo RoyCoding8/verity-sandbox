@@ -59,79 +59,21 @@ fn stdout_json(out: Output) -> JsonValue {
 }
 
 #[test]
-fn cli_routes_spawn_validation_and_readonly_start_errors() {
-    let temp = TempDir::new("errors");
-    let repo = temp.0.to_str().unwrap();
+fn cli_rejects_legacy_execution_and_exposes_shared_schema() {
+    expect_failure(verity(&["spawn"]), 1, "legacy execution command retired");
     expect_failure(
-        verity(&["spawn", repo, "fixture", "HEAD", "other", "src", "verify"]),
-        2,
-        "unsupported verifier",
-    );
-    expect_failure(
-        verity(&["spawn", repo, "fixture", "HEAD", "kani", " , ", "verify"]),
+        verity(&["run-readonly"]),
         1,
-        "requires at least one write_scope path",
+        "legacy execution command retired",
     );
-    let worker = temp.0.join("missing-worker");
-    expect_failure(
-        verity(&["run-readonly", repo, "summarize", worker.to_str().unwrap()]),
-        1,
-        "run-readonly failed",
-    );
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-fn cli_returns_readonly_worker_summary_and_logs_completion() {
-    use std::os::unix::fs::PermissionsExt;
-
-    let temp = TempDir::new("readonly");
-    let repo = temp.0.join("repo");
-    fs::create_dir(&repo).unwrap();
-    fs::write(repo.join("overview.txt"), "Project overview\n").unwrap();
-    let worker = temp.0.join("worker");
-    fs::write(
-        &worker,
-        r#"#!/bin/sh
-read -r prompt
-case "$prompt" in *"Summarize the overview"*) ;; *) exit 1 ;; esac
-read -r title < overview.txt
-printf '%s\n' '{"type":"tool_call","name":"read"}'
-printf '{"type":"message_update","delta":"%s"}\n' "$title"
-printf '%s\n' '{"type":"agent_settled"}'
-"#,
-    )
-    .unwrap();
-    fs::set_permissions(&worker, fs::Permissions::from_mode(0o755)).unwrap();
-    let repo = repo.to_str().unwrap();
-    let result = stdout_json(verity(&[
-        "run-readonly",
-        repo,
-        "Summarize the overview",
-        worker.to_str().unwrap(),
-    ]));
+    let capabilities = stdout_json(verity(&["capabilities"]));
     assert_eq!(
-        result.get("status").and_then(JsonValue::as_str),
-        Some("completed_readonly")
+        capabilities.get("schema_version"),
+        Some(&JsonValue::Number(1.0))
     );
-    assert_eq!(
-        result.get("summary").and_then(JsonValue::as_str),
-        Some("Project overview")
-    );
-    assert_eq!(
-        result.get("settled").and_then(JsonValue::as_bool),
-        Some(true)
-    );
-    assert_eq!(result.get("tool_calls"), Some(&JsonValue::Number(1.0)));
-    let event = stdout_json(verity(&["log", repo]));
-    assert_eq!(
-        event.get("kind").and_then(JsonValue::as_str),
-        Some("completed_readonly")
-    );
-    assert_eq!(
-        event.get("detail").and_then(JsonValue::as_str),
-        Some("Project overview")
-    );
+    let schema = stdout_json(verity(&["schema"]));
+    assert!(schema.get("properties").unwrap().get("mode").is_some());
+    expect_failure(verity(&["delegate", "{}"]), 1, "missing field");
 }
 
 #[test]
@@ -365,9 +307,9 @@ fn mcp_stdio_routes_protocol_and_tool_errors_and_continues_after_invalid_input()
         );
     }
     for (reply, expected) in replies[7..11].iter().zip([
-        "controller's Pi command",
-        "controller's Pi command",
-        "base_ref must be a string",
+        "legacy execution tool retired",
+        "legacy execution tool retired",
+        "legacy execution tool retired",
         "handoff not found",
     ]) {
         let message = tool_text(reply, true);
@@ -387,8 +329,12 @@ fn mcp_stdio_routes_protocol_and_tool_errors_and_continues_after_invalid_input()
     assert_eq!(
         names,
         [
-            "verity_run_readonly",
-            "verity_spawn_write",
+            "verity_delegate",
+            "verity_results",
+            "verity_review",
+            "verity_cleanup",
+            "verity_cancel",
+            "verity_capabilities",
             "verity_merge_approved"
         ]
     );

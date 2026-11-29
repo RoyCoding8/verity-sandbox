@@ -4236,6 +4236,10 @@ dependencies = [
 [[package]]
 name = "verity-core"
 version = "0.3.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "verity-desktop"
@@ -4256,6 +4260,7 @@ dependencies = [
 name = "verity-runtime"
 version = "0.3.0"
 dependencies = [
+ "serde_json",
  "verity-core",
 ]
 

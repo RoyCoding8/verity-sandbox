@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import "./md3-tokens.css";
 import "./components/AppShell.css";
 import {
@@ -35,6 +35,8 @@ import {
 } from "./components/SessionSettingsModal";
 import { Sidebar } from "./components/Sidebar";
 import { SpecReviewDrawer } from "./components/SpecReviewDrawer";
+import { DelegationReview } from "./components/DelegationReview";
+import { delegationTask } from "./types/delegationTask";
 import { SubagentRail } from "./components/SubagentRail";
 import { displaySlashName, mergeSlashCommands } from "./lib/slashCommands";
 import { usePiWorkspace } from "./state/piStore";
@@ -90,6 +92,8 @@ export function App() {
   const [mergeEntries, setMergeEntries] = useState<MergeQueueEntry[]>([]);
   const [rawLogLines, setRawLogLines] = useState<string[]>([]);
   const [spawning, setSpawning] = useState(false);
+  const [manualTask, setManualTask] = useState<{ taskId: string; repoPath: string } | null>(null);
+  const [cancellingManual, setCancellingManual] = useState(false);
   const [shellError, setShellError] = useState<string | null>(null);
   const [dismissedStoreError, setDismissedStoreError] = useState<string | null>(
     null
@@ -107,34 +111,35 @@ export function App() {
   );
   const activeProjectId = activeProject?.id ?? null;
   const activeProjectPath = activeProject?.path ?? null;
+  const projectPathRef = useRef(activeProjectPath);
+  projectPathRef.current = activeProjectPath;
 
   useEffect(() => {
     setMergeEntries([]);
     setApprovedIds({});
+    setSubagents([]);
+    setSelectedTaskId(null);
+    setRawLogLines([]);
   }, [activeProjectId]);
 
   useEffect(() => {
     if (!desktopRuntime || !activeProjectPath) return;
     let cancelled = false;
     Promise.all([
-      tauriApi.listHandoffs(activeProjectPath).catch(() => []),
+      tauriApi.listHandoffs(activeProjectPath),
+      tauriApi.listDelegationResults(activeProjectPath),
       tauriApi.listRunLog(activeProjectPath).catch(() => []),
-    ]).then(([handoffs, logs]) => {
+    ]).then(([handoffs, results, logs]) => {
       if (cancelled) return;
-      const mapped: SubagentTaskItem[] = handoffs.map((h) => ({
+      const mapped: SubagentTaskItem[] = handoffs.filter(h => !results.some(r => r.task_id === h.task_id)).map((h) => ({
         taskId: h.task_id,
         goal: `Write task ${h.task_id}`,
-        mode: "write",
+        mode: "formal",
         status: "awaiting_spec_review",
         verifier: h.verifier === "lean" ? "lean" : "kani",
-        worktreePath: `.verity/worktrees/${h.task_id}`,
+        worktreePath: null,
         writeScope: [...h.changed_paths],
-        budget: {
-          toolCallsUsed: 0,
-          toolCallsLimit: 64,
-          wallClockSecsUsed: 0,
-          wallClockSecsLimit: 300,
-        },
+        budget: null,
         handoff: {
           ...h,
           verifier: h.verifier === "lean" ? "lean" : "kani",
@@ -143,14 +148,50 @@ export function App() {
           verdict: { ...h.verdict, status: parseVerdictStatus(h.verdict.status) },
         },
       }));
+      mapped.unshift(...results.map(result => delegationTask(result)));
       setSubagents(mapped);
       setSelectedTaskId(mapped[0]?.taskId ?? null);
       setRawLogLines([...logs]);
-    });
+    }).catch(error => { if (!cancelled) setShellError(`Cannot load delegation review: ${String(error)}`); });
     return () => {
       cancelled = true;
     };
   }, [desktopRuntime, activeProjectId, activeProjectPath]);
+
+  const watchingDelegations = spawning || state.isStreaming || subagents.some(task => task.status === "running");
+  useEffect(() => {
+    if (!desktopRuntime || !activeProjectPath) return;
+    let cancelled = false;
+    let loading = false;
+    async function refresh() {
+      if (cancelled || loading || !activeProjectPath) return;
+      loading = true;
+      try {
+        const results = await tauriApi.listDelegationResults(activeProjectPath);
+        if (cancelled) return;
+        setSubagents(previous => {
+          const current = results.map(result => {
+            const old = previous.find(task => task.taskId === result.task_id);
+            if (old?.result && old.result.lifecycle !== "running" && result.lifecycle === "running") return old;
+            return { ...delegationTask(result), goal: old?.goal ?? result.task_id };
+          });
+          return [...current, ...previous.filter(task => !results.some(result => result.task_id === task.taskId))];
+        });
+      } catch (error) {
+        if (!cancelled) setShellError(`Cannot refresh delegation results: ${String(error)}`);
+      } finally { loading = false; }
+    }
+    void refresh();
+    const timer = watchingDelegations ? window.setInterval(() => void refresh(), 1000) : undefined;
+    const listening = tauriApi.listenPiEvents(event => {
+      if (event.type === "agent_settled" || event.type === "tool_execution_end") void refresh();
+    });
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+      void listening.then(unlisten => unlisten());
+    };
+  }, [desktopRuntime, activeProjectPath, watchingDelegations]);
 
   const selectedTask = useMemo(
     () => subagents.find((t) => t.taskId === selectedTaskId) ?? null,
@@ -244,82 +285,35 @@ export function App() {
     setSpawning(true);
     setShellError(null);
     try {
-      const repoPath = activeProjectPath ?? ".";
-      if (req.mode === "readonly") {
-        const res = await tauriApi.runReadonlySubagent(repoPath, req.goal);
-        const taskId = `ro-${Date.now().toString(36)}`;
-        const item: SubagentTaskItem = {
-          taskId,
-          goal: req.goal,
-          mode: "readonly",
-          status: "completed_readonly",
-          verifier: null,
-          worktreePath: null,
-          writeScope: [],
-          budget: {
-            toolCallsUsed: res.tool_calls,
-            toolCallsLimit: 32,
-            wallClockSecsUsed: 3,
-            wallClockSecsLimit: 120,
-          },
-          readonlySummary: res.summary,
-        };
-        setSubagents((prev) => [item, ...prev]);
-        setSelectedTaskId(taskId);
-        setRawLogLines((prev) => [
-          JSON.stringify({ task_id: taskId, kind: "completed_readonly", detail: res.summary }),
-          ...prev,
-        ]);
-      } else {
-        const handoffRaw = await tauriApi.spawnWriteSubagent({
-          repo_path: repoPath,
-          task_id: req.taskId,
-          base_ref: "HEAD",
-          write_scope: [...req.writeScope],
-          forbidden: [],
-          verifier: req.verifier,
-          goal: req.goal,
-        });
-        const handoff: HandoffView = {
-          ...handoffRaw,
-          verifier: handoffRaw.verifier === "lean" ? "lean" : "kani",
-          changed_paths: [...handoffRaw.changed_paths],
-          hygiene_violations: [...handoffRaw.hygiene_violations],
-          verdict: { ...handoffRaw.verdict, status: parseVerdictStatus(handoffRaw.verdict.status) },
-        };
-        const item: SubagentTaskItem = {
-          taskId: handoff.task_id,
-          goal: req.goal,
-          mode: "write",
-          status: "awaiting_spec_review",
-          verifier: handoff.verifier,
-          worktreePath: `.verity/worktrees/${handoff.task_id}`,
-          writeScope: [...handoff.changed_paths],
-          budget: {
-            toolCallsUsed: 8,
-            toolCallsLimit: 64,
-            wallClockSecsUsed: 14,
-            wallClockSecsLimit: 300,
-          },
-          handoff,
-        };
-        setSubagents((prev) => [item, ...prev]);
-        setSelectedTaskId(item.taskId);
-        setRawLogLines((prev) => [
-          JSON.stringify({
-            task_id: item.taskId,
-            kind: "awaiting_spec_review",
-            detail: handoff.spec_digest,
-          }),
-          ...prev,
-        ]);
-      }
+      if (!activeProjectPath) throw new Error("Select a project before delegation");
+      if (!desktopRuntime) throw new Error("Native delegation is unavailable in browser preview. No worker or checker ran.");
+      setSelectedTaskId(req.taskId);
+      setManualTask({ taskId: req.taskId, repoPath: activeProjectPath });
+      setCancellingManual(false);
+      const result = await tauriApi.delegate({
+        repo_path: activeProjectPath, task_id: req.taskId, goal: req.goal, mode: req.mode,
+        execution: { provider: state.selectedModel.provider, model: state.selectedModel.modelId,
+          thinking: state.thinkingLevel, timeout_secs: req.timeoutSecs, max_tool_calls: req.maxToolCalls },
+      });
+      if (projectPathRef.current !== activeProjectPath) return;
+      const item = delegationTask(result, req);
+      setSubagents(prev => [item, ...prev.filter(t => t.taskId !== item.taskId)]);
+      setSelectedTaskId(item.taskId);
+      setRawLogLines(prev => [JSON.stringify({ task_id: result.task_id, kind: result.lifecycle, detail: result.reason }), ...prev]);
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : String(err);
       setShellError(`Failed to spawn subagent: ${message}`);
     } finally {
       setSpawning(false);
+      setManualTask(null);
     }
+  }
+
+  async function handleCancelManualTask() {
+    if (!manualTask) return;
+    setCancellingManual(true);
+    try { await tauriApi.cancelDelegation(manualTask.repoPath, manualTask.taskId); }
+    catch (error) { setShellError(`Cannot cancel task: ${String(error)}`); setCancellingManual(false); }
   }
 
   function handleApproveSpec(handoff: HandoffView) {
@@ -335,7 +329,7 @@ export function App() {
         {
           taskId: handoff.task_id,
           targetRef: "HEAD",
-          worktreePath: `.verity/worktrees/${handoff.task_id}`,
+          worktreePath: subagents.find(t => t.taskId === handoff.task_id)?.worktreePath ?? "Not recorded in legacy handoff",
           handoff,
           approvedDigest: handoff.spec_digest,
           mergeTree: { kind: "unchecked" },
@@ -765,14 +759,37 @@ export function App() {
                 onSpawnSubagent={handleSpawnSubagent}
                 spawning={spawning}
               />
-              <SpecReviewDrawer
+              {manualTask?.repoPath === activeProjectPath && !subagents.some(task => task.taskId === manualTask.taskId) && (
+                <section className="vr-panel" aria-label="Active delegation">
+                  <p>Task {manualTask.taskId}. Waiting for the runtime to publish its worktree and initial result.</p>
+                  <button type="button" className="vr-btn" disabled={cancellingManual} onClick={() => void handleCancelManualTask()}>
+                    {cancellingManual ? "Cancellation requested" : "Cancel task"}
+                  </button>
+                </section>
+              )}
+              {selectedTask?.result && (
+                <DelegationReview key={selectedTask.taskId} result={selectedTask.result}
+                  onCancel={async () => {
+                    if (!activeProjectPath) throw new Error("Select a project before cancellation");
+                    await tauriApi.cancelDelegation(activeProjectPath, selectedTask.taskId);
+                  }}
+                  onCleanup={async expectedCandidate => {
+                    if (!activeProjectPath) throw new Error("Select a project before cleanup");
+                    const cleaned = await tauriApi.cleanupDelegation(activeProjectPath, selectedTask.taskId, expectedCandidate);
+                    if (projectPathRef.current !== activeProjectPath) return;
+                    setSubagents(prev => prev.map(task => task.taskId === cleaned.task_id && task.result
+                      ? { ...task, result: cleaned } : task));
+                  }}
+                />
+              )}
+              {!selectedTask?.result && <SpecReviewDrawer
                 handoff={selectedTask?.handoff ?? null}
                 approved={
                   selectedTask ? Boolean(approvedIds[selectedTask.taskId]) : false
                 }
                 onApprove={handleApproveSpec}
                 onReject={handleRejectSpec}
-              />
+              />}
             </>
           )}
         </aside>

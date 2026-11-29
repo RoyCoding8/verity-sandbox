@@ -1,3 +1,5 @@
+#[cfg(not(verus_only))]
+pub mod delegation;
 pub mod handoff;
 pub mod json;
 pub mod provider;

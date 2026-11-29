@@ -2,11 +2,15 @@ name: Formal verification
 
 on:
   push:
-    branches: [main, 'ci/verify/**']
+    branches: [main]
   pull_request:
   workflow_dispatch:
   schedule:
     - cron: '23 6 * * *'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.head_ref || github.ref_name }}
+  cancel-in-progress: true
 
 jobs:
   tla-approval:
@@ -66,6 +70,14 @@ jobs:
             | tee "$RUNNER_TEMP/approval-traces.log"
           grep -Fx 'running 1 test' "$RUNNER_TEMP/approval-traces.log"
 
+      - name: Qualify native TLC delegation checks
+        if: steps.affected.outputs.run == 'true'
+        env:
+          VERITY_TLC_JAR: ${{ runner.temp }}/tla2tools.jar
+        run: |
+          cargo test --locked -p verity-runtime --test delegation_formal_live \
+            live_formal_tlc_checks_candidate_and_rejects_invalid_controls -- --exact --ignored --nocapture
+
   kani:
     name: Kani proofs (formal/)
     runs-on: ubuntu-latest
@@ -89,16 +101,20 @@ jobs:
         run: |
           if ! command -v cargo-kani >/dev/null 2>&1; then
             cargo install --locked kani-verifier --version 0.68.0
+          fi
+          toolchain_file="$HOME/.kani/kani-0.68.0/rust-toolchain-version"
+          if [ ! -f "$toolchain_file" ]; then
             cargo kani setup
+          fi
+          toolchain="$(cat "$toolchain_file")"
+          if ! rustup which --toolchain "$toolchain" rustc >/dev/null 2>&1; then
+            rustup toolchain install "$toolchain" --profile minimal
           fi
 
       - name: Run Kani proofs on verity-formal
         run: cargo kani -p verity-formal
 
-      - name: Install bubblewrap for the live verifier test
-        run: sudo apt-get update && sudo apt-get install -y bubblewrap
-
-      - name: Run both live Kani modes through the controller
+      - name: Qualify standalone and Cargo Kani delegation checks
         run: |
           checkers="$RUNNER_TEMP/verity-checkers"
           mkdir -p "$checkers"
@@ -115,7 +131,8 @@ jobs:
             chmod +x "$checkers/$tool"
           done
           VERITY_KANI="$checkers/kani" VERITY_CARGO_KANI="$checkers/cargo-kani" \
-            cargo test --locked -p verity-runtime --test phase3_e2e live_kani_approves -- --ignored --nocapture
+            cargo test --locked -p verity-runtime --test delegation_formal_live \
+              live_formal_kani_checks_candidate_and_rejects_invalid_controls -- --exact --ignored --nocapture
 
   verus-scope:
     name: Verus scope proof
@@ -152,8 +169,16 @@ jobs:
           "$RUNNER_TEMP/verus-x86-linux/verus" --cfg verus_only --edition 2021 --crate-type lib \
             '-Zcrate-attr=feature(proc_macro_hygiene,sized_hierarchy)' --time crates/verity-core/src/lib.rs
 
+      - name: Qualify native Verus delegation checks
+        if: steps.affected.outputs.run == 'true'
+        env:
+          VERITY_VERUS: ${{ runner.temp }}/verus-x86-linux/verus
+        run: |
+          cargo test --locked -p verity-runtime --test delegation_formal_live \
+            live_formal_verus_checks_candidate_and_rejects_invalid_controls -- --exact --ignored --nocapture
+
   lean:
-    name: Lean comparator (live Linux)
+    name: Lean contract checks (live Linux)
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v7
@@ -161,20 +186,8 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Build bubblewrap 0.11.1 for the Lean runner
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libcap-dev meson ninja-build zstd
-          source_dir="$RUNNER_TEMP/bubblewrap"
-          archive="$RUNNER_TEMP/bubblewrap.tar.xz"
-          curl --fail --location --retry 3 --output "$archive" \
-            https://github.com/containers/bubblewrap/releases/download/v0.11.1/bubblewrap-0.11.1.tar.xz
-          echo "c1b7455a1283b1295879a46d5f001dfd088c0bb0f238abb5e128b3583a246f71  $archive" | sha256sum --check
-          mkdir -p "$source_dir"
-          tar --extract --file "$archive" --directory "$source_dir" --strip-components=1
-          meson setup --buildtype=release -Dman=disabled -Dbash_completion=disabled -Dzsh_completion=disabled -Dtests=false "$source_dir/build" "$source_dir"
-          meson compile -C "$source_dir/build"
-          sudo install -m755 "$source_dir/build/bwrap" /usr/bin/bwrap
+      - name: Install Lean archive support
+        run: sudo apt-get update && sudo apt-get install -y zstd
 
       - name: Install Lean 4.35.0
         run: |
@@ -185,20 +198,9 @@ jobs:
           mkdir -p "$RUNNER_TEMP/lean"
           tar --zstd --extract --file "$archive" --directory "$RUNNER_TEMP/lean" --strip-components=1
 
-      - name: Run the live Lean comparator through the controller
+      - name: Qualify native Lean delegation checks
         run: |
           lean_bin="$RUNNER_TEMP/lean/bin"
           export PATH="$lean_bin:$PATH"
-          fixture="$RUNNER_TEMP/lean-challenge"
-          mkdir -p "$fixture"
-          (
-            cd "$fixture"
-            printf 'theorem smoke : True := by trivial\n' > Challenge.lean
-            "$lean_bin/lean" -o Challenge.olean Challenge.lean
-            LEAN_PATH="$fixture" "$lean_bin/leanexport" Challenge > challenge.export
-            printf '%s\n' '{"challenge_module":"Challenge","solution_module":"Solution","theorem_names":["smoke"],"permitted_axioms":["propext","Quot.sound","Classical.choice"]}' > comparator.json
-          )
-          VERITY_LEAN_COMPARATOR="$lean_bin/lake" \
-            VERITY_LEAN_COMPARATOR_CONFIG="$fixture/comparator.json" \
-            VERITY_LEAN_CHALLENGE_EXPORT="$fixture/challenge.export" \
-            cargo test --locked -p verity-runtime --test phase3_e2e live_lean_approves -- --ignored --nocapture
+          cargo test --locked -p verity-runtime --test delegation_formal_live \
+            live_formal_lean_checks_candidate_and_rejects_invalid_controls -- --exact --ignored --nocapture

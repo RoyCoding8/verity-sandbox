@@ -1,6 +1,3 @@
-use crate::sandbox::{
-    default_offline_config, pi_sandbox_available, pi_sandboxed_command, SandboxConfig, SandboxError,
-};
 use std::fmt;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
@@ -87,7 +84,6 @@ impl PiRpcConfig {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PiRpcError {
-    Sandbox(SandboxError),
     SpawnFailed(String),
     Io(String),
     Timeout,
@@ -98,7 +94,6 @@ pub enum PiRpcError {
 impl fmt::Display for PiRpcError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            PiRpcError::Sandbox(error) => write!(f, "{error}"),
             PiRpcError::SpawnFailed(m) => write!(f, "failed to spawn pi rpc: {}", m),
             PiRpcError::Io(m) => write!(f, "pi rpc io error: {}", m),
             PiRpcError::Timeout => write!(f, "pi rpc worker exceeded wall-clock timeout"),
@@ -141,6 +136,239 @@ fn kill_child(child: &mut Child) {
     let _ = child.wait();
 }
 
+pub fn run_selected_pi_prompt(
+    cfg: &PiRpcConfig,
+    execution: &verity_core::delegation::Execution,
+    environment: &[(String, String)],
+    prompt_text: &str,
+    cancelled: &std::sync::atomic::AtomicBool,
+    evidence: &std::path::Path,
+) -> Result<PiPromptResult, PiRpcError> {
+    use std::sync::atomic::Ordering;
+    let started = Instant::now();
+    if cancelled.load(Ordering::Relaxed) {
+        return Err(PiRpcError::Protocol("cancelled".into()));
+    }
+    if cfg.timeout.is_zero() {
+        return Err(PiRpcError::Timeout);
+    }
+    let mut cmd = Command::new(resolve_pi_program(&cfg.program));
+    cmd.args(&cfg.args).current_dir(&cfg.cwd);
+    crate::process::clean_environment(&mut cmd);
+    cmd.envs(environment.iter().map(|(k, v)| (k, v)));
+    cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(
+        std::fs::File::create(evidence.with_extension("stderr"))
+            .map_err(|e| PiRpcError::Io(e.to_string()))?,
+    );
+    crate::process::prepare(&mut cmd);
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| PiRpcError::SpawnFailed(e.to_string()))?;
+    let mut writer = None;
+    let mut reader_thread = None;
+    let result = (|| {
+        let mut stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| PiRpcError::Io("missing stdin".into()))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| PiRpcError::Io("missing stdout".into()))?;
+        let (sender, receiver) = mpsc::sync_channel(8);
+        reader_thread = Some(
+            std::thread::Builder::new()
+                .spawn(move || {
+                    let mut reader = BufReader::new(stdout);
+                    loop {
+                        let mut line = String::new();
+                        let value = match reader
+                            .by_ref()
+                            .take((MAX_RPC_BYTES + 1) as u64)
+                            .read_line(&mut line)
+                        {
+                            Ok(0) => return,
+                            Ok(n) if n > MAX_RPC_BYTES || !line.ends_with('\n') => {
+                                Err("oversized or unterminated RPC event".to_string())
+                            }
+                            Ok(_) => Ok(line),
+                            Err(e) => Err(e.to_string()),
+                        };
+                        let stop = value.is_err();
+                        if sender.send(value).is_err() || stop {
+                            return;
+                        }
+                    }
+                })
+                .map_err(|e| PiRpcError::Io(e.to_string()))?,
+        );
+        let (requests, writes) = mpsc::sync_channel::<String>(1);
+        let (written, completions) = mpsc::channel();
+        writer = Some(
+            std::thread::Builder::new()
+                .spawn(move || {
+                    while let Ok(payload) = writes.recv() {
+                        let result = stdin
+                            .write_all(payload.as_bytes())
+                            .and_then(|_| stdin.write_all(b"\n"))
+                            .and_then(|_| stdin.flush())
+                            .map_err(|e| e.to_string());
+                        let _ = written.send(result.clone());
+                        result?;
+                    }
+                    Ok::<(), String>(())
+                })
+                .map_err(|e| PiRpcError::Io(e.to_string()))?,
+        );
+        let mut transcript = std::fs::File::create(evidence.with_extension("jsonl"))
+            .map_err(|e| PiRpcError::Io(e.to_string()))?;
+        let mut bytes = 0usize;
+        let mut receive = || -> Result<JsonValue, PiRpcError> {
+            loop {
+                if cancelled.load(Ordering::Relaxed) {
+                    return Err(PiRpcError::Protocol("cancelled".into()));
+                }
+                let remaining = cfg
+                    .timeout
+                    .checked_sub(started.elapsed())
+                    .ok_or(PiRpcError::Timeout)?;
+                let line = match receiver.recv_timeout(remaining.min(Duration::from_millis(100))) {
+                    Ok(value) => value.map_err(PiRpcError::Io)?,
+                    Err(RecvTimeoutError::Timeout) => continue,
+                    Err(RecvTimeoutError::Disconnected) => {
+                        return Err(PiRpcError::Protocol(
+                            "worker closed stdout before settling".into(),
+                        ))
+                    }
+                };
+                if line.trim().is_empty() {
+                    continue;
+                }
+                bytes = bytes.saturating_add(line.len());
+                if bytes > 64 * 1024 * 1024 {
+                    return Err(PiRpcError::Protocol("RPC transcript limit exceeded".into()));
+                }
+                transcript
+                    .write_all(line.as_bytes())
+                    .map_err(|e| PiRpcError::Io(e.to_string()))?;
+                check_record_depth(&line)?;
+                return parse_json(&line).map_err(|e| PiRpcError::Protocol(e.to_string()));
+            }
+        };
+        let send = |value: serde_json::Value| -> Result<(), PiRpcError> {
+            let payload =
+                serde_json::to_string(&value).map_err(|e| PiRpcError::Protocol(e.to_string()))?;
+            if payload.len() > MAX_RPC_BYTES {
+                return Err(PiRpcError::Protocol("RPC request limit exceeded".into()));
+            }
+            requests
+                .send(payload)
+                .map_err(|e| PiRpcError::Io(e.to_string()))?;
+            loop {
+                if cancelled.load(Ordering::Relaxed) {
+                    return Err(PiRpcError::Protocol("cancelled".into()));
+                }
+                let remaining = cfg
+                    .timeout
+                    .checked_sub(started.elapsed())
+                    .ok_or(PiRpcError::Timeout)?;
+                match completions.recv_timeout(remaining.min(Duration::from_millis(100))) {
+                    Ok(result) => return result.map_err(PiRpcError::Io),
+                    Err(RecvTimeoutError::Timeout) => continue,
+                    Err(RecvTimeoutError::Disconnected) => {
+                        return Err(PiRpcError::Io("RPC stdin writer stopped".into()))
+                    }
+                }
+            }
+        };
+        let mut request = |value: serde_json::Value| -> Result<JsonValue, PiRpcError> {
+            let id = value["id"].as_str().unwrap_or_default().to_string();
+            send(value)?;
+            loop {
+                let event = receive()?;
+                if event.get("type").and_then(JsonValue::as_str) == Some("error") {
+                    return Err(protocol_error(&event, "error", "selection failed"));
+                }
+                if event.get("type").and_then(JsonValue::as_str) == Some("response")
+                    && event.get("id").and_then(JsonValue::as_str) == Some(&id)
+                {
+                    if event.get("success").and_then(JsonValue::as_bool) != Some(true) {
+                        return Err(protocol_error(&event, "error", "selection rejected"));
+                    }
+                    return Ok(event);
+                }
+            }
+        };
+        request(
+            serde_json::json!({"id":"verity-model", "type":"set_model", "provider":execution.provider, "modelId":execution.model}),
+        )?;
+        if let Some(thinking) = &execution.thinking {
+            request(
+                serde_json::json!({"id":"verity-thinking", "type":"set_thinking_level", "level":thinking}),
+            )?;
+        }
+        let state = request(serde_json::json!({"id":"verity-state", "type":"get_state"}))?;
+        let data = state
+            .get("data")
+            .ok_or_else(|| PiRpcError::Protocol("missing state data".into()))?;
+        let model = data
+            .get("model")
+            .ok_or_else(|| PiRpcError::Protocol("missing selected model".into()))?;
+        if model.get("provider").and_then(JsonValue::as_str) != Some(execution.provider.as_str())
+            || model
+                .get("id")
+                .or_else(|| model.get("modelId"))
+                .and_then(JsonValue::as_str)
+                != Some(execution.model.as_str())
+        {
+            return Err(PiRpcError::Protocol(
+                "selected model/provider mismatch; no fallback allowed".into(),
+            ));
+        }
+        if execution.thinking.as_deref().is_some_and(|level| {
+            data.get("thinkingLevel").and_then(JsonValue::as_str) != Some(level)
+        }) {
+            return Err(PiRpcError::Protocol(
+                "selected thinking level mismatch".into(),
+            ));
+        }
+        drop(request);
+        send(serde_json::json!({"id":"verity-task", "type":"prompt", "message":prompt_text}))?;
+        let mut turn = PromptTurn::default();
+        loop {
+            let event = receive()?;
+            if turn.accept(&event, "verity-task", cfg.max_tool_calls)? {
+                return turn.finish();
+            }
+        }
+    })();
+    crate::process::terminate(&mut child);
+    let write_result = writer
+        .map(|thread| {
+            thread
+                .join()
+                .unwrap_or_else(|_| Err("RPC stdin writer panicked".into()))
+        })
+        .unwrap_or(Ok(()));
+    if let Err(error) = &write_result {
+        let _ = std::fs::write(evidence.with_extension("stdin-error"), error);
+    }
+    let read_result = reader_thread
+        .map(|thread| thread.join())
+        .transpose()
+        .map(|_| ())
+        .map_err(|_| PiRpcError::Io("RPC stdout reader panicked".into()));
+    if cancelled.load(Ordering::Relaxed) {
+        Err(PiRpcError::Protocol("cancelled".into()))
+    } else if started.elapsed() >= cfg.timeout {
+        Err(PiRpcError::Timeout)
+    } else {
+        write_result.map_err(PiRpcError::Io)?;
+        read_result?;
+        result
+    }
+}
+
 /// Extracts text delta from either nested Pi `assistantMessageEvent` (`text_delta`)
 /// or top-level `delta` fields on a `message_update` event.
 fn extract_text_delta(val: &JsonValue) -> Option<&str> {
@@ -164,95 +392,7 @@ pub fn run_pi_prompt(
 ) -> Result<PiPromptResult, PiRpcError> {
     let mut cmd = Command::new(resolve_pi_program(&cfg.program));
     cmd.args(&cfg.args).current_dir(&cfg.cwd);
-    run_turn(cmd, cfg, prompt_id, prompt_text, false)
-}
-
-/// Runs a worker with Linux bubblewrap, using the sandbox's working directory
-/// and explicit environment. The host must support the required namespaces.
-/// A Pi executable on the sandbox's PATH can use the system runtime paths.
-/// Supply additional trusted installation paths through the sandbox config.
-fn is_pi_cli_program(program: &str) -> bool {
-    let base = std::path::Path::new(program)
-        .file_name()
-        .and_then(|name| name.to_str())
-        .or_else(|| program.rsplit(['/', '\\']).next())
-        .and_then(|name| name.rsplit('\\').next())
-        .unwrap_or("");
-    base.eq_ignore_ascii_case("pi")
-        || base.eq_ignore_ascii_case("pi.cmd")
-        || base.eq_ignore_ascii_case("pi.exe")
-}
-
-pub fn run_sandboxed_pi_prompt(
-    cfg: &PiRpcConfig,
-    sandbox: &SandboxConfig,
-    prompt_id: &str,
-    prompt_text: &str,
-) -> Result<PiPromptResult, PiRpcError> {
-    let mut args: Vec<_> = cfg.args.iter().map(String::as_str).collect();
-    if is_pi_cli_program(&cfg.program) {
-        if !args.contains(&"--no-extensions") {
-            args.push("--no-extensions");
-        }
-        if !args.contains(&"--no-prompt-templates") {
-            args.push("--no-prompt-templates");
-        }
-    }
-    let cmd = pi_sandboxed_command(sandbox, &cfg.program, &args).map_err(PiRpcError::Sandbox)?;
-    run_turn(cmd, cfg, prompt_id, prompt_text, true)
-}
-
-/// Runs a read-only Pi subagent against `cfg.cwd`.
-/// On Linux when bubblewrap is available, mounts `cfg.cwd` read-only (`--ro-bind`)
-/// with a writable tmpfs `HOME=/tmp` so even a prompt-injected worker cannot modify
-/// repository files. On non-Linux (or when bubblewrap is unavailable), enforces
-/// Pi's `--no-extensions --no-prompt-templates --tools read,grep,find,ls` flags.
-pub fn run_readonly_pi_prompt(
-    cfg: &PiRpcConfig,
-    prompt_id: &str,
-    prompt_text: &str,
-) -> Result<PiPromptResult, PiRpcError> {
-    let mut args: Vec<&str> = cfg.args.iter().map(String::as_str).collect();
-    if is_pi_cli_program(&cfg.program) {
-        if !args.contains(&"--no-extensions") {
-            args.push("--no-extensions");
-        }
-        if !args.contains(&"--no-prompt-templates") {
-            args.push("--no-prompt-templates");
-        }
-        if !args.contains(&"--tools") {
-            args.push("--tools");
-            args.push("read,grep,find,ls");
-        }
-    }
-
-    if cfg!(target_os = "linux") && pi_sandbox_available() {
-        let git_dir = crate::git::git_common_dir(&cfg.cwd).ok();
-        let mut sandbox = default_offline_config(&cfg.cwd, git_dir);
-        sandbox.readonly_worktree = true;
-        sandbox.allow_network = true;
-        sandbox.env_passthrough = [
-            "ANTHROPIC_API_KEY",
-            "OPENAI_API_KEY",
-            "GEMINI_API_KEY",
-            "GOOGLE_API_KEY",
-            "OPENROUTER_API_KEY",
-        ]
-        .into_iter()
-        .filter_map(|name| {
-            std::env::var(name)
-                .ok()
-                .map(|value| (name.to_string(), value))
-        })
-        .collect();
-        let cmd =
-            pi_sandboxed_command(&sandbox, &cfg.program, &args).map_err(PiRpcError::Sandbox)?;
-        return run_turn(cmd, cfg, prompt_id, prompt_text, true);
-    }
-
-    let mut cmd = Command::new(resolve_pi_program(&cfg.program));
-    cmd.args(&args).current_dir(&cfg.cwd);
-    run_turn(cmd, cfg, prompt_id, prompt_text, false)
+    run_turn(cmd, cfg, prompt_id, prompt_text)
 }
 
 fn run_turn(
@@ -260,7 +400,6 @@ fn run_turn(
     cfg: &PiRpcConfig,
     prompt_id: &str,
     prompt_text: &str,
-    sandboxed: bool,
 ) -> Result<PiPromptResult, PiRpcError> {
     let started = Instant::now();
     cmd.stdin(Stdio::piped())
@@ -274,14 +413,10 @@ fn run_turn(
     #[cfg(windows)]
     apply_no_window(&mut cmd);
 
-    let mut child = cmd.spawn().map_err(|error| {
-        if sandboxed {
-            PiRpcError::Sandbox(SandboxError::Io(error.to_string()))
-        } else {
-            PiRpcError::SpawnFailed(error.to_string())
-        }
-    })?;
-    let outcome = drive_turn(&mut child, cfg, prompt_id, prompt_text, started, sandboxed);
+    let mut child = cmd
+        .spawn()
+        .map_err(|error| PiRpcError::SpawnFailed(error.to_string()))?;
+    let outcome = drive_turn(&mut child, cfg, prompt_id, prompt_text, started);
     kill_child(&mut child);
     outcome
 }
@@ -292,7 +427,6 @@ fn drive_turn(
     prompt_id: &str,
     prompt_text: &str,
     started: Instant,
-    sandboxed: bool,
 ) -> Result<PiPromptResult, PiRpcError> {
     let mut stdin = child
         .stdin
@@ -360,7 +494,6 @@ fn drive_turn(
         .map_err(|e| PiRpcError::Io(e.to_string()))?;
 
     let mut turn = PromptTurn::default();
-    let mut received_event = false;
     loop {
         let remaining = cfg
             .timeout
@@ -370,21 +503,13 @@ fn drive_turn(
             RecvTimeoutError::Timeout => PiRpcError::Timeout,
             RecvTimeoutError::Disconnected => PiRpcError::Io("RPC pipe readers stopped".into()),
         })??;
-        let line = line.ok_or_else(|| {
-            if sandboxed && !received_event {
-                PiRpcError::Sandbox(SandboxError::Io(
-                    "Pi worker exited before starting RPC; check bubblewrap and the worker executable".into(),
-                ))
-            } else {
-                PiRpcError::Protocol("worker closed stdout before settling".into())
-            }
-        })?;
+        let line = line
+            .ok_or_else(|| PiRpcError::Protocol("worker closed stdout before settling".into()))?;
         if line.trim().is_empty() {
             continue;
         }
         check_record_depth(&line)?;
         let event = parse_json(&line).map_err(|e| PiRpcError::Protocol(e.to_string()))?;
-        received_event = true;
         let settled = turn.accept(&event, prompt_id, cfg.max_tool_calls)?;
         if started.elapsed() >= cfg.timeout {
             return Err(PiRpcError::Timeout);
@@ -705,118 +830,6 @@ printf '%s\n' '{"type":"agent_end","messages":[{"role":"assistant","content":[{"
         assert_eq!(result.final_text, "final answer");
     }
 
-    #[cfg(not(target_os = "linux"))]
-    #[test]
-    fn sandbox_unavailable_fails_before_spawning_worker() {
-        let cwd = std::env::current_dir().unwrap();
-        let sandbox = crate::sandbox::default_offline_config(&cwd, None);
-        let mut pi = PiRpcConfig::default_pi(cwd, false);
-        pi.program = "definitely-not-an-installed-verity-worker".into();
-        assert!(matches!(
-            run_sandboxed_pi_prompt(&pi, &sandbox, "test-prompt", "test message"),
-            Err(PiRpcError::Sandbox(SandboxError::NotAvailable(_)))
-        ));
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn native_worker_can_write_worktree_and_cannot_write_host_or_git_files() {
-        use crate::git::{create_worktree, git_common_dir, read_ref, run_git};
-
-        if !crate::sandbox::pi_sandbox_available() {
-            eprintln!("skipping native Pi worker test because bubblewrap is unavailable");
-            return;
-        }
-        let root = PathBuf::from("/var/tmp").join(format!(
-            "verity-pi-rpc-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let repo = root.join("repo");
-        let worktree = root.join("worktree");
-        std::fs::create_dir_all(&repo).unwrap();
-        assert!(run_git(&repo, &["init"]).unwrap().status.success());
-        assert!(run_git(
-            &repo,
-            &[
-                "-c",
-                "user.name=Verity test",
-                "-c",
-                "user.email=test@example.com",
-                "commit",
-                "--allow-empty",
-                "-m",
-                "fixture"
-            ],
-        )
-        .unwrap()
-        .status
-        .success());
-        let base = read_ref(&repo, "HEAD").unwrap().unwrap();
-        let task_id = verity_core::TaskId::parse("test-prompt").unwrap();
-        create_worktree(&repo, &worktree, &task_id, &base).unwrap();
-        let git_dir = git_common_dir(&repo).unwrap();
-        let git_marker = std::fs::read_to_string(worktree.join(".git")).unwrap();
-        std::fs::write(git_dir.join("sentinel"), "git data").unwrap();
-        std::fs::write(root.join("sentinel"), "host data").unwrap();
-
-        let sandbox = crate::sandbox::default_offline_config(&worktree, Some(git_dir.clone()));
-        let mut pi = shell_config(
-            worktree.clone(),
-            r#"read -r prompt
-[ "$PWD" = "$HOME" ] && [ ! -e /run ] && [ ! -e "$1" ] || exit 1
-printf '%s' 'worker output' > result || exit 1
-printf '%s' 'private temp' > "$TMPDIR/verity-pi-temp" || exit 1
-[ -r "$2" ] && git rev-parse --verify HEAD >/dev/null || exit 1
-if (printf '%s' 'unexpected' > "$1") 2>/dev/null; then exit 1; fi
-if (printf '%s' 'unexpected' > "$2") 2>/dev/null; then exit 1; fi
-if (printf '%s' 'unexpected' > .git) 2>/dev/null; then exit 1; fi
-/bin/sh -c 'printf "%s" ready > child-started; sleep 30; :' "$3" &
-child=$!
-while [ ! -f child-started ]; do sleep 0.01; done
-kill -0 "$child" || exit 1
-printf '%s\n' '{"type":"agent_settled","summary":"done"}'"#,
-        );
-        let child_tag = format!("verity-worker-child:{}", worktree.display());
-        pi.args.extend([
-            "worker".into(),
-            root.join("sentinel").to_str().unwrap().into(),
-            git_dir.join("sentinel").to_str().unwrap().into(),
-            child_tag.clone(),
-        ]);
-        let selected = run_sandboxed_pi_prompt(&pi, &sandbox, "test-prompt", "test message");
-        let result = std::fs::read_to_string(worktree.join("result"));
-        let marker = std::fs::read_to_string(worktree.join(".git"));
-        let git_data = std::fs::read_to_string(git_dir.join("sentinel"));
-        let host_data = std::fs::read_to_string(root.join("sentinel"));
-        std::fs::remove_dir_all(&root).unwrap();
-
-        assert_eq!(selected.unwrap().final_text, "done");
-        assert_eq!(result.unwrap(), "worker output");
-        assert_eq!(marker.unwrap(), git_marker);
-        assert_eq!(git_data.unwrap(), "git data");
-        assert_eq!(host_data.unwrap(), "host data");
-        for _ in 0..20 {
-            let child_alive = std::fs::read_dir("/proc")
-                .unwrap()
-                .filter_map(Result::ok)
-                .any(|entry| {
-                    std::fs::read(entry.path().join("cmdline")).is_ok_and(|argv| {
-                        argv.split(|byte| *byte == 0)
-                            .any(|arg| arg == child_tag.as_bytes())
-                    })
-                });
-            if !child_alive {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        panic!("sandbox worker descendant remained alive");
-    }
-
     #[test]
     fn limits_rpc_record_nesting() {
         assert!(check_record_depth(r#"{"summary":"[\"{]"}"#).is_ok());
@@ -852,80 +865,5 @@ printf '%s\n' '{"type":"agent_settled","summary":"done"}'"#,
             parse_json(r#"{"type":"message_update","delta":"bad","assistantMessageEvent":{}}"#)
                 .unwrap();
         assert_eq!(extract_text_delta(&malformed), None);
-    }
-
-    #[test]
-    fn detects_pi_cli_program_across_platforms_and_casing() {
-        assert!(is_pi_cli_program("pi"));
-        assert!(is_pi_cli_program("/usr/local/bin/pi"));
-        assert!(is_pi_cli_program("pi.cmd"));
-        assert!(is_pi_cli_program("PI.CMD"));
-        assert!(is_pi_cli_program(
-            r"C:\Users\verity\AppData\Roaming\npm\pi.cmd"
-        ));
-        assert!(is_pi_cli_program("pi.exe"));
-        assert!(is_pi_cli_program(r"C:\Tools\PI.EXE"));
-        assert!(!is_pi_cli_program("/bin/sh"));
-        assert!(!is_pi_cli_program("pilot"));
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn readonly_worker_cannot_modify_repo_under_bwrap() {
-        if !crate::sandbox::pi_sandbox_available() {
-            eprintln!("skipping readonly bwrap test because bubblewrap is unavailable");
-            return;
-        }
-        let repo = PathBuf::from("/var/tmp").join(format!(
-            "verity-pi-readonly-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&repo).unwrap();
-        std::fs::write(
-            repo.join("keep.txt"),
-            "untouched
-",
-        )
-        .unwrap();
-
-        let pi = shell_config(
-            repo.clone(),
-            r#"read -r prompt
-[ "$HOME" = "/tmp" ] || exit 1
-printf 'tmp-ok' > "$HOME/scratch.txt" || exit 1
-err=$(touch pwned.txt 2>&1)
-rc=$?
-if [ "$rc" -eq 0 ]; then
-    printf '{"type":"error","error":"touch unexpectedly succeeded"}
-'
-    exit 0
-fi
-printf '{"type":"message_update","delta":"blocked:%s"}
-' "$err"
-printf '{"type":"agent_settled"}
-'"#,
-        );
-
-        let res = run_readonly_pi_prompt(&pi, "ro-test", "try to touch pwned.txt").unwrap();
-        let pwned_exists = repo.join("pwned.txt").exists();
-        let kept = std::fs::read_to_string(repo.join("keep.txt")).unwrap();
-        let _ = std::fs::remove_dir_all(&repo);
-
-        assert!(res.settled);
-        assert!(
-            res.final_text.to_ascii_lowercase().contains("read-only"),
-            "expected read-only filesystem error, got: {}",
-            res.final_text
-        );
-        assert!(!pwned_exists, "pwned.txt must not be created");
-        assert_eq!(
-            kept,
-            "untouched
-"
-        );
     }
 }

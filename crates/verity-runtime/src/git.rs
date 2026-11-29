@@ -245,35 +245,6 @@ pub fn changed_paths(
     Ok(out)
 }
 
-pub(crate) fn committed_text(
-    repo_dir: &Path,
-    commit: &CommitOid,
-    path: &RelPath,
-) -> Result<String, GitError> {
-    let literal = format!(":(literal){}", path.as_str());
-    let entry = require_git_ok(
-        repo_dir,
-        &["ls-tree", "-z", commit.as_str(), "--", &literal],
-    )?;
-    let metadata = entry
-        .split(|&byte| byte == b'\t')
-        .next()
-        .unwrap_or_default();
-    if metadata.is_empty() || metadata.starts_with(b"040000 tree ") {
-        return Ok(String::new());
-    }
-    let oid = metadata
-        .strip_prefix(b"100644 blob ")
-        .or_else(|| metadata.strip_prefix(b"100755 blob "))
-        .and_then(|oid| std::str::from_utf8(oid).ok())
-        .ok_or_else(|| {
-            GitError::InvalidOutput(format!("non-regular file in candidate: {}", path.as_str()))
-        })?;
-    String::from_utf8(require_git_ok(repo_dir, &["cat-file", "blob", oid])?).map_err(|_| {
-        GitError::InvalidOutput(format!("non-UTF-8 file in candidate: {}", path.as_str()))
-    })
-}
-
 /// Lock-free 3-way merge via `git merge-tree --write-tree` (Git 2.38+).
 /// Distinguishes clean merges from structured conflicts instead of throwing.
 pub fn merge_tree(

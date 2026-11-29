@@ -1,13 +1,59 @@
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use verity_core::{RelPath, TaskId, VerdictStatus};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use tauri::State;
+use verity_core::delegation::{DelegationRequest, DelegationResult};
+use verity_core::{TaskId, VerdictStatus};
+use verity_desktop::pi_ipc::PiAppState;
+use verity_runtime::delegation::{self, DelegateOptions};
 use verity_runtime::handoff::RunLog;
 use verity_runtime::orchestrator::{
-    approve_and_merge, load_handoff, parse_verifier_kind, spawn_write_task, verifier_kind_str,
-    MergeResult, PersistedHandoff, WriteTaskRequest,
+    approve_and_merge, load_handoff, verifier_kind_str, MergeResult, PersistedHandoff,
 };
-use verity_runtime::pi_rpc::{run_readonly_pi_prompt, PiRpcConfig};
+
+type DelegationTokens = HashMap<(String, String), Arc<AtomicBool>>;
+
+#[derive(Clone, Default)]
+pub struct ActiveDelegations {
+    tasks: Arc<Mutex<DelegationTokens>>,
+    closing: Arc<AtomicBool>,
+}
+
+impl ActiveDelegations {
+    pub fn shutdown(&self) {
+        self.closing.store(true, Ordering::Release);
+        loop {
+            {
+                let tasks = self.tasks.lock().expect("delegation lock poisoned");
+                if tasks.is_empty() {
+                    break;
+                }
+                for token in tasks.values() {
+                    token.store(true, Ordering::Release);
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+}
+
+struct ActiveDelegation {
+    active: ActiveDelegations,
+    key: (String, String),
+}
+
+impl Drop for ActiveDelegation {
+    fn drop(&mut self) {
+        self.active
+            .tasks
+            .lock()
+            .expect("delegation lock poisoned")
+            .remove(&self.key);
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct HygieneViolationView {
@@ -41,30 +87,11 @@ pub struct HandoffView {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct ReadOnlyResponse {
-    pub summary: String,
-    pub tool_calls: usize,
-    pub settled: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct MergeResponse {
     pub status: String,
     pub commit: Option<String>,
     pub already_merged: bool,
     pub conflicts: Vec<String>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct SpawnWriteTaskInput {
-    pub repo_path: String,
-    pub task_id: String,
-    pub base_ref: String,
-    pub write_scope: Vec<String>,
-    #[serde(default)]
-    pub forbidden: Vec<String>,
-    pub verifier: String,
-    pub goal: String,
 }
 
 fn verdict_status_str(status: VerdictStatus) -> &'static str {
@@ -153,35 +180,6 @@ pub fn list_persisted_handoffs(repo_dir: &Path) -> Result<Vec<HandoffView>, Stri
     Ok(handoffs)
 }
 
-pub fn spawn_write_task_view(input: SpawnWriteTaskInput) -> Result<HandoffView, String> {
-    let task_id = TaskId::parse(&input.task_id).map_err(|e| e.to_string())?;
-    let verifier = parse_verifier_kind(&input.verifier)?;
-    let write_scope: Vec<RelPath> = input
-        .write_scope
-        .iter()
-        .map(|p| RelPath::parse(p).map_err(|e| format!("invalid write_scope '{}': {}", p, e)))
-        .collect::<Result<_, _>>()?;
-    let forbidden: Vec<RelPath> = input
-        .forbidden
-        .iter()
-        .map(|p| RelPath::parse(p).map_err(|e| format!("invalid forbidden '{}': {}", p, e)))
-        .collect::<Result<_, _>>()?;
-
-    let req = WriteTaskRequest {
-        repo_dir: PathBuf::from(input.repo_path),
-        task_id,
-        base_ref: input.base_ref,
-        write_scope,
-        forbidden,
-        verifier,
-        goal: input.goal,
-        pi_config: None,
-    };
-
-    let record = spawn_write_task(req).map_err(|e| e.to_string())?;
-    Ok(HandoffView::from(record))
-}
-
 pub fn approve_and_merge_view(
     repo_dir: &Path,
     task_id: &str,
@@ -243,33 +241,91 @@ pub async fn list_run_log(repo_path: String) -> Result<Vec<String>, String> {
 }
 
 #[tauri::command]
-pub async fn run_readonly_subagent(
-    repo_path: String,
-    goal: String,
-) -> Result<ReadOnlyResponse, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let repo = PathBuf::from(&repo_path);
-        let cfg = PiRpcConfig::default_pi(repo.clone(), true);
-        let res =
-            run_readonly_pi_prompt(&cfg, "desktop-readonly", &goal).map_err(|e| e.to_string())?;
-        if let Ok(log) = RunLog::open(&repo) {
-            let _ = log.append_event("desktop-readonly", "completed_readonly", &res.final_text);
+pub async fn delegate_subagent(
+    state: State<'_, PiAppState>,
+    active: State<'_, ActiveDelegations>,
+    input: DelegationRequest,
+) -> Result<DelegationResult, String> {
+    let app_state = state.inner().clone();
+    let active = active.inner().clone();
+    let key = (input.repo_path.clone(), input.task_id.clone());
+    let cancelled = Arc::new(AtomicBool::new(false));
+    {
+        let mut tasks = active
+            .tasks
+            .lock()
+            .map_err(|_| "Delegation state unavailable")?;
+        if active.closing.load(Ordering::Acquire) {
+            return Err("Desktop is closing".into());
         }
-        Ok(ReadOnlyResponse {
-            summary: res.final_text,
-            tool_calls: res.tool_calls,
-            settled: res.settled,
-        })
+        if tasks.contains_key(&key) {
+            return Err("Task already active".into());
+        }
+        tasks.insert(key.clone(), cancelled.clone());
+    }
+    let guard = ActiveDelegation { active, key };
+    tauri::async_runtime::spawn_blocking(move || {
+        let _guard = guard;
+        let selected_env = app_state.delegation_selection(&input.execution)?;
+        let mut options = DelegateOptions::from_environment();
+        options.cancelled = cancelled;
+        options.provider_keys.clear();
+        for (name, value) in selected_env {
+            if name == "VERITY_DESKTOP_PROVIDERS" {
+                options.providers_json = Some(value);
+            } else {
+                options.provider_keys.insert(name, value);
+            }
+        }
+        delegation::delegate_with_options(input, options)
     })
     .await
-    .map_err(|e| format!("blocking task failed: {}", e))?
+    .map_err(|e| format!("blocking task failed: {e}"))?
 }
 
 #[tauri::command]
-pub async fn spawn_write_subagent(input: SpawnWriteTaskInput) -> Result<HandoffView, String> {
-    tauri::async_runtime::spawn_blocking(move || spawn_write_task_view(input))
+pub async fn cancel_delegation(
+    active: State<'_, ActiveDelegations>,
+    repo_path: String,
+    task_id: String,
+) -> Result<(), String> {
+    let token = active
+        .tasks
+        .lock()
+        .map_err(|_| "Delegation state unavailable")?
+        .get(&(repo_path.clone(), task_id.clone()))
+        .cloned();
+    if let Some(token) = &token {
+        token.store(true, Ordering::Release);
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        match delegation::cancel(Path::new(&repo_path), &task_id) {
+            Err(error) if token.is_some() && error == "task is not active" => Ok(()),
+            result => result,
+        }
+    })
+    .await
+    .map_err(|e| format!("blocking task failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn list_delegation_results(repo_path: String) -> Result<Vec<DelegationResult>, String> {
+    tauri::async_runtime::spawn_blocking(move || delegation::list_results(Path::new(&repo_path)))
         .await
-        .map_err(|e| format!("blocking task failed: {}", e))?
+        .map_err(|e| format!("blocking task failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn cleanup_delegation(
+    repo_path: String,
+    task_id: String,
+    expected_candidate: String,
+) -> Result<DelegationResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        delegation::cleanup(Path::new(&repo_path), &task_id, &expected_candidate)
+    })
+    .await
+    .map_err(|e| format!("blocking task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -312,7 +368,7 @@ mod tests {
     use super::*;
     use std::env;
     use std::time::{SystemTime, UNIX_EPOCH};
-    use verity_core::{CheckerVerdict, CommitOid, VerifierKind};
+    use verity_core::{CheckerVerdict, CommitOid, RelPath, VerifierKind};
     use verity_runtime::handoff::build_spec_handoff;
     use verity_runtime::orchestrator::{handoff_path_for, handoff_to_json};
 

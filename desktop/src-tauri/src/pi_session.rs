@@ -9,7 +9,7 @@ use std::fmt;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -1230,6 +1230,28 @@ pub type ReloadHook = Arc<dyn Fn() + Send + Sync>;
 
 type PendingMap = HashMap<RequestId, mpsc::Sender<Result<PiRpcResponse, PiSessionError>>>;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ShutdownState {
+    Running,
+    Draining,
+    Stopped,
+}
+
+#[derive(Clone)]
+struct TrackedDelegation {
+    repo: PathBuf,
+    task: String,
+    launch_finished: bool,
+}
+
+fn delegation_is_inactive(task: &TrackedDelegation) -> bool {
+    let Ok(common) = verity_runtime::git::git_common_dir(&task.repo) else {
+        return false;
+    };
+    matches!(std::fs::metadata(common.join("verity-delegations").join(&task.task).join("active")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+}
+
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -1276,16 +1298,20 @@ pub struct PiSessionSupervisor {
     event_sink: EventSink,
     reload_hook: ReloadHook,
     next_id: AtomicU64,
-    shutdown_flag: Arc<AtomicBool>,
+    shutdown_state: Arc<Mutex<ShutdownState>>,
+    shutdown_lock: Mutex<()>,
+    delegations: Arc<Mutex<HashMap<String, TrackedDelegation>>>,
 }
 
 impl PiSessionSupervisor {
     /// Spawns the configured Pi JSONL RPC child process and starts its background stdout and stderr readers.
     pub fn spawn(
-        config: PiSessionConfig,
+        mut config: PiSessionConfig,
         event_sink: EventSink,
         reload_hook: ReloadHook,
     ) -> Result<Self, PiSessionError> {
+        config.cwd = std::path::absolute(&config.cwd)
+            .map_err(|error| PiSessionError::Io(error.to_string()))?;
         let resolved_program = resolve_pi_program(&config.program);
         let mut cmd = Command::new(&resolved_program);
         cmd.args(&config.args);
@@ -1326,7 +1352,8 @@ impl PiSessionSupervisor {
         let activity = Arc::new(Mutex::new(SessionActivity::Idle));
         let pending: Arc<Mutex<PendingMap>> = Arc::new(Mutex::new(HashMap::new()));
         let extension_ui = Arc::new(Mutex::new(ExtensionUiTracker::new()));
-        let shutdown_flag = Arc::new(AtomicBool::new(false));
+        let shutdown_state = Arc::new(Mutex::new(ShutdownState::Running));
+        let delegations = Arc::new(Mutex::new(HashMap::new()));
 
         let s_buf = Arc::clone(&stderr_buf);
         let stderr_handle = std::thread::Builder::new()
@@ -1357,7 +1384,9 @@ impl PiSessionSupervisor {
         let r_ext_ui = Arc::clone(&extension_ui);
         let r_reload = Arc::clone(&reload_hook);
         let r_sink = Arc::clone(&event_sink);
-        let r_shutdown = Arc::clone(&shutdown_flag);
+        let r_shutdown = Arc::clone(&shutdown_state);
+        let r_delegations = Arc::clone(&delegations);
+        let delegation_cwd = config.cwd.clone();
 
         let reader_handle = match std::thread::Builder::new()
             .name("pi-rpc-stdout".to_string())
@@ -1390,14 +1419,75 @@ impl PiSessionSupervisor {
                     }
 
                     if let Some(err_event) = parse_idless_response_error(&val, trimmed) {
-                        r_sink(err_event);
+                        if *r_shutdown.lock().expect("shutdown lock poisoned")
+                            == ShutdownState::Running
+                        {
+                            r_sink(err_event);
+                        }
                         continue;
                     }
 
                     if let Some(event) = parse_pi_ui_event(&val, trimmed) {
                         let mut trigger_reload = false;
                         match &event {
+                            PiUiEvent::ToolExecutionStart {
+                                tool_call_id: Some(id),
+                                tool_name: Some(name),
+                                ..
+                            } if name == "verity_delegate" => {
+                                if let Some(args) = val.get("args") {
+                                    if let Some(task) = args
+                                        .get("task_id")
+                                        .and_then(JsonValue::as_str)
+                                        .filter(|task| verity_core::TaskId::parse(task).is_ok())
+                                    {
+                                        let repo = args
+                                            .get("repo_path")
+                                            .and_then(JsonValue::as_str)
+                                            .filter(|repo| !repo.trim().is_empty())
+                                            .map(|repo| delegation_cwd.join(repo.trim()))
+                                            .unwrap_or_else(|| delegation_cwd.clone());
+                                        r_delegations
+                                            .lock()
+                                            .expect("delegation lock poisoned")
+                                            .insert(
+                                                id.clone(),
+                                                TrackedDelegation {
+                                                    repo,
+                                                    task: task.to_string(),
+                                                    launch_finished: false,
+                                                },
+                                            );
+                                    }
+                                }
+                            }
+                            PiUiEvent::ToolExecutionEnd {
+                                tool_call_id: Some(id),
+                                ..
+                            } => {
+                                let mut tasks =
+                                    r_delegations.lock().expect("delegation lock poisoned");
+                                if let Some(task) = tasks.get_mut(id) {
+                                    task.launch_finished = true;
+                                    if delegation_is_inactive(task) {
+                                        tasks.remove(id);
+                                    }
+                                }
+                            }
                             PiUiEvent::AgentSettled { .. } => {
+                                let mut tasks =
+                                    r_delegations.lock().expect("delegation lock poisoned");
+                                for task in tasks.values_mut() {
+                                    task.launch_finished = true;
+                                }
+                                tasks.retain(|_, task| !delegation_is_inactive(task));
+                                if !tasks.is_empty()
+                                    || *r_shutdown.lock().expect("shutdown lock poisoned")
+                                        != ShutdownState::Running
+                                {
+                                    continue;
+                                }
+                                drop(tasks);
                                 let mut act = r_activity.lock().expect("activity lock poisoned");
                                 if let Ok(tr) =
                                     transition_session(*act, SessionCommand::AgentSettled)
@@ -1416,14 +1506,25 @@ impl PiSessionSupervisor {
                             _ => {}
                         }
 
-                        r_sink(event);
-                        if trigger_reload {
-                            r_reload();
+                        if *r_shutdown.lock().expect("shutdown lock poisoned")
+                            == ShutdownState::Running
+                        {
+                            r_sink(event);
+                            if trigger_reload {
+                                r_reload();
+                            }
                         }
                     }
                 }
 
-                let was_shutdown = r_shutdown.load(Ordering::Acquire);
+                let was_shutdown = {
+                    let tasks = r_delegations.lock().expect("delegation lock poisoned");
+                    let mut state = r_shutdown.lock().expect("shutdown lock poisoned");
+                    if !tasks.is_empty() {
+                        *state = ShutdownState::Draining;
+                    }
+                    *state != ShutdownState::Running
+                };
                 let tail = format_stderr_tail(&r_stderr);
 
                 if !was_shutdown {
@@ -1487,25 +1588,54 @@ impl PiSessionSupervisor {
             event_sink,
             reload_hook,
             next_id: AtomicU64::new(1),
-            shutdown_flag,
+            shutdown_state,
+            shutdown_lock: Mutex::new(()),
+            delegations,
         })
     }
 
     /// Returns the current `SessionActivity` snapshot.
     pub fn activity(&self) -> SessionActivity {
-        *self.activity.lock().expect("activity lock poisoned")
+        let activity = *self.activity.lock().expect("activity lock poisoned");
+        let draining =
+            *self.shutdown_state.lock().expect("shutdown lock poisoned") == ShutdownState::Draining;
+        let has_delegations = !self
+            .delegations
+            .lock()
+            .expect("delegation lock poisoned")
+            .is_empty();
+        if activity.is_idle() && (draining || has_delegations) {
+            SessionActivity::Streaming {
+                pending_queue: 0,
+                reload_deferred: false,
+            }
+        } else {
+            activity
+        }
     }
 
-    /// Returns true if the supervisor has not been shut down and the child process is still running.
+    /// Includes a retained supervisor that is still draining delegation controllers.
     pub fn is_alive(&self) -> bool {
-        if self.shutdown_flag.load(Ordering::Acquire) {
-            return false;
+        match *self.shutdown_state.lock().expect("shutdown lock poisoned") {
+            ShutdownState::Stopped => return false,
+            ShutdownState::Draining => return true,
+            ShutdownState::Running => {}
         }
         let mut child_guard = self.child.lock().expect("child lock poisoned");
-        match child_guard.as_mut() {
+        let child_running = match child_guard.as_mut() {
             Some(child) => matches!(child.try_wait(), Ok(None)),
             None => false,
-        }
+        };
+        child_running
+            || !self
+                .delegations
+                .lock()
+                .expect("delegation lock poisoned")
+                .is_empty()
+    }
+
+    pub(crate) fn shutdown_status(&self) -> ShutdownState {
+        *self.shutdown_state.lock().expect("shutdown lock poisoned")
     }
 
     /// Returns the recent captured stderr lines from the Pi child process, if any.
@@ -1524,8 +1654,19 @@ impl PiSessionSupervisor {
     /// Requests a provider reload: runs immediately if `Idle`, defers until `agent_settled`/`abort`
     /// if `Streaming`, or returns `SessionError::Busy` while compacting/switching.
     pub fn request_provider_reload(&self) -> Result<ReloadDisposition, PiSessionError> {
+        if *self.shutdown_state.lock().expect("shutdown lock poisoned") != ShutdownState::Running {
+            return Err(PiSessionError::AlreadyShutdown);
+        }
+        let has_delegations = !self
+            .delegations
+            .lock()
+            .expect("delegation lock poisoned")
+            .is_empty();
         let run_now = {
             let mut act = self.activity.lock().expect("activity lock poisoned");
+            if act.is_idle() && has_delegations {
+                return Err(PiSessionError::Session(SessionError::Busy));
+            }
             let tr = transition_session(*act, SessionCommand::RequestProviderReload)?;
             *act = tr.activity;
             tr.run_provider_reload
@@ -1625,8 +1766,18 @@ impl PiSessionSupervisor {
     /// Forces recovery from a wedged or dead Pi process during `Abort`:
     /// kills the process tree, transitions activity to `Idle`, clears open dialogs,
     /// emits synthetic `AgentSettled`, and runs any deferred provider reload.
-    fn force_abort_recovery(&self) {
+    fn force_abort_recovery(&self) -> Result<(), PiSessionError> {
         self.shutdown();
+        self.finish_abort_recovery()
+    }
+
+    fn finish_abort_recovery(&self) -> Result<(), PiSessionError> {
+        if *self.shutdown_state.lock().expect("shutdown lock poisoned") != ShutdownState::Stopped {
+            return Err(PiSessionError::Protocol(
+                "Delegation cancellation has not settled; the Pi supervisor is retained"
+                    .to_string(),
+            ));
+        }
         let trigger_reload = {
             let mut act = self.activity.lock().expect("activity lock poisoned");
             if let Ok(tr) = transition_session(*act, SessionCommand::Abort) {
@@ -1651,12 +1802,23 @@ impl PiSessionSupervisor {
         if trigger_reload {
             (self.reload_hook)();
         }
+        Ok(())
     }
 
     /// Sends any of the 24 typed Pi RPC commands, enforcing `verity_core::session::transition_session`
     /// and awaiting the correlated RPC response (except `extension_ui_response`, which is fire-and-forget).
     pub fn send_command(&self, cmd: PiRpcCommand) -> Result<Option<PiRpcResponse>, PiSessionError> {
-        if self.shutdown_flag.load(Ordering::Acquire) {
+        if *self.shutdown_state.lock().expect("shutdown lock poisoned") != ShutdownState::Running {
+            if matches!(cmd, PiRpcCommand::Abort) {
+                self.force_abort_recovery()?;
+                return Ok(Some(PiRpcResponse {
+                    id: self.allocate_request_id(),
+                    command: Some("abort".to_string()),
+                    success: true,
+                    data_json: None,
+                    error: None,
+                }));
+            }
             return Err(PiSessionError::AlreadyShutdown);
         }
 
@@ -1704,7 +1866,7 @@ impl PiSessionSupervisor {
                 .expect("pending lock poisoned")
                 .remove(&request_id);
             if matches!(cmd, PiRpcCommand::Abort) {
-                self.force_abort_recovery();
+                self.force_abort_recovery()?;
                 return Ok(Some(PiRpcResponse {
                     id: request_id,
                     command: Some("abort".to_string()),
@@ -1778,7 +1940,7 @@ impl PiSessionSupervisor {
             }
             Ok(Err(e)) => {
                 if matches!(cmd, PiRpcCommand::Abort) {
-                    self.force_abort_recovery();
+                    self.force_abort_recovery()?;
                     return Ok(Some(PiRpcResponse {
                         id: request_id,
                         command: Some("abort".to_string()),
@@ -1798,7 +1960,7 @@ impl PiSessionSupervisor {
                     .expect("pending lock poisoned")
                     .remove(&request_id);
                 if matches!(cmd, PiRpcCommand::Abort) {
-                    self.force_abort_recovery();
+                    self.force_abort_recovery()?;
                     return Ok(Some(PiRpcResponse {
                         id: request_id,
                         command: Some("abort".to_string()),
@@ -1818,7 +1980,7 @@ impl PiSessionSupervisor {
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 if matches!(cmd, PiRpcCommand::Abort) {
-                    self.force_abort_recovery();
+                    self.force_abort_recovery()?;
                     return Ok(Some(PiRpcResponse {
                         id: request_id,
                         command: Some("abort".to_string()),
@@ -2054,8 +2216,81 @@ impl PiSessionSupervisor {
     /// Idempotently shuts down the Pi child process tree, closes stdin, drains waiters,
     /// and joins the background stdout and stderr reader threads.
     pub fn shutdown(&self) {
-        self.shutdown_flag.store(true, Ordering::Release);
+        self.shutdown_until(Instant::now() + Duration::from_secs(30));
+    }
 
+    fn shutdown_until(&self, deadline: Instant) {
+        let _shutdown = self.shutdown_lock.lock().expect("shutdown lock poisoned");
+        {
+            let mut state = self.shutdown_state.lock().expect("shutdown lock poisoned");
+            if *state == ShutdownState::Stopped {
+                return;
+            }
+            *state = ShutdownState::Draining;
+        }
+        if !self
+            .delegations
+            .lock()
+            .expect("delegation lock poisoned")
+            .is_empty()
+        {
+            let _ = self.write_jsonl(&PiRpcCommand::Abort.to_jsonl(&self.allocate_request_id()));
+        }
+        loop {
+            let tasks: Vec<_> = self
+                .delegations
+                .lock()
+                .expect("delegation lock poisoned")
+                .iter()
+                .map(|(id, task)| (id.clone(), task.clone()))
+                .collect();
+            if tasks.is_empty() {
+                break;
+            }
+            let pi_exited = self
+                .child
+                .lock()
+                .expect("child lock poisoned")
+                .as_mut()
+                .is_none_or(|child| matches!(child.try_wait(), Ok(Some(_))));
+            for (id, task) in tasks {
+                match verity_runtime::delegation::cancel(&task.repo, &task.task) {
+                    Err(error)
+                        if error == "task is not active" && (task.launch_finished || pi_exited) =>
+                    {
+                        self.delegations
+                            .lock()
+                            .expect("delegation lock poisoned")
+                            .remove(&id);
+                    }
+                    Err(error) if error != "task is not active" => {
+                        push_stderr_line(
+                            &self.stderr_buf,
+                            format!("Cannot cancel delegation {}: {error}", task.task),
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            if self
+                .delegations
+                .lock()
+                .expect("delegation lock poisoned")
+                .is_empty()
+            {
+                break;
+            }
+            if Instant::now() >= deadline {
+                let message = "Delegation cancellation has not settled. The Pi/controller processes were retained to preserve their results.".to_string();
+                eprintln!("{message}");
+                (self.event_sink)(PiUiEvent::Error {
+                    message,
+                    raw_json: String::new(),
+                });
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
         // Close stdin first to signal clean EOF.
         {
             let mut stdin_guard = self.stdin.lock().expect("stdin lock poisoned");
@@ -2101,6 +2336,7 @@ impl PiSessionSupervisor {
                 let _ = handle.join();
             }
         }
+        *self.shutdown_state.lock().expect("shutdown lock poisoned") = ShutdownState::Stopped;
     }
 
     fn send_expect_response(&self, cmd: PiRpcCommand) -> Result<PiRpcResponse, PiSessionError> {
@@ -2557,6 +2793,179 @@ done
         settled_rx
             .recv_timeout(Duration::from_secs(2))
             .expect("synthetic AgentSettled must be emitted on abort timeout");
+    }
+
+    fn delegation_test_repo() -> PathBuf {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let repo =
+            std::env::temp_dir().join(format!("verity-pi-shutdown-{}-{nonce}", std::process::id()));
+        std::fs::create_dir(&repo).unwrap();
+        assert!(Command::new("git")
+            .args(["init", "-q"])
+            .arg(&repo)
+            .status()
+            .unwrap()
+            .success());
+        repo
+    }
+
+    fn write_delegation_test_result(repo: &Path, lifecycle: &str) {
+        let directory = repo.join(".git/verity-delegations/fixture");
+        std::fs::create_dir_all(&directory).unwrap();
+        let result = serde_json::json!({
+            "schema_version": 1, "task_id": "fixture", "mode": "audit", "lifecycle": lifecycle,
+            "checking": "not_checked", "reason": "fixture", "provider": "p", "model": "m",
+            "thinking": "high", "worktree_path": null, "base_commit": null, "candidate_commit": null,
+            "checked_commit": null, "request_digest": "digest", "checks": [], "evidence": [],
+            "summary": "fixture", "elapsed_ms": 0, "tool_calls": 0, "claim_limits": [], "cleaned_up": false,
+        }).to_string();
+        verity_core::delegation::DelegationResult::from_json(&result).unwrap();
+        std::fs::write(directory.join("result.json"), result).unwrap();
+    }
+
+    #[test]
+    fn delegation_shutdown_reaps_exited_pi_without_tool_end_or_terminal_result() {
+        for persisted in [false, true] {
+            let repo = delegation_test_repo();
+            if persisted {
+                write_delegation_test_result(&repo, "running");
+            }
+            let script = r#"
+IFS= read -r line
+printf '{"type":"tool_execution_start","toolCallId":"tc","toolName":"verity_delegate","args":{"repo_path":".","task_id":"fixture"}}\n'
+exit 1
+"#;
+            let (started_tx, started_rx) = mpsc::channel();
+            let sink: EventSink = Arc::new(move |event| {
+                if matches!(event, PiUiEvent::ToolExecutionStart { .. }) {
+                    let _ = started_tx.send(());
+                }
+            });
+            let mut config = mock_sh_config(script);
+            config.cwd = repo.clone();
+            let sup = PiSessionSupervisor::spawn(config, sink, Arc::new(|| {})).unwrap();
+            sup.write_jsonl(r#"{"type":"prompt"}"#).unwrap();
+            started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert_eq!(
+                sup.delegations.lock().unwrap()["tc"]
+                    .repo
+                    .canonicalize()
+                    .unwrap(),
+                repo.canonicalize().unwrap()
+            );
+            sup.child.lock().unwrap().as_mut().unwrap().wait().unwrap();
+            sup.shutdown_until(Instant::now() + Duration::from_secs(1));
+            assert!(!sup.is_alive());
+            assert!(sup.reader_handle.lock().unwrap().is_none());
+            assert!(sup.stderr_handle.lock().unwrap().is_none());
+            assert!(sup.delegations.lock().unwrap().is_empty());
+            std::fs::remove_dir_all(repo).unwrap();
+        }
+    }
+
+    #[test]
+    fn delegation_shutdown_retains_pending_launch_until_pi_settles() {
+        let repo = delegation_test_repo();
+        let script = r#"
+while IFS= read -r line; do
+  case "$line" in
+    *prompt*) printf '{"type":"tool_execution_start","toolCallId":"tc","toolName":"verity_delegate","args":{"task_id":"fixture"}}\n' ;;
+    *release*) printf '{"type":"agent_end"}\n' ;;
+  esac
+done
+"#;
+        let (started_tx, started_rx) = mpsc::channel();
+        let sink: EventSink = Arc::new(move |event| {
+            if matches!(event, PiUiEvent::ToolExecutionStart { .. }) {
+                let _ = started_tx.send(());
+            }
+        });
+        let mut config = mock_sh_config(script);
+        config.cwd = repo.clone();
+        let sup = PiSessionSupervisor::spawn(config, sink, Arc::new(|| {})).unwrap();
+        sup.write_jsonl(r#"{"type":"prompt"}"#).unwrap();
+        started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        sup.shutdown_until(Instant::now());
+        assert!(sup.is_alive());
+        assert!(!sup.activity().is_idle());
+        assert!(matches!(
+            sup.child.lock().unwrap().as_mut().unwrap().try_wait(),
+            Ok(None)
+        ));
+        assert!(sup.finish_abort_recovery().is_err());
+        assert_eq!(sup.get_state(), Err(PiSessionError::AlreadyShutdown));
+        sup.write_jsonl(r#"{"type":"release"}"#).unwrap();
+        sup.shutdown_until(Instant::now() + Duration::from_secs(2));
+        assert!(!sup.is_alive());
+        std::fs::remove_dir_all(repo).unwrap();
+    }
+
+    #[test]
+    fn delegation_shutdown_retains_active_controller_after_tool_end_and_terminal_result() {
+        let repo = delegation_test_repo();
+        write_delegation_test_result(&repo, "completed");
+        let directory = repo.join(".git/verity-delegations/fixture");
+        std::fs::write(directory.join("active"), "fixture controller").unwrap();
+        let script = r#"
+while IFS= read -r line; do
+  case "$line" in
+    *prompt*)
+      printf '{"type":"tool_execution_start","toolCallId":"tc","toolName":"verity_delegate","args":{"task_id":"fixture"}}\n'
+      printf '{"type":"tool_execution_end","toolCallId":"tc","toolName":"verity_delegate","isError":true}\n'
+      printf '{"type":"agent_end"}\n'
+      ;;
+  esac
+done
+"#;
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&events);
+        let (ended_tx, ended_rx) = mpsc::channel();
+        let sink: EventSink = Arc::new(move |event| {
+            let ended = matches!(event, PiUiEvent::ToolExecutionEnd { .. });
+            recorded.lock().unwrap().push(event);
+            if ended {
+                let _ = ended_tx.send(());
+            }
+        });
+        let mut config = mock_sh_config(script);
+        config.cwd = repo.clone();
+        let sup = PiSessionSupervisor::spawn(config, sink, Arc::new(|| {})).unwrap();
+        sup.write_jsonl(r#"{"type":"prompt"}"#).unwrap();
+        ended_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        sup.shutdown_until(Instant::now());
+        assert!(directory.join("cancel-requested").is_file());
+        assert!(sup.is_alive());
+        assert!(!sup.activity().is_idle());
+        assert!(sup.finish_abort_recovery().is_err());
+        assert!(!events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|event| matches!(event, PiUiEvent::AgentSettled { .. })));
+        assert!(matches!(
+            sup.child.lock().unwrap().as_mut().unwrap().try_wait(),
+            Ok(None)
+        ));
+        std::fs::remove_file(directory.join("active")).unwrap();
+        sup.shutdown_until(Instant::now() + Duration::from_secs(1));
+        sup.finish_abort_recovery().unwrap();
+        assert!(!sup.is_alive());
+        assert!(sup.activity().is_idle());
+        assert!(sup.reader_handle.lock().unwrap().is_none());
+        assert!(sup.stderr_handle.lock().unwrap().is_none());
+        assert_eq!(
+            events
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|event| matches!(event, PiUiEvent::AgentSettled { .. }))
+                .count(),
+            1
+        );
+        std::fs::remove_dir_all(repo).unwrap();
     }
 
     #[test]

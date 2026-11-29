@@ -2,13 +2,22 @@ name: Tests and lints
 
 on:
   push:
-    branches: [main, 'ci/verify/**']
+    branches: [main]
   pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.head_ref || github.ref_name }}
+  cancel-in-progress: true
 
 jobs:
   rust:
-    name: Rust fmt, clippy, and tests
-    runs-on: ubuntu-latest
+    name: Native harness (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
 
@@ -17,17 +26,59 @@ jobs:
         with:
           components: rustfmt, clippy
 
-      - name: Install bubblewrap for sandbox tests
-        run: sudo apt-get update && sudo apt-get install -y bubblewrap
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
+      - name: Install pinned Pi for native delegation
+        run: npm install --global @earendil-works/pi-coding-agent@1.5.2
+
+      - name: Install pinned Python test runner
+        run: python -m pip install pytest==9.0.3
+
+      - name: Verify test reporter failures and stable identities
+        run: node --test crates/verity-runtime/tests/check-runners.test.mjs
 
       - name: Check formatting
+        if: matrix.os == 'ubuntu-latest'
         run: cargo fmt --all -- --check
 
       - name: Run Clippy
+        if: matrix.os == 'ubuntu-latest'
         run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Run workspace tests
-        run: cargo test --workspace
+        run: cargo test --locked --workspace
+
+      - name: Build the native CLI
+        run: cargo build --locked -p verity-cli
+
+      - name: Verify dedicated worker tool boundaries
+        env:
+          VERITY_REQUIRE_PI: '1'
+        run: node --test crates/verity-runtime/tests/worker-policy.test.mjs
+
+      - name: Download and verify pinned TLC
+        shell: python
+        run: |
+          import hashlib, os, pathlib, urllib.request
+          target = pathlib.Path(os.environ["RUNNER_TEMP"]) / "tla2tools.jar"
+          urllib.request.urlretrieve("https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar", target)
+          assert hashlib.sha256(target.read_bytes()).hexdigest() == "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88"
+
+      - name: Verify real Pi delegation against an offline provider
+        env:
+          VERITY_TLC_JAR: ${{ runner.temp }}/tla2tools.jar
+        run: node scripts/verify-delegation.mjs
+
+      - name: Qualify native TLC delegation
+        env:
+          VERITY_TLC_JAR: ${{ runner.temp }}/tla2tools.jar
+        run: cargo test --locked -p verity-runtime --test delegation_formal_live live_formal_tlc_checks_candidate_and_rejects_invalid_controls -- --exact --ignored --nocapture
 
   frontend:
     name: Desktop UI typecheck and build
@@ -49,7 +100,7 @@ jobs:
 
       - name: Run frontend state and rendering tests
         working-directory: desktop/ui
-        run: node --test src/verify/piStore.laws.mjs src/verify/verificationViews.test.mjs
+        run: node --test src/verify/piStore.laws.mjs src/verify/verificationViews.test.mjs src/verify/delegation.test.mjs
 
       - name: Install Rust for the CLI sidecar
         uses: dtolnay/rust-toolchain@stable
@@ -58,4 +109,4 @@ jobs:
         working-directory: desktop/ui
         run: |
           npm --prefix ../.. run sidecar:prepare
-          npm exec --yes --package=@earendil-works/pi-coding-agent@1.5.2 -- node --test src/verify/piExtension.test.mjs
+          npm exec --yes --package=@earendil-works/pi-coding-agent@1.5.2 -- node --test src/verify/piExtension.test.mjs src/verify/piDelegation.test.mjs

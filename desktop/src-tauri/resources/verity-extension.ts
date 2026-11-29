@@ -1,6 +1,6 @@
-import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { StringEnum } from "@earendil-works/pi-ai";
+import { mkdtemp, writeFile, unlink, rmdir } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import {
   truncateTail,
   type ExtensionAPI,
@@ -16,8 +16,7 @@ const DEFAULT_COST = Object.freeze({
   cacheWrite: 0,
 });
 const KEYLESS_FALLBACK_API_KEY = "verity-no-key";
-const SUBAGENT_EXEC_TIMEOUT_MS = 310_000;
-const VERITY_TOOLS = new Set(["verity_run_readonly", "verity_spawn_write", "verity_list_handoffs"]);
+const VERITY_TOOLS = new Set(["verity_delegate", "verity_list_results", "verity_cleanup", "verity_cancel"]);
 
 const API_MAP: Readonly<Record<string, string>> = Object.freeze({
   "openai-completions": "openai-completions",
@@ -39,63 +38,8 @@ interface RawProviderEntry {
   api_key_env?: unknown;
 }
 
-interface HandoffSummary {
-  task_id: string;
-  verifier: "kani" | "lean";
-  verdict: "pass" | "counterexample" | "inconclusive" | "invalid_report";
-  hygiene_clean: boolean;
-  hygiene_violations: HygieneViolation[];
-  changed_paths: string[];
-  spec_digest: string;
-}
-
-interface HygieneViolation {
-  rule: string;
-  path: string;
-  line: number;
-  detail: string;
-}
-
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
-}
-
-function isHygieneViolation(value: unknown): value is HygieneViolation {
-  return isRecord(value) && typeof value.rule === "string" &&
-    typeof value.path === "string" && typeof value.detail === "string" &&
-    typeof value.line === "number" && Number.isSafeInteger(value.line) && value.line >= 0;
-}
-
-function parseHandoffSummary(value: unknown, file: string): HandoffSummary {
-  if (!isRecord(value) || typeof value.task_id !== "string" || value.task_id !== file.slice(0, -5) ||
-    (value.verifier !== "kani" && value.verifier !== "lean") ||
-    !isRecord(value.verdict) || !isRecord(value.hygiene)) {
-    throw new Error("invalid handoff identity, verifier, verdict, or hygiene");
-  }
-  const status = value.verdict.status;
-  if (status !== "pass" && status !== "counterexample" &&
-    status !== "inconclusive" && status !== "invalid_report") {
-    throw new Error("invalid verdict status");
-  }
-  const { clean, violations } = value.hygiene;
-  if (typeof clean !== "boolean" || !Array.isArray(violations) ||
-    !violations.every(isHygieneViolation) || clean !== (violations.length === 0)) {
-    throw new Error("invalid hygiene report");
-  }
-  if (!Array.isArray(value.changed_paths) ||
-    !value.changed_paths.every((p): p is string => typeof p === "string") ||
-    typeof value.spec_digest !== "string" || !/^[0-9a-f]{64}$/.test(value.spec_digest)) {
-    throw new Error("invalid changed paths or spec digest");
-  }
-  return {
-    task_id: value.task_id,
-    verifier: value.verifier,
-    verdict: status,
-    hygiene_clean: clean,
-    hygiene_violations: violations,
-    changed_paths: value.changed_paths,
-    spec_digest: value.spec_digest,
-  };
 }
 
 function resolvePiApi(rawApi: unknown): string {
@@ -207,10 +151,10 @@ function registerConfiguredProviders(pi: ExtensionAPI): void {
   }
 
   for (const rawEntry of providers) {
-    if (!rawEntry || typeof rawEntry !== "object") {
+    if (!isRecord(rawEntry)) {
       continue;
     }
-    const entry = rawEntry as RawProviderEntry;
+    const entry: RawProviderEntry = rawEntry;
 
     const id = typeof entry.id === "string" ? entry.id.trim() : "";
     const baseUrl =
@@ -225,7 +169,7 @@ function registerConfiguredProviders(pi: ExtensionAPI): void {
         : id;
     const models = buildModels(entry.models);
 
-    const config: Record<string, unknown> = {
+    const config: Parameters<ExtensionAPI["registerProvider"]>[1] = {
       name,
       baseUrl,
       api: resolvePiApi(entry.api),
@@ -241,7 +185,7 @@ function registerConfiguredProviders(pi: ExtensionAPI): void {
     }
 
     try {
-      pi.registerProvider(id, config as Parameters<ExtensionAPI["registerProvider"]>[1]);
+      pi.registerProvider(id, config);
     } catch (err) {
       console.error(
         `[verity-providers] failed to register provider "${id}":`,
@@ -277,17 +221,48 @@ function formatSubagentOutput(
   return body;
 }
 
-function registerVeritySubagentTools(pi: ExtensionAPI): void {
-  if (process.env.VERITY_DISABLE_SUBAGENT_TOOLS === "1") {
-    return;
-  }
+const strings = () => Type.Array(Type.String());
+const nonemptyStrings = () => Type.Array(Type.String({ minLength: 1 }), { minItems: 1 });
+const workspace = {
+  base_ref: Type.String({ minLength: 1 }),
+  write_scope: nonemptyStrings(),
+  forbidden: strings(),
+};
+const testCheck = Type.Object({
+  id: Type.String({ minLength: 1 }),
+  language: Type.Union([Type.Literal("javascript"), Type.Literal("typescript"), Type.Literal("python"), Type.Literal("rust")]),
+  adapter: Type.Union([Type.Literal("node"), Type.Literal("vitest"), Type.Literal("pytest"), Type.Literal("unittest"), Type.Literal("cargo")]),
+  project_dir: Type.String({ minLength: 1 }), targets: nonemptyStrings(), protected_paths: Type.Optional(strings()),
+}, { additionalProperties: false });
+const formalCheck = Type.Object({
+  id: Type.String({ minLength: 1 }),
+  adapter: Type.Union([Type.Literal("kani"), Type.Literal("lean"), Type.Literal("verus"), Type.Literal("tlc")]),
+  project_dir: Type.String({ minLength: 1 }), targets: nonemptyStrings(),
+  obligations: Type.Array(Type.Object({ name: Type.String(), statement: Type.String() }, { additionalProperties: false }), { minItems: 1 }),
+  artifacts: Type.Array(Type.Object({ path: Type.String(), content: Type.String() }, { additionalProperties: false }), { minItems: 1 }),
+  scope: Type.Union([Type.Literal("code"), Type.Literal("model"), Type.Literal("correspondence")]),
+  assumptions: strings(), bounds: strings(), allowed_axioms: strings(),
+}, { additionalProperties: false });
+const modeSchema = Type.Union([
+  Type.Object({ kind: Type.Literal("audit") }, { additionalProperties: false }),
+  Type.Object({ kind: Type.Literal("tested"), ...workspace, acceptance: Type.String({ minLength: 1 }), checks: Type.Array(testCheck, { minItems: 1 }) }, { additionalProperties: false }),
+  Type.Object({ kind: Type.Literal("formal"), ...workspace, contract: Type.Object({ identity: Type.String({ minLength: 1 }), checks: Type.Array(formalCheck, { minItems: 1 }) }, { additionalProperties: false }) }, { additionalProperties: false }),
+  Type.Object({ kind: Type.Literal("unchecked"), ...workspace, exception_reason: Type.String({ minLength: 1 }) }, { additionalProperties: false }),
+]);
 
+function parseCliJson(stdout: string): unknown {
+  try { return JSON.parse(stdout); }
+  catch { throw new Error("Verity CLI returned malformed JSON; no verdict is available"); }
+}
+
+function registerVeritySubagentTools(pi: ExtensionAPI): void {
+  if (process.env.VERITY_DISABLE_SUBAGENT_TOOLS === "1") return;
   const verityBin = process.env.VERITY_MCP_BIN?.trim();
   let suspendedTools: string[] = [];
   pi.on("session_start", async (_event, ctx) => {
     const activeTools = pi.getActiveTools();
-    suspendedTools = [...new Set([...suspendedTools, ...activeTools.filter((name) => VERITY_TOOLS.has(name))])];
-    pi.setActiveTools(activeTools.filter((name) => !VERITY_TOOLS.has(name)));
+    suspendedTools = [...new Set([...suspendedTools, ...activeTools.filter(name => VERITY_TOOLS.has(name))])];
+    pi.setActiveTools(activeTools.filter(name => !VERITY_TOOLS.has(name)));
     let problem = process.env.VERITY_MCP_ERROR?.trim();
     if (!problem && !verityBin) {
       problem = "Verity CLI was not found. Rebuild the desktop app or set VERITY_MCP_BIN to the CLI's absolute path.";
@@ -297,12 +272,10 @@ function registerVeritySubagentTools(pi: ExtensionAPI): void {
       try {
         const result = await pi.exec(verityBin, [], { timeout: 5_000 });
         const output = `${result.stdout}\n${result.stderr}`;
-        if (result.code !== 2 || !output.includes("Verity v") || !output.includes("run-readonly") || !output.includes("spawn")) {
+        if (result.code !== 2 || !output.includes("Verity ") || !output.includes("verity delegate ") || !output.includes("verity cleanup ") || !output.includes("verity results ")) {
           problem = `Verity CLI at ${verityBin} failed its startup check (exit ${result.code}). Rebuild the desktop app or check VERITY_MCP_BIN.`;
         }
-      } catch (error) {
-        problem = `Verity CLI at ${verityBin} could not start: ${String(error)}`;
-      }
+      } catch (error) { problem = `Verity CLI at ${verityBin} could not start: ${String(error)}`; }
     }
     if (problem) {
       ctx.ui.setStatus("verity-delegation", "Verity delegation unavailable");
@@ -313,257 +286,139 @@ function registerVeritySubagentTools(pi: ExtensionAPI): void {
       ctx.ui.setStatus("verity-delegation", undefined);
     }
   });
-  if (!verityBin || typeof pi.registerTool !== "function") {
-    return;
-  }
+  if (!verityBin) return;
 
   pi.registerTool({
-    name: "verity_run_readonly",
-    label: "Verity Read-Only Subagent",
-    description:
-      "Run an isolated read-only Verity subagent in a disposable worktree to investigate code, trace behavior, or validate assumptions without mutating the working tree.",
-    promptSnippet:
-      "Run a read-only Verity subagent in an isolated worktree to inspect code or verify hypotheses safely.",
+    name: "verity_delegate", label: "Verity Delegate",
+    description: "Delegate a native audit, tested, formal, or explicitly discouraged unchecked task. The runtime creates every writable worktree and independently checks submissions. No automatic merge or fallback.",
+    promptSnippet: "Delegate using audit, tested, formal, or discouraged unchecked mode with the current provider/model/thinking.",
     promptGuidelines: [
-      "Use verity_run_readonly for deep multi-file investigation or parallel exploration that should not edit files.",
-      "Provide a concrete, self-contained goal describing what files, invariants, or questions to investigate.",
+      "Audit creates no worktree and has no edit/write tools. Use it to inspect and report.",
+      "Tested requires acceptance text and supported check entries. Formal requires a main-owned contract and obligations. Never supply arbitrary checker commands.",
+      "Every writable mode gets an automatic worktree. Do not create one yourself. Both agents receive the exact path. Dedicated edit/write tools are bounded to that tree, including unchecked.",
+      "Native shell remains cooperative. This is not an OS sandbox; no WSL, containers, bwrap, or sandbox-exec.",
+      "Unchecked is discouraged. Stop and choose a checked mode unless supported checks genuinely cannot apply. Explain the exception. Failed checks never trigger unchecked fallback.",
+      "Results retain candidate identity, reason, measured usage, and evidence. Passing tests do not prove complete acceptance coverage. Formal scope/assumptions/bounds limit the claim. Review is separate from strict formal merge approval.",
     ],
     parameters: Type.Object({
-      goal: Type.String({
-        description: "Self-contained read-only investigation goal.",
-      }),
-      repo: Type.Optional(
-        Type.String({
-          description:
-            "Optional repository root path (defaults to current working directory).",
-        }),
-      ),
-    }),
-    async execute(_toolCallId, params, signal, onUpdate, ctx) {
-      const repo = params.repo?.trim() || ctx.cwd;
-      onUpdate?.({
-        content: [
-          {
-            type: "text",
-            text: `Running Verity read-only subagent in ${repo}...`,
-          },
-        ],
-        details: { repo, goal: params.goal },
-      });
-
-      const result = await pi.exec(
-        verityBin,
-        ["run-readonly", repo, params.goal],
-        {
-          signal,
-          cwd: repo,
-          timeout: SUBAGENT_EXEC_TIMEOUT_MS,
-        },
-      );
-
-      const text = formatSubagentOutput(
-        result.stdout ?? "",
-        result.stderr ?? "",
-        result.code,
-      );
-      return {
-        content: [{ type: "text", text }],
-        details: {
-          repo,
-          exitCode: result.code,
-          killed: result.killed ?? false,
-        },
+      task_id: Type.String({ minLength: 1 }), goal: Type.String({ minLength: 1 }),
+      repo_path: Type.Optional(Type.String()), retry_of: Type.Optional(Type.String()),
+      timeout_secs: Type.Integer({ minimum: 1 }), max_tool_calls: Type.Integer({ minimum: 1 }), mode: modeSchema,
+    }, { additionalProperties: false }),
+    async execute(_id, params, signal, onUpdate, ctx) {
+      if (!ctx.model) throw new Error("Select a provider and model before delegation");
+      const repo = path.resolve(ctx.cwd, params.repo_path?.trim() || ".");
+      const request = {
+        repo_path: repo, task_id: params.task_id, goal: params.goal, retry_of: params.retry_of,
+        execution: { provider: ctx.model.provider, model: ctx.model.id, thinking: ctx.thinkingLevel ?? pi.getThinkingLevel(), timeout_secs: params.timeout_secs, max_tool_calls: params.max_tool_calls },
+        mode: params.mode,
       };
-    },
-  });
-
-  pi.registerTool({
-    name: "verity_spawn_write",
-    label: "Verity Verified Write Subagent",
-    description:
-      "Spawn an isolated Verity write subagent in a git worktree with a declared file scope and formal verifier (Kani or Lean) gate.",
-    promptSnippet:
-      "Spawn a Verity write subagent in an isolated git worktree gated by a Kani or Lean formal verifier.",
-    promptGuidelines: [
-      "Use verity_spawn_write when delegating a scoped code change that must pass Kani or Lean verification before handoff.",
-      "Always specify a tight relative-path scope and a unique kebab-case task_id.",
-    ],
-    parameters: Type.Object({
-      task_id: Type.String({
-        description:
-          "Unique kebab-case identifier for the subagent task (e.g. 'fix-bounds-check').",
-      }),
-      verifier: StringEnum(["kani", "lean"] as const, {
-        description: "Formal verifier backend to run ('kani' or 'lean').",
-      }),
-      scope: Type.Array(
-        Type.String({
-          description: "Allowed relative file or directory path within repo.",
-        }),
-        {
-          minItems: 1,
-          description: "Declared write scope (relative paths).",
-        },
-      ),
-      goal: Type.String({
-        description:
-          "Detailed implementation and verification goal for the write subagent.",
-      }),
-      base_ref: Type.Optional(
-        Type.String({
-          description:
-            "Optional git base ref to create the worktree from (defaults to HEAD).",
-        }),
-      ),
-      repo: Type.Optional(
-        Type.String({
-          description:
-            "Optional repository root path (defaults to current working directory).",
-        }),
-      ),
-    }),
-    async execute(_toolCallId, params, signal, onUpdate, ctx) {
-      const repo = params.repo?.trim() || ctx.cwd;
-      const baseRef = params.base_ref?.trim() || "HEAD";
-      const scopeCsv = params.scope
-        .map((entry: string) => entry.trim())
-        .filter(Boolean)
-        .join(",");
-
-      onUpdate?.({
-        content: [
-          {
-            type: "text",
-            text: `Spawning Verity write subagent "${params.task_id}" (${params.verifier}) in ${repo}...`,
-          },
-        ],
-        details: {
-          repo,
-          task_id: params.task_id,
-          verifier: params.verifier,
-          base_ref: baseRef,
-          scope: params.scope,
-        },
-      });
-
-      const result = await pi.exec(
-        verityBin,
-        [
-          "spawn",
-          repo,
-          params.task_id,
-          baseRef,
-          params.verifier,
-          scopeCsv,
-          params.goal,
-        ],
-        {
-          signal,
-          cwd: repo,
-          timeout: SUBAGENT_EXEC_TIMEOUT_MS,
-        },
-      );
-
-      const text = formatSubagentOutput(
-        result.stdout ?? "",
-        result.stderr ?? "",
-        result.code,
-      );
-      return {
-        content: [{ type: "text", text }],
-        details: {
-          repo,
-          task_id: params.task_id,
-          verifier: params.verifier,
-          base_ref: baseRef,
-          exitCode: result.code,
-          killed: result.killed ?? false,
-        },
+      onUpdate?.({ content: [{ type: "text", text: params.mode.kind === "audit"
+        ? `Auditing ${repo}; no worktree or edit/write tools.`
+        : `Runtime is provisioning the ${params.mode.kind} worktree for ${params.task_id}. The exact path will be returned by the runtime.` }], details: { request } });
+      const directory = await mkdtemp(path.join(tmpdir(), "verity-request-"));
+      const requestFile = path.join(directory, "request.json");
+      let settled = false;
+      let cancellation: Promise<void> | undefined;
+      let cancellationError: string | undefined;
+      const cancel = () => {
+        cancellation ??= (async () => {
+          for (let attempt = 0; attempt < 50 && !settled; attempt++) {
+            const response = await pi.exec(verityBin, ["cancel", repo, params.task_id], { cwd: repo, timeout: 5_000 });
+            if (response.code === 0) return;
+            if (!`${response.stdout}\n${response.stderr}`.includes("task is not active")) {
+              throw new Error(formatSubagentOutput(response.stdout, response.stderr, response.code));
+            }
+            await new Promise(resolve => setTimeout(resolve, 100));
+          }
+          if (!settled) throw new Error("Cancellation could not reach the controller after task reservation retries");
+        })().catch(error => {
+          cancellationError = String(error);
+          onUpdate?.({ content: [{ type: "text", text: `Cancellation failed: ${cancellationError}. Waiting for the controller's result.` }],
+            details: { cancellationError, taskId: params.task_id } });
+        });
       };
-    },
-  });
-
-  pi.registerTool({
-    name: "verity_list_handoffs",
-    label: "Verity List Handoffs",
-    description:
-      "Read completed Verity subagent handoff summaries from <repo>/.verity/handoffs/*.json.",
-    promptSnippet:
-      "List Verity subagent handoff verdicts, changed paths, hygiene violations, and spec digests.",
-    promptGuidelines: [
-      "Use verity_list_handoffs to inspect verified results produced by prior verity_spawn_write runs.",
-    ],
-    parameters: Type.Object({
-      repo: Type.Optional(
-        Type.String({
-          description:
-            "Optional repository root path (defaults to current working directory).",
-        }),
-      ),
-    }),
-    async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-      const repo = params.repo?.trim() || ctx.cwd;
-      const handoffsDir = path.join(repo, ".verity", "handoffs");
-
-      let entries: string[];
+      let result: Awaited<ReturnType<ExtensionAPI["exec"]>>;
+      let deadline: ReturnType<typeof setTimeout> | undefined;
       try {
-        entries = await fs.readdir(handoffsDir);
-      } catch (err) {
-        const code = (err as NodeJS.ErrnoException)?.code;
-        if (code === "ENOENT") {
-          return {
-            content: [
-              {
-                type: "text",
-                text: `No Verity handoffs found in ${handoffsDir}.`,
-              },
-            ],
-            details: { repo, handoffs: [] as HandoffSummary[] },
-          };
-        }
-        throw err;
+        await writeFile(requestFile, JSON.stringify(request), { flag: "wx", mode: 0o600 });
+        const running = pi.exec(verityBin, ["delegate", `@${requestFile}`], { cwd: repo });
+        signal?.addEventListener("abort", cancel, { once: true });
+        if (signal?.aborted) cancel();
+        deadline = setTimeout(cancel, (params.timeout_secs + 120) * 1000);
+        result = await running;
+      } finally {
+        settled = true;
+        signal?.removeEventListener("abort", cancel);
+        clearTimeout(deadline);
+        await cancellation;
+        try { await unlink(requestFile); }
+        catch (error) { if (!isRecord(error) || error.code !== "ENOENT") throw error; }
+        finally { await rmdir(directory); }
       }
-
-      const jsonFiles = entries
-        .filter((name) => name.endsWith(".json") && !name.includes(".tmp."))
-        .sort();
-
-      const handoffs: HandoffSummary[] = [];
-      for (const file of jsonFiles) {
-        const fullPath = path.join(handoffsDir, file);
-        try {
-          const raw = await fs.readFile(fullPath, "utf8");
-          handoffs.push(parseHandoffSummary(JSON.parse(raw), file));
-        } catch (err) {
-          throw new Error(`Invalid Verity handoff "${file}": ${String(err)}`);
-        }
+      if (result.killed) {
+        return { isError: true, content: [{ type: "text", text: formatSubagentOutput(result.stdout, result.stderr, result.code) }],
+          details: { exitCode: result.code, killed: result.killed, verdictAvailable: false } };
       }
-
-      const text =
-        handoffs.length === 0
-          ? `No Verity handoffs found in ${handoffsDir}.`
-          : JSON.stringify(handoffs, null, 2);
-
-      return {
-        content: [{ type: "text", text }],
-        details: { repo, handoffs },
-      };
+      let delegated: unknown;
+      try { delegated = parseCliJson(result.stdout); }
+      catch (error) {
+        if (result.code === 0) throw error;
+        return { isError: true, content: [{ type: "text", text: formatSubagentOutput(result.stdout, result.stderr, result.code) }],
+          details: { exitCode: result.code, killed: false, verdictAvailable: false } };
+      }
+      if (!isRecord(delegated) || delegated.schema_version !== 1 || delegated.task_id !== params.task_id ||
+        delegated.mode !== params.mode.kind || typeof delegated.reason !== "string" ||
+        !["completed", "failed", "cancelled", "timed_out"].includes(String(delegated.lifecycle)) ||
+        !["passed", "failed", "not_checked"].includes(String(delegated.checking)) ||
+        ((params.mode.kind === "tested" || params.mode.kind === "formal") && delegated.checking === "not_checked")) {
+        throw new Error("Verity returned an invalid delegation identity or result");
+      }
+      onUpdate?.({ content: [{ type: "text", text: JSON.stringify(delegated) }], details: { result: delegated } });
+      return { isError: Boolean(cancellationError) || delegated.lifecycle !== "completed" || delegated.checking === "failed",
+        content: [{ type: "text", text: JSON.stringify(delegated, null, 2) }, ...(cancellationError ? [{ type: "text" as const, text: `Cancellation failed: ${cancellationError}` }] : [])],
+        details: { result: delegated, ...(cancellationError ? { cancellationError } : {}) } };
+    },
+  });
+  pi.registerTool({
+    name: "verity_cancel", label: "Verity Cancel",
+    description: "Request cooperative cancellation of one active task. Its controller stops native worker/checker groups and persists the result.",
+    parameters: Type.Object({ repo_path: Type.Optional(Type.String()), task_id: Type.String({ minLength: 1 }) }, { additionalProperties: false }),
+    async execute(_id, params, _signal, _onUpdate, ctx) {
+      const repo = path.resolve(ctx.cwd, params.repo_path?.trim() || ".");
+      const response = await pi.exec(verityBin, ["cancel", repo, params.task_id], { cwd: repo, timeout: 5_000 });
+      if (response.code !== 0) throw new Error(formatSubagentOutput(response.stdout, response.stderr, response.code));
+      return { content: [{ type: "text", text: response.stdout }], details: { cancellationRequested: true, taskId: params.task_id } };
+    },
+  });
+  pi.registerTool({
+    name: "verity_list_results", label: "Verity Results",
+    description: "Load persisted results for all four delegation modes. Legacy formal handoffs remain available through desktop review.",
+    parameters: Type.Object({ repo_path: Type.Optional(Type.String()) }, { additionalProperties: false }),
+    async execute(_id, params, signal, _onUpdate, ctx) {
+      const repo = path.resolve(ctx.cwd, params.repo_path?.trim() || ".");
+      const result = await pi.exec(verityBin, ["results", repo], { cwd: repo, signal, timeout: 10_000 });
+      if (result.code !== 0) throw new Error(formatSubagentOutput(result.stdout, result.stderr, result.code));
+      const results = parseCliJson(result.stdout);
+      if (!Array.isArray(results)) throw new Error("Verity returned invalid result listing");
+      return { content: [{ type: "text", text: JSON.stringify(results, null, 2) }], details: { results } };
+    },
+  });
+  pi.registerTool({
+    name: "verity_cleanup", label: "Verity Cleanup",
+    description: "Explicitly remove a retained worker worktree and matching candidate ref after review. Requires expected candidate identity. Runtime refuses active, dirty, changed, or unknown workspaces and preserves the result.",
+    parameters: Type.Object({ repo_path: Type.Optional(Type.String()), task_id: Type.String(), expected_candidate: Type.String() }, { additionalProperties: false }),
+    async execute(_id, params, signal, _onUpdate, ctx) {
+      const repo = path.resolve(ctx.cwd, params.repo_path?.trim() || ".");
+      const result = await pi.exec(verityBin, ["cleanup", repo, params.task_id, params.expected_candidate], { cwd: repo, signal, timeout: 30_000 });
+      if (result.code !== 0) throw new Error(formatSubagentOutput(result.stdout, result.stderr, result.code));
+      const cleanup = parseCliJson(result.stdout);
+      return { content: [{ type: "text", text: JSON.stringify(cleanup, null, 2) }], details: { cleanup } };
     },
   });
 }
 
-/**
- * Verity desktop Pi extension:
- * 1. Reads `VERITY_DESKTOP_PROVIDERS` from the Pi child-process environment and
- *    registers every configured custom provider and model with Pi on startup.
- * 2. Registers Verity subagent tools (`verity_run_readonly`, `verity_spawn_write`,
- *    `verity_list_handoffs`) when `VERITY_MCP_BIN` is set and
- *    `VERITY_DISABLE_SUBAGENT_TOOLS !== "1"`.
- */
 export default function verityExtension(pi: ExtensionAPI): void {
-  if (!pi) {
-    return;
-  }
   registerConfiguredProviders(pi);
   registerVeritySubagentTools(pi);
 }

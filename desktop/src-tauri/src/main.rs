@@ -10,6 +10,7 @@ fn main() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(PiAppState::new_default())
+        .manage(verity_bridge::ActiveDelegations::default())
         .invoke_handler(tauri::generate_handler![
             providers::list_providers,
             providers::scan_provider_models,
@@ -17,8 +18,10 @@ fn main() {
             providers::delete_provider,
             providers::validate_provider_sign_in_url,
             verity_bridge::list_run_log,
-            verity_bridge::run_readonly_subagent,
-            verity_bridge::spawn_write_subagent,
+            verity_bridge::delegate_subagent,
+            verity_bridge::cancel_delegation,
+            verity_bridge::list_delegation_results,
+            verity_bridge::cleanup_delegation,
             verity_bridge::list_handoffs,
             verity_bridge::get_handoff,
             verity_bridge::approve_and_merge_handoff,
@@ -68,6 +71,9 @@ fn main() {
 
     app.run(|app_handle, event| {
         if let tauri::RunEvent::Exit = event {
+            if let Some(active) = app_handle.try_state::<verity_bridge::ActiveDelegations>() {
+                active.shutdown();
+            }
             if let Some(state) = app_handle.try_state::<PiAppState>() {
                 state.shutdown();
             }

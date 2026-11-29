@@ -346,7 +346,7 @@ pub enum VerifierKind {
     Lean4Comparator,
 }
 
-/// Pure FIPS 180-4 SHA-256 implementation so verity-core stays zero-dependency.
+/// Pure FIPS 180-4 SHA-256 shared by runtime and direct proof builds.
 pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
     const K: [u32; 64] = [
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,

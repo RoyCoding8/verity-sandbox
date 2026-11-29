@@ -1,0 +1,489 @@
+use crate::{RelPath, SpecDigest, TaskId};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+
+pub const SCHEMA_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct DelegationRequest {
+    pub repo_path: String,
+    pub task_id: String,
+    #[serde(default)]
+    pub retry_of: Option<String>,
+    pub goal: String,
+    pub execution: Execution,
+    pub mode: DelegationMode,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Execution {
+    pub provider: String,
+    pub model: String,
+    pub thinking: Option<String>,
+    pub timeout_secs: u64,
+    pub max_tool_calls: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum DelegationMode {
+    Audit,
+    Tested {
+        base_ref: String,
+        write_scope: Vec<String>,
+        forbidden: Vec<String>,
+        acceptance: String,
+        checks: Vec<TestCheck>,
+    },
+    Formal {
+        base_ref: String,
+        write_scope: Vec<String>,
+        forbidden: Vec<String>,
+        contract: FormalContract,
+    },
+    Unchecked {
+        base_ref: String,
+        write_scope: Vec<String>,
+        forbidden: Vec<String>,
+        exception_reason: String,
+    },
+}
+
+impl DelegationMode {
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::Audit => "audit",
+            Self::Tested { .. } => "tested",
+            Self::Formal { .. } => "formal",
+            Self::Unchecked { .. } => "unchecked",
+        }
+    }
+
+    pub fn workspace(&self) -> Option<(&str, &[String], &[String])> {
+        match self {
+            Self::Audit => None,
+            Self::Tested {
+                base_ref,
+                write_scope,
+                forbidden,
+                ..
+            }
+            | Self::Formal {
+                base_ref,
+                write_scope,
+                forbidden,
+                ..
+            }
+            | Self::Unchecked {
+                base_ref,
+                write_scope,
+                forbidden,
+                ..
+            } => Some((base_ref, write_scope, forbidden)),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Language {
+    #[serde(rename = "javascript")]
+    JavaScript,
+    #[serde(rename = "typescript")]
+    TypeScript,
+    Python,
+    Rust,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TestAdapter {
+    Node,
+    Vitest,
+    Pytest,
+    Unittest,
+    Cargo,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct TestCheck {
+    pub id: String,
+    pub language: Language,
+    pub adapter: TestAdapter,
+    pub project_dir: String,
+    pub targets: Vec<String>,
+    #[serde(default)]
+    pub protected_paths: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum FormalAdapter {
+    Kani,
+    Lean,
+    Verus,
+    Tlc,
+    Tlaps,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ClaimScope {
+    Code,
+    Model,
+    Correspondence,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ContractArtifact {
+    pub path: String,
+    pub content: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Obligation {
+    pub name: String,
+    pub statement: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct FormalCheck {
+    pub id: String,
+    pub adapter: FormalAdapter,
+    pub project_dir: String,
+    pub targets: Vec<String>,
+    pub obligations: Vec<Obligation>,
+    pub artifacts: Vec<ContractArtifact>,
+    pub scope: ClaimScope,
+    pub assumptions: Vec<String>,
+    pub bounds: Vec<String>,
+    pub allowed_axioms: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct FormalContract {
+    pub identity: String,
+    pub checks: Vec<FormalCheck>,
+}
+
+impl DelegationRequest {
+    pub fn from_json(raw: &str) -> Result<Self, String> {
+        let request: Self = serde_json::from_str(raw).map_err(|e| e.to_string())?;
+        request.validate()?;
+        Ok(request)
+    }
+
+    pub fn to_json(&self) -> String {
+        serde_json::to_string(self).expect("serializable request")
+    }
+
+    pub fn digest(&self) -> String {
+        SpecDigest::of_spec(&self.to_json()).to_hex()
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        TaskId::parse(&self.task_id).map_err(|e| e.to_string())?;
+        if let Some(previous) = &self.retry_of {
+            TaskId::parse(previous).map_err(|e| e.to_string())?;
+            if previous == &self.task_id {
+                return Err("retry requires a new task_id".into());
+            }
+        }
+        nonempty(&self.repo_path, "repo_path")?;
+        nonempty(&self.goal, "goal")?;
+        nonempty(&self.execution.provider, "provider")?;
+        nonempty(&self.execution.model, "model")?;
+        if self.execution.timeout_secs == 0 || self.execution.max_tool_calls == 0 {
+            return Err("timeout_secs and max_tool_calls must be positive".into());
+        }
+        if let Some(thinking) = &self.execution.thinking {
+            if !["off", "minimal", "low", "medium", "high", "xhigh"].contains(&thinking.as_str()) {
+                return Err("unsupported thinking level".into());
+            }
+        }
+        if let Some((base, scope, forbidden)) = self.mode.workspace() {
+            nonempty(base, "base_ref")?;
+            if scope.is_empty() {
+                return Err("write_scope must not be empty".into());
+            }
+            for path in scope.iter().chain(forbidden) {
+                relative(path, false)?;
+            }
+        }
+        match &self.mode {
+            DelegationMode::Audit => Ok(()),
+            DelegationMode::Unchecked {
+                exception_reason, ..
+            } => nonempty(exception_reason, "exception_reason"),
+            DelegationMode::Tested {
+                acceptance, checks, ..
+            } => {
+                nonempty(acceptance, "acceptance")?;
+                ids(checks.iter().map(|c| c.id.as_str()))?;
+                for check in checks {
+                    project_targets(&check.project_dir, &check.targets)?;
+                    for path in &check.protected_paths {
+                        relative(path, false)?;
+                    }
+                    if !matches!(
+                        (check.language, check.adapter),
+                        (
+                            Language::JavaScript,
+                            TestAdapter::Node | TestAdapter::Vitest
+                        ) | (Language::TypeScript, TestAdapter::Vitest)
+                            | (
+                                Language::Python,
+                                TestAdapter::Pytest | TestAdapter::Unittest
+                            )
+                            | (Language::Rust, TestAdapter::Cargo)
+                    ) {
+                        return Err(format!("unsupported language/adapter for {}", check.id));
+                    }
+                    for target in &check.targets {
+                        if check.adapter == TestAdapter::Cargo {
+                            if target != "lib"
+                                && !target.strip_prefix("test:").is_some_and(identifier)
+                            {
+                                return Err(
+                                    "Cargo targets must be lib or test:<integration-name>".into()
+                                );
+                            }
+                        } else {
+                            relative(target, false)?;
+                        }
+                    }
+                }
+                Ok(())
+            }
+            DelegationMode::Formal { contract, .. } => {
+                nonempty(&contract.identity, "contract.identity")?;
+                ids(contract.checks.iter().map(|c| c.id.as_str()))?;
+                for check in &contract.checks {
+                    project_targets(&check.project_dir, &check.targets)?;
+                    ids(check.obligations.iter().map(|o| o.name.as_str()))?;
+                    if check.artifacts.is_empty() {
+                        return Err("formal checks need main-owned artifacts".into());
+                    }
+                    let mut paths = BTreeSet::new();
+                    for artifact in &check.artifacts {
+                        relative(&artifact.path, false)?;
+                        nonempty(&artifact.content, "artifact.content")?;
+                        if !paths.insert(&artifact.path) {
+                            return Err("duplicate contract artifact".into());
+                        }
+                    }
+                    for target in &check.targets {
+                        relative(target, false)?;
+                    }
+                    for obligation in &check.obligations {
+                        if !qualified_identifier(&obligation.name) {
+                            return Err("invalid obligation name".into());
+                        }
+                        nonempty(&obligation.statement, "obligation.statement")?;
+                    }
+                    if check.adapter != FormalAdapter::Lean
+                        && !check.targets.iter().all(|t| paths.contains(t))
+                    {
+                        return Err(
+                            "formal checker targets must be bound to main-owned artifacts".into(),
+                        );
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+fn nonempty(value: &str, field: &str) -> Result<(), String> {
+    if value.trim().is_empty() {
+        Err(format!("{field} must not be empty"))
+    } else {
+        Ok(())
+    }
+}
+
+pub fn relative(path: &str, allow_root: bool) -> Result<(), String> {
+    if allow_root && path == "." {
+        return Ok(());
+    }
+    RelPath::parse(path)
+        .map(|_| ())
+        .map_err(|e| format!("invalid path {path}: {e}"))
+}
+
+fn identifier(value: &str) -> bool {
+    !value.is_empty()
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn qualified_identifier(value: &str) -> bool {
+    !value.is_empty()
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b':' || b == b'.' || b == b'\'')
+}
+
+fn ids<'a>(values: impl Iterator<Item = &'a str>) -> Result<(), String> {
+    let mut seen = BTreeSet::new();
+    for id in values {
+        nonempty(id, "check/obligation id")?;
+        if !seen.insert(id) {
+            return Err(format!("duplicate check/obligation id {id}"));
+        }
+    }
+    if seen.is_empty() {
+        return Err("required checks/obligations must not be empty".into());
+    }
+    Ok(())
+}
+
+fn project_targets(project: &str, targets: &[String]) -> Result<(), String> {
+    relative(project, true)?;
+    if targets.is_empty() {
+        return Err("targets must not be empty".into());
+    }
+    let mut seen = BTreeSet::new();
+    if targets.iter().any(|target| !seen.insert(target)) {
+        return Err("duplicate target".into());
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Lifecycle {
+    Running,
+    Completed,
+    Failed,
+    Cancelled,
+    TimedOut,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckingOutcome {
+    Passed,
+    Failed,
+    NotChecked,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CheckResult {
+    pub id: String,
+    pub outcome: CheckingOutcome,
+    pub reason: String,
+    pub unavailable: bool,
+    pub executed: usize,
+    pub failed: usize,
+    pub skipped: usize,
+    #[serde(default)]
+    pub case_ids: Vec<String>,
+    pub version: Option<String>,
+    pub evidence: Vec<String>,
+    pub scope: Option<ClaimScope>,
+    pub assumptions: Vec<String>,
+    pub bounds: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DelegationResult {
+    pub schema_version: u32,
+    pub task_id: String,
+    pub mode: String,
+    pub lifecycle: Lifecycle,
+    pub checking: CheckingOutcome,
+    pub reason: String,
+    pub provider: String,
+    pub model: String,
+    pub thinking: Option<String>,
+    pub worktree_path: Option<String>,
+    pub base_commit: Option<String>,
+    pub candidate_commit: Option<String>,
+    pub checked_commit: Option<String>,
+    pub request_digest: String,
+    pub checks: Vec<CheckResult>,
+    pub evidence: Vec<String>,
+    pub summary: String,
+    pub elapsed_ms: u64,
+    pub tool_calls: usize,
+    pub claim_limits: Vec<String>,
+    #[serde(default)]
+    pub cleaned_up: bool,
+}
+
+impl DelegationResult {
+    pub fn from_json(raw: &str) -> Result<Self, String> {
+        serde_json::from_str(raw).map_err(|e| e.to_string())
+    }
+    pub fn to_json(&self) -> String {
+        serde_json::to_string(self).expect("serializable result")
+    }
+}
+
+pub fn capabilities() -> serde_json::Value {
+    serde_json::json!({
+        "schema_version": SCHEMA_VERSION,
+        "modes": ["audit", "tested", "formal", "unchecked"],
+        "test_adapters": [
+            {"adapter":"node", "languages":["javascript"], "targets":"test file paths", "version":"installed Node with node:test run API"},
+            {"adapter":"vitest", "languages":["javascript","typescript"], "targets":"test file paths", "version":"project-installed Vitest JSON reporter"},
+            {"adapter":"pytest", "languages":["python"], "targets":"test file paths", "version":"installed pytest plugin API"},
+            {"adapter":"unittest", "languages":["python"], "targets":"test file paths", "version":"installed Python unittest"},
+            {"adapter":"cargo", "languages":["rust"], "targets":"lib or test:<name>", "version":"installed stable Cargo/libtest; no doctests or custom harnesses"}
+        ],
+        "formal_adapters":["kani","lean","verus","tlc"],
+        "unsupported_formal_adapters":["tlaps"],
+        "execution":"native cooperative processes; dedicated edit/write guards are not OS isolation",
+        "merge":"separate strict legacy formal approval only",
+        "version_qualification":"runtime versions are recorded; platform qualification requires CI"
+    })
+}
+
+pub fn request_schema() -> serde_json::Value {
+    use serde_json::json;
+    let text = json!({"type":"string","minLength":1});
+    let strings = json!({"type":"array","items":{"type":"string"}});
+    let test = json!({"type":"object","additionalProperties":false,
+        "required":["id","language","adapter","project_dir","targets"],
+        "properties":{"id":text,"language":{"enum":["javascript","typescript","python","rust"]},
+        "adapter":{"enum":["node","vitest","pytest","unittest","cargo"]},"project_dir":text,
+        "targets":{"type":"array","minItems":1,"uniqueItems":true,"items":text},"protected_paths":strings}});
+    let formal = json!({"type":"object","additionalProperties":false,
+        "required":["id","adapter","project_dir","targets","obligations","artifacts","scope","assumptions","bounds","allowed_axioms"],
+        "properties":{"id":text,"adapter":{"enum":["kani","lean","verus","tlc","tlaps"]},"project_dir":text,"targets":{"type":"array","minItems":1,"items":text},
+        "obligations":{"type":"array","minItems":1,"items":{"type":"object","additionalProperties":false,"required":["name","statement"],"properties":{"name":text,"statement":text}}},
+        "artifacts":{"type":"array","minItems":1,"items":{"type":"object","additionalProperties":false,"required":["path","content"],"properties":{"path":text,"content":text}}},
+        "scope":{"enum":["code","model","correspondence"]},"assumptions":strings,"bounds":strings,"allowed_axioms":strings}});
+    let writable = |kind: &str, extra: (&str, serde_json::Value), acceptance: bool| {
+        let mut value = json!({"type":"object","additionalProperties":false,
+            "required":["kind","base_ref","write_scope","forbidden",extra.0],
+            "properties":{"kind":{"const":kind},"base_ref":text,"write_scope":{"type":"array","minItems":1,"items":text},"forbidden":strings}});
+        value["properties"][extra.0] = extra.1;
+        if acceptance {
+            value["properties"]["acceptance"] = text.clone();
+            value["required"]
+                .as_array_mut()
+                .expect("array")
+                .push(json!("acceptance"));
+        }
+        value
+    };
+    json!({"type":"object","additionalProperties":false,"required":["repo_path","task_id","goal","execution","mode"],
+        "properties":{"repo_path":text,"task_id":text,"retry_of":{"type":["string","null"]},"goal":text,
+        "execution":{"type":"object","additionalProperties":false,"required":["provider","model","timeout_secs","max_tool_calls"],
+            "properties":{"provider":text,"model":text,"thinking":{"enum":[null,"off","minimal","low","medium","high","xhigh"]},"timeout_secs":{"type":"integer","minimum":1},"max_tool_calls":{"type":"integer","minimum":1}}},
+        "mode":{"oneOf":[{"type":"object","additionalProperties":false,"required":["kind"],"properties":{"kind":{"const":"audit"}}},
+            writable("tested",("checks",json!({"type":"array","minItems":1,"items":test})),true),
+            writable("formal",("contract",json!({"type":"object","additionalProperties":false,"required":["identity","checks"],"properties":{"identity":text,"checks":{"type":"array","minItems":1,"items":formal}}})),false),
+            writable("unchecked",("exception_reason",text.clone()),false)]}}})
+}

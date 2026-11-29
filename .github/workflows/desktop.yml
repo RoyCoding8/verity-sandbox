@@ -2,8 +2,12 @@ name: Desktop build (Tauri v2)
 
 on:
   push:
-    branches: [main, 'ci/verify/**']
+    branches: [main]
   pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.head_ref || github.ref_name }}
+  cancel-in-progress: true
 
 jobs:
   desktop:
@@ -62,7 +66,7 @@ jobs:
       - name: Verify Pi delegation tools with the CLI beside the desktop
         env:
           VERITY_TEST_CLI: ${{ github.workspace }}/desktop/src-tauri/target/debug/verity${{ matrix.os == 'windows-latest' && '.exe' || '' }}
-        run: npm exec --yes --package=@earendil-works/pi-coding-agent@1.5.2 -- node --test desktop/ui/src/verify/piExtension.test.mjs
+        run: npm exec --yes --package=@earendil-works/pi-coding-agent@1.5.2 -- node --test desktop/ui/src/verify/piExtension.test.mjs desktop/ui/src/verify/piDelegation.test.mjs
 
       - name: Install desktop bundler
         working-directory: desktop

@@ -1,55 +1,16 @@
 use crate::git::{
-    changed_paths, commit_tree, commit_worktree_changes, committed_text, create_worktree,
-    git_common_dir, integrate_branch, merge_tree, read_ref, remove_worktree, run_git, GitError,
-    MergeOutcome,
+    commit_tree, integrate_branch, merge_tree, read_ref, run_git, GitError, MergeOutcome,
 };
-use crate::handoff::{build_spec_handoff, candidate_spec_digest, RunLog};
-use crate::pi_rpc::{run_sandboxed_pi_prompt, PiRpcConfig, PiRpcError};
-use crate::sandbox::default_offline_config;
-use crate::verifiers::{
-    discover_kani_proofs, run_kani_proof_sandboxed, run_lean_comparator_sandboxed,
-};
+use crate::handoff::{candidate_spec_digest, RunLog};
+use crate::pi_rpc::PiRpcError;
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 use verity_core::json::{escape_json_string, parse_json, JsonValue};
 use verity_core::{
-    can_approve, check_scope, CheckerVerdict, CommitOid, GateError, HygieneReport,
-    HygieneViolation, RelPath, ScopeError, SpecDigest, SpecHandoff, TaskId, VerdictStatus,
-    VerifierKind,
+    can_approve, CheckerVerdict, CommitOid, GateError, HygieneReport, HygieneViolation, RelPath,
+    ScopeError, SpecDigest, SpecHandoff, TaskId, VerdictStatus, VerifierKind,
 };
-
-#[derive(Debug, Clone)]
-pub struct WriteTaskRequest {
-    pub repo_dir: PathBuf,
-    pub task_id: TaskId,
-    pub base_ref: String,
-    pub write_scope: Vec<RelPath>,
-    pub forbidden: Vec<RelPath>,
-    pub verifier: VerifierKind,
-    pub goal: String,
-    pub pi_config: Option<PiRpcConfig>,
-}
-
-/// Optional execution controls for `spawn_write_task_with_options`, keeping
-/// `WriteTaskRequest` backwards-compatible for existing CLI and desktop callers.
-#[derive(Debug, Clone)]
-pub struct WriteTaskOptions {
-    /// Runs the controller's checker. Disabling it produces a review-only handoff.
-    pub run_live_verifier: bool,
-    /// Optional path to a Lean 4 challenge export file for
-    /// `VerifierKind::Lean4Comparator`. Falls back to the source checkout's challenge.export.
-    pub lean_challenge_export: Option<PathBuf>,
-}
-
-impl Default for WriteTaskOptions {
-    fn default() -> Self {
-        Self {
-            run_live_verifier: true,
-            lean_challenge_export: None,
-        }
-    }
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PersistedHandoff {
@@ -124,33 +85,6 @@ impl From<GitError> for OrchestratorError {
 impl From<PiRpcError> for OrchestratorError {
     fn from(err: PiRpcError) -> Self {
         OrchestratorError::PiRpc(err)
-    }
-}
-
-/// Ensures the isolated git worktree is removed on every return path.
-struct WorktreeGuard<'a> {
-    repo_dir: &'a Path,
-    worktree_path: PathBuf,
-}
-
-impl Drop for WorktreeGuard<'_> {
-    fn drop(&mut self) {
-        let _ = remove_worktree(self.repo_dir, &self.worktree_path);
-    }
-}
-
-impl<'a> WorktreeGuard<'a> {
-    fn create(
-        repo_dir: &'a Path,
-        worktree_path: PathBuf,
-        task_id: &TaskId,
-        commit: &CommitOid,
-    ) -> Result<Self, GitError> {
-        create_worktree(repo_dir, &worktree_path, task_id, commit)?;
-        Ok(Self {
-            repo_dir,
-            worktree_path,
-        })
     }
 }
 
@@ -301,7 +235,6 @@ fn require_usize(obj: &JsonValue, key: &str) -> Result<usize, OrchestratorError>
     }
 }
 
-/// Parses a persisted handoff JSON document into validated domain types.
 pub fn parse_handoff_json(raw: &str) -> Result<PersistedHandoff, OrchestratorError> {
     let root = parse_json(raw).map_err(|e| OrchestratorError::CorruptHandoff(e.to_string()))?;
     let task_id = TaskId::parse(require_str(&root, "task_id")?)
@@ -405,225 +338,6 @@ pub fn parse_handoff_json(raw: &str) -> Result<PersistedHandoff, OrchestratorErr
             spec_digest,
         },
     })
-}
-
-/// Atomically writes a persisted handoff JSON file via temp-file + rename so
-/// interrupted runs never leave half-written records.
-fn write_handoff_atomic(
-    repo_dir: &Path,
-    record: &PersistedHandoff,
-) -> Result<PathBuf, OrchestratorError> {
-    let target = handoff_path_for(repo_dir, &record.task_id);
-    if let Some(parent) = target.parent() {
-        fs::create_dir_all(parent).map_err(|e| OrchestratorError::Io(e.to_string()))?;
-    }
-    let tmp = target.with_extension(format!("json.tmp.{}", std::process::id()));
-    let json = handoff_to_json(record);
-    fs::write(&tmp, json.as_bytes()).map_err(|e| OrchestratorError::Io(e.to_string()))?;
-    fs::rename(&tmp, &target).map_err(|e| {
-        let _ = fs::remove_file(&tmp);
-        OrchestratorError::Io(e.to_string())
-    })?;
-    Ok(target)
-}
-
-fn inconclusive(reason: impl Into<String>) -> CheckerVerdict {
-    CheckerVerdict {
-        status: VerdictStatus::Inconclusive,
-        reason: reason.into(),
-        checks_passed: 0,
-        probes_satisfied: 0,
-    }
-}
-
-/// Executes the configured live machine checker inside the isolated worktree
-/// before worktree teardown, failing closed on missing targets or missing tools.
-fn execute_live_verifier(
-    worktree_dir: &Path,
-    verifier: VerifierKind,
-    changed_files: &[(RelPath, String)],
-    lean_challenge_export: &Path,
-) -> CheckerVerdict {
-    match verifier {
-        VerifierKind::RustKani => {
-            let targets = discover_kani_proofs(changed_files);
-            if targets.is_empty() {
-                return CheckerVerdict {
-                    status: VerdictStatus::InvalidReport,
-                    reason: "no #[kani::proof] harness discovered in changed Rust files"
-                        .to_string(),
-                    checks_passed: 0,
-                    probes_satisfied: 0,
-                };
-            }
-            let mut result = CheckerVerdict {
-                status: VerdictStatus::Pass,
-                reason: format!("Kani passed all {} discovered harnesses", targets.len()),
-                checks_passed: 0,
-                probes_satisfied: 0,
-            };
-            for target in &targets {
-                match run_kani_proof_sandboxed(worktree_dir, target) {
-                    Ok(verdict) if verdict.status == VerdictStatus::Pass => {
-                        result.checks_passed += verdict.checks_passed;
-                        result.probes_satisfied += verdict.probes_satisfied;
-                    }
-                    Ok(verdict) => return verdict,
-                    Err(err) => {
-                        return inconclusive(format!("Kani check for '{}': {err}", target.name))
-                    }
-                }
-            }
-            result
-        }
-        VerifierKind::Lean4Comparator => {
-            if !lean_challenge_export.is_file() {
-                return inconclusive("no controller challenge.export configured for Lean 4");
-            }
-            match run_lean_comparator_sandboxed(worktree_dir, lean_challenge_export) {
-                Ok(verdict) => verdict,
-                Err(err) => inconclusive(format!("Lean comparator: {err}")),
-            }
-        }
-    }
-}
-
-/// Runs the full write-subagent pipeline with controller verification enabled.
-pub fn spawn_write_task(req: WriteTaskRequest) -> Result<PersistedHandoff, OrchestratorError> {
-    spawn_write_task_with_options(req, WriteTaskOptions::default())
-}
-
-/// Runs the full write-subagent pipeline:
-/// 1. Creates a locked detached git worktree at `<repo>/.verity/worktrees/<task_id>`.
-/// 2. Runs the Pi RPC worker inside that worktree.
-/// 3. Commits candidate changes and verifies the diff against `verity_core::check_scope`.
-/// 4. Reads committed files, optionally runs the live Kani or Lean 4 verifier in a fresh
-///    checkout of the candidate, builds the spec-only `SpecHandoff` (running
-///    hygiene lints), atomically persists `<repo>/.verity/handoffs/<task_id>.json`, and logs
-///    to `RunLog`.
-/// 5. Cleans up the worktree on every exit path.
-pub fn spawn_write_task_with_options(
-    mut req: WriteTaskRequest,
-    options: WriteTaskOptions,
-) -> Result<PersistedHandoff, OrchestratorError> {
-    if req.write_scope.is_empty() {
-        return Err(OrchestratorError::EmptyWriteScope);
-    }
-    req.repo_dir =
-        std::path::absolute(&req.repo_dir).map_err(|err| OrchestratorError::Io(err.to_string()))?;
-
-    let base_commit = read_ref(&req.repo_dir, &format!("{}^{{commit}}", req.base_ref))?
-        .ok_or_else(|| OrchestratorError::RefNotFound(req.base_ref.clone()))?;
-
-    let worker = WorktreeGuard::create(
-        &req.repo_dir,
-        worktree_path_for(&req.repo_dir, &req.task_id),
-        &req.task_id,
-        &base_commit,
-    )?;
-    let wt_path = &worker.worktree_path;
-
-    let mut pi_cfg = req
-        .pi_config
-        .unwrap_or_else(|| PiRpcConfig::default_pi(wt_path.clone(), false));
-    pi_cfg.cwd = wt_path.clone();
-
-    let mut sandbox = default_offline_config(wt_path, Some(git_common_dir(&req.repo_dir)?));
-    sandbox.allow_network = true;
-    sandbox.env_passthrough = [
-        "ANTHROPIC_API_KEY",
-        "OPENAI_API_KEY",
-        "GEMINI_API_KEY",
-        "GOOGLE_API_KEY",
-        "OPENROUTER_API_KEY",
-    ]
-    .into_iter()
-    .filter_map(|name| {
-        std::env::var(name)
-            .ok()
-            .map(|value| (name.to_string(), value))
-    })
-    .collect();
-    let pi_res = run_sandboxed_pi_prompt(&pi_cfg, &sandbox, req.task_id.as_str(), &req.goal)?;
-
-    let commit_msg = format!("verity candidate {}", req.task_id.as_str());
-    let candidate_commit = commit_worktree_changes(wt_path, &commit_msg)?;
-
-    let diff_paths = changed_paths(&req.repo_dir, &base_commit, &candidate_commit)?;
-    if let Err(scope_err) = check_scope(&diff_paths, &req.write_scope, &req.forbidden) {
-        if let Ok(log) = RunLog::open(&req.repo_dir) {
-            let _ = log.append_event(
-                req.task_id.as_str(),
-                "rejected_scope",
-                &scope_err.to_string(),
-            );
-        }
-        return Err(OrchestratorError::ScopeViolation(scope_err));
-    }
-
-    let mut changed_files = Vec::with_capacity(diff_paths.len());
-    for rel in &diff_paths {
-        let content = committed_text(&req.repo_dir, &candidate_commit, rel)?;
-        changed_files.push((rel.clone(), content));
-    }
-
-    let verdict = if !pi_res.settled {
-        inconclusive("worker exited before emitting agent_settled")
-    } else if options.run_live_verifier {
-        let verifier = WorktreeGuard::create(
-            &req.repo_dir,
-            req.repo_dir
-                .join(".verity/checker-worktrees")
-                .join(req.task_id.as_str()),
-            &req.task_id,
-            &candidate_commit,
-        )?;
-        let default_export = req.repo_dir.join("challenge.export");
-        execute_live_verifier(
-            &verifier.worktree_path,
-            req.verifier,
-            &changed_files,
-            options
-                .lean_challenge_export
-                .as_deref()
-                .unwrap_or(&default_export),
-        )
-    } else {
-        inconclusive("controller verification was disabled")
-    };
-
-    let back_translation = if pi_res.final_text.trim().is_empty() {
-        None
-    } else {
-        Some(pi_res.final_text)
-    };
-
-    let handoff = build_spec_handoff(
-        candidate_commit,
-        &changed_files,
-        req.verifier,
-        verdict,
-        back_translation,
-    );
-
-    let record = PersistedHandoff {
-        task_id: req.task_id.clone(),
-        base_commit,
-        verifier: req.verifier,
-        handoff,
-    };
-
-    write_handoff_atomic(&req.repo_dir, &record)?;
-
-    if let Ok(log) = RunLog::open(&req.repo_dir) {
-        let _ = log.append_event(
-            record.task_id.as_str(),
-            "handoff_ready",
-            &record.handoff.spec_digest.to_hex(),
-        );
-    }
-
-    Ok(record)
 }
 
 /// Loads a persisted `SpecHandoff` record from `<repo>/.verity/handoffs/<task_id>.json`.

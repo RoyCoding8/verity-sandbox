@@ -1,3 +1,4 @@
+import { parseDelegationResult, type DelegationRequest, type DelegationResult } from "../types/delegation";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
@@ -335,27 +336,11 @@ export interface HandoffView {
   readonly spec_digest: string;
 }
 
-export interface ReadOnlyResponse {
-  readonly summary: string;
-  readonly tool_calls: number;
-  readonly settled: boolean;
-}
-
 export interface MergeResponse {
   readonly status: string;
   readonly commit: string | null;
   readonly already_merged: boolean;
   readonly conflicts: readonly string[];
-}
-
-export interface SpawnWriteTaskInput {
-  readonly repo_path: string;
-  readonly task_id: string;
-  readonly base_ref: string;
-  readonly write_scope: readonly string[];
-  readonly forbidden?: readonly string[];
-  readonly verifier: string;
-  readonly goal: string;
 }
 
 export interface PiBootstrapData {
@@ -1406,27 +1391,6 @@ class BrowserPreviewRuntime {
     },
   ];
 
-  private handoffs: HandoffView[] = [
-    {
-      task_id: "task-safe-sub",
-      base_commit: "464af031234567890abcdef1234567890abcdef1",
-      verifier: "kani",
-      candidate_commit: "9c8f4b21e0a31234567890abcdef12345678d714",
-      changed_paths: ["crates/verity-core/src/scope.rs"],
-      extracted_spec: "pub fn check_scope(...) -> Result<(), ScopeError>",
-      back_translation: "check_scope accepts only non-empty diffs inside write_scope with zero forbidden matches.",
-      hygiene_clean: true,
-      hygiene_violations: [],
-      verdict: {
-        status: "pass",
-        reason: "All Kani assertions and cover! probes satisfied",
-        checks_passed: 4,
-        probes_satisfied: 3,
-      },
-      spec_digest: "9c8f4b21e0a3d714",
-    },
-  ];
-
   subscribe(listener: EventListener): UnlistenFn {
     this.listeners.add(listener);
     return () => {
@@ -2171,23 +2135,6 @@ class BrowserPreviewRuntime {
     return this.providers.length < before;
   }
 
-  listHandoffs(): readonly HandoffView[] {
-    return [...this.handoffs];
-  }
-
-  getHandoff(taskId: string): HandoffView {
-    const found = this.handoffs.find((h) => h.task_id === taskId);
-    if (!found) throw new Error(`Handoff '${taskId}' not found`);
-    return found;
-  }
-
-  listRunLog(): readonly string[] {
-    return [
-      `{"task_id":"task-safe-sub","kind":"awaiting_spec_review","detail":"9c8f4b21e0a3d714"}`,
-      `{"task_id":"audit-git-hooks","kind":"completed_readonly","detail":"ok"}`,
-    ];
-  }
-
   private updateSessionCount(sessionId: string): void {
     const count = (this.messagesBySession.get(sessionId) ?? []).length;
     this.sessions = this.sessions.map((s) =>
@@ -2624,57 +2571,44 @@ export const tauriApi = {
   // --- Verity Orchestration Commands (exact Rust commands in verity_bridge.rs) ---
   async listRunLog(repoPath: string): Promise<readonly string[]> {
     if (!isTauriRuntime()) {
-      return previewRuntime.listRunLog();
+      return [];
     }
     return invoke<string[]>("list_run_log", { repoPath });
   },
 
-  async runReadonlySubagent(repoPath: string, goal: string): Promise<ReadOnlyResponse> {
-    if (!isTauriRuntime()) {
-      return {
-        summary: `Preview read-only subagent completed goal: ${goal}`,
-        tool_calls: 3,
-        settled: true,
-      };
-    }
-    return invoke<ReadOnlyResponse>("run_readonly_subagent", { repoPath, goal });
+  async delegate(input: DelegationRequest): Promise<DelegationResult> {
+    if (!isTauriRuntime()) throw new Error("Native delegation is unavailable in browser preview. No worker or checker ran.");
+    return parseDelegationResult(await invoke<unknown>("delegate_subagent", { input }));
   },
 
-  async spawnWriteSubagent(input: SpawnWriteTaskInput): Promise<HandoffView> {
-    if (!isTauriRuntime()) {
-      return {
-        task_id: input.task_id,
-        base_commit: "464af031234567890abcdef1234567890abcdef1",
-        verifier: input.verifier,
-        candidate_commit: "7777777777777777777777777777777777777777",
-        changed_paths: [...input.write_scope],
-        extracted_spec: `// Preview spec for ${input.task_id}`,
-        back_translation: input.goal,
-        hygiene_clean: true,
-        hygiene_violations: [],
-        verdict: {
-          status: "pass",
-          reason: "Preview verifier passed",
-          checks_passed: 2,
-          probes_satisfied: 1,
-        },
-        spec_digest: "preview-digest-01",
-      };
-    }
-    return invoke<HandoffView>("spawn_write_subagent", { input });
+  async listDelegationResults(repoPath: string): Promise<DelegationResult[]> {
+    if (!isTauriRuntime()) return [];
+    const results = await invoke<unknown>("list_delegation_results", { repoPath });
+    if (!Array.isArray(results)) throw new Error("Invalid delegation result list");
+    return results.map(parseDelegationResult);
+  },
+
+  async cancelDelegation(repoPath: string, taskId: string): Promise<void> {
+    if (!isTauriRuntime()) throw new Error("Cancellation requires the native runtime");
+    await invoke<void>("cancel_delegation", { repoPath, taskId });
+  },
+
+  async cleanupDelegation(repoPath: string, taskId: string, expectedCandidate: string): Promise<DelegationResult> {
+    if (!isTauriRuntime()) throw new Error("Cleanup requires the native runtime");
+    const result = parseDelegationResult(await invoke<unknown>("cleanup_delegation", { repoPath, taskId, expectedCandidate }));
+    if (!result.cleaned_up || result.task_id !== taskId || result.candidate_commit !== expectedCandidate) throw new Error("Runtime did not confirm cleanup of the expected candidate");
+    return result;
   },
 
   async listHandoffs(repoPath: string): Promise<readonly HandoffView[]> {
     if (!isTauriRuntime()) {
-      return previewRuntime.listHandoffs();
+      return [];
     }
     return invoke<HandoffView[]>("list_handoffs", { repoPath });
   },
 
   async getHandoff(repoPath: string, taskId: string): Promise<HandoffView> {
-    if (!isTauriRuntime()) {
-      return previewRuntime.getHandoff(taskId);
-    }
+    if (!isTauriRuntime()) throw new Error("Formal handoff review requires the native runtime");
     return invoke<HandoffView>("get_handoff", { repoPath, taskId });
   },
 
@@ -2684,14 +2618,7 @@ export const tauriApi = {
     targetRef: string;
     approvedDigest: string;
   }): Promise<MergeResponse> {
-    if (!isTauriRuntime()) {
-      return {
-        status: "merged",
-        commit: "9c8f4b21e0a3d714",
-        already_merged: false,
-        conflicts: [],
-      };
-    }
+    if (!isTauriRuntime()) throw new Error("Merge approval requires the native runtime");
     return invoke<MergeResponse>("approve_and_merge_handoff", {
       repoPath: args.repoPath,
       taskId: args.taskId,

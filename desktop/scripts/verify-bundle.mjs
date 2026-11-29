@@ -31,5 +31,5 @@ const probe = spawnSync(cli[0], [], { encoding: "utf8", timeout: 10_000 });
 assert.ifError(probe.error);
 assert.equal(probe.status, 2, `Bundled CLI did not report usage: ${probe.stderr}`);
 const output = `${probe.stdout}\n${probe.stderr}`;
-for (const token of ["Verity v", "run-readonly", "spawn"]) assert.ok(output.includes(token), output);
+for (const token of ["Verity ", "delegate", "results", "cleanup"]) assert.ok(output.includes(token), output);
 console.log(`Verified native release bundle CLI and desktop siblings at ${dirname(cli[0])}`);
