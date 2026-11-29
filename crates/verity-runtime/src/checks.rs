@@ -310,7 +310,7 @@ fn command(program: &str, cwd: &Path) -> Command {
     command
 }
 
-fn node_path(path: &Path) -> PathBuf {
+fn external_native_path(path: &Path) -> PathBuf {
     #[cfg(windows)]
     if let Some(text) = path.to_str() {
         if let Some(unc) = text.strip_prefix(r"\\?\UNC\") {
@@ -321,6 +321,17 @@ fn node_path(path: &Path) -> PathBuf {
         }
     }
     path.to_path_buf()
+}
+
+fn tlc_model_command(project: &Path, jar: &Path, config: &Path, model: &Path) -> Command {
+    let mut command = command("java", &external_native_path(project));
+    command
+        .arg("-cp")
+        .arg(external_native_path(jar))
+        .args(["tlc2.TLC", "-workers", "1", "-config"])
+        .arg(external_native_path(config))
+        .arg(external_native_path(model));
+    command
 }
 
 fn run(context: &CheckRun<'_, '_>, command: &mut Command, stem: &str) -> Result<Capture, String> {
@@ -491,7 +502,7 @@ pub fn run_test(context: &CheckContext<'_>, check: &TestCheck, index: usize) -> 
             TestAdapter::Node => {
                 result.version = Some(version(
                     context,
-                    &node_path(&project),
+                    &external_native_path(&project),
                     "node",
                     &["--version"],
                     &format!("{stem}-version"),
@@ -499,9 +510,9 @@ pub fn run_test(context: &CheckContext<'_>, check: &TestCheck, index: usize) -> 
                 let script = context.evidence.join("test-node.mjs");
                 fs::write(&script, include_str!("../resources/test-node.mjs"))
                     .map_err(|e| e.to_string())?;
-                let mut cmd = command("node", &node_path(&project));
-                cmd.arg(node_path(&script))
-                    .args(targets.iter().map(|target| node_path(target)));
+                let mut cmd = command("node", &external_native_path(&project));
+                cmd.arg(external_native_path(&script))
+                    .args(targets.iter().map(|target| external_native_path(target)));
                 let output = run(context, &mut cmd, &stem)?;
                 let report: Value = serde_json::from_str(output.stdout.trim())
                     .map_err(|e| format!("malformed Node event report: {e}"))?;
@@ -579,18 +590,18 @@ pub fn run_test(context: &CheckContext<'_>, check: &TestCheck, index: usize) -> 
                     .map_err(|e| {
                         format!("unavailable: locked project does not contain Vitest: {e}")
                     })?;
-                let cli = node_path(&cli);
+                let cli = external_native_path(&cli);
                 result.version = Some(version(
                     context,
-                    &node_path(&project),
+                    &external_native_path(&project),
                     "node",
                     &[cli.to_str().ok_or("non-UTF8 Vitest path")?, "--version"],
                     &format!("{stem}-version"),
                 )?);
-                let mut cmd = command("node", &node_path(&project));
+                let mut cmd = command("node", &external_native_path(&project));
                 cmd.arg(cli)
                     .args(["run", "--reporter=json"])
-                    .args(targets.iter().map(|target| node_path(target)));
+                    .args(targets.iter().map(|target| external_native_path(target)));
                 let output = run(context, &mut cmd, &stem)?;
                 let value: Value = serde_json::from_str(output.stdout.trim())
                     .map_err(|e| format!("malformed Vitest JSON: {e}"))?;
@@ -1123,7 +1134,10 @@ pub fn run_formal(context: &CheckContext<'_>, check: &FormalCheck, index: usize)
                     .map_err(|_| "unavailable: VERITY_TLC_JAR is unset".to_string())?;
                 let help = run(
                     context,
-                    command("java", &project).args(["-cp", &jar, "tlc2.TLC", "-help"]),
+                    command("java", &external_native_path(&project))
+                        .arg("-cp")
+                        .arg(external_native_path(Path::new(&jar)))
+                        .args(["tlc2.TLC", "-help"]),
                     &format!("{stem}-version"),
                 )?;
                 result.version = Some(tlc_help_version(
@@ -1132,10 +1146,12 @@ pub fn run_formal(context: &CheckContext<'_>, check: &FormalCheck, index: usize)
                 )?);
                 let output = run(
                     context,
-                    command("java", &project)
-                        .args(["-cp", &jar, "tlc2.TLC", "-workers", "1", "-config"])
-                        .arg(inside(&project, config, false)?)
-                        .arg(inside(&project, model, false)?),
+                    &mut tlc_model_command(
+                        &project,
+                        Path::new(&jar),
+                        &inside(&project, config, false)?,
+                        &inside(&project, model, false)?,
+                    ),
                     &stem,
                 )?;
                 validate_tlc_capture(&output)?;
@@ -1499,7 +1515,7 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn node_paths_preserve_drive_and_unc_locations() {
+    fn external_native_paths_preserve_drive_and_unc_locations() {
         for (canonical, native) in [
             (
                 r"\\?\C:\project with spaces\cli.mjs",
@@ -1509,8 +1525,66 @@ mod tests {
             (r"C:\project\cli.mjs", r"C:\project\cli.mjs"),
             (r"\\server\share\cli.mjs", r"\\server\share\cli.mjs"),
         ] {
-            assert_eq!(node_path(Path::new(canonical)), Path::new(native));
+            assert_eq!(
+                external_native_path(Path::new(canonical)),
+                Path::new(native)
+            );
         }
+    }
+
+    #[test]
+    fn tlc_command_keeps_canonical_artifacts_and_native_filesystem_paths() {
+        let directory = evidence_directory();
+        let project = directory.join("project with spaces");
+        fs::create_dir_all(project.join("nested models")).unwrap();
+        for (path, content) in [
+            ("nested models/Counter.tla", "frozen model"),
+            ("nested models/Counter.cfg", "frozen config"),
+            ("tla tools.jar", "checker classpath"),
+        ] {
+            fs::write(project.join(path), content).unwrap();
+        }
+        let project = inside(&directory, "project with spaces", true).unwrap();
+        let config = inside(&project, "nested models/Counter.cfg", false).unwrap();
+        let model = inside(&project, "nested models/Counter.tla", false).unwrap();
+        let jar = inside(&project, "tla tools.jar", false).unwrap();
+        let command = tlc_model_command(&project, &jar, &config, &model);
+        assert_eq!(command.get_program(), "java");
+        let args: Vec<_> = command.get_args().collect();
+        assert_eq!(args.len(), 8);
+        for (index, expected) in [
+            (0, "-cp"),
+            (2, "tlc2.TLC"),
+            (3, "-workers"),
+            (4, "1"),
+            (5, "-config"),
+        ] {
+            assert_eq!(args[index], expected);
+        }
+        for (native, canonical) in [
+            (command.get_current_dir().unwrap(), project.as_path()),
+            (Path::new(args[1]), jar.as_path()),
+            (Path::new(args[6]), config.as_path()),
+            (Path::new(args[7]), model.as_path()),
+        ] {
+            assert!(native.is_absolute());
+            assert_eq!(native.canonicalize().unwrap(), canonical);
+            #[cfg(windows)]
+            {
+                assert!(canonical.to_str().unwrap().starts_with(r"\\?\"));
+                assert!(!native.to_str().unwrap().starts_with(r"\\?\"));
+            }
+        }
+        assert_eq!(
+            fs::read_to_string(Path::new(args[6])).unwrap(),
+            "frozen config"
+        );
+        assert_eq!(
+            fs::read_to_string(Path::new(args[7])).unwrap(),
+            "frozen model"
+        );
+        assert!(inside(&project, "../outside.tla", false).is_err());
+        fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]
