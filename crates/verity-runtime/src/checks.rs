@@ -1658,6 +1658,7 @@ mod tests {
         assert!(accept_counts(0, 0, 0, true).is_err());
         assert!(accept_counts(1, 0, 1, true).is_err());
         assert!(accept_counts(1, 1, 0, true).is_err());
+        assert!(accept_counts(1, 0, 0, false).is_err());
     }
 
     #[test]

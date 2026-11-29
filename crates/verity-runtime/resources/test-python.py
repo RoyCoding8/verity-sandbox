@@ -25,7 +25,7 @@ if adapter == "pytest":
         def pytest_runtest_logreport(self, report):
             if report.when == "call":
                 result["executed"] += 1
-                result["files"].append(os.path.realpath(report.location[0]))
+                result["files"].append(identity_path(report.location[0]))
             if report.failed:
                 result["failed"] += 1
             if report.skipped or hasattr(report, "wasxfail"):
@@ -43,7 +43,7 @@ else:
         spec.loader.exec_module(module)
         tests = unittest.defaultTestLoader.loadTestsFromModule(module)
         if tests.countTestCases():
-            result["files"].append(os.path.realpath(target))
+            result["files"].append(identity_path(target))
         suite.addTests(tests)
     class Reporter(unittest.TextTestResult):
         def startTest(self, test):
@@ -55,4 +55,4 @@ else:
     status = 0 if observed.wasSuccessful() else 1
 result["files"] = sorted(set(result["files"]))
 print("VERITY_RESULT=" + json.dumps(result), flush=True)
-sys.exit(status or int(not result["executed"] or bool(result["skipped"]) or any(os.path.realpath(t) not in result["files"] for t in targets)))
+sys.exit(status or int(not result["executed"] or bool(result["skipped"]) or any(identity_path(t) not in result["files"] for t in targets)))

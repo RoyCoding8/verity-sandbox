@@ -8,6 +8,16 @@ import { fileURLToPath } from 'node:url';
 import { candidateToolCalls, validateCandidateToolResults } from '../../../scripts/delegation-fixtures.mjs';
 
 const runner = fileURLToPath(new URL('../resources/test-node.mjs', import.meta.url));
+const pythonRunner = path.toNamespacedPath(fileURLToPath(new URL('../resources/test-python.py', import.meta.url)));
+const python = process.env.VERITY_PYTHON || (process.platform === 'win32' ? 'python' : 'python3');
+const allowed = new Set(['PATH', 'SYSTEMROOT', 'WINDIR', 'COMSPEC', 'PATHEXT', 'TEMP', 'TMP',
+  'TMPDIR', 'HOME', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA', 'CARGO_HOME', 'RUSTUP_HOME',
+  ...(process.platform === 'win32' ? ['PROGRAMFILES', 'PROGRAMFILES(X86)', 'PROGRAMDATA', 'ALLUSERSPROFILE'] : [])]);
+const pythonEnvironment = Object.fromEntries(Object.entries(process.env).filter(([key]) => allowed.has(key.toUpperCase())));
+Object.assign(pythonEnvironment, { NO_COLOR: '1', TERM: 'dumb', CI: '1' });
+const runPython = (cwd, adapter, files) => spawnSync(python, [pythonRunner, adapter, ...files], {
+  cwd, encoding: 'utf8', env: pythonEnvironment, timeout: 10000, windowsHide: true,
+});
 
 test('delegation fixture rejects failed, missing, reordered and extra tool results before claiming a commit', () => {
   const candidate = 'a'.repeat(40);
@@ -134,17 +144,9 @@ test('Node events distinguish actual cases, assertion failure, empty, skipped, a
 
 test('unittest case identities survive target grouping, order, and checkout location', () => {
   const directory = mkdtempSync(path.join(tmpdir(), 'verity-python-reporter-'));
-  const pythonRunner = path.toNamespacedPath(fileURLToPath(new URL('../resources/test-python.py', import.meta.url)));
-  const python = process.env.VERITY_PYTHON || (process.platform === 'win32' ? 'python' : 'python3');
-  const allowed = new Set(['PATH', 'SYSTEMROOT', 'WINDIR', 'COMSPEC', 'PATHEXT', 'TEMP', 'TMP',
-    'TMPDIR', 'HOME', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA', 'CARGO_HOME', 'RUSTUP_HOME']);
-  const environment = Object.fromEntries(Object.entries(process.env).filter(([key]) => allowed.has(key.toUpperCase())));
-  Object.assign(environment, { NO_COLOR: '1', TERM: 'dumb', CI: '1' });
   const targets = ['left/test_same.py', 'right/test_same.py'];
   const run = (cwd, files) => {
-    const output = spawnSync(python, [pythonRunner, 'unittest', ...files], {
-      cwd, encoding: 'utf8', env: environment, timeout: 10000, windowsHide: true,
-    });
+    const output = runPython(cwd, 'unittest', files);
     assert.equal(output.status, 0, output.stderr);
     const result = JSON.parse(output.stdout.split('VERITY_RESULT=')[1]);
     assert.equal(result.executed, files.length);
@@ -175,6 +177,65 @@ test('unittest case identities survive target grouping, order, and checkout loca
       assert.deepEqual(run(candidate, canonicalTargets), expected);
       assert.deepEqual(run(path.toNamespacedPath(candidate), canonicalTargets), expected);
       assert.deepEqual(run(path.toNamespacedPath(candidate), targets), expected);
+    }
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('pytest accepts canonical targets and keeps case IDs across checkout locations', () => {
+  const directory = mkdtempSync(path.join(tmpdir(), 'verity-pytest-reporter with spaces-'));
+  try {
+    for (const checkout of ['baseline', 'candidate']) {
+      const root = path.join(directory, checkout);
+      mkdirSync(root);
+      const file = path.join(root, 'test_required.py');
+      writeFileSync(file, 'def test_required():\n    assert 1 == 1\n');
+      const canonicalFile = path.toNamespacedPath(realpathSync.native(file));
+      for (const [cwd, target] of [[path.toNamespacedPath(root), canonicalFile],
+        [root, 'test_required.py'], [root, file]]) {
+        const output = runPython(cwd, 'pytest', [target]);
+        assert.equal(output.status, 0, `${output.stderr}\n${output.stdout}`);
+        const result = JSON.parse(output.stdout.split('VERITY_RESULT=')[1]);
+        assert.equal(result.executed, 1);
+        assert.equal(result.failed, 0);
+        assert.equal(result.skipped, 0);
+        assert.deepEqual(result.files.map(file => path.toNamespacedPath(realpathSync.native(file))), [canonicalFile]);
+        assert.deepEqual(result.case_ids, ['test_required.py::test_required']);
+      }
+    }
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('pytest rejects failures, zero cases, skipped or unexecuted targets, and nonzero session exit', () => {
+  const directory = mkdtempSync(path.join(tmpdir(), 'verity-pytest-rejection-'));
+  const cases = [
+    ['fail', 'def test_required():\n    assert False\n', 1, 1, 1, 0],
+    ['empty', '', 5, 0, 0, 0],
+    ['skip', 'import pytest\n@pytest.mark.skip\ndef test_required():\n    pass\n', 1, 0, 0, 1],
+    ['incomplete', 'def test_required():\n    pass\n', 1, 1, 0, 0],
+    ['exit', 'def test_required():\n    pass\n', 7, 1, 0, 0],
+  ];
+  try {
+    for (const [name, source, status, executed, failed, skipped] of cases) {
+      const root = path.join(directory, name);
+      mkdirSync(root);
+      const file = path.join(root, 'test_required.py');
+      writeFileSync(file, source);
+      const targets = [path.toNamespacedPath(file)];
+      if (name === 'incomplete') {
+        const empty = path.join(root, 'test_empty.py');
+        writeFileSync(empty, '');
+        targets.push(path.toNamespacedPath(empty));
+      }
+      if (name === 'exit') writeFileSync(path.join(root, 'conftest.py'),
+        'def pytest_sessionfinish(session):\n    session.exitstatus = 7\n');
+      const output = runPython(path.toNamespacedPath(root), 'pytest', targets);
+      assert.equal(output.status, status, `${name}: ${output.stderr}\n${output.stdout}`);
+      const result = JSON.parse(output.stdout.split('VERITY_RESULT=')[1]);
+      assert.deepEqual([result.executed, result.failed, result.skipped], [executed, failed, skipped], name);
     }
   } finally {
     rmSync(directory, { recursive: true, force: true });
