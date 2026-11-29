@@ -1138,7 +1138,7 @@ pub fn run_formal(context: &CheckContext<'_>, check: &FormalCheck, index: usize)
                         .arg(inside(&project, model, false)?),
                     &stem,
                 )?;
-                validate_tlc(&output.stdout, output.status.success())?;
+                validate_tlc_capture(&output)?;
                 result.executed = check.obligations.len();
             }
             FormalAdapter::Tlaps => {
@@ -1394,6 +1394,17 @@ fn tlc_help_version(output: &str, exit_code: Option<i32>) -> Result<String, Stri
     }
 }
 
+fn validate_tlc_capture(output: &Capture) -> Result<(), String> {
+    validate_tlc(&output.stdout, output.status.success()).map_err(|reason| {
+        format!(
+            "{reason} ({}); stdout (first 4096 chars): {}; stderr (first 4096 chars): {}",
+            output.status,
+            output.stdout.chars().take(4096).collect::<String>(),
+            output.stderr.chars().take(4096).collect::<String>()
+        )
+    })
+}
+
 pub fn validate_tlc(stdout: &str, success: bool) -> Result<(), String> {
     if !success
         || !stdout.contains("Model checking completed. No error has been found.")
@@ -1569,18 +1580,54 @@ mod tests {
             );
         }
         assert!(validate_tlc_obligations("INVARIANT TypeOK", &[]).is_err());
+    }
+
+    #[test]
+    fn tlc_requires_a_successful_nonempty_exhaustive_exploration() {
         let completed = "Model checking completed. No error has been found.\n";
-        assert!(validate_tlc(
-            &format!("{completed}2 states generated, 0 distinct states found"),
-            true
-        )
-        .is_err());
-        assert!(validate_tlc(
-            &format!("{completed}1,000 states generated, 1,000 distinct states found"),
-            true
-        )
-        .is_ok());
-        assert!(validate_tlc("1 distinct states found", true).is_err());
+        let verified = format!("{completed}1,000 states generated, 1,000 distinct states found");
+        assert!(validate_tlc(&verified, true).is_ok());
+        assert!(validate_tlc(&verified, false).is_err());
+        for output in [
+            String::new(),
+            completed.into(),
+            format!("{completed}2 states generated, 0 distinct states found"),
+            "1 distinct states found".into(),
+            "Error: Invariant TypeOK is violated.\n2 distinct states found".into(),
+        ] {
+            for success in [false, true] {
+                assert!(validate_tlc(&output, success).is_err(), "{output}");
+            }
+        }
+    }
+
+    #[test]
+    fn tlc_rejection_includes_status_and_bounded_checker_streams() {
+        #[cfg(unix)]
+        use std::os::unix::process::ExitStatusExt;
+        #[cfg(windows)]
+        use std::os::windows::process::ExitStatusExt;
+
+        let mut output = Capture {
+            status: std::process::ExitStatus::from_raw(0),
+            stdout: "Model checking completed. No error has been found.\n2 distinct states found"
+                .into(),
+            stderr: String::new(),
+        };
+        assert!(validate_tlc_capture(&output).is_ok());
+        output.status = std::process::ExitStatus::from_raw(256);
+        output.stderr = "checker error".into();
+        let reason = validate_tlc_capture(&output).unwrap_err();
+        assert!(reason.contains(&output.status.to_string()), "{reason}");
+        assert!(reason.contains(&output.stdout), "{reason}");
+        assert!(reason.contains(&output.stderr), "{reason}");
+        output.stdout = format!("{}stdout-omitted", "界".repeat(4096));
+        output.stderr = format!("{}stderr-omitted", "é".repeat(4096));
+        let reason = validate_tlc_capture(&output).unwrap_err();
+        assert!(reason.contains(&"界".repeat(4096)));
+        assert!(reason.contains(&"é".repeat(4096)));
+        assert!(!reason.contains("omitted"));
+        assert!(reason.chars().count() < 8500);
     }
 
     #[test]

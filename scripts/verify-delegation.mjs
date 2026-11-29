@@ -348,7 +348,8 @@ try {
   const evidence = {};
   if (scenario) {
     const directory = path.join(repo, ".git/verity-delegations", scenario.task_id);
-    for (const name of ["worker.jsonl", "worker.stderr", "result.json"]) {
+    for (const name of ["worker.jsonl", "worker.stderr", "result.json",
+      "formal-0-version.stdout", "formal-0-version.stderr", "formal-0.stdout", "formal-0.stderr"]) {
       const file = path.join(directory, name);
       if (existsSync(file)) evidence[name] = readFileSync(file, "utf8").slice(-8000);
     }
