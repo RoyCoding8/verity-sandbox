@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -183,21 +183,6 @@ function findPi() {
   throw new Error("Install Pi 1.5.2 or set VERITY_PI_CLI");
 }
 
-function windowsToolchainEvidence(taskId) {
-  const evidence = {};
-  if (process.platform !== "win32" || process.env.VERITY_WINDOWS_TOOLCHAIN_DIAGNOSTICS !== "1") return evidence;
-  const directory = path.join(repo, ".git/verity-delegations", taskId);
-  for (const phase of ["baseline-checks", "."]) {
-    const checks = path.join(directory, phase);
-    if (!existsSync(checks)) continue;
-    for (const name of readdirSync(checks).filter(name => /^test-\d+-\d+-list-toolchain\.json$/.test(name)).sort().slice(0, 2)) {
-      try { evidence[`${phase}/${name}`] = JSON.parse(readFileSync(path.join(checks, name), "utf8")); }
-      catch { evidence[`${phase}/${name}`] = { unreadable: true }; }
-    }
-  }
-  return evidence;
-}
-
 async function executeThroughExtension(request, env) {
   scenario = request;
   const probe = path.join(fixture, "main-probe.ts");
@@ -303,8 +288,6 @@ try {
     assert.equal(check.skipped, 0, check.id);
     assert.ok(check.case_ids.length > 0, `Missing executed case identities for ${check.id}`);
   }
-  const windowsToolchain = windowsToolchainEvidence(tested.task_id);
-  if (Object.keys(windowsToolchain).length) console.error(JSON.stringify({ windowsToolchain }));
   assert.equal(git(["rev-parse", "HEAD"], tested.worktree_path), tested.candidate_commit);
   assert.equal(readFileSync(path.join(tested.worktree_path, "src/value.mjs"), "utf8"), "export const value = 2;\n");
   const failed = await execute({ repo_path: repo, task_id: "tested-failure", goal: "Change value to 2 and commit. The required negative-control test must fail.", execution, mode: { kind: "tested", ...shared, acceptance: "negative-control test rejects the candidate", checks: [{ id: "negative", language: "javascript", adapter: "node", project_dir: ".", targets: ["tests/failing.test.mjs"], protected_paths: ["tests/failing.test.mjs", "package.json"] }] } }, env);
@@ -369,7 +352,6 @@ try {
       const file = path.join(directory, name);
       if (existsSync(file)) evidence[name] = readFileSync(file, "utf8").slice(-8000);
     }
-    Object.assign(evidence, windowsToolchainEvidence(scenario.task_id));
   }
   console.error(JSON.stringify({ status: "failed", platform: process.platform,
     task: scenario?.task_id, error: String(fixtureError || error), requests: requests.slice(-6), evidence }));

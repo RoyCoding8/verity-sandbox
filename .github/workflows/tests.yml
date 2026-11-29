@@ -73,7 +73,6 @@ jobs:
       - name: Verify real Pi delegation against an offline provider
         env:
           VERITY_TLC_JAR: ${{ runner.temp }}/tla2tools.jar
-          VERITY_WINDOWS_TOOLCHAIN_DIAGNOSTICS: ${{ runner.os == 'Windows' && '1' || '0' }}
         run: node scripts/verify-delegation.mjs
 
       - name: Qualify native TLC delegation

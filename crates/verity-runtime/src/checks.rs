@@ -310,112 +310,26 @@ fn command(program: &str, cwd: &Path) -> Command {
     command
 }
 
+fn node_path(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    if let Some(text) = path.to_str() {
+        if let Some(unc) = text.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{unc}"));
+        }
+        if let Some(native) = text.strip_prefix(r"\\?\") {
+            return PathBuf::from(native);
+        }
+    }
+    path.to_path_buf()
+}
+
 fn run(context: &CheckRun<'_, '_>, command: &mut Command, stem: &str) -> Result<Capture, String> {
-    let output = capture(
+    capture(
         command,
         &context.evidence.join(stem),
         context.remaining()?,
         context.cancelled,
-    )?;
-    #[cfg(windows)]
-    if command.get_program() == "cargo"
-        && command.get_args().any(|arg| arg == "--list")
-        && std::env::var("VERITY_WINDOWS_TOOLCHAIN_DIAGNOSTICS").as_deref() == Ok("1")
-    {
-        windows_toolchain_diagnostics(context, command, stem, &output);
-    }
-    Ok(output)
-}
-
-#[cfg(windows)]
-fn windows_toolchain_diagnostics(
-    context: &CheckRun<'_, '_>,
-    cargo: &Command,
-    stem: &str,
-    output: &Capture,
-) {
-    let env: BTreeMap<_, _> = cargo
-        .get_envs()
-        .filter_map(|(key, value)| value.map(|value| (key, value)))
-        .collect();
-    let vswhere = env
-        .get(std::ffi::OsStr::new("ProgramFiles(x86)"))
-        .or_else(|| env.get(std::ffi::OsStr::new("ProgramFiles")))
-        .map(|root| Path::new(root).join(r"Microsoft Visual Studio\Installer\vswhere.exe"))
-        .filter(|path| path.is_file());
-    let mut report = serde_json::json!({
-        "cargoStatus": output.status.code(),
-        "vswherePresent": vswhere.is_some(),
-    });
-    for (label, data_roots) in [("without-data-roots", false), ("cargo-environment", true)] {
-        let Some(vswhere) = &vswhere else {
-            report[label] = serde_json::json!({ "unavailable": "vswhere-missing" });
-            continue;
-        };
-        if !context
-            .remaining()
-            .is_ok_and(|time| time > Duration::from_secs(6))
-        {
-            report[label] = serde_json::json!({ "unavailable": "budget-or-cancelled" });
-            continue;
-        };
-        let mut probe = Command::new(vswhere);
-        probe
-            .env_clear()
-            .envs(&env)
-            .current_dir(cargo.get_current_dir().unwrap_or(context.checkout));
-        if !data_roots {
-            probe
-                .env_remove("ProgramData")
-                .env_remove("ALLUSERSPROFILE");
-        }
-        probe.args([
-            "-latest",
-            "-products",
-            "*",
-            "-requires",
-            "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
-            "-format",
-            "text",
-            "-nologo",
-        ]);
-        let evidence = context.evidence.join(format!("{stem}-{label}-vswhere"));
-        let started = Instant::now();
-        let observed = capture(
-            &mut probe,
-            &evidence,
-            Duration::from_secs(5),
-            context.cancelled,
-        );
-        report[label] = match observed {
-            Ok(observed) => serde_json::json!({
-                "status": observed.status.code(),
-                "instancePresent": observed.stdout.lines().any(|line| {
-                    line.strip_prefix("installationPath: ").is_some_and(|path| !path.trim().is_empty())
-                }),
-                "stderrPresent": !observed.stderr.is_empty(),
-            }),
-            Err(reason) => serde_json::json!({ "unavailable": match reason.as_str() {
-                "cancelled" => "cancelled",
-                "delegation wall-clock timeout" => "timeout",
-                _ if reason.starts_with("unavailable:") => "spawn",
-                _ => "capture",
-            }}),
-        };
-        report[label]["durationMs"] = serde_json::json!(started.elapsed().as_millis());
-        report[label]["programDataPresent"] =
-            serde_json::json!(data_roots && env.contains_key(std::ffi::OsStr::new("ProgramData")));
-        report[label]["allUsersProfilePresent"] = serde_json::json!(
-            data_roots && env.contains_key(std::ffi::OsStr::new("ALLUSERSPROFILE"))
-        );
-        for extension in ["stdout", "stderr"] {
-            let _ = fs::remove_file(evidence.with_extension(extension));
-        }
-    }
-    let _ = fs::write(
-        context.evidence.join(format!("{stem}-toolchain.json")),
-        report.to_string(),
-    );
+    )
 }
 
 fn version(
@@ -577,7 +491,7 @@ pub fn run_test(context: &CheckContext<'_>, check: &TestCheck, index: usize) -> 
             TestAdapter::Node => {
                 result.version = Some(version(
                     context,
-                    &project,
+                    &node_path(&project),
                     "node",
                     &["--version"],
                     &format!("{stem}-version"),
@@ -585,8 +499,9 @@ pub fn run_test(context: &CheckContext<'_>, check: &TestCheck, index: usize) -> 
                 let script = context.evidence.join("test-node.mjs");
                 fs::write(&script, include_str!("../resources/test-node.mjs"))
                     .map_err(|e| e.to_string())?;
-                let mut cmd = command("node", &project);
-                cmd.arg(script).args(&targets);
+                let mut cmd = command("node", &node_path(&project));
+                cmd.arg(node_path(&script))
+                    .args(targets.iter().map(|target| node_path(target)));
                 let output = run(context, &mut cmd, &stem)?;
                 let report: Value = serde_json::from_str(output.stdout.trim())
                     .map_err(|e| format!("malformed Node event report: {e}"))?;
@@ -664,15 +579,18 @@ pub fn run_test(context: &CheckContext<'_>, check: &TestCheck, index: usize) -> 
                     .map_err(|e| {
                         format!("unavailable: locked project does not contain Vitest: {e}")
                     })?;
+                let cli = node_path(&cli);
                 result.version = Some(version(
                     context,
-                    &project,
+                    &node_path(&project),
                     "node",
                     &[cli.to_str().ok_or("non-UTF8 Vitest path")?, "--version"],
                     &format!("{stem}-version"),
                 )?);
-                let mut cmd = command("node", &project);
-                cmd.arg(cli).args(["run", "--reporter=json"]).args(&targets);
+                let mut cmd = command("node", &node_path(&project));
+                cmd.arg(cli)
+                    .args(["run", "--reporter=json"])
+                    .args(targets.iter().map(|target| node_path(target)));
                 let output = run(context, &mut cmd, &stem)?;
                 let value: Value = serde_json::from_str(output.stdout.trim())
                     .map_err(|e| format!("malformed Vitest JSON: {e}"))?;
@@ -1513,6 +1431,75 @@ mod tests {
         ));
         fs::create_dir(&directory).unwrap();
         directory
+    }
+
+    #[test]
+    fn node_runner_checks_canonical_paths_and_keeps_case_identities() {
+        let directory = evidence_directory();
+        let checkout = directory.join("project with spaces");
+        let evidence = directory.join("evidence");
+        fs::create_dir_all(checkout.join("tests")).unwrap();
+        fs::create_dir(&evidence).unwrap();
+        let checkout = checkout.canonicalize().unwrap();
+        let evidence = evidence.canonicalize().unwrap();
+        let cancelled = AtomicBool::new(false);
+        let context = CheckContext {
+            repo: &checkout,
+            checkout: &checkout,
+            evidence: &evidence,
+            timeout: Duration::from_secs(15),
+            cancelled: &cancelled,
+        };
+        let check = TestCheck {
+            id: "canonical-node".into(),
+            language: Language::JavaScript,
+            adapter: TestAdapter::Node,
+            project_dir: ".".into(),
+            targets: vec!["tests/required test.cjs".into()],
+            protected_paths: vec![],
+        };
+        for (body, expected) in [
+            ("test('required', () => {});", CheckingOutcome::Passed),
+            (
+                "test('required', () => {throw Error('counterexample')});",
+                CheckingOutcome::Failed,
+            ),
+        ] {
+            fs::write(
+                checkout.join("tests/required test.cjs"),
+                format!("const {{test}} = require('node:test'); {body}\n"),
+            )
+            .unwrap();
+            let result = run_test(&context, &check, 0);
+            assert_eq!(result.outcome, expected, "{result:?}");
+            assert_eq!(result.executed, 1, "{result:?}");
+            assert_eq!(
+                result.failed,
+                usize::from(expected == CheckingOutcome::Failed)
+            );
+            assert_eq!(result.skipped, 0);
+            assert_eq!(
+                result.case_ids,
+                vec![r#"["tests/required test.cjs","required"]"#]
+            );
+        }
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn node_paths_preserve_drive_and_unc_locations() {
+        for (canonical, native) in [
+            (
+                r"\\?\C:\project with spaces\cli.mjs",
+                r"C:\project with spaces\cli.mjs",
+            ),
+            (r"\\?\UNC\server\share\cli.mjs", r"\\server\share\cli.mjs"),
+            (r"C:\project\cli.mjs", r"C:\project\cli.mjs"),
+            (r"\\server\share\cli.mjs", r"\\server\share\cli.mjs"),
+        ] {
+            assert_eq!(node_path(Path::new(canonical)), Path::new(native));
+        }
     }
 
     #[test]
