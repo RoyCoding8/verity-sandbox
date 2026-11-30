@@ -257,6 +257,42 @@ fn tool_text(reply: &JsonValue, is_error: bool) -> &str {
 }
 
 #[test]
+fn current_mcp_delegate_refuses_executable_and_checker_command_before_launch() {
+    let temp = TempDir::new("mcp-delegate-reject");
+    git(&temp.0, &["init", "-b", "main"]);
+    fs::write(temp.0.join("index.mjs"), "export {};\n").unwrap();
+    let base = commit_worktree_changes(&temp.0, "base").unwrap();
+    let repo = escape_json_string(temp.0.to_str().unwrap());
+    let requests = [
+        ("pi_bin", r#","pi_bin":"unexpected-worker""#, ""),
+        ("command", "", r#","command":["unexpected-checker"]"#),
+    ]
+    .map(|(field, request_extra, check_extra)| {
+        let id = if field == "pi_bin" { 1 } else { 2 };
+        call(id, "verity_delegate", &format!(
+            r#"{{"repo_path":{repo},"task_id":"refused-{id}","goal":"verify the committed fixture",
+            "execution":{{"provider":"openai","model":"fixture","max_tool_calls":1,"timeout_secs":5}},
+            "mode":{{"kind":"tested","base_ref":"HEAD","write_scope":["index.mjs"],"forbidden":[],
+            "acceptance":"fixed Node check","checks":[{{"id":"check","language":"javascript","adapter":"node",
+            "project_dir":".","targets":["index.mjs"]{check_extra}}}]}}{request_extra}}}"#
+        ))
+        .replace('\n', "")
+    });
+    let replies = mcp_exchange(&requests);
+    assert_eq!(replies.len(), 2);
+    for (reply, field) in replies.iter().zip(["pi_bin", "command"]) {
+        let message = tool_text(reply, true);
+        assert!(
+            message.contains(&format!("unknown field `{field}`")),
+            "{message}"
+        );
+    }
+    assert!(!temp.0.join(".git/verity-delegations").exists());
+    assert!(!temp.0.join(".verity/worktrees").exists());
+    assert_eq!(read_ref(&temp.0, "HEAD").unwrap(), Some(base));
+}
+
+#[test]
 fn mcp_stdio_routes_protocol_and_tool_errors_and_continues_after_invalid_input() {
     let temp = TempDir::new("mcp");
     let repo = escape_json_string(temp.0.to_str().unwrap());
