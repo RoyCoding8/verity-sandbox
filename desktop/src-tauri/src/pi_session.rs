@@ -2762,7 +2762,7 @@ done
         let writer = sup.clone();
         let (write_tx, write_rx) = mpsc::channel();
         std::thread::spawn(move || {
-            let _ = write_tx.send(writer.prompt(&"x".repeat(1024 * 1024), vec![]));
+            let _ = write_tx.send(writer.prompt("x".repeat(1024 * 1024), vec![]));
         });
         assert!(matches!(
             write_rx.recv_timeout(Duration::from_millis(200)),

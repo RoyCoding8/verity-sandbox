@@ -7,6 +7,8 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
+#[cfg(target_os = "macos")]
+const EPERM: i32 = 1;
 
 pub(crate) struct Deadline {
     started: Instant,
@@ -74,7 +76,20 @@ impl ProcessTree {
     }
 
     pub fn stop(&mut self, until: Instant) -> io::Result<ExitStatus> {
+        #[cfg(not(target_os = "macos"))]
         self.signal_tree()?;
+        #[cfg(target_os = "macos")]
+        loop {
+            match self.signal_tree() {
+                Ok(()) => break,
+                // A dying process can be excluded from group signalling before it
+                // becomes waitable. Retry under the same cleanup deadline.
+                Err(error) if error.raw_os_error() == Some(EPERM) && Instant::now() < until => {
+                    pause_until(until, "process tree did not stop")?;
+                }
+                Err(error) => return Err(error),
+            }
+        }
         loop {
             if let Some(status) = self.child.try_wait()? {
                 #[cfg(unix)]
@@ -101,8 +116,6 @@ impl ProcessTree {
             if unsafe { kill(-pid, 9) } != 0 {
                 let error = io::Error::last_os_error();
                 const ESRCH: i32 = 3;
-                #[cfg(target_os = "macos")]
-                const EPERM: i32 = 1;
                 let already_exited = error.raw_os_error() == Some(ESRCH);
                 // XNU reports EPERM if an existing group contains only zombies.
                 #[cfg(target_os = "macos")]
