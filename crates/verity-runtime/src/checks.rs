@@ -1110,7 +1110,7 @@ pub fn run_formal(context: &CheckContext<'_>, check: &FormalCheck, index: usize)
                             Ok(_) => verified_count += 1,
                             Err(err @ VerusValidationError::ErrorsReported(_)) => {
                                 return Err(format!(
-                                    "Verus obligation {} failed in {}: {err}",
+                                    "Verus rejected the obligation {} in {}: {err}",
                                     obligation.name, check.targets[target_number],
                                 ));
                             }

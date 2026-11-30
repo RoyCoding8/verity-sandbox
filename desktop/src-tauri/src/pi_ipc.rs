@@ -6427,7 +6427,7 @@ done
         fs::write(&victim_file, "{}\n").unwrap();
 
         let store_path = dir.join("providers.json");
-        let victim_escaped = victim_file.to_string_lossy().replace('\\', "\\\\");
+        let victim_escaped = victim_file.to_string_lossy().replace('\\', "/");
         let script = format!(
             r#"
 cur_id="victim-sess"
