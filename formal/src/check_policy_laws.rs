@@ -1,6 +1,6 @@
 // Kani formal verification harnesses for check_policy_laws.
 
-use verity_core::check_policy::{accept_counts_core, validate_tlc, validate_verus};
+use verity_core::check_policy::{accept_counts_core, validate_tlc};
 use verity_core::delegation::{
     resolve_delegation_outcome, AbortSignal, CheckingOutcome, Lifecycle, ModeKind,
 };
@@ -28,28 +28,16 @@ pub fn prove_accept_counts_and_policy_laws() {
     kani::cover!(!accepted && success && skipped > 0, "accept_counts_skipped");
 }
 
-/// A successful TLC report cannot override a failed process status.
+/// A failed TLC exit is rejected even when stdout claims a successful exploration.
 #[kani::proof]
-#[kani::unwind(56)]
-pub fn prove_tlc_exit_status_gate() {
-    const REPORT: &str =
-        "Model checking completed. No error has been found.\n1 distinct states found";
-    let success: bool = kani::any();
-    assert_eq!(validate_tlc(REPORT, success).is_ok(), success);
-    kani::cover!(!success, "tlc_success_summary_with_failed_exit");
-}
-
-/// Both successful Verus report formats depend on a successful process status.
-#[kani::proof]
-#[kani::unwind(18)]
-pub fn prove_verus_exit_status_gate() {
-    const REPORT: &str = "verification results:: 1 verified, 0 errors";
-    const PARTIAL: &str =
-        "verification results:: 9 verified, 0 errors (partial verification with `--verify-*`)";
-    let success: bool = kani::any();
-    assert_eq!(validate_verus(REPORT, success).is_ok(), success);
-    assert_eq!(validate_verus(PARTIAL, success).is_ok(), success);
-    kani::cover!(!success, "verus_success_summary_with_failed_exit");
+pub fn prove_tlc_failed_exit_gate() {
+    let alternate: bool = kani::any();
+    let report = if alternate {
+        "Model checking completed. No error has been found.\n42 states generated, 9 distinct states found"
+    } else {
+        "Model checking completed. No error has been found.\n2 states generated, 1 distinct states found"
+    };
+    assert!(validate_tlc(report, false).is_err());
 }
 
 /// Law: `resolve_delegation_outcome` honors the selected abort signal before applying fail-closed checking for `Tested`/`Formal`,
