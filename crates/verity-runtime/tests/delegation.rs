@@ -3,6 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use verity_core::delegation::*;
 use verity_runtime::delegation::{
     candidate_ref, cleanup, delegate_with_options, list_results, DelegateOptions,
@@ -820,13 +821,14 @@ fn controller_rejects_added_hooks_in_tested_and_formal_modes_before_checking() {
 #[test]
 fn delegation_spends_one_wall_clock_budget_across_baseline_and_worker() {
     let repo = Repository::new();
-    fs::write(repo.0.join("tests/value.test.mjs"), "import {test} from 'node:test'; import assert from 'node:assert/strict'; import {value} from '../src/value.mjs'; test('required value', async () => { await new Promise(resolve => setTimeout(resolve, 550)); assert.equal(value,2); });\n").unwrap();
+    fs::write(repo.0.join("tests/value.test.mjs"), "import {test} from 'node:test'; import assert from 'node:assert/strict'; import {value} from '../src/value.mjs'; test('required value', async () => { await new Promise(resolve => setTimeout(resolve, 4500)); assert.equal(value,2); });\n").unwrap();
     commit_worktree_changes(&repo.0, "baseline with bounded test duration").unwrap();
     let mut request = repo.request("shared-budget", "tested");
-    request.execution.timeout_secs = 1;
+    request.execution.timeout_secs = 8;
     let result = delegate_with_options(request, options("budget")).unwrap();
     assert_eq!(result.lifecycle, Lifecycle::TimedOut, "{result:?}");
     assert_eq!(result.checking, CheckingOutcome::Failed);
+    assert_eq!(result.reason, "worker timed out");
     assert!(result.worktree_path.is_some());
 }
 
@@ -1079,6 +1081,109 @@ fn authoritative_untracked_artifacts_cannot_bypass_formal_hygiene() {
     assert_eq!(result.outcome, CheckingOutcome::Failed);
 }
 
+fn wait_for_cancellation_point(coordinate: &Path) {
+    let until = Instant::now() + Duration::from_secs(10);
+    while !coordinate.is_file() {
+        assert!(
+            Instant::now() < until,
+            "fixture did not reach {}",
+            coordinate.display()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn cancellation_during_git_preflight_records_cancelled_outcome() {
+    let repo = Repository::new();
+    fs::write(
+        repo.0.join(".gitattributes"),
+        "src/value.mjs filter=verity-slow\n",
+    )
+    .unwrap();
+    commit_worktree_changes(&repo.0, "configure a slow checkout filter").unwrap();
+    let ready = repo.0.join(".git/git-filter-ready");
+    let filter = repo.0.join(".git/smudge.cjs");
+    fs::write(
+        &filter,
+        format!(
+            "require('node:fs').writeFileSync({}, 'ready'); setTimeout(() => process.exit(1), 12000);",
+            serde_json::to_string(&ready).unwrap()
+        ),
+    )
+    .unwrap();
+    let command = format!("node \"{}\"", filter.to_string_lossy().replace('\\', "/"));
+    for (key, value) in [
+        ("filter.verity-slow.smudge", command.as_str()),
+        ("filter.verity-slow.required", "true"),
+    ] {
+        assert!(run_git(&repo.0, &["config", key, value])
+            .unwrap()
+            .status
+            .success());
+    }
+    let request = repo.request("cancel-git-preflight", "tested");
+    let options = options("pass");
+    let cancelled = options.cancelled.clone();
+    let (done, result) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = done.send(delegate_with_options(request, options));
+    });
+    wait_for_cancellation_point(&ready);
+    cancelled.store(true, Ordering::Relaxed);
+    let result = result
+        .recv_timeout(Duration::from_secs(6))
+        .expect("Git kept running after cancellation")
+        .unwrap();
+    assert_eq!(result.lifecycle, Lifecycle::Cancelled);
+    let stored = verity_runtime::delegation::load_result(&repo.0, "cancel-git-preflight").unwrap();
+    assert_eq!(stored.lifecycle, Lifecycle::Cancelled);
+    assert_eq!(stored.reason, "cancelled");
+}
+
+#[test]
+fn cancellation_removes_the_live_checker_worktree() {
+    let repo = Repository::new();
+    let ready = repo.0.join(".git/checker-ready");
+    fs::write(
+        repo.0.join("tests/value.test.mjs"),
+        format!(
+            "import {{test}} from 'node:test'; import assert from 'node:assert/strict';\n\
+             import {{writeFileSync}} from 'node:fs'; import {{value}} from '../src/value.mjs';\n\
+             test('required value', () => {{\n\
+                if (value === 2) {{ writeFileSync({}, 'ready'); return new Promise(resolve => setTimeout(resolve, 12000)); }}\n\
+                assert.equal(value, 2);\n\
+             }});",
+            serde_json::to_string(&ready).unwrap()
+        ),
+    )
+    .unwrap();
+    commit_worktree_changes(&repo.0, "block the candidate checker").unwrap();
+    let task = "cancel-checker";
+    let checker = repo.0.join(".verity/checker-worktrees").join(task);
+    let request = repo.request(task, "tested");
+    let options = options("pass");
+    let cancelled = options.cancelled.clone();
+    let (done, result) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = done.send(delegate_with_options(request, options));
+    });
+    wait_for_cancellation_point(&ready);
+    assert!(checker.is_dir());
+    cancelled.store(true, Ordering::Relaxed);
+    let result = result
+        .recv_timeout(Duration::from_secs(6))
+        .expect("checker cleanup hung")
+        .unwrap();
+    assert_eq!(result.lifecycle, Lifecycle::Cancelled);
+    assert!(!checker.exists(), "cancelled checker worktree was retained");
+    let listed = run_git(&repo.0, &["worktree", "list", "--porcelain"]).unwrap();
+    assert!(listed.status.success());
+    assert!(!String::from_utf8_lossy(&listed.stdout)
+        .replace('\\', "/")
+        .contains("/checker-worktrees/cancel-checker"));
+}
+
 #[test]
 fn native_failures_retain_work_and_never_become_checked_passes() {
     let repo = Repository::new();
@@ -1102,9 +1207,10 @@ fn native_failures_retain_work_and_never_become_checked_passes() {
     assert!(unchecked.checks.is_empty());
     assert!(unchecked.checked_commit.is_none());
     let mut timeout = repo.request("timeout", "tested");
-    timeout.execution.timeout_secs = 1;
+    timeout.execution.timeout_secs = 8;
     let result = delegate_with_options(timeout, options("timeout")).unwrap();
     assert_eq!(result.lifecycle, Lifecycle::TimedOut, "{}", result.reason);
+    assert_eq!(result.reason, "worker timed out");
     assert!(Path::new(result.worktree_path.as_ref().unwrap()).exists());
     let cancelled = options("pass");
     cancelled
@@ -1112,5 +1218,5 @@ fn native_failures_retain_work_and_never_become_checked_passes() {
         .store(true, std::sync::atomic::Ordering::Relaxed);
     let result = delegate_with_options(repo.request("cancelled", "tested"), cancelled).unwrap();
     assert_eq!(result.lifecycle, Lifecycle::Cancelled);
-    assert!(Path::new(result.worktree_path.as_ref().unwrap()).exists());
+    assert!(result.worktree_path.is_none());
 }

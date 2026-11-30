@@ -4261,6 +4261,7 @@ name = "verity-runtime"
 version = "0.3.0"
 dependencies = [
  "serde_json",
+ "toml 0.8.2",
  "verity-core",
 ]
 

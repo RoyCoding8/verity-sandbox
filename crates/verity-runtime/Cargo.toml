@@ -8,3 +8,4 @@ description = "Native Pi delegation, retained Git worktrees, independent checks,
 [dependencies]
 verity-core = { path = "../verity-core" }
 serde_json = "1"
+toml = { version = "=0.8.2", default-features = false, features = ["parse"] }

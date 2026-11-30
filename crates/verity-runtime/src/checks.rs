@@ -548,7 +548,7 @@ pub fn run_test(context: &CheckContext<'_>, check: &TestCheck, index: usize) -> 
             if check.targets.is_empty() {
                 return Err("Cargo test check requires at least one target".into());
             }
-            let targets = resolve_cargo_targets(context, &project, check, &stem)?;
+            let targets = resolve_cargo_targets(context.checkout, &project, &check.targets)?;
             if targets.paths.iter().any(Option::is_none) {
                 return Err("Cargo test target source is missing".into());
             }
@@ -774,7 +774,6 @@ pub fn run_test(context: &CheckContext<'_>, check: &TestCheck, index: usize) -> 
 pub(crate) fn baseline_cargo_targets(
     context: &CheckContext<'_>,
     check: &TestCheck,
-    index: usize,
 ) -> Result<Vec<Option<String>>, String> {
     let project = context
         .checkout
@@ -783,13 +782,7 @@ pub(crate) fn baseline_cargo_targets(
         return Ok(vec![None; check.targets.len()]);
     }
     let project = inside(context.checkout, &check.project_dir, true)?;
-    resolve_cargo_targets(
-        &CheckRun::new(context),
-        &project,
-        check,
-        &format!("cargo-{index}"),
-    )
-    .map(|targets| targets.paths)
+    resolve_cargo_targets(context.checkout, &project, &check.targets).map(|targets| targets.paths)
 }
 
 struct CargoTargets {
@@ -798,59 +791,91 @@ struct CargoTargets {
 }
 
 fn resolve_cargo_targets(
-    context: &CheckRun<'_, '_>,
+    checkout: &Path,
     project: &Path,
-    check: &TestCheck,
-    stem: &str,
+    targets: &[String],
 ) -> Result<CargoTargets, String> {
-    let root = context.checkout.canonicalize().map_err(|e| e.to_string())?;
+    let reject = |reason: &str| format!("Cargo test manifest rejected: {reason}");
+    let root = checkout.canonicalize().map_err(|e| e.to_string())?;
     let manifest = inside(project, "Cargo.toml", false)?;
-    let output = run(
-        context,
-        command(
-            &python_program(context.checkout)?,
-            &external_native_path(project),
-        )
-        .args([
-            "-I",
-            "-S",
-            "-c",
-            include_str!("../resources/test-cargo-contract.py"),
-        ])
-        .arg(external_native_path(&manifest))
-        .args(&check.targets),
-        &format!("{stem}-manifest"),
-    )?;
-    if !output.status.success() {
-        return Err(format!(
-            "Cargo test manifest rejected: {}",
-            output.stderr.trim()
-        ));
-    }
-    let (package, paths): (String, Vec<Option<String>>) =
-        serde_json::from_str(&output.stdout).map_err(|error| error.to_string())?;
-    if paths.len() != check.targets.len() {
-        return Err("Cargo test manifest did not resolve every target".into());
-    }
-    let paths = paths
-        .into_iter()
-        .map(|path| {
-            path.map(|path| {
-                let resolved = project
-                    .join(path)
-                    .canonicalize()
-                    .map_err(|e| e.to_string())?;
-                let relative = resolved
-                    .strip_prefix(&root)
-                    .map_err(|_| "Cargo test target escapes checkout")?;
-                let text = relative
-                    .to_str()
-                    .ok_or("non-UTF-8 Cargo target")?
-                    .replace('\\', "/");
-                RelPath::parse(&text).map_err(|e| e.to_string())?;
-                Ok(text)
-            })
-            .transpose()
+    let config = fs::read_to_string(manifest)
+        .map_err(|error| reject(&error.to_string()))?
+        .parse::<toml::Table>()
+        .map_err(|error| reject(&error.to_string()))?;
+    let package = config
+        .get("package")
+        .and_then(toml::Value::as_table)
+        .ok_or_else(|| reject("Cargo test checks require a package manifest"))?
+        .get("name")
+        .and_then(toml::Value::as_str)
+        .ok_or_else(|| reject("Cargo package name must be a string"))?
+        .to_owned();
+
+    let test_entries = match config.get("test") {
+        Some(value) => value
+            .as_array()
+            .ok_or_else(|| reject("Cargo test targets must be an array of tables"))?
+            .as_slice(),
+        None => &[],
+    };
+    let paths = targets
+        .iter()
+        .map(|target| {
+            let (entry, mut candidates) = if target == "lib" {
+                (config.get("lib"), vec!["src/lib.rs".to_owned()])
+            } else {
+                let name = target.strip_prefix("test:").unwrap_or(target);
+                let mut entries = test_entries
+                    .iter()
+                    .filter(|entry| entry.get("name").and_then(toml::Value::as_str) == Some(name));
+                let entry = entries.next();
+                if entries.next().is_some() {
+                    return Err(reject(&format!("ambiguous test target: {target}")));
+                }
+                (
+                    entry,
+                    vec![format!("tests/{name}.rs"), format!("tests/{name}/main.rs")],
+                )
+            };
+            if let Some(entry) = entry {
+                let entry = entry
+                    .as_table()
+                    .ok_or_else(|| reject(&format!("Cargo target must be a table: {target}")))?;
+                if entry
+                    .get("harness")
+                    .is_some_and(|value| value.as_bool() != Some(true))
+                {
+                    return Err(reject(&format!(
+                        "custom Cargo test harness is unsupported: {target}"
+                    )));
+                }
+                if let Some(path) = entry.get("path") {
+                    candidates = vec![path
+                        .as_str()
+                        .ok_or_else(|| {
+                            reject(&format!("Cargo target path must be a string: {target}"))
+                        })?
+                        .to_owned()];
+                }
+            }
+
+            let Some(path) = candidates
+                .into_iter()
+                .map(|path| project.join(path))
+                .find(|path| path.is_file())
+            else {
+                return Ok(None);
+            };
+            let resolved = path.canonicalize().map_err(|e| e.to_string())?;
+            let relative = resolved
+                .strip_prefix(&root)
+                .map_err(|_| "Cargo test target escapes checkout")?;
+            let text = relative
+                .to_str()
+                .ok_or("non-UTF-8 Cargo target")?
+                .replace('\\', "/");
+            RelPath::parse(&text).map_err(|e| e.to_string())?;
+            Ok(Some(text))
         })
         .collect::<Result<_, String>>()?;
     Ok(CargoTargets { package, paths })
@@ -1746,6 +1771,79 @@ mod tests {
         assert_eq!(skipped.executed, 0);
         assert_eq!(skipped.skipped, 1);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cargo_resolves_manifest_without_python() {
+        const CHILD: &str = "VERITY_TEST_CARGO_NO_PYTHON";
+        if std::env::var_os(CHILD).is_none() {
+            let exe = std::env::current_exe().unwrap();
+            let output = Command::new(&exe)
+                .args([
+                    "--exact",
+                    "checks::tests::cargo_resolves_manifest_without_python",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env("VERITY_PYTHON", exe.with_extension("missing-python"))
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr),
+            );
+            return;
+        }
+
+        let checkout = evidence_directory();
+        for path in [
+            "src/lib.rs",
+            "tests/flat.rs",
+            "tests/nested/main.rs",
+            "custom.rs",
+        ] {
+            let path = checkout.join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, "").unwrap();
+        }
+        let manifest = checkout.join("Cargo.toml");
+        fs::write(
+            &manifest,
+            "[package]\nname = 'fixture'\n[[test]]\nname = 'custom'\npath = 'custom.rs'\n",
+        )
+        .unwrap();
+        let cancelled = AtomicBool::new(false);
+        let context = CheckContext {
+            repo: &checkout,
+            checkout: &checkout,
+            evidence: &checkout,
+            timeout: Duration::from_secs(5),
+            cancelled: &cancelled,
+        };
+        let check = TestCheck {
+            id: "cargo".into(),
+            language: Language::Rust,
+            adapter: TestAdapter::Cargo,
+            project_dir: ".".into(),
+            targets: ["lib", "test:flat", "test:nested", "test:custom"]
+                .map(str::to_owned)
+                .into(),
+            protected_paths: vec![],
+        };
+        let resolved = baseline_cargo_targets(&context, &check).unwrap();
+        assert_eq!(
+            resolved,
+            [
+                "src/lib.rs",
+                "tests/flat.rs",
+                "tests/nested/main.rs",
+                "custom.rs"
+            ]
+            .map(|path| Some(path.to_owned())),
+        );
+        fs::remove_dir_all(checkout).unwrap();
     }
 
     #[test]
