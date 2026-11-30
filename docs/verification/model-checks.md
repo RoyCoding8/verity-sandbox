@@ -40,7 +40,7 @@ The formal workflow runs `cargo kani -p verity-formal` using Kani 0.68.0.
 | Harness | Domain | Mutation exposed by the assertion |
 |---|---|---|
 | `prove_restore_policy_laws` | Two three-byte paths over a, b, slash and backslash | Component equality alone returns false for `/a/` vs. `a/b`. |
-| `prove_accept_counts_and_policy_laws` | Both process statuses, arbitrary count inputs, a symbolic choice of two successful summaries | Ignoring the failed status would accept a syntactically valid summary on the failed-exit branch. |
+| `prove_accept_counts_and_policy_laws`, `prove_tlc_exit_status_gate`, `prove_verus_exit_status_gate` | Both process statuses, arbitrary runner counts, and successful TLC and full/partial Verus reports | Ignoring the failed status would accept a syntactically valid summary on the failed-exit branch. |
 | `prove_provider_url_injection_and_scheme_laws` | Arbitrary inputs through 24 bytes, with a DNS-plus-port and an IPv6-plus-port acceptance assertion | A ten-byte URL cap would reject `https://api.example:443` and `https://[::1]:443`. |
 | `prove_json_number_serialization_and_escape_laws`, `prove_json_serializer_output` | Symbolic scalar classification and sampled production serialization of escapes, scalars and array punctuation | Emitting newline for tab, altering the fraction, or changing array punctuation disagrees with the expected serialized output. |
 

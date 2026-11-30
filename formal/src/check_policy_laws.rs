@@ -6,10 +6,8 @@ use verity_core::delegation::{
 };
 
 /// Law: `accept_counts_core` accepts if and only if process succeeded, at least
-/// one test executed, zero failed, and zero were skipped. Policy validators
-/// never accept a failed process status.
+/// one test executed, zero failed, and zero were skipped.
 #[kani::proof]
-#[kani::unwind(120)]
 pub fn prove_accept_counts_and_policy_laws() {
     let executed: usize = kani::any();
     let failed: usize = kani::any();
@@ -28,22 +26,30 @@ pub fn prove_accept_counts_and_policy_laws() {
     );
     kani::cover!(!accepted && success && failed > 0, "accept_counts_failed");
     kani::cover!(!accepted && success && skipped > 0, "accept_counts_skipped");
+}
 
-    let alternate_report: bool = kani::any();
-    let (verus, tlc) = if alternate_report {
-        (
-            "verification results:: 9 verified, 0 errors (partial verification with `--verify-*`)",
-            "Model checking completed. No error has been found.\n60 states generated, 9 distinct states found",
-        )
-    } else {
-        (
-            "verification results:: 1 verified, 0 errors",
-            "Model checking completed. No error has been found.\n2 states generated, 1 distinct states found",
-        )
-    };
-    assert_eq!(validate_verus(verus, success).is_ok(), success);
-    assert_eq!(validate_tlc(tlc, success).is_ok(), success);
-    kani::cover!(!success, "success_summary_with_failed_exit");
+/// A successful TLC report cannot override a failed process status.
+#[kani::proof]
+#[kani::unwind(56)]
+pub fn prove_tlc_exit_status_gate() {
+    const REPORT: &str =
+        "Model checking completed. No error has been found.\n1 distinct states found";
+    let success: bool = kani::any();
+    assert_eq!(validate_tlc(REPORT, success).is_ok(), success);
+    kani::cover!(!success, "tlc_success_summary_with_failed_exit");
+}
+
+/// Both successful Verus report formats depend on a successful process status.
+#[kani::proof]
+#[kani::unwind(18)]
+pub fn prove_verus_exit_status_gate() {
+    const REPORT: &str = "verification results:: 1 verified, 0 errors";
+    const PARTIAL: &str =
+        "verification results:: 9 verified, 0 errors (partial verification with `--verify-*`)";
+    let success: bool = kani::any();
+    assert_eq!(validate_verus(REPORT, success).is_ok(), success);
+    assert_eq!(validate_verus(PARTIAL, success).is_ok(), success);
+    kani::cover!(!success, "verus_success_summary_with_failed_exit");
 }
 
 /// Law: `resolve_delegation_outcome` honors the selected abort signal before applying fail-closed checking for `Tested`/`Formal`,

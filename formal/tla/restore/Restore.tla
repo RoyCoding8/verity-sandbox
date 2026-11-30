@@ -183,7 +183,8 @@ ReportedOutcomes ==
     /\ (state.event \in {"RedoSaved", "RedoSaveFailed"} =>
         state.session = "Child" /\ state.wrote = Len(state.files) /\
         state.redo = (IF state.event = "RedoSaved" THEN "New" ELSE state.prior))
-    /\ (state.event = "RedoCleared" => state.redo = "None")
+    /\ (state.event = "RedoCleared" =>
+        state.redo = "None" /\ state.files = IF state.caller = "Parent" THEN OldSource ELSE Before)
     /\ (state.event = "RedoClearFailed" => state.redo # "None" /\ state.files = Source(state.redo))
 
 PreserveSibling ==
