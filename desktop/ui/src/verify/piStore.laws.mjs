@@ -314,6 +314,7 @@ async function main() {
       }, "setWidget");
       assert.deepEqual(state.extensionWidgetLines, { build: ["Build running"] });
       state = workspace(state, "3", "switching", data);
+      assert.equal(state.connectionState, "connecting");
       assert.deepEqual(state.messages.map(message => message.content), ["Confirmed chat"]);
       state = workspace(state, "4", "connected", {
         ...data, activeSessionId: "new-chat", messages: [{ id: "new", role: "user", content: "New chat" }],
@@ -321,6 +322,7 @@ async function main() {
       assert.equal(state.activeSessionId, "new-chat");
       assert.deepEqual(state.messages.map(message => message.content), ["New chat"]);
       assert.deepEqual(state.extensionWidgets, []);
+      assert.deepEqual(state.extensionWidgetLines, {});
     }]);
 
     scenarios.push(["FailedSwitchKeepsState closes the attempt dialog and preserves disconnected transcript", async () => {

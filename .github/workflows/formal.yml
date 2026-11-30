@@ -180,6 +180,24 @@ jobs:
             NotDisconnectedReadOnly NotAliveFailureRetained NotStagedAnswer \
             NotStagedDialogCancelled NotTurnEndedBusy
 
+      - name: Check dialog liveness and stalled delivery
+        working-directory: formal/tla/session
+        run: |
+          java -XX:+UseParallelGC -jar "$RUNNER_TEMP/tla2tools.jar" \
+            -metadir "$RUNNER_TEMP/tlc-dialog-liveness" -workers 1 -config DialogLiveness.cfg SessionLiveness.tla
+          bash ../check-witnesses.sh "$RUNNER_TEMP/tla2tools.jar" SessionLiveness DialogLiveness NotBlockingDialogQueued
+          tr -d '\r' < DialogLiveness.cfg | sed 's/^SPECIFICATION FairSpec$/SPECIFICATION Spec/' \
+            > "$RUNNER_TEMP/dialog-no-fairness.cfg"
+          grep -Fx 'SPECIFICATION Spec' "$RUNNER_TEMP/dialog-no-fairness.cfg"
+          status=0
+          java -XX:+UseParallelGC -jar "$RUNNER_TEMP/tla2tools.jar" \
+            -metadir "$RUNNER_TEMP/tlc-dialog-no-fairness" -workers 1 \
+            -config "$RUNNER_TEMP/dialog-no-fairness.cfg" SessionLiveness.tla \
+            > "$RUNNER_TEMP/tlc-dialog-no-fairness.log" 2>&1 || status=$?
+          cat "$RUNNER_TEMP/tlc-dialog-no-fairness.log"
+          test "$status" -ne 0
+          grep -F 'Error: Temporal properties were violated.' "$RUNNER_TEMP/tlc-dialog-no-fairness.log"
+
   kani:
     name: Kani proofs (formal/)
     runs-on: ubuntu-latest

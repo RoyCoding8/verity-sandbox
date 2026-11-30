@@ -17,7 +17,7 @@ use crate::providers::{
 };
 use crate::snapshots::{
     capture_snapshot, find_checkpoint_with_lineage, load_checkpoint_store,
-    normalize_prompt_preview, record_turn_checkpoint, redo_last_revert,
+    normalize_prompt_preview, record_turn_checkpoint, recover_project_restore, redo_last_revert,
     redo_targeted_revert_checked, revert_to_snapshot, save_last_redo,
 };
 use serde::{Deserialize, Serialize};
@@ -1486,6 +1486,16 @@ impl PiAppState {
         &self,
         event_sink: EventSink,
     ) -> Result<Arc<PiSessionSupervisor>, String> {
+        let project = self.project_path();
+        recover_project_restore(&project)?;
+        self.ensure_recovered_supervisor(project, event_sink)
+    }
+
+    fn ensure_recovered_supervisor(
+        &self,
+        project: PathBuf,
+        event_sink: EventSink,
+    ) -> Result<Arc<PiSessionSupervisor>, String> {
         let _transition = self.inner.lock_supervisors()?;
         let pending = self
             .inner
@@ -1528,18 +1538,12 @@ impl PiAppState {
         if !may_replace {
             return Err("Pi is disconnected. Reconnect before retrying.".to_string());
         }
-        let registry = self.inner.registry.lock().expect("registry lock poisoned");
-        let project_path = registry
-            .active_project()
-            .map(|project| PathBuf::from(&project.path))
-            .unwrap_or_else(|| self.inner.default_cwd.clone());
-        drop(registry);
         let reload_pending = self
             .inner
             .provider_reload_pending
             .swap(false, Ordering::AcqRel);
         let arc = self
-            .spawn_supervisor(project_path, event_sink)
+            .spawn_supervisor(project, event_sink)
             .inspect_err(|_| {
                 if reload_pending {
                     self.inner
@@ -1836,8 +1840,10 @@ impl PiAppState {
         all
     }
 
-    pub fn bootstrap_with_sink(&self, event_sink: EventSink) -> PiBootstrapData {
+    pub fn bootstrap_with_sink(&self, event_sink: EventSink) -> Result<PiBootstrapData, String> {
         let (projects, project) = self.snapshot_projects();
+        let project_path = PathBuf::from(&project.path);
+        recover_project_restore(&project_path)?;
         let archived_ids = load_archived_session_ids_from(&self.inner.session_meta_path);
         let disk_sessions = self.scan_all_project_sessions(&projects, &archived_ids);
         let store = ProviderStore::load(&self.inner.provider_store_path).unwrap_or_default();
@@ -1845,7 +1851,7 @@ impl PiAppState {
         let provider_models = models_from_providers(&providers);
         let agent_models = load_pi_agent_models();
 
-        let Ok(sup) = self.ensure_supervisor_with_sink(event_sink) else {
+        let Ok(sup) = self.ensure_recovered_supervisor(project_path, event_sink) else {
             let models = merge_models_with_fallback(Vec::new(), provider_models, agent_models);
             let stored_model = self
                 .inner
@@ -1866,7 +1872,7 @@ impl PiAppState {
                 .or_else(|| disk_sessions.first())
                 .map(|s| s.id.clone())
                 .unwrap_or_default();
-            return PiBootstrapData {
+            return Ok(PiBootstrapData {
                 active_project_id: project.id.clone(),
                 active_project_path: project.path.clone(),
                 projects,
@@ -1879,7 +1885,7 @@ impl PiAppState {
                 thinking_level,
                 commands: Vec::new(),
                 providers,
-            };
+            });
         };
 
         self.replay_pending_preferences(&sup);
@@ -1983,7 +1989,7 @@ impl PiAppState {
                 .expect("active_session_id lock poisoned") = Some(active_session_id.clone());
         }
         let sessions = merge_live_and_disk_sessions(disk_sessions, Some(session));
-        PiBootstrapData {
+        Ok(PiBootstrapData {
             active_project_id: project.id.clone(),
             active_project_path: project.path.clone(),
             projects,
@@ -1996,7 +2002,7 @@ impl PiAppState {
             thinking_level,
             commands,
             providers,
-        }
+        })
     }
 
     fn update_projects(
@@ -2010,16 +2016,19 @@ impl PiAppState {
             .expect("registry lock poisoned")
             .clone();
         let replacing = update(&mut next)?;
-        if replacing && self.stream().emit.is_some() {
+        if replacing {
             let project = next
                 .active_project()
                 .cloned()
                 .unwrap_or_else(|| project_from_path(&self.inner.default_cwd));
-            let (candidate, committed) = self.staged_supervisor(&project, Arc::new(|_| {}))?;
-            let result = self
-                .confirmed_session(&candidate, &project.id)
-                .and_then(|_| self.promote_staged(&candidate, &committed, Some(next)));
-            return self.finish_staged(&candidate, result);
+            if self.stream().emit.is_some() {
+                let (candidate, committed) = self.staged_supervisor(&project, Arc::new(|_| {}))?;
+                let result = self
+                    .confirmed_session(&candidate, &project.id)
+                    .and_then(|_| self.promote_staged(&candidate, &committed, Some(next)));
+                return self.finish_staged(&candidate, result);
+            }
+            recover_project_restore(Path::new(&project.path))?;
         }
         let _transition = self.inner.lock_supervisors()?;
         if replacing {
@@ -2042,7 +2051,7 @@ impl PiAppState {
             next.add_project(Path::new(&trimmed))?;
             Ok(true)
         })?;
-        Ok(self.bootstrap_with_sink(event_sink))
+        self.bootstrap_with_sink(event_sink)
     }
 
     pub fn remove_project_with_sink(
@@ -2057,7 +2066,7 @@ impl PiAppState {
             let (_removed, active_was_removed, _next) = next.remove_project(Path::new(&trimmed))?;
             Ok(active_was_removed)
         })?;
-        Ok(self.bootstrap_with_sink(event_sink))
+        self.bootstrap_with_sink(event_sink)
     }
 
     pub fn switch_project_with_sink(
@@ -2072,7 +2081,7 @@ impl PiAppState {
             next.set_active_project(Path::new(&trimmed))?;
             Ok(true)
         })?;
-        Ok(self.bootstrap_with_sink(event_sink))
+        self.bootstrap_with_sink(event_sink)
     }
 
     pub fn archive_session_with_sink(
@@ -2084,7 +2093,7 @@ impl PiAppState {
         let _workspace = self.lock_workspace();
         let session_id = require_non_empty("sessionId", &session_id)?;
         set_session_archived_at(&self.inner.session_meta_path, &session_id, archived)?;
-        Ok(self.bootstrap_with_sink(event_sink))
+        self.bootstrap_with_sink(event_sink)
     }
 
     pub fn delete_session_with_sink(
@@ -2179,7 +2188,7 @@ impl PiAppState {
         }
         set_session_archived_at(&self.inner.session_meta_path, &session_id, false)?;
 
-        Ok(self.bootstrap_with_sink(event_sink))
+        self.bootstrap_with_sink(event_sink)
     }
 
     fn active_session_summary(
@@ -2220,6 +2229,8 @@ impl PiAppState {
         project: &PiProject,
         event_sink: EventSink,
     ) -> Result<(Arc<PiSessionSupervisor>, Arc<AtomicBool>), String> {
+        let project_path = PathBuf::from(&project.path);
+        recover_project_restore(&project_path)?;
         let _transition = self.inner.lock_supervisors()?;
         if self
             .inner
@@ -2252,7 +2263,7 @@ impl PiAppState {
                 event_sink(event);
             }
         });
-        let sup = self.spawn_supervisor(PathBuf::from(&project.path), sink)?;
+        let sup = self.spawn_supervisor(project_path, sink)?;
         *self
             .inner
             .pending_supervisor
@@ -2693,16 +2704,13 @@ impl PiAppState {
             return Err("The active chat changed. Reopen the chat before sending.".to_string());
         }
         let project_dir = PathBuf::from(current_project.path);
-        let snapshot_and_history = checkpoint_candidates(&sup).and_then(|turns| {
-            capture_snapshot(&project_dir)
-                .ok()
-                .map(|tree_oid| (tree_oid, turns))
-        });
+        let tree_oid = capture_snapshot(&project_dir)?;
+        let history = checkpoint_candidates(&sup);
         let response = sup
             .prompt(message.clone(), images)
             .map_err(|e| e.to_string())?;
         let disposition = parse_data_json(&response).and_then(|v| opt_str(&v, &["disposition"]));
-        if let Some((tree_oid, before)) = snapshot_and_history {
+        if let Some(before) = history {
             if !matches!(disposition.as_deref(), Some("queued" | "handled")) {
                 if let Some(turn) = submitted_turn(&sup, &before, &message) {
                     let _ = record_turn_checkpoint(
@@ -2943,6 +2951,7 @@ impl PiAppState {
         let _workspace = self.lock_workspace();
         self.require_idle_supervisor()?;
         let project_dir = self.project_path();
+        recover_project_restore(&project_dir)?;
         let sup = self
             .live_supervisor()
             .ok_or("Reconnect Pi before redoing a revert.")?;
@@ -3444,12 +3453,18 @@ impl PiAppState {
             stream.begin();
         }
         let sink: EventSink = Arc::new(|_| {});
-        let result = operation(Arc::clone(&sink));
-        let next = result
-            .as_ref()
-            .ok()
-            .and_then(snapshot)
-            .map(|data| data.unwrap_or_else(|| self.bootstrap_with_sink(sink)));
+        let mut result = operation(Arc::clone(&sink));
+        let next = match result.as_ref().ok().and_then(snapshot) {
+            Some(Some(data)) => Some(data),
+            Some(None) => match self.bootstrap_with_sink(sink) {
+                Ok(data) => Some(data),
+                Err(error) => {
+                    result = Err(error);
+                    None
+                }
+            },
+            None => None,
+        };
         let active = self.live_supervisor();
         let cancellations = {
             let mut stream = self.stream();
@@ -3670,19 +3685,26 @@ pub async fn pi_bootstrap(
     let app_state = state.inner().clone();
     let expected = parse_generation(&expected_generation)?;
     run_blocking(move || {
-        {
+        let republish = {
             let mut stream = app_state.stream();
             stream.emit = Some(tauri_workspace_emitter(&app));
-            if expected == 0 && stream.generation != 0 {
-                stream.publish();
-                return Ok(());
-            }
+            expected == 0 && stream.generation != 0
+        };
+        if republish {
+            let _request = app_state
+                .inner
+                .request_gate
+                .try_read()
+                .map_err(|_| "Pi is switching workspaces.".to_string())?;
+            recover_project_restore(&app_state.project_path())?;
+            app_state.stream().publish();
+            return Ok(());
         }
         app_state.workspace_switch(
             expected,
             |sink| {
                 let _workspace = app_state.lock_workspace();
-                Ok(app_state.bootstrap_with_sink(sink))
+                app_state.bootstrap_with_sink(sink)
             },
             |data| Some(Some(data.clone())),
         )?;
@@ -4079,6 +4101,185 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", (l
     }
 
     #[test]
+    fn restore_model_pi_recovery_gate() {
+        use crate::snapshots::tests::{
+            interrupt_restore, print_restore_trace, RestoreObservation, TestEnv,
+        };
+
+        let script = r#"
+const fs = require("node:fs");
+const read = (name) => fs.readFileSync(name, "utf8");
+const log = (event) => fs.appendFileSync("../pi-access",
+  JSON.stringify([event, [read("a.txt"), read("z.txt")], read("sibling.txt"), "Parent", false]) + "\n");
+log("Reopened");
+require("node:readline").createInterface({ input: process.stdin }).on("line", (line) => {
+  const { type, id } = JSON.parse(line);
+  log(({ prompt: "Prompt", bash: "Bash" })[type] || type);
+  console.log(JSON.stringify({ type: "response", id, command: type, success: true,
+    data: type === "get_state" ? { id: "Parent", name: "Parent" } : { messages: [] } }));
+});
+"#;
+        for (command, refused) in ["Reopened", "Prompt", "Bash", "Switch"]
+            .into_iter()
+            .flat_map(|command| [(command, false), (command, true)])
+        {
+            let env = TestEnv::new("restore-pi-access", true);
+            env.write("a.txt", "Checkpoint");
+            env.write("z.txt", "Checkpoint");
+            env.write("sibling.txt", "Before");
+            let checkpoint = env.capture();
+            env.write("a.txt", "Before");
+            env.write("z.txt", "Before");
+            let initial = if command == "Switch" {
+                let other = env.root.join("other");
+                fs::create_dir(&other).unwrap();
+                for file in ["a.txt", "z.txt", "sibling.txt"] {
+                    fs::copy(env.project.join(file), other.join(file)).unwrap();
+                }
+                other
+            } else {
+                env.project.clone()
+            };
+            let mut config = PiSessionConfig::default_pi(initial.clone());
+            config.program = "node".into();
+            config.args = vec!["-e".into(), script.into()];
+            let state = PiAppState::with_config(initial, env.root.join("providers.json"), config);
+            state.stream().emit = Some(Arc::new(|_| {}));
+            let connect = |state: &PiAppState| {
+                state.workspace_switch(
+                    0,
+                    |sink| state.bootstrap_with_sink(sink),
+                    |data| Some(Some(data.clone())),
+                )
+            };
+            let log = env.root.join("pi-access");
+            if command != "Reopened" {
+                assert_eq!(connect(&state).unwrap().active_session_id, "Parent");
+                fs::remove_file(&log).unwrap();
+            }
+            let read = |name| fs::read_to_string(env.project.join(name)).unwrap();
+            let stopped = || {
+                RestoreObservation(
+                    "Crash".into(),
+                    [read("a.txt"), read("z.txt")],
+                    read("sibling.txt"),
+                    "Parent".into(),
+                    false,
+                )
+            };
+            interrupt_restore(&env, "revert", &checkpoint, "after", 0);
+            assert_eq!(stopped().1, ["Checkpoint", "Before"]);
+            let mut trace = vec![stopped()];
+            if command == "Reopened" && !refused {
+                interrupt_restore(&env, "reopen", "", "before", 0);
+                trace.push(stopped());
+                interrupt_restore(&env, "reopen", "", "after", 0);
+                trace.push(stopped());
+            }
+            if refused {
+                env.write("z.txt", "Edited");
+            }
+            let result = match command {
+                "Reopened" => connect(&state).map(|_| ()),
+                "Prompt" => state.workspace_request(1, |sink| {
+                    state.prompt_with_sink(
+                        sink,
+                        "test prompt".into(),
+                        vec![],
+                        state.snapshot_projects().1.id,
+                        "Parent".into(),
+                    )
+                }),
+                "Bash" => state
+                    .workspace_request(1, |sink| {
+                        state.bash_with_sink(sink, "test command".into(), false)
+                    })
+                    .map(|_| ()),
+                "Switch" => state
+                    .workspace_switch(
+                        1,
+                        |sink| {
+                            state.add_project_with_sink(
+                                sink,
+                                env.project.to_string_lossy().into_owned(),
+                            )
+                        },
+                        |data| Some(Some(data.clone())),
+                    )
+                    .map(|_| ()),
+                _ => unreachable!(),
+            };
+            if refused {
+                let error = result.unwrap_err();
+                assert!(
+                    error.contains("conflicts with changes"),
+                    "{command}: {error}"
+                );
+                assert!(!log.exists(), "{command}: {:?}", fs::read_to_string(&log));
+                assert_eq!(read("z.txt"), "Edited");
+                if command == "Reopened" {
+                    assert!(!state.has_live_supervisor());
+                    trace.push(RestoreObservation(
+                        "Refused".into(),
+                        [read("a.txt"), read("z.txt")],
+                        read("sibling.txt"),
+                        "Parent".into(),
+                        false,
+                    ));
+                    print_restore_trace("refused_startup", &trace);
+                } else if command == "Switch" {
+                    assert_eq!(state.project_path().file_name().unwrap(), "other");
+                }
+            } else {
+                result.unwrap();
+                let access: Vec<RestoreObservation> = fs::read_to_string(&log)
+                    .unwrap()
+                    .lines()
+                    .map(|line| serde_json::from_str(line).unwrap())
+                    .collect();
+                assert!(access
+                    .iter()
+                    .all(|step| step.1 == ["Checkpoint", "Checkpoint"]));
+                let event = if command == "Switch" {
+                    "Reopened"
+                } else {
+                    command
+                };
+                trace.push(access.into_iter().find(|step| step.0 == event).unwrap());
+                if command != "Switch" {
+                    let case = match command {
+                        "Reopened" => "interrupted_apply",
+                        "Prompt" => "interrupted_prompt",
+                        "Bash" => "interrupted_bash",
+                        _ => unreachable!(),
+                    };
+                    print_restore_trace(case, &trace);
+                }
+                if command == "Prompt" {
+                    let shadow = crate::snapshots::shadow_git_dir_for_project(&env.project);
+                    fs::write(shadow.join("index.lock"), "").unwrap();
+                    fs::remove_file(&log).unwrap();
+                    let error = state
+                        .workspace_request(1, |sink| {
+                            state.prompt_with_sink(
+                                sink,
+                                "blocked prompt".into(),
+                                vec![],
+                                state.snapshot_projects().1.id,
+                                "Parent".into(),
+                            )
+                        })
+                        .unwrap_err();
+                    assert!(error.contains("index.lock"), "{error}");
+                    let access = fs::read_to_string(&log).unwrap();
+                    assert!(!access.contains("\"Prompt\""), "{access}");
+                }
+            }
+            assert!(state.shutdown());
+        }
+    }
+
+    #[test]
     fn restore_model_pi_boundaries() {
         use crate::snapshots::checkpoints_path_for_project;
         use crate::snapshots::tests::{
@@ -4186,7 +4387,7 @@ lines.on("line", (line) => {
                 config,
             );
             let sink: EventSink = Arc::new(|_| {});
-            let boot = state.bootstrap_with_sink(Arc::clone(&sink));
+            let boot = state.bootstrap_with_sink(Arc::clone(&sink)).unwrap();
             assert_eq!(boot.active_session_id, "Parent");
             let revert =
                 || state.revert_turn_with_sink(Arc::clone(&sink), entry.into(), true, None, None);
@@ -4348,14 +4549,14 @@ lines.on("line", (line) => {
         config.args = vec!["-e".to_string(), script.to_string()];
         let state = PiAppState::with_config(root.clone(), root.join("providers.json"), config);
         let sink: EventSink = Arc::new(|_| {});
-        let previous = state.bootstrap_with_sink(Arc::clone(&sink));
+        let previous = state.bootstrap_with_sink(Arc::clone(&sink)).unwrap();
         let result = state.switch_session_with_sink(
             Arc::clone(&sink),
             previous.active_project_id,
             "saved".into(),
         );
         assert_eq!(result.unwrap_err(), "Pi did not open the selected chat.");
-        let active = state.bootstrap_with_sink(sink);
+        let active = state.bootstrap_with_sink(sink).unwrap();
         assert_eq!(active.active_session_id, "original");
         assert_eq!(active.messages[0].content, "original");
         assert!(state.shutdown());
@@ -4446,7 +4647,7 @@ lines.on("line", line => {
         let state =
             PiAppState::with_config(env.project.clone(), env.root.join("providers.json"), config);
         let sink: EventSink = Arc::new(|_| {});
-        let confirmed = state.bootstrap_with_sink(Arc::clone(&sink));
+        let confirmed = state.bootstrap_with_sink(Arc::clone(&sink)).unwrap();
         assert_eq!(confirmed.active_session_id, "previous");
         state.stream().confirmed = Some(confirmed);
         assert!(state.shutdown());
@@ -4549,7 +4750,7 @@ lines.on("line", (line) => {
         state
             .workspace_switch(
                 0,
-                |sink| Ok(state.bootstrap_with_sink(sink)),
+                |sink| state.bootstrap_with_sink(sink),
                 |data| Some(Some(data.clone())),
             )
             .unwrap();
@@ -4744,6 +4945,7 @@ lines.on("line", (line) => {
         assert_eq!(
             state
                 .bootstrap_with_sink(Arc::clone(&sink))
+                .unwrap()
                 .active_session_id,
             initial_id
         );
@@ -4757,7 +4959,7 @@ lines.on("line", (line) => {
             )
             .unwrap();
         assert_eq!(renamed.name, "Saved title");
-        let still_active = state.bootstrap_with_sink(Arc::clone(&sink));
+        let still_active = state.bootstrap_with_sink(Arc::clone(&sink)).unwrap();
         assert_eq!(still_active.active_project_id, alpha_id);
         assert_eq!(still_active.active_session_id, initial_id);
         assert!(state
@@ -4818,6 +5020,7 @@ lines.on("line", (line) => {
         assert_eq!(
             state
                 .bootstrap_with_sink(Arc::clone(&sink))
+                .unwrap()
                 .active_session_id,
             selected.session.id
         );
@@ -5321,7 +5524,7 @@ lines.on("line", (line) => {
         let state = PiAppState::with_config(dir.clone(), store_path, missing_cfg);
         let sink: EventSink = Arc::new(|_| {});
 
-        let data = state.bootstrap_with_sink(sink);
+        let data = state.bootstrap_with_sink(sink).unwrap();
         assert!(!state.has_live_supervisor());
         assert_eq!(data.projects.len(), 1);
         assert_eq!(data.providers.len(), 1);
@@ -5480,7 +5683,7 @@ done
         });
 
         // 1. pi_bootstrap (lazily spawns supervisor and injects env)
-        let boot = state.bootstrap_with_sink(Arc::clone(&sink));
+        let boot = state.bootstrap_with_sink(Arc::clone(&sink)).unwrap();
         assert!(state.has_live_supervisor());
         assert_eq!(boot.active_session_id, "sess-live");
         assert_eq!(boot.selected_model.model_id, "gpt-6.1-sol");
@@ -5759,7 +5962,7 @@ done
         let state = PiAppState::with_config(dir.clone(), store_path, missing_cfg);
         let sink: EventSink = Arc::new(|_| {});
 
-        let data = state.bootstrap_with_sink(sink);
+        let data = state.bootstrap_with_sink(sink).unwrap();
         assert!(!state.has_live_supervisor());
         assert!(!data.models.is_empty());
         assert!(data.models.len() >= 4);
@@ -5798,7 +6001,7 @@ done
             .expect("degraded set_thinking_level should succeed");
         assert_eq!(updated, ThinkingLevel::High);
 
-        let boot = state.bootstrap_with_sink(sink);
+        let boot = state.bootstrap_with_sink(sink).unwrap();
         assert_eq!(boot.thinking_level, ThinkingLevel::High);
 
         state.shutdown();
@@ -5830,7 +6033,7 @@ done
         assert_eq!(updated.provider, "openai");
         assert_eq!(updated.model_id, "gpt-6.1-sol");
 
-        let boot = state.bootstrap_with_sink(sink);
+        let boot = state.bootstrap_with_sink(sink).unwrap();
         assert_eq!(boot.selected_model.provider, "openai");
         assert_eq!(boot.selected_model.model_id, "gpt-6.1-sol");
 
@@ -6092,7 +6295,7 @@ done
         );
         let sink: EventSink = Arc::new(|_| {});
 
-        let boot_a = state.bootstrap_with_sink(Arc::clone(&sink));
+        let boot_a = state.bootstrap_with_sink(Arc::clone(&sink)).unwrap();
         assert_eq!(boot_a.projects.len(), 1);
         assert_eq!(
             PathBuf::from(&boot_a.active_project_path),
@@ -6228,7 +6431,10 @@ done
             .unwrap();
         assert_eq!(cycled_thinking["level"], "high");
 
-        let cmds = state.bootstrap_with_sink(Arc::clone(&sink)).commands;
+        let cmds = state
+            .bootstrap_with_sink(Arc::clone(&sink))
+            .unwrap()
+            .commands;
         assert_eq!(cmds.len(), 1);
         assert_eq!(cmds[0].source.as_deref(), Some("skill"));
         assert_eq!(cmds[0].location.as_deref(), Some("/skills/review.md"));
@@ -6408,7 +6614,7 @@ done
             }
         });
 
-        let initial = state.bootstrap_with_sink(Arc::clone(&sink));
+        let initial = state.bootstrap_with_sink(Arc::clone(&sink)).unwrap();
         state
             .prompt_with_sink(
                 Arc::clone(&sink),
@@ -6879,7 +7085,7 @@ done
             }
         });
 
-        let boot = state.bootstrap_with_sink(Arc::clone(&sink));
+        let boot = state.bootstrap_with_sink(Arc::clone(&sink)).unwrap();
         assert_eq!(boot.active_session_id, "sess-root");
 
         // Foreign and default-session checkpoints share the first turn ID.

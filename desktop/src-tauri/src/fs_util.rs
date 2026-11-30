@@ -68,7 +68,7 @@ pub fn atomic_write_bytes_with_tmp(
     path: &Path,
     tmp_path: &Path,
     bytes: &[u8],
-    owner_only_unix: bool,
+    _owner_only_unix: bool,
 ) -> Result<(), String> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent)
@@ -78,7 +78,7 @@ pub fn atomic_write_bytes_with_tmp(
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
-    if owner_only_unix {
+    if _owner_only_unix {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
@@ -94,7 +94,7 @@ pub fn atomic_write_bytes_with_tmp(
         drop(file);
 
         #[cfg(unix)]
-        if owner_only_unix {
+        if _owner_only_unix {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(tmp_path, fs::Permissions::from_mode(0o600)).map_err(|e| {
                 format!(

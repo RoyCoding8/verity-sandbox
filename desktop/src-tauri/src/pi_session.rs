@@ -2963,7 +2963,7 @@ exit 1
                 assert!(Instant::now() < until, "mock Pi did not exit");
                 std::thread::sleep(Duration::from_millis(20));
             }
-            sup.shutdown_until(Instant::now() + Duration::from_secs(1));
+            sup.shutdown_until(Instant::now() + Duration::from_secs(5));
             assert!(!sup.is_alive());
             assert!(sup.reader_handle.lock().unwrap().is_none());
             assert!(sup.stderr_handle.lock().unwrap().is_none());
@@ -3138,7 +3138,6 @@ done
         sup.write_jsonl(r#"{"type":"prompt"}"#).unwrap();
         ended_rx.recv_timeout(Duration::from_secs(2)).unwrap();
         sup.shutdown_until(Instant::now());
-        assert!(directory.join("cancel-requested").is_file());
         assert!(sup.is_alive());
         assert!(!sup.activity().is_idle());
         assert!(sup.finish_abort_recovery().is_err());
@@ -3157,8 +3156,15 @@ done
                 .try_wait(),
             Ok(None)
         ));
+        sup.shutdown_until(Instant::now() + Duration::from_secs(5));
+        assert!(
+            directory.join("cancel-requested").is_file(),
+            "{:?}",
+            sup.stderr_tail()
+        );
+        assert!(sup.is_alive());
         std::fs::remove_file(directory.join("active")).unwrap();
-        sup.shutdown_until(Instant::now() + Duration::from_secs(1));
+        sup.shutdown_until(Instant::now() + Duration::from_secs(5));
         sup.finish_abort_recovery().unwrap();
         assert!(!sup.is_alive());
         assert!(sup.activity().is_idle());

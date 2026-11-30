@@ -9,6 +9,8 @@ EXTENDS Naturals, Sequences
 \* between actions. Reopen takes session identity as input; it does not model
 \* Pi's session files, interrupted syscalls, or power-loss durability.
 \* Concurrent Verity processes and edits after preflight are outside the bound.
+\* RestoreJournal.tla checks reopening during file application, including
+\* repeated crashes during recovery. Reopen here abstracts that file protocol.
 
 CONSTANT SkipStaleCheck
 VARIABLE state
@@ -44,9 +46,8 @@ Preflight ==
     /\ \/ state' = [state EXCEPT !.phase = "RevertApply", !.event = "Step"]
        \/ state' = [state EXCEPT !.phase = "Idle", !.event = "PreflightRefused"]
 
-\* Each successful removal or checkout advances one file. I/O failure can
-\* follow an already completed file. Git checkout may unlink the old file
-\* before a required smudge filter fails.
+\* Each successful removal or checkout advances one file. Staging or I/O
+\* failure can follow an already completed file.
 Apply(phase, version, finishingPhase, event) ==
     /\ state.phase = phase
     /\ state.wrote < Len(state.files)
@@ -58,11 +59,7 @@ Apply(phase, version, finishingPhase, event) ==
 
 ApplyFailed(phase, event) ==
     /\ state.phase = phase
-    /\ \E missing \in BOOLEAN :
-        state' = [state EXCEPT !.phase = "Idle", !.event = event,
-                  !.files = IF missing
-                            THEN [state.files EXCEPT ![state.wrote + 1] = "Missing"]
-                            ELSE state.files]
+    /\ state' = [state EXCEPT !.phase = "Blocked", !.event = event]
 
 RequestFork ==
     /\ state.phase = "RequestFork"
@@ -133,7 +130,7 @@ ClearRedo ==
                   !.event = IF cleared THEN "RedoCleared" ELSE "RedoClearFailed"]
 
 StopProcess ==
-    /\ state.phase \notin {"Stopped", "Idle"}
+    /\ state.phase \notin {"Stopped", "Idle", "Blocked", "RevertApply", "CompensateApply", "RedoApply"}
     /\ ~state.crashed
     /\ state' = [state EXCEPT !.phase = "Stopped", !.event = "Crash", !.crashed = TRUE]
 
@@ -196,19 +193,20 @@ Sessions == {"Parent", "Child"}
 RevertPhases == {"RevertPreflight", "RevertApply", "RequestFork", "WaitFork", "WaitNewSession",
                  "CompensatePreflight", "CompensateApply", "SaveRedo"}
 RedoPhases == {"RedoPreflight", "RedoApply", "ClearRedo"}
-Phases == RevertPhases \cup RedoPhases \cup {"Idle", "Stopped"}
+Phases == RevertPhases \cup RedoPhases \cup {"Idle", "Stopped", "Blocked"}
 
 Events(p) ==
-    CASE p = "Idle" -> {"PreflightRefused", "ApplyFailed", "CompensationStale",
-                         "CompensationPreflightRefused", "Compensated", "CompensationApplyFailed",
+    CASE p = "Idle" -> {"PreflightRefused", "CompensationStale",
+                         "CompensationPreflightRefused", "Compensated",
                          "RedoSaved", "RedoSaveFailed", "RedoUnavailable", "RedoStale", "RedoWrongOwner",
-                         "RedoPreflightRefused", "RedoApplyFailed", "RedoCleared", "RedoClearFailed",
+                         "RedoPreflightRefused", "RedoCleared", "RedoClearFailed",
                          "Reopened", "EditedPath", "EditedRelated", "EditedSibling"}
       [] p = "WaitFork" -> {"PiFork", "EditedPath", "EditedRelated", "EditedSibling"}
       [] p = "WaitNewSession" -> {"PiNewSession", "EditedPath", "EditedRelated", "EditedSibling"}
       [] p = "CompensatePreflight" -> {"PiRejected"}
       [] p = "SaveRedo" -> {"PiAccepted"}
       [] p = "Stopped" -> {"Crash"}
+      [] p = "Blocked" -> {"ApplyFailed", "CompensationApplyFailed", "RedoApplyFailed"}
       [] OTHER -> {"Step"}
 
 TypeOK ==

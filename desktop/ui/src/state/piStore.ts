@@ -512,7 +512,8 @@ export function recallDown(
 
 export type PiAction =
   | { readonly type: "workspace_event"; readonly event: PiWorkspaceEvent }
-  | { readonly type: "workspace_modal"; readonly generation: string; readonly modal: ActiveModal }
+  | ({ readonly type: "workspace_modal"; readonly generation: string } &
+      ({ readonly modal: ActiveModal } | { readonly snackbar: ExtensionSnackbar }))
   | { readonly type: "bootstrap_start" }
   | { readonly type: "bootstrap_loaded"; readonly data: PiBootstrapData }
   | { readonly type: "set_error"; readonly error: string | null }
@@ -1565,7 +1566,9 @@ export function piReducer(state: PiWorkspaceState, action: PiAction): PiWorkspac
 
     case "workspace_modal":
       if (action.generation !== state.generation || state.connectionState === "connecting") return state;
-      return { ...state, modal: action.modal };
+      return "modal" in action
+        ? { ...state, modal: action.modal }
+        : piReducer(state, { type: "push_snackbar", snackbar: action.snackbar });
     case "bootstrap_start":
       return {
         ...state,
@@ -2271,25 +2274,28 @@ export function usePiWorkspace() {
     [changeWorkspace, hydrateBootstrap, notify, pushToast]
   );
 
-  const openHistoryTree = useCallback(async () => {
-    try {
+  const loadWorkspaceModal = useCallback(
+    async (name: string, load: (generation: string) => Promise<ActiveModal>) => {
       const generation = stateRef.current.generation;
-      const nodes = await tauriApi.getHistoryTree(generation);
-      dispatch({ type: "workspace_modal", generation, modal: { kind: "history_tree", nodes } });
-    } catch (err: unknown) {
-      notify(`Failed to load history tree: ${formatErrorMessage(err)}`, "error");
-    }
-  }, [notify]);
+      try {
+        const modal = await load(generation);
+        dispatch({ type: "workspace_modal", generation, modal });
+      } catch (err: unknown) {
+        dispatch({
+          type: "workspace_modal", generation,
+          snackbar: { id: nextClientId("sb"), message: `Failed to load ${name}: ${formatErrorMessage(err)}`, tone: "error" },
+        });
+      }
+    }, []
+  );
 
-  const openForkModal = useCallback(async () => {
-    try {
-      const generation = stateRef.current.generation;
-      const candidates = await tauriApi.getForkCandidates(generation);
-      dispatch({ type: "workspace_modal", generation, modal: { kind: "fork", candidates } });
-    } catch (err: unknown) {
-      notify(`Failed to load fork points: ${formatErrorMessage(err)}`, "error");
-    }
-  }, [notify]);
+  const openHistoryTree = useCallback(() => loadWorkspaceModal("history tree", async generation => ({
+    kind: "history_tree", nodes: await tauriApi.getHistoryTree(generation),
+  })), [loadWorkspaceModal]);
+
+  const openForkModal = useCallback(() => loadWorkspaceModal("fork points", async generation => ({
+    kind: "fork", candidates: await tauriApi.getForkCandidates(generation),
+  })), [loadWorkspaceModal]);
 
   const openProvidersModal = useCallback(() => {
     dispatch({ type: "set_modal", modal: { kind: "providers" } });

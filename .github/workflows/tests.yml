@@ -95,4 +95,4 @@ jobs:
 
       - name: Run frontend state and rendering tests
         working-directory: desktop/ui
-        run: node --test src/verify/piStore.laws.mjs src/verify/verificationViews.test.mjs src/verify/delegation.test.mjs
+        run: node --test src/verify/piStore.laws.mjs src/verify/verificationViews.test.mjs src/verify/delegation.test.mjs src/verify/projectSwitch.test.mjs

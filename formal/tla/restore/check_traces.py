@@ -16,6 +16,10 @@ PREFIX = "VERITY_RESTORE_TRACE "
 ROUTES = {
     "preflight": ["PreflightRefused"],
     "partial_apply": ["ApplyFailed"],
+    "interrupted_apply": ["Crash", "Crash", "Crash", "Reopened"],
+    "interrupted_prompt": ["Crash", "Prompt"],
+    "interrupted_bash": ["Crash", "Bash"],
+    "refused_startup": ["Crash", "Refused"],
     "fallback": [
         "PiFork", "PiNewSession", "PiAccepted", "RedoSaved", "RedoCleared", "RedoUnavailable",
     ],
@@ -67,13 +71,18 @@ def tla(value):
     return json.dumps(value) if isinstance(value, str) else str(value).upper()
 
 
-def replay(command, directory, label, steps, reachable):
+def replay(command, directory, label, steps, reachable, model="Restore"):
+    guard = ' /\\ state.redo = "None"' if model == "Restore" else ""
+    constant = "CONSTANT SkipStaleCheck = FALSE\n" if model == "Restore" else ""
+    (directory / "Replay.cfg").write_text(
+        f"INIT ReplayInit\nNEXT ReplayNext\n{constant}INVARIANT Unreplayed\n",
+        encoding="utf-8",
+    )
     (directory / "Replay.tla").write_text(
-        r"""---- MODULE Replay ----
-EXTENDS Restore
+        "---- MODULE Replay ----\nEXTENDS " + model + r"""
 VARIABLE index
 Observations == """ + tla(steps) + r"""
-ReplayInit == Init /\ state.redo = "None" /\ index = 1
+ReplayInit == Init""" + guard + r""" /\ index = 1
 ReplayNext ==
     /\ Next
     /\ IF state'.event = "Step"
@@ -113,13 +122,26 @@ def main():
     command = [args.java, "-jar", str(args.jar.resolve()), "-cleanup", "-workers", "1"]
     with tempfile.TemporaryDirectory(prefix="verity-restore-") as tmp:
         directory = Path(tmp)
-        shutil.copyfile(MODEL / "Restore.tla", directory / "Restore.tla")
-        (directory / "Replay.cfg").write_text(
-            "INIT ReplayInit\nNEXT ReplayNext\nCONSTANT SkipStaleCheck = FALSE\nINVARIANT Unreplayed\n",
-            encoding="utf-8",
-        )
+        for filename in ["Restore.tla", "RestoreJournal.tla", "RestoreJournal.cfg"]:
+            shutil.copyfile(MODEL / filename, directory / filename)
+        result = run(command + ["-config", "RestoreJournal.cfg", "RestoreJournal.tla"], directory)
+        if result.returncode != 0 or "Model checking completed. No error" not in result.stdout:
+            raise SystemExit(result.stdout)
+        print("restore journal recovery model: passed")
         for name, steps in traces.items():
-            replay(command, directory, name, steps, reachable=True)
+            journal_route = name.startswith("interrupted_") or name == "refused_startup"
+            model = "RestoreJournal" if journal_route else "Restore"
+            replay(command, directory, name, steps, reachable=True, model=model)
+
+        mixed = json.loads(json.dumps(traces["interrupted_apply"]))
+        mixed[-1][1][1] = "Before"
+        replay(command, directory, "reopen accepts a partial checkout", mixed,
+               reachable=False, model="RestoreJournal")
+
+        refused = json.loads(json.dumps(traces["refused_startup"]))
+        refused[-1][0] = "Reopened"
+        replay(command, directory, "startup accepts a refused recovery", refused,
+               reachable=False, model="RestoreJournal")
 
         wrong = json.loads(json.dumps(traces["compensation_stale"]))
         wrong[-1][1][0] = "Before"
