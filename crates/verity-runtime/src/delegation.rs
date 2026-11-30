@@ -207,9 +207,35 @@ impl Drop for CancellationMonitor {
         }
     }
 }
+fn with_cleanup_git<T>(run: impl FnOnce() -> T) -> T {
+    git::with_deadline(
+        Instant::now(),
+        Duration::from_secs(2),
+        &Arc::new(AtomicBool::new(false)),
+        run,
+    )
+}
+
+fn create_delegation_worktree(
+    repo: &Path,
+    path: &Path,
+    task: &TaskId,
+    commit: &CommitOid,
+) -> Result<(), String> {
+    let existed = path.exists();
+    git::create_worktree(repo, path, task, commit)
+        .map(|_| ())
+        .map_err(|error| {
+            if !existed && path.exists() {
+                let _ = with_cleanup_git(|| git::remove_worktree(repo, path));
+            }
+            ge(error)
+        })
+}
+
 impl Drop for CheckerTree {
     fn drop(&mut self) {
-        let _ = git::remove_worktree(&self.repo, &self.path);
+        let _ = with_cleanup_git(|| git::remove_worktree(&self.repo, &self.path));
     }
 }
 
@@ -224,9 +250,20 @@ pub fn delegate_with_options(
 ) -> Result<DelegationResult, String> {
     request.validate()?;
     let started = Instant::now();
-    let deadline = Deadline::new(started, Duration::from_secs(request.execution.timeout_secs));
-    let repo = repository(Path::new(&request.repo_path))?;
-    let directory = task_directory(&repo, &request.task_id)?;
+    let timeout = Duration::from_secs(request.execution.timeout_secs);
+    let deadline = Deadline::new(started, timeout);
+    let locate = || {
+        let repo = repository(Path::new(&request.repo_path))?;
+        let directory = task_directory(&repo, &request.task_id)?;
+        Ok::<_, String>((repo, directory))
+    };
+    let (repo, directory) = match git::with_deadline(started, timeout, &options.cancelled, locate) {
+        Err(reason) if deadline.abort_signal(&options.cancelled) != AbortSignal::None => {
+            // Resolve controller storage within the cleanup budget to persist the abort.
+            with_cleanup_git(locate).map_err(|_| reason)?
+        }
+        located => located?,
+    };
     if crate::orchestrator::handoff_path_for(
         &repo,
         &TaskId::parse(&request.task_id).map_err(|e| e.to_string())?,
@@ -261,25 +298,30 @@ pub fn delegate_with_options(
         claim_limits: vec!["Native shell commands are cooperative. Dedicated edit/write guards are not OS filesystem isolation.".into(), "Passing tests establish the observed cases, not complete capture of the requested goal.".into(), "Formal scope, assumptions and bounds belong to each required check. A model check does not prove production code.".into(), "No candidate is automatically accepted or merged. Later edits require checking again.".into()],
     };
     let mut worker_timed_out = false;
-    let outcome = execute(
-        &request,
-        &options,
-        &repo,
-        &directory,
-        &deadline,
-        &mut result,
-        &mut worker_timed_out,
-    );
+    let outcome = git::with_deadline(started, timeout, &options.cancelled, || {
+        deadline.remaining(&options.cancelled)?;
+        execute(
+            &request,
+            &options,
+            &repo,
+            &directory,
+            &deadline,
+            &mut result,
+            &mut worker_timed_out,
+        )
+    });
     if result.checked_commit.is_none() {
         if let Some(worktree) = &result.worktree_path {
-            if let Ok(Some(candidate)) = git::read_ref(Path::new(worktree), "HEAD") {
-                let reference = candidate_ref(&request.task_id)?;
-                if let Ok(Some(old)) = git::read_ref(&repo, &reference) {
-                    if git::update_ref_cas(&repo, &reference, &candidate, Some(&old)).is_ok() {
-                        result.candidate_commit = Some(candidate.as_str().into());
+            let reference = candidate_ref(&request.task_id)?;
+            with_cleanup_git(|| {
+                if let Ok(Some(candidate)) = git::read_ref(Path::new(worktree), "HEAD") {
+                    if let Ok(Some(old)) = git::read_ref(&repo, &reference) {
+                        if git::update_ref_cas(&repo, &reference, &candidate, Some(&old)).is_ok() {
+                            result.candidate_commit = Some(candidate.as_str().into());
+                        }
                     }
                 }
-            }
+            });
         }
     }
     for name in ["worker.jsonl", "worker.stderr", "baseline.json"] {
@@ -485,7 +527,7 @@ fn execute(
             frozen.retain(|path, _| !authoritative.contains(path));
         }
         let worktree = repo.join(".verity/worktrees").join(&request.task_id);
-        git::create_worktree(repo, &worktree, &task, &base).map_err(ge)?;
+        create_delegation_worktree(repo, &worktree, &task, &base)?;
         let worktree = checks::external_native_path(&worktree.canonicalize().map_err(io)?);
         result.worktree_path = Some(worktree.to_string_lossy().into_owned());
         result.base_commit = Some(base.as_str().into());
@@ -510,7 +552,7 @@ fn execute(
         let path = repo
             .join(".verity/checker-worktrees")
             .join(format!("{}-baseline", request.task_id));
-        git::create_worktree(repo, &path, &task, &base).map_err(ge)?;
+        create_delegation_worktree(repo, &path, &task, &base)?;
         let baseline = CheckerTree {
             repo: repo.to_path_buf(),
             path,
@@ -729,7 +771,7 @@ fn execute(
     let checker_path = repo
         .join(".verity/checker-worktrees")
         .join(&request.task_id);
-    git::create_worktree(repo, &checker_path, &task, &head).map_err(ge)?;
+    create_delegation_worktree(repo, &checker_path, &task, &head)?;
     let checker = CheckerTree {
         repo: repo.to_path_buf(),
         path: checker_path,

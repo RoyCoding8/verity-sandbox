@@ -21,7 +21,7 @@ for await (const line of createInterface({ input: process.stdin })) {
     } else {
       if (process.env.VERITY_WORKTREE !== process.cwd() || !request.message.includes(process.cwd())) process.exit(72);
       if (scenario === 'timeout') { await new Promise(() => {}); }
-      if (scenario === 'budget') await new Promise(resolve => setTimeout(resolve, 650));
+      if (scenario === 'budget') await new Promise(resolve => setTimeout(resolve, 4500));
       if (scenario === 'crash') process.exit(73);
       mkdirSync('src', { recursive: true });
       writeFileSync('src/value.mjs', 'export const value = 2;\n');
