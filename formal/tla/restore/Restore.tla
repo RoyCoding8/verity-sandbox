@@ -121,7 +121,7 @@ RedoPreflight ==
        THEN state' = [state EXCEPT !.phase = "Idle", !.event = "RedoUnavailable"]
        ELSE IF state.caller # Owner(state.redo)
        THEN state' = [state EXCEPT !.phase = "Idle", !.event = "RedoWrongOwner"]
-       ELSE IF state.files # Checkpoint /\ ~SkipStaleCheck
+       ELSE IF ~Fresh(state.files, state.overlap, Expected(state.redo)) /\ ~SkipStaleCheck
        THEN state' = [state EXCEPT !.phase = "Idle", !.event = "RedoStale"]
        ELSE \/ state' = [state EXCEPT !.phase = "RedoApply", !.event = "Step"]
             \/ state' = [state EXCEPT !.phase = "Idle", !.event = "RedoPreflightRefused"]

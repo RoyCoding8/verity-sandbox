@@ -35,6 +35,6 @@ IndInit ==
     /\ event = Event("env", "initial", <<>>)
     /\ TypeOK
 
-IndNext == ~checked /\ Next /\ checked' /\ UNCHANGED tracked
+IndNext == ~checked /\ Next /\ checked' = TRUE /\ UNCHANGED tracked
 IndCheck == TypeOK /\ IndInvFor(tracked)
 ====

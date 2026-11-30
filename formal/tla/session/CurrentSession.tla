@@ -47,22 +47,29 @@ Settle ==
     /\ s.running
     /\ s' = [s EXCEPT !.running = FALSE, !.idle = TRUE]
 
+BeginStaged ==
+    /\ s.phase = "idle" /\ ~s.running
+    /\ s' = [s EXCEPT !.phase = "staging"]
+
+RejectStaged ==
+    /\ s.phase = "staging" /\ s.dialog
+    /\ s' = [s EXCEPT !.phase = "stageFailed"]
+
 StagedDialog ==
-    /\ s.phase = "pending" /\ ~s.dialog
+    /\ s.phase = "staging" /\ ~s.dialog
     /\ s' = [s EXCEPT !.dialog = TRUE]
 
 ReplaceSupervisor ==
     /\ s.phase = "idle" /\ ~s.restart
     /\ s' = [s EXCEPT !.pi = "B", !.restart = TRUE, !.generation = 1]
 
-Next == StagedDialog \/ ReplaceSupervisor \/ QueueEvent \/ BeginProjectSwitch \/ PiConfirms \/ PiSpawnFails
+Next == BeginStaged \/ RejectStaged \/ StagedDialog \/ ReplaceSupervisor \/ QueueEvent \/ BeginProjectSwitch \/ PiConfirms \/ PiSpawnFails
         \/ DeliverSwitch \/ DeliverEvent \/ StartRun \/ TurnEnd \/ Settle
 
 NoStaleApply == s.applied \in {2, s.shownGeneration}
 ShownIsConfirmed == s.restart \/ s.shown = s.pi \/ (s.phase = "confirmed" /\ s.shown = "A")
 FailedSwitchKeepsState == s.phase = "failed" => s.backend = "A" /\ s.shown = "A"
 IdleMeansSettled == s.idle => ~s.running
-DialogBelongsToAttempt == s.dialog => s.phase # "failed"
+DialogBelongsToAttempt == s.dialog => s.phase # "stageFailed"
 RestartKeepsShownConfirmed == s.restart => s.shown = s.pi
 ====
-

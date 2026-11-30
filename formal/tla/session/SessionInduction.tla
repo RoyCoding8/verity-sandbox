@@ -19,5 +19,5 @@ IndInit ==
                    dialog |-> dialog, answered |-> answered, recipient |-> answered]
           /\ TypeOK /\ IndInv
 
-IndNext == ~checked /\ Next /\ checked'
+IndNext == ~checked /\ Next /\ checked' = TRUE
 ====

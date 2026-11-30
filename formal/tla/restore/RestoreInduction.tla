@@ -27,6 +27,6 @@ IndInit ==
                             sibling |-> sibling, crashed |-> crashed]
                 /\ TypeOK /\ IndInv
 
-IndNext == ~checked /\ Next /\ checked'
+IndNext == ~checked /\ Next /\ checked' = TRUE
 IndSpec == IndInit /\ [][IndNext]_<<state, checked>>
 ====
