@@ -29,22 +29,20 @@ pub fn prove_accept_counts_and_policy_laws() {
     kani::cover!(!accepted && success && failed > 0, "accept_counts_failed");
     kani::cover!(!accepted && success && skipped > 0, "accept_counts_skipped");
 
-    let verified: u8 = kani::any();
-    let distinct: u8 = kani::any();
-    kani::assume(verified > 0 && verified < 10 && distinct > 0 && distinct < 10);
-    let mut verus = *b"verification results:: 0 verified, 0 errors";
-    let mut tlc = *b"Model checking completed. No error has been found.\n42 states generated, 0 distinct states found";
-    verus[b"verification results:: ".len()] = b'0' + verified;
-    tlc[b"Model checking completed. No error has been found.\n42 states generated, ".len()] =
-        b'0' + distinct;
-    assert_eq!(
-        validate_verus(std::str::from_utf8(&verus).unwrap(), success).is_ok(),
-        success
-    );
-    assert_eq!(
-        validate_tlc(std::str::from_utf8(&tlc).unwrap(), success).is_ok(),
-        success
-    );
+    let alternate_report: bool = kani::any();
+    let (verus, tlc) = if alternate_report {
+        (
+            "verification results:: 9 verified, 0 errors (partial verification with `--verify-*`)",
+            "Model checking completed. No error has been found.\n60 states generated, 9 distinct states found",
+        )
+    } else {
+        (
+            "verification results:: 1 verified, 0 errors",
+            "Model checking completed. No error has been found.\n2 states generated, 1 distinct states found",
+        )
+    };
+    assert_eq!(validate_verus(verus, success).is_ok(), success);
+    assert_eq!(validate_tlc(tlc, success).is_ok(), success);
     kani::cover!(!success, "success_summary_with_failed_exit");
 }
 

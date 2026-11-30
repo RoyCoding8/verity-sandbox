@@ -16,7 +16,7 @@ View(gen, phase, attempt) ==
      idle |-> TRUE, readOnly |-> phase # "connected", dialog |-> FALSE]
 
 Valid(view) ==
-    /\ view.phase = "connected" \/ view.readOnly
+    /\ (view.phase = "connected") <=> ~view.readOnly
     /\ view.phase # "switching" \/ view.attempt > 0
     /\ view.phase # "disconnected" \/ (~view.dialog /\ view.run = "idle")
     /\ view.idle <=> view.run = "idle"
@@ -114,8 +114,8 @@ Execute ==
     /\ IF request.gen # backend.gen
        THEN /\ receipt' = Receipt("stale", request.gen, backend.gen, NoOwner, NoOwner)
             /\ UNCHANGED <<backend, stream>>
-       ELSE IF request.owner # NoOwner /\ backend.dialog /\ request.owner = Owner(backend)
-               \/ request.owner = NoOwner /\ backend.phase = "connected" /\ backend.run = "idle"
+       ELSE IF (request.owner # NoOwner /\ backend.dialog /\ request.owner = Owner(backend))
+               \/ (request.owner = NoOwner /\ backend.phase = "connected" /\ backend.run = "idle")
             THEN /\ Len(stream) < Capacity
                  /\ \E e \in OrdinaryEvents(backend):
                     /\ e.reason = IF request.owner = NoOwner THEN "start" ELSE "answer"
