@@ -35,9 +35,9 @@ pub use handoff::{
     HandoffApprovalError, PersistedHandoff, SpecHandoff,
 };
 pub use kani_export::{
-    classify_kani_export_with_crate, discover_kani_proofs, extract_cover_label, is_kani_proof_attr,
-    no_checker_evidence, normalize_kani_source_path, parse_kani_export,
-    validate_kani_export_summary_core, KaniExport, KaniProofTarget,
+    classify_kani_export_with_crate, discover_kani_proofs, no_checker_evidence,
+    normalize_kani_source_path, parse_kani_export, validate_kani_export_summary_core, KaniExport,
+    KaniProofTarget,
 };
 pub use mcp::{
     is_valid_jsonrpc_number_id, parse_mcp_envelope, validate_jsonrpc_id, McpEnvelope,
@@ -52,9 +52,7 @@ pub use restore_policy::{
     classify_restore_entry, select_checkpoint_index, CheckpointCandidate, CheckpointMatch,
     RestoreDiffStatus, RestoreEntryAction,
 };
-pub use scope::{
-    check_scope, check_scope_core, within, within_str, ScopeError, ScopeViolationKind,
-};
+pub use scope::{check_scope, check_scope_core, within_str, ScopeError, ScopeViolationKind};
 pub use session::{
     rollback_session_command, transition_session, SessionActivity, SessionCommand, SessionError,
     SessionTransition, MAX_PENDING_QUEUE,

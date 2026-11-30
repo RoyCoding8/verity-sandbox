@@ -221,17 +221,6 @@ fn handle_mcp_envelope(
     }
 }
 
-/// Handles a single parsed MCP JSON-RPC 2.0 request. Returns `None` for
-/// notifications that require no response.
-#[allow(dead_code)]
-pub fn handle_mcp_request(req: &JsonValue, cancelled: Option<Arc<AtomicBool>>) -> Option<String> {
-    let envelope = match parse_mcp_envelope(req) {
-        Ok(env) => env,
-        Err(err) => return Some(jsonrpc_error("null", err.code, err.message)),
-    };
-    handle_mcp_envelope(req, envelope, cancelled)
-}
-
 fn prune_finished_delegates(delegates: &mut Vec<JoinHandle<()>>) {
     let mut i = 0;
     while i < delegates.len() {
