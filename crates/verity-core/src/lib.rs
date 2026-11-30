@@ -29,7 +29,7 @@ pub use git_parse::{
     parse_raw_diff_z, MergeAction, MergeOutcome,
 };
 pub use handoff::{
-    build_spec_handoff, can_approve, can_approve_with_digest, can_approve_with_digest_core,
+    build_spec_handoff, can_approve_with_digest, can_approve_with_digest_core,
     candidate_spec_digest, extract_spec_only, handoff_to_json, parse_handoff_json,
     parse_verdict_status, parse_verifier_kind, verdict_status_str, verifier_kind_str,
     HandoffApprovalError, PersistedHandoff, SpecHandoff,
@@ -59,9 +59,9 @@ pub use session::{
 };
 pub use types::{sha256_bytes, CommitOid, RelPath, SpecDigest, TaskId, TypeError, VerifierKind};
 pub use verdict::{
-    can_approve_gate, can_approve_gate_core, classify_kani_core, classify_kani_report, CheckKind,
-    CheckStatus, CheckView, CheckerVerdict, GateError, HygieneReport, HygieneViolation, KaniCheck,
-    KaniCheckRef, KaniReport, VerdictCore, VerdictReason, VerdictStatus,
+    can_approve_gate_core, classify_kani_core, classify_kani_report, CheckKind, CheckStatus,
+    CheckView, CheckerVerdict, GateError, HygieneReport, HygieneViolation, KaniCheck, KaniCheckRef,
+    KaniReport, VerdictCore, VerdictReason, VerdictStatus,
 };
 
 #[cfg(test)]

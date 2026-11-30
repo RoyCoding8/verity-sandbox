@@ -3,8 +3,8 @@ use crate::json::{escape_json_string, parse_json, JsonValue};
 use crate::mcp::MAX_SAFE_JSONRPC_ID;
 use crate::types::{CommitOid, RelPath, SpecDigest, TaskId, VerifierKind};
 use crate::verdict::{
-    can_approve_gate, can_approve_gate_core, CheckerVerdict, GateError, HygieneReport,
-    HygieneViolation, VerdictStatus,
+    can_approve_gate_core, CheckerVerdict, GateError, HygieneReport, HygieneViolation,
+    VerdictStatus,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,10 +30,6 @@ pub struct PersistedHandoff {
 pub enum HandoffApprovalError {
     DigestMismatch,
     Gate(GateError),
-}
-
-pub fn can_approve(handoff: &SpecHandoff) -> Result<(), GateError> {
-    can_approve_gate(&handoff.hygiene, &handoff.verdict)
 }
 
 pub fn can_approve_with_digest_core(
