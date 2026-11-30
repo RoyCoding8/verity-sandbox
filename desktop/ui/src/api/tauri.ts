@@ -1299,7 +1299,6 @@ export const tauriApi = {
 
   async piSetAutoCompaction(enabled: boolean): Promise<void> {
     if (!isTauriRuntime()) {
-      previewRuntime.setAutoCompaction(enabled);
       return;
     }
     await invoke<void>("pi_set_auto_compaction", { enabled });
@@ -1307,7 +1306,6 @@ export const tauriApi = {
 
   async piSetAutoRetry(enabled: boolean): Promise<void> {
     if (!isTauriRuntime()) {
-      previewRuntime.setAutoRetry(enabled);
       return;
     }
     await invoke<void>("pi_set_auto_retry", { enabled });
@@ -1315,7 +1313,6 @@ export const tauriApi = {
 
   async piSetSteeringMode(mode: PiQueueMode): Promise<void> {
     if (!isTauriRuntime()) {
-      previewRuntime.setSteeringMode(mode);
       return;
     }
     await invoke<void>("pi_set_steering_mode", { mode });
@@ -1323,7 +1320,6 @@ export const tauriApi = {
 
   async piSetFollowUpMode(mode: PiQueueMode): Promise<void> {
     if (!isTauriRuntime()) {
-      previewRuntime.setFollowUpMode(mode);
       return;
     }
     await invoke<void>("pi_set_follow_up_mode", { mode });

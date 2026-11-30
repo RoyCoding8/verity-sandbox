@@ -15,7 +15,6 @@ import {
   type PiCycleModelPayload,
   type PiCycleThinkingPayload,
   type PiProject,
-  type PiQueueMode,
   type PiSessionStats,
   type PiSessionSummary,
   type PiUiEvent,
@@ -144,10 +143,6 @@ export class BrowserPreviewRuntime {
   private selectedModel: ModelOption = this.models[0];
   private thinkingLevels: readonly ThinkingLevel[] = ["off", "minimal", "low", "medium", "high", "xhigh"];
   private thinkingLevel: ThinkingLevel = "medium";
-  private autoCompactionEnabled = true;
-  private autoRetryEnabled = true;
-  private steeringMode: PiQueueMode = "one-at-a-time";
-  private followUpMode: PiQueueMode = "one-at-a-time";
   private bashRunning = false;
   private lastRevertedFiles: string[] = [];
 
@@ -735,22 +730,6 @@ export class BrowserPreviewRuntime {
       }
     }
     return null;
-  }
-
-  setAutoCompaction(enabled: boolean): void {
-    this.autoCompactionEnabled = enabled;
-  }
-
-  setAutoRetry(enabled: boolean): void {
-    this.autoRetryEnabled = enabled;
-  }
-
-  setSteeringMode(mode: PiQueueMode): void {
-    this.steeringMode = mode;
-  }
-
-  setFollowUpMode(mode: PiQueueMode): void {
-    this.followUpMode = mode;
   }
 
   cycleModel(): PiCycleModelPayload | null {
