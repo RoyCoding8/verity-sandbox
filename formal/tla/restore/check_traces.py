@@ -73,7 +73,7 @@ def replay(command, directory, label, steps, reachable):
 EXTENDS Restore
 VARIABLE index
 Observations == """ + tla(steps) + r"""
-ReplayInit == Init /\ index = 1
+ReplayInit == Init /\ state.redo = "None" /\ index = 1
 ReplayNext ==
     /\ Next
     /\ IF state'.event = "Step"
@@ -148,3 +148,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+

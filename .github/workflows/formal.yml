@@ -31,6 +31,13 @@ jobs:
           java -XX:+UseParallelGC -jar "$RUNNER_TEMP/tla2tools.jar" \
             -metadir "$RUNNER_TEMP/tlc-competing" -workers 1 -config Competing.cfg Approval.tla
 
+      - name: Check approval inductiveness and coverage
+        working-directory: formal/tla/approval
+        run: |
+          java -XX:+UseParallelGC -jar "$RUNNER_TEMP/tla2tools.jar" \
+            -metadir "$RUNNER_TEMP/tlc-approval-inductive" -workers 1 -config Inductive.cfg Approval.tla
+          bash ../check-witnesses.sh "$RUNNER_TEMP/tla2tools.jar" Approval RepeatTask NotRepeatObserved
+
       - name: Select extended approval checks
         id: affected
         env:
@@ -96,6 +103,13 @@ jobs:
           java -XX:+UseParallelGC -jar "$RUNNER_TEMP/tla2tools.jar" \
             -metadir "$RUNNER_TEMP/tlc-restore" -workers 1 -config Restore.cfg Restore.tla
 
+      - name: Check restore inductiveness and coverage
+        working-directory: formal/tla/restore
+        run: |
+          java -XX:+UseParallelGC -jar "$RUNNER_TEMP/tla2tools.jar" \
+            -metadir "$RUNNER_TEMP/tlc-restore-inductive" -workers 1 -config Inductive.cfg Restore.tla
+          bash ../check-witnesses.sh "$RUNNER_TEMP/tla2tools.jar" Restore Restore NotOldRedoRetained NotOldRedoReplaced NotOldRedoAfterCompensation NotOldRedoAfterRestart NotAncestorRefused NotDescendantRefused
+
       - name: Select extended restore checks
         id: affected
         env:
@@ -147,6 +161,18 @@ jobs:
 
       - name: Check base-revision counterexamples
         run: bash formal/tla/session/check-current.sh "$RUNNER_TEMP/tla2tools.jar" "$RUNNER_TEMP/session-counterexamples"
+
+      - name: Check session reachability, inductiveness, and coverage
+        working-directory: formal/tla/session
+        run: |
+          for config in Session Inductive; do
+            java -XX:+UseParallelGC -jar "$RUNNER_TEMP/tla2tools.jar" \
+              -metadir "$RUNNER_TEMP/tlc-session-$config" -workers 1 -config "$config.cfg" Session.tla
+          done
+          bash ../check-witnesses.sh "$RUNNER_TEMP/tla2tools.jar" Session Session \
+            LiteralShownIsConfirmed NotDropOldEvent NotDropOldReply NotDropFutureEvent \
+            NotFailedSwitch NotTurnEndedBusy NotDialogAnswered NotDialogCancelled \
+            NotResetQueued NotOldErrorAfterReset
 
   kani:
     name: Kani proofs (formal/)
@@ -274,3 +300,4 @@ jobs:
           export PATH="$lean_bin:$PATH"
           cargo test --locked -p verity-runtime --test delegation_formal_live \
             live_formal_lean_checks_candidate_and_rejects_invalid_controls -- --exact --ignored --nocapture
+

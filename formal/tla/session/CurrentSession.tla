@@ -8,14 +8,14 @@ VARIABLES s
 Init ==
     s = [pi |-> "A", backend |-> "A", shown |-> "A", phase |-> "idle",
          generation |-> 0, shownGeneration |-> 0, queued |-> 2, applied |-> 2,
-         running |-> FALSE, idle |-> TRUE]
+         running |-> FALSE, idle |-> TRUE, restart |-> FALSE, dialog |-> FALSE]
 
 QueueEvent ==
     /\ s.queued = 2
     /\ s' = [s EXCEPT !.queued = s.generation]
 
 BeginProjectSwitch ==
-    /\ s.phase = "idle" /\ ~s.running /\ s.generation = 0
+    /\ s.phase = "idle" /\ ~s.running /\ s.generation = 0 /\ ~s.restart
     /\ s' = [s EXCEPT !.phase = "pending", !.backend = "B"]
 
 PiConfirms ==
@@ -47,11 +47,22 @@ Settle ==
     /\ s.running
     /\ s' = [s EXCEPT !.running = FALSE, !.idle = TRUE]
 
-Next == QueueEvent \/ BeginProjectSwitch \/ PiConfirms \/ PiSpawnFails
+StagedDialog ==
+    /\ s.phase = "pending" /\ ~s.dialog
+    /\ s' = [s EXCEPT !.dialog = TRUE]
+
+ReplaceSupervisor ==
+    /\ s.phase = "idle" /\ ~s.restart
+    /\ s' = [s EXCEPT !.pi = "B", !.restart = TRUE, !.generation = 1]
+
+Next == StagedDialog \/ ReplaceSupervisor \/ QueueEvent \/ BeginProjectSwitch \/ PiConfirms \/ PiSpawnFails
         \/ DeliverSwitch \/ DeliverEvent \/ StartRun \/ TurnEnd \/ Settle
 
 NoStaleApply == s.applied \in {2, s.shownGeneration}
-ShownIsConfirmed == s.shown = s.pi
+ShownIsConfirmed == s.restart \/ s.shown = s.pi \/ (s.phase = "confirmed" /\ s.shown = "A")
 FailedSwitchKeepsState == s.phase = "failed" => s.backend = "A" /\ s.shown = "A"
 IdleMeansSettled == s.idle => ~s.running
+DialogBelongsToAttempt == s.dialog => s.phase # "failed"
+RestartKeepsShownConfirmed == s.restart => s.shown = s.pi
 ====
+
