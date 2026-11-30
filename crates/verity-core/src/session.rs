@@ -235,3 +235,110 @@ pub fn transition_session(
         }),
     }
 }
+
+/// Rolls back a pre-send state transition when dispatching `command` fails,
+/// without clobbering queued steer/follow-up turns or unrelated states.
+pub fn rollback_session_command(
+    activity: SessionActivity,
+    command: SessionCommand,
+) -> SessionActivity {
+    match (activity, command) {
+        (
+            SessionActivity::Streaming {
+                pending_queue: 0, ..
+            },
+            SessionCommand::SendPrompt,
+        ) => SessionActivity::Idle,
+        (
+            SessionActivity::Streaming {
+                pending_queue,
+                reload_deferred,
+            },
+            SessionCommand::Steer | SessionCommand::FollowUp,
+        ) => SessionActivity::Streaming {
+            pending_queue: pending_queue.saturating_sub(1),
+            reload_deferred,
+        },
+        (SessionActivity::Compacting, SessionCommand::Compact) => SessionActivity::Idle,
+        (
+            SessionActivity::SwitchingSession,
+            SessionCommand::SwitchSession
+            | SessionCommand::NewSession
+            | SessionCommand::Fork
+            | SessionCommand::CloneSession,
+        ) => SessionActivity::Idle,
+        _ => activity,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rollback_prompt_preserves_nonzero_queue_and_recovers_empty_stream() {
+        assert_eq!(
+            rollback_session_command(
+                SessionActivity::Streaming {
+                    pending_queue: 0,
+                    reload_deferred: false,
+                },
+                SessionCommand::SendPrompt,
+            ),
+            SessionActivity::Idle
+        );
+        let queued = SessionActivity::Streaming {
+            pending_queue: 2,
+            reload_deferred: true,
+        };
+        assert_eq!(
+            rollback_session_command(queued, SessionCommand::SendPrompt),
+            queued
+        );
+    }
+
+    #[test]
+    fn rollback_steer_followup_compact_and_switch_behave_safely() {
+        assert_eq!(
+            rollback_session_command(
+                SessionActivity::Streaming {
+                    pending_queue: 0,
+                    reload_deferred: true,
+                },
+                SessionCommand::Steer,
+            ),
+            SessionActivity::Streaming {
+                pending_queue: 0,
+                reload_deferred: true,
+            }
+        );
+        assert_eq!(
+            rollback_session_command(
+                SessionActivity::Streaming {
+                    pending_queue: 3,
+                    reload_deferred: false,
+                },
+                SessionCommand::FollowUp,
+            ),
+            SessionActivity::Streaming {
+                pending_queue: 2,
+                reload_deferred: false,
+            }
+        );
+        assert_eq!(
+            rollback_session_command(SessionActivity::Compacting, SessionCommand::Compact),
+            SessionActivity::Idle
+        );
+        for cmd in [
+            SessionCommand::SwitchSession,
+            SessionCommand::NewSession,
+            SessionCommand::Fork,
+            SessionCommand::CloneSession,
+        ] {
+            assert_eq!(
+                rollback_session_command(SessionActivity::SwitchingSession, cmd),
+                SessionActivity::Idle
+            );
+        }
+    }
+}

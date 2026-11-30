@@ -14,7 +14,8 @@ use verity_core::pi_wire::check_record_depth_bytes;
 /// - `decide_merge_action` returns `AlreadyMerged` iff `candidate_is_ancestor_of_target`.
 /// - Otherwise returns `TargetMoved` iff `!target_equals_base`, and `ProceedToMerge` iff `target_equals_base`.
 /// - `normalize_branch_ref_bytes` always starts with `"refs/heads/"`, is idempotent,
-///   and preserves inputs that already start with `"refs/heads/"`.
+///   preserves inputs that already start with `"refs/heads/"`, handles empty refs,
+///   and returns `None` iff the output buffer is too small.
 #[cfg(kani)]
 #[kani::proof]
 #[kani::unwind(20)]
@@ -31,22 +32,36 @@ pub fn prove_merge_decision_and_ref_laws() {
         assert_eq!(action, MergeAction::ProceedToMerge);
     }
 
+    kani::cover!(
+        action == MergeAction::AlreadyMerged,
+        "merge_already_merged_reachable"
+    );
+    kani::cover!(
+        action == MergeAction::TargetMoved,
+        "merge_target_moved_reachable"
+    );
+    kani::cover!(
+        action == MergeAction::ProceedToMerge,
+        "merge_proceed_reachable"
+    );
+
     let prefix = BRANCH_REF_PREFIX.as_bytes();
     let already_prefixed: bool = kani::any();
+    let suffix_len: usize = kani::any();
+    kani::assume(suffix_len <= 2);
     let b0: u8 = kani::any();
     let b1: u8 = kani::any();
-    kani::assume(b0 != 0 && b1 != 0);
 
     let mut input = [0u8; 16];
     let input_len = if already_prefixed {
         input[..11].copy_from_slice(prefix);
         input[11] = b0;
         input[12] = b1;
-        13
+        11 + suffix_len
     } else {
         input[0] = b0;
         input[1] = b1;
-        2
+        suffix_len
     };
     let raw = &input[..input_len];
 
@@ -63,6 +78,29 @@ pub fn prove_merge_decision_and_ref_laws() {
     let mut buf2 = [0u8; 16];
     let norm2 = normalize_branch_ref_bytes(norm, &mut buf2).expect("buffer fits");
     assert_eq!(norm2, norm);
+
+    // Small-buffer law: returns None iff buffer capacity is smaller than normalized length.
+    let small_len: usize = kani::any();
+    kani::assume(small_len <= 16);
+    let mut small_buf = [0u8; 16];
+    let small_res = normalize_branch_ref_bytes(raw, &mut small_buf[..small_len]);
+    let expected_len = if already_prefixed {
+        input_len
+    } else {
+        prefix.len() + input_len
+    };
+    assert_eq!(small_res.is_some(), small_len >= expected_len);
+
+    kani::cover!(already_prefixed, "ref_already_prefixed_reachable");
+    kani::cover!(
+        !already_prefixed && suffix_len == 0,
+        "ref_empty_unprefixed_reachable"
+    );
+    kani::cover!(
+        !already_prefixed && suffix_len > 0,
+        "ref_short_unprefixed_reachable"
+    );
+    kani::cover!(small_res.is_none(), "ref_small_buffer_none_reachable");
 }
 
 /// Git raw diff mode laws over all 6-byte modes:

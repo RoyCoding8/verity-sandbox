@@ -7,9 +7,97 @@ pub const UNRESOLVED_SESSION_IDS: &[&str] = &["default-session", "session-new", 
 /// or `None` if it is empty/whitespace or one of the unresolved placeholder IDs.
 pub fn resolved_session_id(session_id: &str) -> Option<&str> {
     let trimmed = session_id.trim_ascii();
-    match trimmed {
-        "" | "default-session" | "session-new" | "session-revert" => None,
-        _ => Some(trimmed),
+    if trimmed.is_empty() || UNRESOLVED_SESSION_IDS.contains(&trimmed) {
+        None
+    } else {
+        Some(trimmed)
+    }
+}
+
+/// Git diff-tree status class for a path changed between a target snapshot and the current tree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RestoreDiffStatus {
+    Added,
+    Modified,
+    Deleted,
+    TypeChanged,
+}
+
+/// Action required to restore a single path to its state in the target snapshot tree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RestoreEntryAction {
+    RemoveOnly,
+    RestoreOverwrite,
+    RefuseIfPresent,
+}
+
+/// Classifies the filesystem restore action for a diff entry given whether the path exists
+/// as a blob in the target snapshot tree.
+pub fn classify_restore_entry(
+    status: RestoreDiffStatus,
+    in_target_tree: bool,
+) -> RestoreEntryAction {
+    if !in_target_tree {
+        return RestoreEntryAction::RemoveOnly;
+    }
+    match status {
+        RestoreDiffStatus::Added => RestoreEntryAction::RemoveOnly,
+        RestoreDiffStatus::Modified | RestoreDiffStatus::TypeChanged => {
+            RestoreEntryAction::RestoreOverwrite
+        }
+        RestoreDiffStatus::Deleted => RestoreEntryAction::RefuseIfPresent,
+    }
+}
+
+/// Result of selecting a checkpoint candidate for a target Pi entry within a session lineage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CheckpointMatch {
+    Matched(usize),
+    Ambiguous,
+    None,
+}
+
+/// Minimal metadata for a stored turn checkpoint used during lineage matching.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CheckpointCandidate<'a> {
+    pub session_id: &'a str,
+    pub entry_id: &'a str,
+    pub valid_tree_oid: bool,
+}
+
+/// Selects the unique checkpoint index matching `target_entry_id` within `lineage_session_ids`.
+///
+/// Rejects legacy `turn-<digits>` entry IDs, invalid tree OIDs, and unresolved session IDs,
+/// and returns [`CheckpointMatch::Ambiguous`] if multiple valid in-lineage candidates match.
+pub fn select_checkpoint_index(
+    candidates: &[CheckpointCandidate<'_>],
+    lineage_session_ids: &[&str],
+    target_entry_id: &str,
+) -> CheckpointMatch {
+    if target_entry_id.is_empty() || is_legacy_checkpoint(target_entry_id) {
+        return CheckpointMatch::None;
+    }
+    let mut matched: Option<usize> = None;
+    let mut idx = 0usize;
+    while idx < candidates.len() {
+        let candidate = &candidates[idx];
+        let in_lineage = resolved_session_id(candidate.session_id)
+            .is_some_and(|sid| lineage_session_ids.contains(&sid));
+        if candidate.valid_tree_oid
+            && in_lineage
+            && !is_legacy_checkpoint(candidate.entry_id)
+            && candidate.entry_id == target_entry_id
+        {
+            if matched.is_some() {
+                return CheckpointMatch::Ambiguous;
+            }
+            matched = Some(idx);
+        }
+        idx += 1;
+    }
+    match matched {
+        Some(i) => CheckpointMatch::Matched(i),
+        None => CheckpointMatch::None,
     }
 }
 
@@ -123,6 +211,81 @@ mod tests {
         }
         assert_eq!(resolved_session_id("sess-1"), Some("sess-1"));
         assert_eq!(resolved_session_id("  Parent  "), Some("Parent"));
+    }
+
+    #[test]
+    fn classify_restore_entry_matches_snapshot_policy() {
+        assert_eq!(
+            classify_restore_entry(RestoreDiffStatus::Added, false),
+            RestoreEntryAction::RemoveOnly
+        );
+        assert_eq!(
+            classify_restore_entry(RestoreDiffStatus::Added, true),
+            RestoreEntryAction::RemoveOnly
+        );
+        assert_eq!(
+            classify_restore_entry(RestoreDiffStatus::Modified, true),
+            RestoreEntryAction::RestoreOverwrite
+        );
+        assert_eq!(
+            classify_restore_entry(RestoreDiffStatus::TypeChanged, true),
+            RestoreEntryAction::RestoreOverwrite
+        );
+        assert_eq!(
+            classify_restore_entry(RestoreDiffStatus::Deleted, true),
+            RestoreEntryAction::RefuseIfPresent
+        );
+        assert_eq!(
+            classify_restore_entry(RestoreDiffStatus::Deleted, false),
+            RestoreEntryAction::RemoveOnly
+        );
+    }
+
+    #[test]
+    fn select_checkpoint_index_enforces_lineage_uniqueness_and_rejects_legacy() {
+        let lineage = ["sess-child", "sess-parent"];
+        let candidates = [
+            CheckpointCandidate {
+                session_id: "sess-other",
+                entry_id: "entry-1",
+                valid_tree_oid: true,
+            },
+            CheckpointCandidate {
+                session_id: "sess-parent",
+                entry_id: "entry-1",
+                valid_tree_oid: true,
+            },
+            CheckpointCandidate {
+                session_id: "sess-child",
+                entry_id: "turn-0",
+                valid_tree_oid: true,
+            },
+        ];
+        assert_eq!(
+            select_checkpoint_index(&candidates, &lineage, "entry-1"),
+            CheckpointMatch::Matched(1)
+        );
+        assert_eq!(
+            select_checkpoint_index(&candidates, &lineage, "turn-0"),
+            CheckpointMatch::None
+        );
+
+        let ambiguous = [
+            CheckpointCandidate {
+                session_id: "sess-child",
+                entry_id: "entry-2",
+                valid_tree_oid: true,
+            },
+            CheckpointCandidate {
+                session_id: "sess-parent",
+                entry_id: "entry-2",
+                valid_tree_oid: true,
+            },
+        ];
+        assert_eq!(
+            select_checkpoint_index(&ambiguous, &lineage, "entry-2"),
+            CheckpointMatch::Ambiguous
+        );
     }
 
     #[test]

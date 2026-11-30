@@ -418,50 +418,38 @@ pub fn scan_rust_lines(source: &str) -> Vec<String> {
     split_lines_nonempty(&stripped)
 }
 
-/// Tokenizes comment- and literal-stripped Rust source into zero-allocation
-/// `(&str, 1-based line)` pairs in a single flat pass. Preserves `r#use`,
-/// `r#as`, and `r#self` so raw identifiers do not spoof Rust keywords and
-/// corrupt import state, while normalizing other `r#<ident>` tokens to `<ident>`.
-fn flush_rust_word<'a>(
-    stripped: &'a str,
-    tokens: &mut Vec<(&'a str, usize)>,
-    word_start: &mut Option<usize>,
-    end: usize,
-    line_no: usize,
-) {
-    if let Some(start) = word_start.take() {
-        let slice = &stripped[start..end];
-        let token = if let Some(ident) = slice.strip_prefix("r#") {
-            if matches!(ident, "use" | "as" | "self") {
-                slice
-            } else {
-                ident
-            }
-        } else {
-            slice
-        };
-        tokens.push((token, line_no));
-    }
-}
-
-pub fn rust_tokens_from_stripped(stripped: &str) -> Vec<(&str, usize)> {
+/// Visits each token and its 1-based line number in comment- and literal-stripped
+/// Rust source in a single zero-allocation pass. Preserves `r#use`, `r#as`, and
+/// `r#self` so raw identifiers do not spoof Rust keywords and corrupt import state,
+/// while normalizing other `r#<ident>` tokens to `<ident>`.
+fn for_each_rust_token<'a>(stripped: &'a str, mut emit: impl FnMut(&'a str, usize)) {
     let bytes = stripped.as_bytes();
     let len = bytes.len();
-    let mut tokens = Vec::with_capacity(len + 1);
     let mut line_no = 1usize;
     let mut i = 0usize;
     let mut word_start: Option<usize> = None;
 
+    let flush = |word_start: &mut Option<usize>,
+                 end: usize,
+                 line_no: usize,
+                 emit: &mut dyn FnMut(&'a str, usize)| {
+        if let Some(start) = word_start.take() {
+            let slice = &stripped[start..end];
+            let token = match slice.strip_prefix("r#") {
+                Some(ident) if !matches!(ident, "use" | "as" | "self") => ident,
+                _ => slice,
+            };
+            emit(token, line_no);
+        }
+    };
+
     while i < len {
         let b = bytes[i];
-        if b == b'\n' {
-            flush_rust_word(stripped, &mut tokens, &mut word_start, i, line_no);
-            line_no += 1;
-            i += 1;
-            continue;
-        }
-        if b.is_ascii_whitespace() {
-            flush_rust_word(stripped, &mut tokens, &mut word_start, i, line_no);
+        if b == b'\n' || b.is_ascii_whitespace() {
+            flush(&mut word_start, i, line_no, &mut emit);
+            if b == b'\n' {
+                line_no += 1;
+            }
             i += 1;
             continue;
         }
@@ -483,8 +471,8 @@ pub fn rust_tokens_from_stripped(stripped: &str) -> Vec<(&str, usize)> {
             continue;
         }
         if b < 0x80 {
-            flush_rust_word(stripped, &mut tokens, &mut word_start, i, line_no);
-            tokens.push((&stripped[i..i + 1], line_no));
+            flush(&mut word_start, i, line_no, &mut emit);
+            emit(&stripped[i..i + 1], line_no);
             i += 1;
             continue;
         }
@@ -494,7 +482,12 @@ pub fn rust_tokens_from_stripped(stripped: &str) -> Vec<(&str, usize)> {
         }
         i += w;
     }
-    flush_rust_word(stripped, &mut tokens, &mut word_start, len, line_no);
+    flush(&mut word_start, len, line_no, &mut emit);
+}
+
+pub fn rust_tokens_from_stripped(stripped: &str) -> Vec<(&str, usize)> {
+    let mut tokens = Vec::with_capacity(stripped.len() + 1);
+    for_each_rust_token(stripped, |token, line_no| tokens.push((token, line_no)));
     tokens
 }
 
@@ -751,75 +744,11 @@ impl<'a> VerusScanState<'a> {
 
 pub fn hygiene_lint_verus(rel_path: &str, source: &str) -> HygieneReport {
     let stripped = strip_rust_source(source, true);
-    let bytes = stripped.as_bytes();
-    let len = bytes.len();
     let mut violations = Vec::new();
     let mut state = VerusScanState::default();
-    let mut line_no = 1usize;
-    let mut word_start: Option<usize> = None;
-    let mut i = 0usize;
-
-    while i < len {
-        let b = bytes[i];
-        if b == b'\n' || b.is_ascii_whitespace() {
-            if let Some(start) = word_start.take() {
-                let slice = &stripped[start..i];
-                let token = match slice.strip_prefix("r#") {
-                    Some(ident) if !matches!(ident, "use" | "as" | "self") => ident,
-                    _ => slice,
-                };
-                state.check_token(token, line_no, rel_path, &mut violations);
-            }
-            if b == b'\n' {
-                line_no += 1;
-            }
-            i += 1;
-            continue;
-        }
-        if word_start.is_none()
-            && b == b'r'
-            && i + 2 < len
-            && bytes[i + 1] == b'#'
-            && is_ident_byte(bytes[i + 2])
-        {
-            word_start = Some(i);
-            i += 3;
-            continue;
-        }
-        if is_ident_byte(b) {
-            if word_start.is_none() {
-                word_start = Some(i);
-            }
-            i += 1;
-            continue;
-        }
-        if b < 0x80 {
-            if let Some(start) = word_start.take() {
-                let slice = &stripped[start..i];
-                let token = match slice.strip_prefix("r#") {
-                    Some(ident) if !matches!(ident, "use" | "as" | "self") => ident,
-                    _ => slice,
-                };
-                state.check_token(token, line_no, rel_path, &mut violations);
-            }
-            state.check_token(&stripped[i..i + 1], line_no, rel_path, &mut violations);
-            i += 1;
-            continue;
-        }
-        let w = utf8_char_width(b).min(len - i);
-        if word_start.is_none() {
-            word_start = Some(i);
-        }
-        i += w;
-    }
-    if let Some(start) = word_start.take() {
-        let slice = &stripped[start..len];
-        let token = match slice.strip_prefix("r#") {
-            Some(ident) if !matches!(ident, "use" | "as" | "self") => ident,
-            _ => slice,
-        };
+    for_each_rust_token(&stripped, |token, line_no| {
         state.check_token(token, line_no, rel_path, &mut violations);
-    }
+    });
     HygieneReport { violations }
 }
 
@@ -1287,5 +1216,59 @@ std::include!(r#"nested/other.inc"#);
             extract_rust_include_paths(src),
             vec!["payload.inc".to_string(), "nested/other.inc".to_string()]
         );
+    }
+
+    #[test]
+    fn scanners_handle_lexer_edge_cases_without_panicking() {
+        for lean in [
+            "",
+            "-- c\nx",
+            "/- /- a -/",
+            "'\"' '\\''",
+            "\"a\\\"\\\nb",
+            "/- 界 -/",
+        ] {
+            assert!(!scan_lean_lines(lean).is_empty(), "{lean:?}");
+        }
+
+        for tla in [
+            "",
+            "\\* c\nA",
+            "(* (* a *)",
+            "\"a\\\"\\",
+            "(* 界 *)",
+            "\\*",
+            "(* \n *) \"",
+        ] {
+            let _ = tla_code(tla);
+        }
+
+        for rust in [
+            "",
+            "/* /* a */",
+            "r#\"a\n\"#",
+            "\"a\\\"\\",
+            "'a' '\\'' '\"'",
+        ] {
+            assert!(!scan_rust_lines(rust).is_empty(), "{rust:?}");
+        }
+        assert_eq!(parse_rust_string_literal("r#\"界", 0), None);
+        assert_eq!(parse_rust_string_literal("\"a\\", 0), None);
+    }
+
+    #[test]
+    fn verus_and_lean_hygiene_edge_cases_from_retired_harnesses() {
+        assert!(!hygiene_lint_verus("p.rs", "verifier(external)").is_clean());
+        assert!(!hygiene_lint_verus("p.rs", "verifier::external").is_clean());
+        assert!(hygiene_lint_verus("p.rs", "fn external(){}").is_clean());
+
+        for src in [
+            "c:='\"'\nsorry",
+            "c:='\\''\nadmit",
+            "c:='\\n'\naxiom",
+            "c:='a'\nsorry",
+        ] {
+            assert!(!hygiene_lint_lean("Spec.lean", src).is_clean(), "{src:?}");
+        }
     }
 }

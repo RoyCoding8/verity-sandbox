@@ -52,6 +52,15 @@ pub enum DelegationMode {
 }
 
 impl DelegationMode {
+    pub fn mode_kind(&self) -> ModeKind {
+        match self {
+            Self::Audit => ModeKind::Audit,
+            Self::Unchecked { .. } => ModeKind::Unchecked,
+            Self::Tested { .. } => ModeKind::Tested,
+            Self::Formal { .. } => ModeKind::Formal,
+        }
+    }
+
     pub fn kind(&self) -> &'static str {
         match self {
             Self::Audit => "audit",
@@ -387,6 +396,52 @@ pub enum CheckingOutcome {
     NotChecked,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AbortSignal {
+    None,
+    Cancelled,
+    TimedOut,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModeKind {
+    Audit,
+    Unchecked,
+    Tested,
+    Formal,
+}
+
+/// Pure delegation outcome transition enforcing abort precedence (`Cancelled` >
+/// `TimedOut` > failure), fail-closed checking for `Tested`/`Formal`, and
+/// `CheckingOutcome::NotChecked` for `Audit`/`Unchecked`.
+pub fn resolve_delegation_outcome(
+    abort: AbortSignal,
+    mode: ModeKind,
+    worker_ok: bool,
+    checks_passed: bool,
+) -> (Lifecycle, CheckingOutcome) {
+    let checked_mode = matches!(mode, ModeKind::Tested | ModeKind::Formal);
+    let lifecycle = match abort {
+        AbortSignal::Cancelled => Lifecycle::Cancelled,
+        AbortSignal::TimedOut => Lifecycle::TimedOut,
+        AbortSignal::None => {
+            if worker_ok && (!checked_mode || checks_passed) {
+                Lifecycle::Completed
+            } else {
+                Lifecycle::Failed
+            }
+        }
+    };
+    let checking = if !checked_mode {
+        CheckingOutcome::NotChecked
+    } else if abort == AbortSignal::None && worker_ok && checks_passed {
+        CheckingOutcome::Passed
+    } else {
+        CheckingOutcome::Failed
+    };
+    (lifecycle, checking)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CheckResult {
     pub id: String,
@@ -590,5 +645,33 @@ mod tests {
             },
         };
         assert_eq!(dup_tested_target.validate(), Err("duplicate target".into()));
+    }
+
+    #[test]
+    fn resolve_delegation_outcome_enforces_precedence_and_mode_invariants() {
+        assert_eq!(
+            resolve_delegation_outcome(AbortSignal::Cancelled, ModeKind::Formal, true, true),
+            (Lifecycle::Cancelled, CheckingOutcome::Failed)
+        );
+        assert_eq!(
+            resolve_delegation_outcome(AbortSignal::TimedOut, ModeKind::Tested, false, false),
+            (Lifecycle::TimedOut, CheckingOutcome::Failed)
+        );
+        assert_eq!(
+            resolve_delegation_outcome(AbortSignal::None, ModeKind::Formal, true, true),
+            (Lifecycle::Completed, CheckingOutcome::Passed)
+        );
+        assert_eq!(
+            resolve_delegation_outcome(AbortSignal::None, ModeKind::Tested, true, false),
+            (Lifecycle::Failed, CheckingOutcome::Failed)
+        );
+        assert_eq!(
+            resolve_delegation_outcome(AbortSignal::None, ModeKind::Audit, true, false),
+            (Lifecycle::Completed, CheckingOutcome::NotChecked)
+        );
+        assert_eq!(
+            resolve_delegation_outcome(AbortSignal::None, ModeKind::Unchecked, false, true),
+            (Lifecycle::Failed, CheckingOutcome::NotChecked)
+        );
     }
 }

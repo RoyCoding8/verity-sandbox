@@ -1,6 +1,6 @@
 use verity_core::provider::{
-    is_loopback_host_bytes, validate_external_sign_in_url_bytes, validate_provider_url_bytes,
-    ProviderError,
+    is_loopback_host_bytes, validate_external_open_url_bytes, validate_external_sign_in_url_bytes,
+    validate_provider_id_bytes, validate_provider_url_bytes, ProviderError,
 };
 
 fn spec_is_valid_ipv4_octet(part: &[u8]) -> bool {
@@ -195,4 +195,129 @@ pub fn prove_provider_loopback_host_laws() {
     // 2. Concrete loopback `http://localhost` and `http://[::1]` accepted.
     assert!(validate_provider_url_bytes(b"http://localhost", false).is_ok());
     assert!(validate_provider_url_bytes(b"http://[::1]", false).is_ok());
+}
+
+/// Provider ID laws (len <= 8) and external open URL injection/scheme/credentials laws (len <= 10).
+#[kani::proof]
+#[kani::unwind(18)]
+pub fn prove_provider_id_and_external_open_url_laws() {
+    // 1. Symbolic provider ID validation for all byte slices of length <= 8.
+    let id_buf: [u8; 8] = kani::any();
+    let id_len: usize = kani::any();
+    kani::assume(id_len <= 8);
+    let id_slice = &id_buf[..id_len];
+
+    let id_res = validate_provider_id_bytes(id_slice);
+    let mut all_valid_chars = true;
+    let mut i = 0usize;
+    while i < id_len {
+        let b = id_slice[i];
+        if !(b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+            all_valid_chars = false;
+        }
+        i += 1;
+    }
+    assert_eq!(id_res.is_ok(), id_len >= 1 && all_valid_chars);
+    if id_len == 0 {
+        assert_eq!(id_res, Err(ProviderError::InvalidProviderIdLength));
+    } else if !all_valid_chars {
+        assert_eq!(id_res, Err(ProviderError::InvalidProviderIdChar));
+    }
+
+    // Oversized provider ID (> 64 bytes) is rejected immediately without panic.
+    let over_id = [b'a'; 65];
+    assert_eq!(
+        validate_provider_id_bytes(&over_id),
+        Err(ProviderError::InvalidProviderIdLength)
+    );
+
+    kani::cover!(id_res.is_ok(), "provider_id_accept_reachable");
+    kani::cover!(
+        id_res == Err(ProviderError::InvalidProviderIdLength),
+        "provider_id_len_reject_reachable"
+    );
+    kani::cover!(
+        id_res == Err(ProviderError::InvalidProviderIdChar),
+        "provider_id_char_reject_reachable"
+    );
+
+    // 2. Symbolic external open URL validation for all byte slices of length <= 10.
+    let url_buf: [u8; 10] = kani::any();
+    let url_len: usize = kani::any();
+    kani::assume(url_len <= 10);
+    let url_slice = &url_buf[..url_len];
+
+    let open_res = validate_external_open_url_bytes(url_slice);
+
+    let mut has_ws = false;
+    let mut has_ctrl = false;
+    let mut j = 0usize;
+    while j < url_len {
+        let b = url_slice[j];
+        if matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c) {
+            has_ws = true;
+        }
+        if b < 0x20 || b == 0x7f {
+            has_ctrl = true;
+        }
+        j += 1;
+    }
+
+    let is_https = url_slice.starts_with(b"https://");
+    let is_http = url_slice.starts_with(b"http://");
+    let is_file = url_slice.starts_with(b"file:");
+    let is_data = url_slice.starts_with(b"data:");
+
+    let mut has_at_in_authority = false;
+    if is_https || is_http {
+        let start = if is_https { 8 } else { 7 };
+        let mut k = start;
+        while k < url_len {
+            let b = url_slice[k];
+            if matches!(b, b'/' | b'?' | b'#') {
+                break;
+            }
+            if b == b'@' {
+                has_at_in_authority = true;
+            }
+            k += 1;
+        }
+    }
+
+    if has_ws || has_ctrl || is_file || is_data || (!is_https && !is_http) || has_at_in_authority {
+        assert!(open_res.is_err());
+    }
+    if open_res.is_ok() {
+        assert!(url_len >= 9);
+        assert!(is_https);
+    }
+
+    // Concrete query/fragment acceptance on https:// and loopback http://, and remote http:// rejection.
+    assert!(validate_external_open_url_bytes(b"https://a?q=1#f").is_ok());
+    assert!(validate_external_open_url_bytes(b"http://[::1]?q#f").is_ok());
+    assert_eq!(
+        validate_external_open_url_bytes(b"http://a.b?q=1"),
+        Err(ProviderError::HttpsRequired)
+    );
+
+    kani::cover!(open_res.is_ok(), "open_url_https_accept_reachable");
+    kani::cover!(
+        open_res == Err(ProviderError::EmbeddedCredentials),
+        "open_url_creds_reject_reachable"
+    );
+    kani::cover!(
+        matches!(
+            open_res,
+            Err(ProviderError::WhitespaceNotAllowed | ProviderError::ControlCharNotAllowed)
+        ),
+        "open_url_ws_ctrl_reject_reachable"
+    );
+    kani::cover!(
+        open_res == Err(ProviderError::InvalidScheme),
+        "open_url_invalid_scheme_reachable"
+    );
+    kani::cover!(
+        open_res == Err(ProviderError::HttpsRequired),
+        "open_url_remote_http_reject_reachable"
+    );
 }

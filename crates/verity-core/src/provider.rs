@@ -12,6 +12,8 @@ pub enum ProviderError {
     FragmentNotAllowed,
     EmptyHost,
     InvalidHost,
+    InvalidProviderIdLength,
+    InvalidProviderIdChar,
 }
 
 impl fmt::Display for ProviderError {
@@ -43,6 +45,15 @@ impl fmt::Display for ProviderError {
             ProviderError::EmptyHost => write!(f, "provider URL must include a non-empty host"),
             ProviderError::InvalidHost => {
                 write!(f, "provider URL contains an invalid host or port")
+            }
+            ProviderError::InvalidProviderIdLength => {
+                write!(f, "provider id must be 1..=64 ASCII characters")
+            }
+            ProviderError::InvalidProviderIdChar => {
+                write!(
+                    f,
+                    "provider id may only contain ASCII letters, digits, '-' or '_'"
+                )
             }
         }
     }
@@ -250,11 +261,11 @@ pub fn is_loopback_host_bytes(host: &[u8]) -> bool {
     host.eq_ignore_ascii_case(b"localhost") || host == b"[::1]" || is_ipv4_loopback_bytes(host)
 }
 
-/// Allocation-free byte-level URL validator verified directly by Kani.
-/// Rejects empty URLs, whitespace/control chars, non-http(s) schemes (or non-https
-/// when `require_https` is true), non-loopback `http://`, embedded `@` credentials,
-/// `?` query, `#` fragment, and empty/malformed hosts or ports.
-pub fn validate_provider_url_bytes(bytes: &[u8], require_https: bool) -> Result<(), ProviderError> {
+fn validate_url_bytes_inner(
+    bytes: &[u8],
+    require_https: bool,
+    allow_query_fragment: bool,
+) -> Result<(), ProviderError> {
     if bytes.is_empty() {
         return Err(ProviderError::EmptyUrl);
     }
@@ -291,22 +302,34 @@ pub fn validate_provider_url_bytes(bytes: &[u8], require_https: bool) -> Result<
 
     let rest = &bytes[scheme_len..];
     let mut authority_end = rest.len();
-    let mut found_slash = false;
+    let mut found_authority_end = false;
     let mut j = 0usize;
     while j < rest.len() {
         let b = rest[j];
-        if b == b'@' {
-            return Err(ProviderError::EmbeddedCredentials);
-        }
-        if b == b'?' {
-            return Err(ProviderError::QueryNotAllowed);
-        }
-        if b == b'#' {
-            return Err(ProviderError::FragmentNotAllowed);
-        }
-        if b == b'/' && !found_slash {
-            authority_end = j;
-            found_slash = true;
+        if allow_query_fragment {
+            if !found_authority_end {
+                if b == b'@' {
+                    return Err(ProviderError::EmbeddedCredentials);
+                }
+                if matches!(b, b'/' | b'?' | b'#') {
+                    authority_end = j;
+                    found_authority_end = true;
+                }
+            }
+        } else {
+            if b == b'@' {
+                return Err(ProviderError::EmbeddedCredentials);
+            }
+            if b == b'?' {
+                return Err(ProviderError::QueryNotAllowed);
+            }
+            if b == b'#' {
+                return Err(ProviderError::FragmentNotAllowed);
+            }
+            if b == b'/' && !found_authority_end {
+                authority_end = j;
+                found_authority_end = true;
+            }
         }
         j += 1;
     }
@@ -374,9 +397,24 @@ pub fn validate_provider_url_bytes(bytes: &[u8], require_https: bool) -> Result<
     Ok(())
 }
 
+/// Allocation-free byte-level URL validator verified directly by Kani.
+/// Rejects empty URLs, whitespace/control chars, non-http(s) schemes (or non-https
+/// when `require_https` is true), non-loopback `http://`, embedded `@` credentials,
+/// `?` query, `#` fragment, and empty/malformed hosts or ports.
+pub fn validate_provider_url_bytes(bytes: &[u8], require_https: bool) -> Result<(), ProviderError> {
+    validate_url_bytes_inner(bytes, require_https, false)
+}
+
 /// Allocation-free byte-level external sign-in URL validator (`https://` strictly).
 pub fn validate_external_sign_in_url_bytes(bytes: &[u8]) -> Result<(), ProviderError> {
     validate_provider_url_bytes(bytes, true)
+}
+
+/// Allocation-free byte-level external open URL validator (`https://` anywhere, `http://` on
+/// loopback hosts only, allowing `?` query and `#` fragment while rejecting whitespace,
+/// control characters, embedded `@` credentials in authority, and invalid hosts/ports).
+pub fn validate_external_open_url_bytes(raw: &[u8]) -> Result<(), ProviderError> {
+    validate_url_bytes_inner(raw, false, true)
 }
 
 /// Validates a custom provider base URL (`https://`, or `http://` on loopback hosts only).
@@ -387,6 +425,51 @@ pub fn validate_provider_url(url: &str) -> Result<(), ProviderError> {
 /// Validates an external sign-in URL (`https://` strictly).
 pub fn validate_external_sign_in_url(url: &str) -> Result<(), ProviderError> {
     validate_external_sign_in_url_bytes(url.as_bytes())
+}
+
+/// Validates an external URL to open in the user's browser, trimming outer whitespace and
+/// allowing `https://` anywhere or `http://` on loopback hosts with optional query/fragment.
+pub fn validate_external_open_url(raw: &str) -> Result<String, ProviderError> {
+    let trimmed = raw.trim();
+    validate_external_open_url_bytes(trimmed.as_bytes())?;
+    Ok(trimmed.to_string())
+}
+
+/// Allocation-free byte-level provider ID validator (1..=64 ASCII `[A-Za-z0-9_-]`).
+pub fn validate_provider_id_bytes(raw: &[u8]) -> Result<(), ProviderError> {
+    if raw.is_empty() || raw.len() > 64 {
+        return Err(ProviderError::InvalidProviderIdLength);
+    }
+    let mut i = 0usize;
+    while i < raw.len() {
+        let b = raw[i];
+        if !(b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+            return Err(ProviderError::InvalidProviderIdChar);
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+/// Validates a custom provider profile identifier (`1..=64` ASCII letters, digits, `-`, `_`).
+pub fn validate_provider_id(raw: &str) -> Result<String, ProviderError> {
+    validate_provider_id_bytes(raw.as_bytes())?;
+    Ok(raw.to_string())
+}
+
+/// Derives the desktop environment variable name for a provider profile API key.
+pub fn provider_env_key_name(id: &str) -> String {
+    let suffix: String = id
+        .bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() {
+                (b as char).to_ascii_uppercase()
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    format!("VERITY_DESKTOP_KEY_{suffix}")
 }
 
 #[cfg(test)]
@@ -476,5 +559,66 @@ mod tests {
                 "expected InvalidHost for {invalid}"
             );
         }
+    }
+
+    #[test]
+    fn external_open_url_allows_query_and_fragment_and_rejects_credentials() {
+        assert_eq!(
+            validate_external_open_url("  https://example.com/docs?q=1&b=2#top  "),
+            Ok("https://example.com/docs?q=1&b=2#top".to_string())
+        );
+        assert_eq!(
+            validate_external_open_url("http://localhost:3000/?foo=bar#sec"),
+            Ok("http://localhost:3000/?foo=bar#sec".to_string())
+        );
+        assert_eq!(
+            validate_external_open_url("https://example.com/@user?email=a@b.com"),
+            Ok("https://example.com/@user?email=a@b.com".to_string())
+        );
+        assert_eq!(
+            validate_external_open_url("https://user:pass@example.com/"),
+            Err(ProviderError::EmbeddedCredentials)
+        );
+        assert_eq!(
+            validate_external_open_url("http://example.com/"),
+            Err(ProviderError::HttpsRequired)
+        );
+        assert_eq!(
+            validate_external_open_url("javascript:alert(1)"),
+            Err(ProviderError::InvalidScheme)
+        );
+        assert_eq!(
+            validate_external_open_url("https://example.com/a b"),
+            Err(ProviderError::WhitespaceNotAllowed)
+        );
+        assert_eq!(
+            validate_external_open_url("https://example.com/\x00"),
+            Err(ProviderError::ControlCharNotAllowed)
+        );
+    }
+
+    #[test]
+    fn provider_id_and_env_key_name_match_desktop_policy() {
+        assert_eq!(
+            validate_provider_id("my-provider_1"),
+            Ok("my-provider_1".to_string())
+        );
+        assert_eq!(validate_provider_id(&"a".repeat(64)), Ok("a".repeat(64)));
+        assert_eq!(
+            validate_provider_id(""),
+            Err(ProviderError::InvalidProviderIdLength)
+        );
+        assert_eq!(
+            validate_provider_id(&"a".repeat(65)),
+            Err(ProviderError::InvalidProviderIdLength)
+        );
+        assert_eq!(
+            validate_provider_id("bad.id"),
+            Err(ProviderError::InvalidProviderIdChar)
+        );
+        assert_eq!(
+            provider_env_key_name("open-router_v2"),
+            "VERITY_DESKTOP_KEY_OPEN_ROUTER_V2"
+        );
     }
 }

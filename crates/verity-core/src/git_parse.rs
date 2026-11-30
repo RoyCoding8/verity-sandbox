@@ -60,14 +60,13 @@ pub fn normalize_branch_ref_bytes<'a>(raw: &[u8], buf: &'a mut [u8]) -> Option<&
 /// Normalizes a short branch name or full `refs/heads/...` ref into canonical
 /// `refs/heads/...` form. Idempotent on already-normalized refs.
 pub fn normalize_branch_ref(target_ref: &str) -> String {
-    if target_ref.starts_with(BRANCH_REF_PREFIX) {
-        target_ref.to_string()
-    } else {
-        let mut out = String::with_capacity(BRANCH_REF_PREFIX.len() + target_ref.len());
-        out.push_str(BRANCH_REF_PREFIX);
-        out.push_str(target_ref);
-        out
-    }
+    let raw = target_ref.as_bytes();
+    let mut buf = vec![0u8; BRANCH_REF_PREFIX.len() + raw.len()];
+    let len = normalize_branch_ref_bytes(raw, &mut buf)
+        .expect("buffer sized for prefix + target_ref always fits")
+        .len();
+    buf.truncate(len);
+    String::from_utf8(buf).expect("prefix and target_ref are valid UTF-8")
 }
 
 /// Returns `true` iff `mode` is a regular-file Git tree mode (or absent `000000`).

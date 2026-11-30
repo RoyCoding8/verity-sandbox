@@ -68,7 +68,7 @@ pub fn validate_task_id_bytes(bytes: &[u8]) -> Result<(), TypeError> {
     while dot_trim > 0 && bytes[dot_trim - 1] == b'.' {
         dot_trim -= 1;
     }
-    if eq_ci_4(&bytes[..dot_trim], b".GIT") {
+    if bytes[..dot_trim].eq_ignore_ascii_case(b".GIT") {
         return Err(TypeError::DotGitSegment);
     }
     if is_windows_reserved_bytes(bytes) {
@@ -119,44 +119,18 @@ fn hex_nibble(b: u8) -> u8 {
     }
 }
 
-#[inline]
-fn eq_ci_3(s: &[u8], lit: &[u8; 3]) -> bool {
-    s.len() == 3
-        && s[0].to_ascii_uppercase() == lit[0]
-        && s[1].to_ascii_uppercase() == lit[1]
-        && s[2].to_ascii_uppercase() == lit[2]
-}
-
-#[inline]
-fn eq_ci_4(s: &[u8], lit: &[u8; 4]) -> bool {
-    s.len() == 4
-        && s[0].to_ascii_uppercase() == lit[0]
-        && s[1].to_ascii_uppercase() == lit[1]
-        && s[2].to_ascii_uppercase() == lit[2]
-        && s[3].to_ascii_uppercase() == lit[3]
-}
-
-#[inline]
-fn eq_ci_6(s: &[u8], lit: &[u8; 6]) -> bool {
-    s.len() == 6
-        && s[0].to_ascii_uppercase() == lit[0]
-        && s[1].to_ascii_uppercase() == lit[1]
-        && s[2].to_ascii_uppercase() == lit[2]
-        && s[3].to_ascii_uppercase() == lit[3]
-        && s[4].to_ascii_uppercase() == lit[4]
-        && s[5].to_ascii_uppercase() == lit[5]
-}
-
-#[inline]
-fn eq_ci_7(s: &[u8], lit: &[u8; 7]) -> bool {
-    s.len() == 7
-        && s[0].to_ascii_uppercase() == lit[0]
-        && s[1].to_ascii_uppercase() == lit[1]
-        && s[2].to_ascii_uppercase() == lit[2]
-        && s[3].to_ascii_uppercase() == lit[3]
-        && s[4].to_ascii_uppercase() == lit[4]
-        && s[5].to_ascii_uppercase() == lit[5]
-        && s[6].to_ascii_uppercase() == lit[6]
+fn eq_ascii_ci(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if a[i].to_ascii_uppercase() != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
 }
 
 fn is_windows_reserved_bytes(segment: &[u8]) -> bool {
@@ -169,17 +143,17 @@ fn is_windows_reserved_bytes(segment: &[u8]) -> bool {
     }
     let stem = &segment[..stem_len];
     if stem.len() == 3 {
-        eq_ci_3(stem, b"CON")
-            || eq_ci_3(stem, b"PRN")
-            || eq_ci_3(stem, b"AUX")
-            || eq_ci_3(stem, b"NUL")
+        eq_ascii_ci(stem, b"CON")
+            || eq_ascii_ci(stem, b"PRN")
+            || eq_ascii_ci(stem, b"AUX")
+            || eq_ascii_ci(stem, b"NUL")
     } else if stem.len() == 4 || stem.len() == 5 {
         matches!(&stem[3..], [b'1'..=b'9'] | [0xc2, 0xb2 | 0xb3 | 0xb9])
-            && (eq_ci_3(&stem[..3], b"COM") || eq_ci_3(&stem[..3], b"LPT"))
+            && (eq_ascii_ci(&stem[..3], b"COM") || eq_ascii_ci(&stem[..3], b"LPT"))
     } else if stem.len() == 6 {
-        eq_ci_6(stem, b"CONIN$")
+        eq_ascii_ci(stem, b"CONIN$")
     } else if stem.len() == 7 {
-        eq_ci_7(stem, b"CONOUT$")
+        eq_ascii_ci(stem, b"CONOUT$")
     } else {
         false
     }
@@ -204,9 +178,6 @@ pub fn validate_rel_path_bytes(raw: &[u8]) -> Result<usize, TypeError> {
         return Err(TypeError::EmptyPath);
     }
     let trimmed = &raw[..end];
-    if trimmed.len() >= 2 && trimmed[0].is_ascii_alphabetic() && trimmed[1] == b':' {
-        return Err(TypeError::AbsolutePath);
-    }
     let mut i = 0;
     while i < trimmed.len() {
         let b = trimmed[i];
@@ -238,7 +209,7 @@ pub fn validate_rel_path_bytes(raw: &[u8]) -> Result<usize, TypeError> {
             if win_norm.is_empty() {
                 return Err(TypeError::TraversalSegment);
             }
-            if eq_ci_4(win_norm, b".GIT") {
+            if win_norm.eq_ignore_ascii_case(b".GIT") {
                 return Err(TypeError::DotGitSegment);
             }
             if is_windows_reserved_bytes(segment) {
@@ -332,10 +303,6 @@ impl RelPath {
 pub struct SpecDigest([u8; 32]);
 
 impl SpecDigest {
-    pub fn from_bytes(bytes: [u8; 32]) -> Self {
-        Self(bytes)
-    }
-
     pub fn parse_hex(raw: &str) -> Result<Self, TypeError> {
         let bytes = raw.as_bytes();
         validate_spec_digest_bytes(bytes)?;
@@ -350,6 +317,10 @@ impl SpecDigest {
 
     pub fn of_spec(spec_text: &str) -> Self {
         Self(sha256_bytes(spec_text.as_bytes()))
+    }
+
+    pub fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(bytes)
     }
 
     pub fn as_bytes(&self) -> &[u8; 32] {

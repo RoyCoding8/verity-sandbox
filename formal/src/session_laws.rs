@@ -1,6 +1,7 @@
 #[cfg(kani)]
 use verity_core::{
-    transition_session, SessionActivity, SessionCommand, SessionError, MAX_PENDING_QUEUE,
+    rollback_session_command, transition_session, SessionActivity, SessionCommand, SessionError,
+    MAX_PENDING_QUEUE,
 };
 
 #[cfg(kani)]
@@ -324,5 +325,170 @@ pub fn prove_session_exclusivity_and_queue_laws() {
             )
         ),
         "abort_and_exit_from_switching"
+    );
+}
+
+/// Session Rollback Laws (all 4 states x all u16 queue depths x both reload_deferred flags x all 15 commands):
+/// - `SendPrompt` rolls back `Streaming { pending_queue: 0, .. }` -> `Idle` and NEVER clobbers
+///   `Streaming { pending_queue, .. }` when `pending_queue > 0`.
+/// - `Steer` and `FollowUp` decrement `pending_queue` via `saturating_sub(1)` without underflow
+///   while preserving `reload_deferred`.
+/// - `Compact` recovers `Compacting` -> `Idle`; `SwitchSession`, `NewSession`, `Fork`, and
+///   `CloneSession` recover `SwitchingSession` -> `Idle`.
+/// - All other `(activity, command)` pairs are no-ops.
+/// - Round-trip inverse: for every accepted pre-transition command (`SendPrompt`, `Steer`,
+///   `FollowUp`, `Compact`, `SwitchSession`, `NewSession`, `Fork`, `CloneSession`),
+///   `rollback_session_command(transition_session(s, cmd).unwrap().activity, cmd) == s`.
+#[cfg(kani)]
+#[kani::proof]
+pub fn prove_session_rollback_laws() {
+    let activity = any_activity();
+    let command = any_command();
+    let rolled = rollback_session_command(activity, command);
+
+    match (activity, command) {
+        (
+            SessionActivity::Streaming {
+                pending_queue: 0, ..
+            },
+            SessionCommand::SendPrompt,
+        ) => {
+            assert_eq!(rolled, SessionActivity::Idle);
+        }
+        (SessionActivity::Streaming { pending_queue, .. }, SessionCommand::SendPrompt) => {
+            assert!(pending_queue > 0);
+            assert_eq!(rolled, activity);
+        }
+        (
+            SessionActivity::Streaming {
+                pending_queue,
+                reload_deferred,
+            },
+            SessionCommand::Steer | SessionCommand::FollowUp,
+        ) => {
+            assert_eq!(
+                rolled,
+                SessionActivity::Streaming {
+                    pending_queue: pending_queue.saturating_sub(1),
+                    reload_deferred,
+                }
+            );
+            assert!(rolled.pending_queue() <= pending_queue);
+            assert_eq!(rolled.reload_deferred(), reload_deferred);
+        }
+        (SessionActivity::Compacting, SessionCommand::Compact) => {
+            assert_eq!(rolled, SessionActivity::Idle);
+        }
+        (
+            SessionActivity::SwitchingSession,
+            SessionCommand::SwitchSession
+            | SessionCommand::NewSession
+            | SessionCommand::Fork
+            | SessionCommand::CloneSession,
+        ) => {
+            assert_eq!(rolled, SessionActivity::Idle);
+        }
+        _ => {
+            assert_eq!(rolled, activity);
+        }
+    }
+
+    let is_pre_transition_cmd = matches!(
+        command,
+        SessionCommand::SendPrompt
+            | SessionCommand::Steer
+            | SessionCommand::FollowUp
+            | SessionCommand::Compact
+            | SessionCommand::SwitchSession
+            | SessionCommand::NewSession
+            | SessionCommand::Fork
+            | SessionCommand::CloneSession
+    );
+    let transition = transition_session(activity, command);
+    if is_pre_transition_cmd {
+        if let Ok(tr) = transition {
+            assert_eq!(rollback_session_command(tr.activity, command), activity);
+        }
+    }
+
+    kani::cover!(
+        matches!(
+            (activity, command, rolled),
+            (
+                SessionActivity::Streaming {
+                    pending_queue: 0,
+                    ..
+                },
+                SessionCommand::SendPrompt,
+                SessionActivity::Idle
+            )
+        ),
+        "rollback_prompt_empty_stream_to_idle"
+    );
+    kani::cover!(
+        matches!(
+            (activity, command, rolled),
+            (
+                SessionActivity::Streaming {
+                    pending_queue, ..
+                },
+                SessionCommand::SendPrompt,
+                SessionActivity::Streaming { .. }
+            ) if pending_queue > 0 && rolled == activity
+        ),
+        "rollback_prompt_preserves_nonzero_queue"
+    );
+    kani::cover!(
+        matches!(
+            (activity, command),
+            (
+                SessionActivity::Streaming {
+                    pending_queue, ..
+                },
+                SessionCommand::Steer | SessionCommand::FollowUp
+            ) if pending_queue > 0 && rolled.pending_queue() == pending_queue - 1
+        ),
+        "rollback_steer_or_followup_decrements"
+    );
+    kani::cover!(
+        matches!(
+            (activity, command),
+            (
+                SessionActivity::Streaming {
+                    pending_queue: 0, ..
+                },
+                SessionCommand::Steer | SessionCommand::FollowUp
+            ) if rolled == activity
+        ),
+        "rollback_steer_or_followup_saturates_at_zero"
+    );
+    kani::cover!(
+        matches!(
+            (activity, command, rolled),
+            (
+                SessionActivity::Compacting,
+                SessionCommand::Compact,
+                SessionActivity::Idle
+            )
+        ),
+        "rollback_compact_to_idle"
+    );
+    kani::cover!(
+        matches!(
+            (activity, command, rolled),
+            (
+                SessionActivity::SwitchingSession,
+                SessionCommand::SwitchSession
+                    | SessionCommand::NewSession
+                    | SessionCommand::Fork
+                    | SessionCommand::CloneSession,
+                SessionActivity::Idle
+            )
+        ),
+        "rollback_switch_to_idle"
+    );
+    kani::cover!(
+        is_pre_transition_cmd && transition.is_ok(),
+        "rollback_inverts_accepted_pre_transition"
     );
 }

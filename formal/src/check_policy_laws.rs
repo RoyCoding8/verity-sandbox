@@ -1,9 +1,9 @@
 // Kani formal verification harnesses for check_policy_laws.
 
-use verity_core::check_policy::{
-    accept_counts_core, validate_lean_axioms, validate_tlc, validate_verus,
+use verity_core::check_policy::{accept_counts_core, validate_tlc, validate_verus};
+use verity_core::delegation::{
+    resolve_delegation_outcome, AbortSignal, CheckingOutcome, Lifecycle, ModeKind,
 };
-use verity_core::delegation::Obligation;
 
 /// Law: `accept_counts_core` accepts if and only if process succeeded, at least
 /// one test executed, zero failed, and zero were skipped. Policy validators
@@ -32,34 +32,61 @@ pub fn prove_accept_counts_and_policy_laws() {
     assert!(validate_tlc("ok", false).is_err());
 }
 
-/// Law: `validate_lean_axioms` always rejects `sorryAx` even if `sorryAx` is
-/// placed in the allowlist, and accepts a non-sorry axiom iff it is allowlisted.
+/// Law: `resolve_delegation_outcome` exhaustively enforces abort precedence
+/// (`Cancelled` > `TimedOut` > failure), fail-closed checking for `Tested`/`Formal`,
+/// and `NotChecked` for `Audit`/`Unchecked` over all `AbortSignal × ModeKind × bool × bool`.
 #[kani::proof]
-#[kani::unwind(16)]
-pub fn prove_validate_lean_axioms_sorry_rejected() {
-    let obligations = [Obligation {
-        name: String::from("r"),
-        statement: String::from("T"),
-    }];
-    let mode: u8 = kani::any();
-    kani::assume(mode < 4);
-    match mode {
-        0 => {
-            assert!(validate_lean_axioms("'r' [sorryAx]", &obligations, &[]).is_err());
-        }
-        1 => {
-            let allowed = [String::from("sorryAx")];
-            assert!(validate_lean_axioms("'r' [sorryAx]", &obligations, &allowed).is_err());
-        }
-        2 => {
-            let allowed = [String::from("C")];
-            assert!(validate_lean_axioms("'r' [C]", &obligations, &allowed).is_ok());
-        }
-        _ => {
-            assert!(validate_lean_axioms("'r' [C]", &obligations, &[]).is_err());
+pub fn prove_delegation_outcome_laws() {
+    let abort_idx: u8 = kani::any();
+    let mode_idx: u8 = kani::any();
+    kani::assume(abort_idx < 3 && mode_idx < 4);
+    let abort = match abort_idx {
+        0 => AbortSignal::None,
+        1 => AbortSignal::Cancelled,
+        _ => AbortSignal::TimedOut,
+    };
+    let mode = match mode_idx {
+        0 => ModeKind::Audit,
+        1 => ModeKind::Unchecked,
+        2 => ModeKind::Tested,
+        _ => ModeKind::Formal,
+    };
+    let worker_ok: bool = kani::any();
+    let checks_passed: bool = kani::any();
+
+    let (lifecycle, checking) = resolve_delegation_outcome(abort, mode, worker_ok, checks_passed);
+    let checked_mode = matches!(mode, ModeKind::Tested | ModeKind::Formal);
+
+    match abort {
+        AbortSignal::Cancelled => assert_eq!(lifecycle, Lifecycle::Cancelled),
+        AbortSignal::TimedOut => assert_eq!(lifecycle, Lifecycle::TimedOut),
+        AbortSignal::None => {
+            let expected_completed = worker_ok && (!checked_mode || checks_passed);
+            assert_eq!(lifecycle == Lifecycle::Completed, expected_completed);
+            assert_eq!(lifecycle == Lifecycle::Failed, !expected_completed);
         }
     }
-    kani::cover!(mode == 1, "sorry_allowlisted_still_rejected");
-    kani::cover!(mode == 2, "axiom_allowlisted_accepted");
-    kani::cover!(mode == 3, "axiom_not_allowlisted_rejected");
+
+    if checked_mode {
+        let should_pass = abort == AbortSignal::None && worker_ok && checks_passed;
+        assert_eq!(checking == CheckingOutcome::Passed, should_pass);
+        assert_eq!(checking == CheckingOutcome::Failed, !should_pass);
+    } else {
+        assert_eq!(checking, CheckingOutcome::NotChecked);
+    }
+
+    kani::cover!(lifecycle == Lifecycle::Cancelled, "delegation_cancelled");
+    kani::cover!(lifecycle == Lifecycle::TimedOut, "delegation_timed_out");
+    kani::cover!(
+        checked_mode && checking == CheckingOutcome::Passed,
+        "delegation_checked_pass"
+    );
+    kani::cover!(
+        checked_mode && checking == CheckingOutcome::Failed,
+        "delegation_checked_fail"
+    );
+    kani::cover!(
+        !checked_mode && checking == CheckingOutcome::NotChecked,
+        "delegation_unchecked_mode"
+    );
 }

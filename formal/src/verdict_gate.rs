@@ -1,6 +1,7 @@
 use verity_core::{
-    can_approve_gate_core, classify_kani_core, CheckKind, CheckStatus, GateError, KaniCheckRef,
-    VerdictReason, VerdictStatus,
+    can_approve_gate_core, can_approve_with_digest_core, classify_kani_core,
+    validate_kani_export_summary_core, CheckKind, CheckStatus, GateError, HandoffApprovalError,
+    KaniCheckRef, SpecDigest, VerdictReason, VerdictStatus,
 };
 
 fn any_check_ref() -> KaniCheckRef<'static> {
@@ -154,5 +155,178 @@ pub fn prove_verdict_and_hygiene_gate() {
     kani::cover!(
         matches!(gate, Err(GateError::HygieneFailed(_))) && should_pass,
         "gate_hygiene_reject_reachable"
+    );
+}
+
+/// Law: `can_approve_with_digest_core` fails closed when the approved digest
+/// differs from the handoff digest, when hygiene has violations, or when the
+/// verdict is not `VerdictStatus::Pass`, and succeeds iff all three hold.
+#[kani::proof]
+pub fn prove_handoff_approval_digest_and_verdict_laws() {
+    let expected_bytes: [u8; 32] = kani::any();
+    let approved_bytes: [u8; 32] = kani::any();
+    let expected_digest = SpecDigest::from_bytes(expected_bytes);
+    let approved_digest = SpecDigest::from_bytes(approved_bytes);
+    let hygiene_violations: usize = kani::any();
+    let status_idx: u8 = kani::any();
+    kani::assume(status_idx < 4);
+    let status = match status_idx {
+        0 => VerdictStatus::Pass,
+        1 => VerdictStatus::Counterexample,
+        2 => VerdictStatus::Inconclusive,
+        _ => VerdictStatus::InvalidReport,
+    };
+
+    let result =
+        can_approve_with_digest_core(expected_digest, approved_digest, hygiene_violations, status);
+    let digest_matches = expected_bytes == approved_bytes;
+    let should_approve = digest_matches && hygiene_violations == 0 && status == VerdictStatus::Pass;
+
+    assert_eq!(result.is_ok(), should_approve);
+    if !digest_matches {
+        assert_eq!(result, Err(HandoffApprovalError::DigestMismatch));
+    } else if hygiene_violations > 0 {
+        assert_eq!(
+            result,
+            Err(HandoffApprovalError::Gate(GateError::HygieneFailed(
+                hygiene_violations
+            )))
+        );
+    } else if status != VerdictStatus::Pass {
+        assert_eq!(
+            result,
+            Err(HandoffApprovalError::Gate(GateError::VerdictNotPass(
+                status
+            )))
+        );
+    } else {
+        assert_eq!(result, Ok(()));
+    }
+
+    kani::cover!(result.is_ok(), "handoff_approve_ok");
+    kani::cover!(
+        result == Err(HandoffApprovalError::DigestMismatch),
+        "handoff_reject_digest_mismatch"
+    );
+    kani::cover!(
+        matches!(
+            result,
+            Err(HandoffApprovalError::Gate(GateError::HygieneFailed(_)))
+        ),
+        "handoff_reject_hygiene"
+    );
+    kani::cover!(
+        matches!(
+            result,
+            Err(HandoffApprovalError::Gate(GateError::VerdictNotPass(_)))
+        ),
+        "handoff_reject_verdict_not_pass"
+    );
+}
+
+/// Law: `validate_kani_export_summary_core` fails closed whenever the process
+/// did not exit cleanly, `total_properties != checks_len`, the breakdown counts
+/// overflow or disagree with `total_properties`, any property failed or is
+/// undetermined, an unwind/recursion bound failure occurred, `verified == 0`,
+/// or no passing assertion was reported.
+#[kani::proof]
+pub fn prove_kani_export_summary_gate_laws() {
+    let exit_ok: bool = kani::any();
+    let total_properties: usize = kani::any();
+    let checks_len: usize = kani::any();
+    let verified: usize = kani::any();
+    let failed: usize = kani::any();
+    let undetermined: usize = kani::any();
+    let unreachable: usize = kani::any();
+    let has_passing_assertion: bool = kani::any();
+    let has_unwind_or_recursion: bool = kani::any();
+
+    let res = validate_kani_export_summary_core(
+        exit_ok,
+        total_properties,
+        checks_len,
+        verified,
+        failed,
+        undetermined,
+        unreachable,
+        has_passing_assertion,
+        has_unwind_or_recursion,
+    );
+
+    let sum_matches = verified
+        .checked_add(failed)
+        .and_then(|s| s.checked_add(undetermined))
+        .and_then(|s| s.checked_add(unreachable))
+        == Some(total_properties);
+
+    let should_pass = exit_ok
+        && total_properties == checks_len
+        && sum_matches
+        && failed == 0
+        && undetermined == 0
+        && !has_unwind_or_recursion
+        && has_passing_assertion
+        && verified > 0;
+
+    assert_eq!(res.is_ok(), should_pass);
+    if !exit_ok
+        || total_properties != checks_len
+        || !sum_matches
+        || failed > 0
+        || undetermined > 0
+        || has_unwind_or_recursion
+        || !has_passing_assertion
+        || verified == 0
+    {
+        assert!(res.is_err());
+    }
+
+    kani::cover!(res.is_ok(), "summary_gate_accept_reachable");
+    kani::cover!(
+        res.is_ok() && unreachable > 0,
+        "summary_gate_accept_with_unreachable_reachable"
+    );
+    kani::cover!(!exit_ok && res.is_err(), "summary_gate_reject_exit_not_ok");
+    kani::cover!(
+        exit_ok && total_properties != checks_len && res.is_err(),
+        "summary_gate_reject_checks_len_mismatch"
+    );
+    kani::cover!(
+        exit_ok && total_properties == checks_len && !sum_matches && res.is_err(),
+        "summary_gate_reject_sum_mismatch"
+    );
+    kani::cover!(
+        exit_ok && total_properties == checks_len && sum_matches && failed > 0 && res.is_err(),
+        "summary_gate_reject_failed"
+    );
+    kani::cover!(
+        exit_ok
+            && total_properties == checks_len
+            && sum_matches
+            && failed == 0
+            && undetermined > 0
+            && res.is_err(),
+        "summary_gate_reject_undetermined"
+    );
+    kani::cover!(
+        exit_ok
+            && total_properties == checks_len
+            && sum_matches
+            && failed == 0
+            && undetermined == 0
+            && has_unwind_or_recursion
+            && res.is_err(),
+        "summary_gate_reject_unwind_or_recursion"
+    );
+    kani::cover!(
+        exit_ok
+            && total_properties == checks_len
+            && sum_matches
+            && failed == 0
+            && undetermined == 0
+            && !has_unwind_or_recursion
+            && !has_passing_assertion
+            && res.is_err(),
+        "summary_gate_reject_missing_assertion"
     );
 }

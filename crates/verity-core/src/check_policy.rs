@@ -1,6 +1,7 @@
 use crate::delegation::Obligation;
 use crate::hygiene::tla_code;
 use std::collections::BTreeSet;
+use std::fmt;
 
 pub fn runner_config(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
@@ -221,25 +222,105 @@ pub fn validate_lean_axioms(
     Ok(())
 }
 
-pub fn validate_verus(stdout: &str, success: bool) -> Result<(), String> {
-    if !success {
-        return Err("Verus rejected the obligation".into());
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VerusValidationError {
+    ProcessFailed,
+    MissingSummary,
+    MalformedSummary,
+    ErrorsReported(usize),
+    ZeroVerified,
+    PartialVerification,
+}
+
+impl fmt::Display for VerusValidationError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ProcessFailed => write!(f, "Verus rejected the obligation"),
+            Self::MissingSummary => write!(f, "missing Verus verification summary"),
+            Self::MalformedSummary => write!(f, "malformed Verus summary"),
+            Self::ErrorsReported(n) => write!(f, "Verus reported {n} verification error(s)"),
+            Self::ZeroVerified => write!(f, "Verus executed zero obligations"),
+            Self::PartialVerification => {
+                write!(
+                    f,
+                    "Verus ran partial verification when full verification was required"
+                )
+            }
+        }
     }
-    let summary = stdout
+}
+
+impl std::error::Error for VerusValidationError {}
+
+pub fn validate_verus_typed(
+    stdout: &str,
+    success: bool,
+    allow_partial: bool,
+) -> Result<usize, VerusValidationError> {
+    let Some(summary) = stdout
         .lines()
         .find_map(|line| line.strip_prefix("verification results:: "))
-        .ok_or("missing Verus verification summary")?;
-    let (verified, errors) = summary
-        .split_once(" verified, ")
-        .ok_or("malformed Verus summary")?;
-    let errors = errors
-        .trim()
-        .strip_suffix(" (partial verification with `--verify-*`)")
-        .unwrap_or(errors.trim());
-    if verified.parse::<usize>().ok().filter(|n| *n > 0).is_none() || errors != "0 errors" {
-        return Err("Verus executed zero obligations or reported errors".into());
+    else {
+        return Err(if success {
+            VerusValidationError::MissingSummary
+        } else {
+            VerusValidationError::ProcessFailed
+        });
+    };
+
+    let Some((verified_raw, errors_raw)) = summary.split_once(" verified, ") else {
+        return Err(if success {
+            VerusValidationError::MalformedSummary
+        } else {
+            VerusValidationError::ProcessFailed
+        });
+    };
+
+    let trimmed_errors = errors_raw.trim();
+    let (errors_part, is_partial) =
+        match trimmed_errors.strip_suffix(" (partial verification with `--verify-*`)") {
+            Some(rest) => (rest.trim(), true),
+            None => (trimmed_errors, false),
+        };
+
+    let error_count = errors_part
+        .strip_suffix(" errors")
+        .or_else(|| errors_part.strip_suffix(" error"))
+        .and_then(|n| n.trim().parse::<usize>().ok());
+
+    match error_count {
+        Some(n) if n > 0 => return Err(VerusValidationError::ErrorsReported(n)),
+        Some(0) => {}
+        None => {
+            return Err(if success {
+                VerusValidationError::MalformedSummary
+            } else {
+                VerusValidationError::ProcessFailed
+            });
+        }
+        _ => unreachable!(),
     }
-    Ok(())
+
+    if !success {
+        return Err(VerusValidationError::ProcessFailed);
+    }
+    if is_partial && !allow_partial {
+        return Err(VerusValidationError::PartialVerification);
+    }
+    let verified = verified_raw
+        .trim()
+        .parse::<usize>()
+        .map_err(|_| VerusValidationError::MalformedSummary)?;
+    if verified == 0 {
+        return Err(VerusValidationError::ZeroVerified);
+    }
+    Ok(verified)
+}
+
+pub fn validate_verus(stdout: &str, success: bool) -> Result<(), String> {
+    validate_verus_typed(stdout, success, true)
+        .map(|_| ())
+        .map_err(|e| e.to_string())
 }
 
 pub fn validate_tlc_obligations(config: &str, obligations: &[Obligation]) -> Result<(), String> {
@@ -316,4 +397,146 @@ pub fn validate_tlc(stdout: &str, success: bool) -> Result<(), String> {
         return Err("TLC did not finish a nonempty exhaustive exploration".into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_lean_axioms_rejects_sorry_even_if_allowlisted() {
+        let obligations = [Obligation {
+            name: "r".into(),
+            statement: "T".into(),
+        }];
+        assert!(validate_lean_axioms("'r' [sorryAx]", &obligations, &[]).is_err());
+        assert!(validate_lean_axioms("'r' [sorryAx]", &obligations, &["sorryAx".into()]).is_err());
+        assert!(validate_lean_axioms("'r' [C]", &obligations, &["C".into()]).is_ok());
+        assert!(validate_lean_axioms("'r' [C]", &obligations, &[]).is_err());
+        assert!(
+            validate_lean_axioms("'r' does not depend on any axioms", &obligations, &[]).is_ok()
+        );
+        assert!(validate_lean_axioms("no report", &obligations, &[]).is_err());
+        assert!(validate_lean_axioms("'r' malformed", &obligations, &[]).is_err());
+    }
+
+    #[test]
+    fn validate_verus_typed_distinguishes_all_error_kinds() {
+        assert_eq!(
+            validate_verus_typed("verification results:: 2 verified, 0 errors", true, false),
+            Ok(2)
+        );
+        assert_eq!(
+            validate_verus_typed(
+                "verification results:: 1 verified, 0 errors (partial verification with `--verify-*`)",
+                true,
+                true
+            ),
+            Ok(1)
+        );
+        assert_eq!(
+            validate_verus_typed(
+                "verification results:: 1 verified, 0 errors (partial verification with `--verify-*`)",
+                true,
+                false
+            ),
+            Err(VerusValidationError::PartialVerification)
+        );
+        assert_eq!(
+            validate_verus_typed("verification results:: 0 verified, 0 errors", true, true),
+            Err(VerusValidationError::ZeroVerified)
+        );
+        assert_eq!(
+            validate_verus_typed("verification results:: 0 verified, 2 errors", false, true),
+            Err(VerusValidationError::ErrorsReported(2))
+        );
+        assert_eq!(
+            validate_verus_typed("no summary", true, true),
+            Err(VerusValidationError::MissingSummary)
+        );
+        assert_eq!(
+            validate_verus_typed("ok", false, true),
+            Err(VerusValidationError::ProcessFailed)
+        );
+        assert!(validate_verus("verification results:: 1 verified, 0 errors", true).is_ok());
+        assert!(validate_verus("ok", false).is_err());
+    }
+
+    #[test]
+    fn validate_tlc_and_obligations_and_version_work() {
+        let ok_stdout = "1,234 states generated, 567 distinct states found
+Model checking completed. No error has been found.
+";
+        assert!(validate_tlc(ok_stdout, true).is_ok());
+        assert!(validate_tlc(ok_stdout, false).is_err());
+        assert!(validate_tlc(
+            "0 distinct states found
+Model checking completed. No error has been found.",
+            true
+        )
+        .is_err());
+        assert!(validate_tlc(
+            "5 distinct states found
+",
+            true
+        )
+        .is_err());
+
+        let obligations = [Obligation {
+            name: "TypeOK".into(),
+            statement: "inv".into(),
+        }];
+        let cfg = "\\* comment\nINIT Init\nNEXT Next\nINVARIANT TypeOK\n";
+        assert!(validate_tlc_obligations(cfg, &obligations).is_ok());
+        assert!(validate_tlc_obligations(
+            "INIT Init
+NEXT Next
+",
+            &obligations
+        )
+        .is_err());
+        assert!(validate_tlc_obligations(cfg, &[]).is_err());
+
+        assert_eq!(
+            tlc_help_version(
+                "TLC - foo - Version 2.18 of 2023
+",
+                Some(0)
+            ),
+            Ok("TLC Version 2.18 of 2023".into())
+        );
+        assert_eq!(
+            tlc_help_version(
+                "TLC - foo - Version 2.19
+",
+                Some(1)
+            ),
+            Ok("TLC Version 2.19".into())
+        );
+        assert!(tlc_help_version(
+            "TLC - foo - Version 2.19
+",
+            Some(2)
+        )
+        .is_err());
+        assert!(tlc_help_version("unrelated", Some(0)).is_err());
+    }
+
+    #[test]
+    fn runner_config_matches_expected_paths() {
+        for path in [
+            "Cargo.toml",
+            "sub/.cargo/config.toml",
+            ".cargo/config",
+            "vitest.config.ts",
+            "tsconfig.base.json",
+            "tests/__init__.py",
+            "lakefile.lean",
+        ] {
+            assert!(runner_config(path), "expected runner_config({path})");
+        }
+        for path in ["src/lib.rs", "pkg/__init__.py", "config.toml"] {
+            assert!(!runner_config(path), "expected !runner_config({path})");
+        }
+    }
 }
