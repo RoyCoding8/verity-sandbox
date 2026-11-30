@@ -135,6 +135,19 @@ jobs:
         if: steps.affected.outputs.run == 'true'
         run: python3 formal/tla/restore/check_traces.py "$RUNNER_TEMP/tla2tools.jar"
 
+  tla-session:
+    name: TLA+ session protocol
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install pinned TLC
+        run: bash formal/tla/install-tool.sh "$RUNNER_TEMP/tla2tools.jar"
+
+      - name: Check base-revision counterexamples
+        run: bash formal/tla/session/check-current.sh "$RUNNER_TEMP/tla2tools.jar" "$RUNNER_TEMP/session-counterexamples"
+
   kani:
     name: Kani proofs (formal/)
     runs-on: ubuntu-latest
