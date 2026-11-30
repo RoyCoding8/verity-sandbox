@@ -74,7 +74,8 @@ pub struct ProviderProfileInput {
     pub sign_in_url: Option<String>,
     #[serde(default)]
     pub models: Vec<String>,
-    /// `Some(non_empty)` sets/replaces the key; `Some("")` clears it; `None` preserves existing key.
+    /// A non-empty value replaces the key. An empty value clears it.
+    /// An omitted value preserves the key only for the same endpoint and API.
     #[serde(default)]
     pub api_key: Option<String>,
 }
@@ -494,16 +495,19 @@ impl ProviderStore {
         let sign_in_url = validate_optional_sign_in_url(input.sign_in_url)?;
         let models = sanitize_models(input.models);
 
-        let existing_key = self
-            .profiles
-            .iter()
-            .find(|p| p.id == id)
-            .and_then(|p| p.api_key.clone());
-
         let api_key = match input.api_key {
             Some(k) if k.is_empty() => None,
             Some(k) => Some(k),
-            None => existing_key,
+            None => models_url(&input.base_url).ok().and_then(|url| {
+                self.profiles
+                    .iter()
+                    .find(|profile| {
+                        profile.id == id
+                            && profile.api == api
+                            && models_url(&profile.base_url).ok().as_ref() == Some(&url)
+                    })
+                    .and_then(|profile| profile.api_key.clone())
+            }),
         };
 
         let profile = StoredProviderProfile {
@@ -968,6 +972,56 @@ mod tests {
     }
 
     #[test]
+    fn upsert_applies_key_edits_for_the_selected_endpoint_and_api() {
+        let base_url = "https://provider.example.com/v1";
+        let api = "openai-completions";
+        let new_url = "https://other.example.com/v1";
+        let initial = ProviderProfileInput {
+            id: "provider".to_string(),
+            name: "Provider".to_string(),
+            api: api.to_string(),
+            base_url: base_url.to_string(),
+            sign_in_url: None,
+            models: vec![],
+            api_key: Some("original-key".to_string()),
+        };
+
+        for (case, url, api, key, expected) in [
+            ("same endpoint", base_url, api, None, Some("original-key")),
+            ("changed URL", new_url, api, None, None),
+            ("changed API", base_url, "openai-responses", None, None),
+            (
+                "replacement key",
+                new_url,
+                api,
+                Some("new-key"),
+                Some("new-key"),
+            ),
+            (
+                "equivalent URL",
+                "https://PROVIDER.example.com/v1/",
+                api,
+                None,
+                Some("original-key"),
+            ),
+            ("explicit clear", base_url, api, Some(""), None),
+        ] {
+            let mut store = ProviderStore::default();
+            assert!(store.upsert(initial.clone()).unwrap().has_api_key);
+            let public = store
+                .upsert(ProviderProfileInput {
+                    api: api.to_string(),
+                    base_url: url.to_string(),
+                    api_key: key.map(str::to_string),
+                    ..initial.clone()
+                })
+                .unwrap();
+            assert_eq!(store.profiles[0].api_key.as_deref(), expected, "{case}");
+            assert_eq!(public.has_api_key, expected.is_some(), "{case}");
+        }
+    }
+
+    #[test]
     fn atomic_persistence_enforces_0o600_and_roundtrips() {
         let dir = unique_temp_dir("atomic");
         let path = dir.join("providers.json");
@@ -1000,14 +1054,13 @@ mod tests {
         let reloaded = ProviderStore::load(&path).unwrap();
         assert_eq!(reloaded, store);
 
-        // Idempotent update without api_key preserves existing secret.
         let mut updated = reloaded;
         let pub2 = updated
             .upsert(ProviderProfileInput {
                 id: "local-vllm".to_string(),
                 name: "Local vLLM Renamed".to_string(),
-                api: "openai-responses".to_string(),
-                base_url: "https://vllm.internal/v1".to_string(),
+                api: "openai-completions".to_string(),
+                base_url: "http://127.0.0.1:8000/v1".to_string(),
                 sign_in_url: None,
                 models: vec!["qwen-3".to_string()],
                 api_key: None,
