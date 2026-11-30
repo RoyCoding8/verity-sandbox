@@ -24,11 +24,11 @@ verus! {
 
     pub open spec fn ascii_trimmed(chars: Seq<char>) -> Seq<char> {
         let (start, end) = choose|start: int, end: int| {
-            #![trigger chars[start], chars[end - 1]]
             &&& 0 <= start <= end <= chars.len()
             &&& forall|i: int| 0 <= i < start || end <= i < chars.len() ==>
                 ascii_whitespace(#[trigger] chars[i])
-            &&& (start < end ==> !ascii_whitespace(chars[start]) && !ascii_whitespace(chars[end - 1]))
+            &&& (start < end ==>
+                !ascii_whitespace(#[trigger] chars[start]) && !ascii_whitespace(#[trigger] chars[end - 1]))
         };
         chars.subrange(start, end)
     }
