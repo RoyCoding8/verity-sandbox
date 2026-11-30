@@ -276,6 +276,80 @@ async function main() {
 
     const scenarios = [];
 
+    async function confirmedFixture() {
+      const data = await tauriApi.bootstrapPiWorkspace();
+      return { ...data, messages: [{ id: "confirmed", role: "user", content: "Confirmed chat" }] };
+    }
+
+    function workspace(state, generation, phase, data, streaming = false) {
+      return piReducer(state, { type: "workspace_event", event: {
+        kind: "workspace", generation, payload: { phase, data, streaming },
+      } });
+    }
+
+    scenarios.push(["NoStaleApply drops old bash output and fork candidates", async () => {
+      const data = await confirmedFixture();
+      const old = workspace(createInitialPiState(), "1", "connected", data);
+      const staged = workspace(old, "1", "switching", data);
+      const current = workspace(staged, "2", "connected", {
+        ...data, activeSessionId: "B", messages: [{ id: "b", role: "user", content: "Chat B" }],
+      });
+      const reply = piReducer(current, { type: "workspace_event", event: {
+        kind: "bash_finished", generation: "1", payload: {
+          command: "echo A", response: { output: "A", exitCode: 0, cancelled: false, truncated: false },
+        },
+      } });
+      assert.deepEqual(reply.messages.map(message => message.content), ["Chat B"]);
+      const withStaleFork = piReducer(reply, { type: "workspace_modal", generation: "1", modal: {
+        kind: "fork", candidates: [{ entryId: "old", role: "user", preview: "Chat A", timestamp: "" }],
+      } });
+      assert.deepEqual(withStaleFork.modal, { kind: "none" });
+    }]);
+
+    scenarios.push(["ShownIsConfirmed preserves the chat during staging and resets extension widgets on promotion", async () => {
+      const data = await confirmedFixture();
+      let state = workspace(createInitialPiState(), "3", "connected", data);
+      state = dispatchEvent(state, {
+        type: "extension_ui_effect", method: "setWidget", widget_key: "build", widget_lines: ["Build running"],
+      }, "setWidget");
+      assert.deepEqual(state.extensionWidgetLines, { build: ["Build running"] });
+      state = workspace(state, "3", "switching", data);
+      assert.deepEqual(state.messages.map(message => message.content), ["Confirmed chat"]);
+      state = workspace(state, "4", "connected", {
+        ...data, activeSessionId: "new-chat", messages: [{ id: "new", role: "user", content: "New chat" }],
+      });
+      assert.equal(state.activeSessionId, "new-chat");
+      assert.deepEqual(state.messages.map(message => message.content), ["New chat"]);
+      assert.deepEqual(state.extensionWidgets, []);
+    }]);
+
+    scenarios.push(["FailedSwitchKeepsState closes the attempt dialog and preserves disconnected transcript", async () => {
+      const data = await confirmedFixture();
+      let state = workspace(createInitialPiState(), "4", "connected", data);
+      state = workspace(state, "4", "switching", data);
+      state = piReducer(state, { type: "workspace_event", event: {
+        kind: "pi", generation: "4", payload: {
+          type: "extension_ui_request", id: "2:gate", kind: "confirm", title: "Continue?",
+          options: [], timeout_ms: null,
+        },
+      } });
+      assert.equal(state.extensionDialogs[0].title, "Continue?");
+      for (const phase of ["connected", "disconnected"]) {
+        const failed = workspace(state, "4", phase, data);
+        assert.equal(failed.connectionState, phase);
+        assert.equal(failed.activeSessionId, data.activeSessionId);
+        assert.equal(failed.messages[0].content, "Confirmed chat");
+        assert.deepEqual(failed.extensionDialogs, []);
+      }
+    }]);
+
+    scenarios.push(["extension title is shown for the current workspace", () => {
+      const state = dispatchEvent(createInitialPiState(), {
+        type: "extension_ui_effect", method: "setTitle", title: "Build review",
+      }, "setTitle");
+      assert.equal(state.extensionTitle, "Build review");
+    }]);
+
     // ------------------------------------------------------------
     // Scenario 1: OpenRouter streaming with surrogate-pair emojis,
     // thinking_delta + reasoning_delta -> text_delta -> message_end(stop) -> turn_end -> agent_end
