@@ -15,7 +15,6 @@ import {
   type PiCycleModelPayload,
   type PiCycleThinkingPayload,
   type PiProject,
-  type PiQueueMode,
   type PiSessionStats,
   type PiSessionSummary,
   type PiUiEvent,
@@ -95,7 +94,7 @@ export class BrowserPreviewRuntime {
           content: [
             "Checked `crates/verity-core/src/scope.rs` and ran the Kani harness.",
             "",
-            "- **Segment boundary check**: `within(path, prefix)` compares path segments rather than raw prefixes.",
+            "- **Segment boundary check**: `check_scope` compares path segments when checking scope.",
             "- **Reachability**: `kani::cover!` probes for both accept and reject paths passed with 0 hygiene violations.",
             "",
             "```rust",
@@ -144,10 +143,6 @@ export class BrowserPreviewRuntime {
   private selectedModel: ModelOption = this.models[0];
   private thinkingLevels: readonly ThinkingLevel[] = ["off", "minimal", "low", "medium", "high", "xhigh"];
   private thinkingLevel: ThinkingLevel = "medium";
-  private autoCompactionEnabled = true;
-  private autoRetryEnabled = true;
-  private steeringMode: PiQueueMode = "one-at-a-time";
-  private followUpMode: PiQueueMode = "one-at-a-time";
   private bashRunning = false;
   private lastRevertedFiles: string[] = [];
 
@@ -737,22 +732,6 @@ export class BrowserPreviewRuntime {
     return null;
   }
 
-  setAutoCompaction(enabled: boolean): void {
-    this.autoCompactionEnabled = enabled;
-  }
-
-  setAutoRetry(enabled: boolean): void {
-    this.autoRetryEnabled = enabled;
-  }
-
-  setSteeringMode(mode: PiQueueMode): void {
-    this.steeringMode = mode;
-  }
-
-  setFollowUpMode(mode: PiQueueMode): void {
-    this.followUpMode = mode;
-  }
-
   cycleModel(): PiCycleModelPayload | null {
     if (this.models.length === 0) return null;
     const idx = this.models.findIndex(
@@ -859,20 +838,6 @@ export class BrowserPreviewRuntime {
 
   getCommands(): PiCommandInfo[] {
     return [...this.commands];
-  }
-
-  getSettingsSnapshot(): {
-    autoCompactionEnabled: boolean;
-    autoRetryEnabled: boolean;
-    steeringMode: PiQueueMode;
-    followUpMode: PiQueueMode;
-  } {
-    return {
-      autoCompactionEnabled: this.autoCompactionEnabled,
-      autoRetryEnabled: this.autoRetryEnabled,
-      steeringMode: this.steeringMode,
-      followUpMode: this.followUpMode,
-    };
   }
 
   respondExtensionUi(dialogId: string, answer: ExtensionUiAnswer): void {

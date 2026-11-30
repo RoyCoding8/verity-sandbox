@@ -7,8 +7,7 @@ import {
   type MouseEvent,
   type ReactNode,
 } from "react";
-import { invoke } from "@tauri-apps/api/core";
-import type { PiChatMessage, PiToolCallState } from "../api/tauri";
+import { tauriApi, type PiChatMessage, type PiToolCallState } from "../api/tauri";
 import type { RetryBannerState } from "../state/piStore";
 import {
   AlertIcon,
@@ -28,6 +27,8 @@ type TranscriptMessage = PiChatMessage & {
   readonly errorMessage?: string | null;
 };
 
+type ExternalLinkError = (message: string, tone: "error") => void;
+
 export interface ChatTranscriptProps {
   readonly messages: readonly TranscriptMessage[];
   readonly isStreaming: boolean;
@@ -37,6 +38,7 @@ export interface ChatTranscriptProps {
   readonly canRedoRevert?: boolean;
   readonly lastRevertedFiles?: readonly string[];
   readonly onAbortRetry: () => void;
+  readonly onExternalLinkError: ExternalLinkError;
   readonly onPickStarterPrompt?: (prompt: string) => void;
   readonly onRevertTurn?: (
     entryId: string,
@@ -87,21 +89,20 @@ function isAllowedRasterMime(mime: string): boolean {
   return ALLOWED_RASTER_MIMES.has(mime.trim().toLowerCase());
 }
 
-function handleExternalLinkClick(
+export async function handleExternalLinkClick(
   event: MouseEvent<HTMLAnchorElement>,
-  url: string
-): void {
+  url: string,
+  onError: ExternalLinkError
+): Promise<void> {
   event.preventDefault();
-  if (!isAllowedExternalUrl(url) || typeof window === "undefined") {
+  if (!isAllowedExternalUrl(url)) {
     return;
   }
-  if ("__TAURI_INTERNALS__" in window) {
-    void invoke("pi_open_external_url", { url }).catch(() => {
-      window.open(url, "_blank", "noopener,noreferrer");
-    });
-    return;
+  try {
+    await tauriApi.openExternalUrl(url);
+  } catch (error) {
+    onError(error instanceof Error ? error.message : String(error), "error");
   }
-  window.open(url, "_blank", "noopener,noreferrer");
 }
 
 // ============================================================
@@ -662,7 +663,7 @@ function findClosingDelimiter(
   return -1;
 }
 
-function renderInlineMarkdown(text: string): ReactNode[] {
+function renderInlineMarkdown(text: string, onExternalLinkError: ExternalLinkError): ReactNode[] {
   const parts: ReactNode[] = [];
   let plainBuffer = "";
   let i = 0;
@@ -708,7 +709,7 @@ function renderInlineMarkdown(text: string): ReactNode[] {
             href={link.url}
             target="_blank"
             rel="noopener noreferrer"
-            onClick={(event) => handleExternalLinkClick(event, link.url)}
+            onClick={(event) => void handleExternalLinkClick(event, link.url, onExternalLinkError)}
           >
             {link.label}
           </a>
@@ -761,12 +762,12 @@ function renderInlineMarkdown(text: string): ReactNode[] {
   return parts;
 }
 
-function renderListNode(block: ListBlock, keyPrefix: string): ReactNode {
+function renderListNode(block: ListBlock, keyPrefix: string, onExternalLinkError: ExternalLinkError): ReactNode {
   const listItems = block.items.map((item, idx) => (
     <li key={`${keyPrefix}-${idx}`}>
-      {renderInlineMarkdown(item.text)}
+      {renderInlineMarkdown(item.text, onExternalLinkError)}
       {item.children.map((child, childIdx) =>
-        renderListNode(child, `${keyPrefix}-${idx}-c${childIdx}`)
+        renderListNode(child, `${keyPrefix}-${idx}-c${childIdx}`, onExternalLinkError)
       )}
     </li>
   ));
@@ -783,10 +784,9 @@ function renderListNode(block: ListBlock, keyPrefix: string): ReactNode {
 
 function renderHeadingNode(
   level: HeadingLevel,
-  text: string,
+  children: ReactNode[],
   key: string
 ): ReactNode {
-  const children = renderInlineMarkdown(text);
   switch (level) {
     case 1:
       return <h1 key={key}>{children}</h1>;
@@ -929,9 +929,11 @@ const CodeBlock = memo(function CodeBlock({
 const MarkdownView = memo(function MarkdownView({
   content,
   streaming,
+  onExternalLinkError,
 }: {
   readonly content: string;
   readonly streaming?: boolean;
+  readonly onExternalLinkError: ExternalLinkError;
 }) {
   const blocks = useMemo(() => parseMarkdownBlocks(content), [content]);
   return (
@@ -942,7 +944,7 @@ const MarkdownView = memo(function MarkdownView({
           case "code":
             return <CodeBlock key={key} lang={block.lang} code={block.code} />;
           case "heading":
-            return renderHeadingNode(block.level, block.text, key);
+            return renderHeadingNode(block.level, renderInlineMarkdown(block.text, onExternalLinkError), key);
           case "hr":
             return <hr key={key} className="pi-md-hr" />;
           case "table":
@@ -956,7 +958,7 @@ const MarkdownView = memo(function MarkdownView({
                           key={colIdx}
                           style={{ textAlign: block.alignments[colIdx] ?? "left" }}
                         >
-                          {renderInlineMarkdown(header)}
+                          {renderInlineMarkdown(header, onExternalLinkError)}
                         </th>
                       ))}
                     </tr>
@@ -969,7 +971,7 @@ const MarkdownView = memo(function MarkdownView({
                             key={colIdx}
                             style={{ textAlign: block.alignments[colIdx] ?? "left" }}
                           >
-                            {renderInlineMarkdown(row[colIdx] ?? "")}
+                            {renderInlineMarkdown(row[colIdx] ?? "", onExternalLinkError)}
                           </td>
                         ))}
                       </tr>
@@ -982,14 +984,14 @@ const MarkdownView = memo(function MarkdownView({
             return (
               <blockquote key={key}>
                 {block.lines.map((line, lineIdx) => (
-                  <p key={lineIdx}>{renderInlineMarkdown(line)}</p>
+                  <p key={lineIdx}>{renderInlineMarkdown(line, onExternalLinkError)}</p>
                 ))}
               </blockquote>
             );
           case "list":
-            return renderListNode(block, key);
+            return renderListNode(block, key, onExternalLinkError);
           case "paragraph":
-            return <p key={key}>{renderInlineMarkdown(block.text)}</p>;
+            return <p key={key}>{renderInlineMarkdown(block.text, onExternalLinkError)}</p>;
           default: {
             const _exhaustive: never = block;
             return _exhaustive;
@@ -1270,6 +1272,7 @@ export function ChatTranscript({
   canRedoRevert = false,
   lastRevertedFiles = [],
   onAbortRetry,
+  onExternalLinkError,
   onPickStarterPrompt,
   onRevertTurn,
   onRedoRevert,
@@ -1505,6 +1508,7 @@ export function ChatTranscript({
                             <MarkdownView
                               content={message.content}
                               streaming={isAssistantStreaming}
+                              onExternalLinkError={onExternalLinkError}
                             />
                           )}
 
@@ -1523,6 +1527,7 @@ export function ChatTranscript({
                         <MarkdownView
                           content={message.content}
                           streaming={message.streaming}
+                          onExternalLinkError={onExternalLinkError}
                         />
                       )}
                     </div>

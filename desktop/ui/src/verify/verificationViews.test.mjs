@@ -28,7 +28,7 @@ function enabledButton(markup, label) {
   return !/\bdisabled(?:=|\s|$)/.test(match[1]);
 }
 
-test("verification views display decisions made from persisted handoff and merge state", async (t) => {
+async function createVerifyServer(t) {
   const server = await createServer({
     root: fileURLToPath(new URL("../..", import.meta.url)),
     server: { middlewareMode: true, ws: false },
@@ -37,6 +37,34 @@ test("verification views display decisions made from persisted handoff and merge
     logLevel: "error",
   });
   t.after(() => server.close());
+  return server;
+}
+
+test("Tauri link rejection surfaces the error without opening a browser window", async (t) => {
+  const server = await createVerifyServer(t);
+  const { handleExternalLinkClick } = await server.ssrLoadModule("/src/components/ChatTranscript.tsx");
+  const url = "https://example.com/";
+  const error = "External URL rejected";
+  const invoke = t.mock.fn(async () => { throw error; });
+  const open = t.mock.fn();
+  const preventDefault = t.mock.fn();
+  const notify = t.mock.fn();
+  const previousWindow = globalThis.window;
+  try {
+    globalThis.window = { __TAURI_INTERNALS__: { invoke }, open };
+    await handleExternalLinkClick({ preventDefault }, url, notify);
+    assert.equal(preventDefault.mock.callCount(), 1);
+    assert.deepEqual(invoke.mock.calls[0]?.arguments.slice(0, 2), ["pi_open_external_url", { url }]);
+    assert.equal(open.mock.callCount(), 0);
+    assert.deepEqual(notify.mock.calls[0]?.arguments, [error, "error"]);
+  } finally {
+    if (previousWindow === undefined) delete globalThis.window;
+    else globalThis.window = previousWindow;
+  }
+});
+
+test("verification views display decisions made from persisted handoff and merge state", async (t) => {
+  const server = await createVerifyServer(t);
   const { SpecReviewDrawer } = await server.ssrLoadModule("/src/components/SpecReviewDrawer.tsx");
   const { MergeQueueModal } = await server.ssrLoadModule("/src/components/MergeQueueModal.tsx");
   const { RunLogDrawer } = await server.ssrLoadModule("/src/components/RunLogDrawer.tsx");
