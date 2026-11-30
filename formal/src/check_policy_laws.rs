@@ -9,6 +9,7 @@ use verity_core::delegation::{
 /// one test executed, zero failed, and zero were skipped. Policy validators
 /// never accept a failed process status.
 #[kani::proof]
+#[kani::unwind(120)]
 pub fn prove_accept_counts_and_policy_laws() {
     let executed: usize = kani::any();
     let failed: usize = kani::any();
@@ -28,12 +29,26 @@ pub fn prove_accept_counts_and_policy_laws() {
     kani::cover!(!accepted && success && failed > 0, "accept_counts_failed");
     kani::cover!(!accepted && success && skipped > 0, "accept_counts_skipped");
 
-    assert!(validate_verus("ok", false).is_err());
-    assert!(validate_tlc("ok", false).is_err());
+    let verified: u8 = kani::any();
+    let distinct: u8 = kani::any();
+    kani::assume(verified > 0 && verified < 10 && distinct > 0 && distinct < 10);
+    let mut verus = *b"verification results:: 0 verified, 0 errors";
+    let mut tlc = *b"Model checking completed. No error has been found.\n42 states generated, 0 distinct states found";
+    verus[b"verification results:: ".len()] = b'0' + verified;
+    tlc[b"Model checking completed. No error has been found.\n42 states generated, ".len()] =
+        b'0' + distinct;
+    assert_eq!(
+        validate_verus(std::str::from_utf8(&verus).unwrap(), success).is_ok(),
+        success
+    );
+    assert_eq!(
+        validate_tlc(std::str::from_utf8(&tlc).unwrap(), success).is_ok(),
+        success
+    );
+    kani::cover!(!success, "success_summary_with_failed_exit");
 }
 
-/// Law: `resolve_delegation_outcome` exhaustively enforces abort precedence
-/// (`Cancelled` > `TimedOut` > failure), fail-closed checking for `Tested`/`Formal`,
+/// Law: `resolve_delegation_outcome` honors the selected abort signal before applying fail-closed checking for `Tested`/`Formal`,
 /// and `NotChecked` for `Audit`/`Unchecked` over all `AbortSignal × ModeKind × bool × bool`.
 #[kani::proof]
 pub fn prove_delegation_outcome_laws() {

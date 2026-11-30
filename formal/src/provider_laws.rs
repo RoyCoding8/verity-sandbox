@@ -50,16 +50,16 @@ fn spec_is_loopback_host(host: &[u8]) -> bool {
         && spec_is_valid_ipv4_octet(&host[dot2 + 1..])
 }
 
-/// External sign-in URL injection and scheme laws over all slices of length <= 10.
+/// External sign-in URL injection and scheme laws over all slices of length <= 24.
 ///
 /// Proves panic-freedom, strict `https://` enforcement, and rejection of embedded credentials
 /// (`@`), query (`?`), fragment (`#`), whitespace/control bytes, and non-`https://` schemes.
 #[kani::proof]
-#[kani::unwind(12)]
+#[kani::unwind(26)]
 pub fn prove_provider_url_injection_and_scheme_laws() {
-    let buf: [u8; 10] = kani::any();
+    let buf: [u8; 24] = kani::any();
     let len: usize = kani::any();
-    kani::assume(len <= 10);
+    kani::assume(len <= 24);
     let slice = &buf[..len];
 
     let signin_res = validate_external_sign_in_url_bytes(slice);
@@ -109,6 +109,17 @@ pub fn prove_provider_url_injection_and_scheme_laws() {
         assert!(is_https);
     }
 
+    if slice == b"https://api.example:443" || slice == b"https://[::1]:443" {
+        assert!(signin_res.is_ok());
+    }
+    kani::cover!(
+        signin_res.is_ok() && slice == b"https://api.example:443",
+        "qualified_dns_and_port_kills_short_host_cap"
+    );
+    kani::cover!(
+        signin_res.is_ok() && slice == b"https://[::1]:443",
+        "ipv6_and_port_accept"
+    );
     kani::cover!(signin_res.is_ok(), "https_accept_reachable");
     kani::cover!(
         signin_res == Err(ProviderError::HttpsRequired),

@@ -3,7 +3,7 @@
 #[cfg(kani)]
 use verity_core::json::{
     classify_json_escape, classify_json_number, decode_utf16_surrogate_pair, parse_hex4_bytes,
-    validate_json_number_bytes, JsonEscape, JsonNumberKind,
+    to_json_string, validate_json_number_bytes, JsonEscape, JsonNumberKind, JsonValue,
 };
 
 /// Law: UTF-16 surrogate pair decoding and 4-byte hex parsing are total,
@@ -164,7 +164,7 @@ pub fn prove_json_number_serialization_and_escape_laws() {
     let frac_f = (half_base as f64) + 0.5;
     match classify_json_number(frac_f) {
         JsonNumberKind::Float(f) => {
-            assert!(f.is_finite());
+            assert_eq!(f.to_bits(), frac_f.to_bits());
         }
         _ => unreachable!("x + 0.5 for i16 must classify as finite Float"),
     }
@@ -180,8 +180,17 @@ pub fn prove_json_number_serialization_and_escape_laws() {
     }
     match esc {
         JsonEscape::Static(s) => {
-            assert!(s.as_bytes()[0] == b'\\');
-            assert!(matches!(ch, '"' | '\\' | '\n' | '\r' | '\t'));
+            assert_eq!(
+                s,
+                match ch {
+                    '"' => r#"\""#,
+                    '\\' => r"\\",
+                    '\n' => r"\n",
+                    '\r' => r"\r",
+                    '\t' => r"\t",
+                    _ => unreachable!("unexpected static escape"),
+                }
+            );
         }
         JsonEscape::UnicodeControl(b) => {
             assert!(b < 0x20);
@@ -204,4 +213,28 @@ pub fn prove_json_number_serialization_and_escape_laws() {
         matches!(esc, JsonEscape::Passthrough),
         "escape_passthrough_reachable"
     );
+}
+
+#[cfg(kani)]
+#[kani::proof]
+#[kani::unwind(24)]
+pub fn prove_json_serializer_output() {
+    let case: u8 = kani::any();
+    kani::assume(case < 5);
+    let (value, expected) = match case {
+        0 => (
+            JsonValue::String("\"\\\n\r\t\u{001f}é".into()),
+            r#""\"\\\n\r\t\u001fé""#,
+        ),
+        1 => (JsonValue::Number(-0.0), "0"),
+        2 => (JsonValue::Number(12.5), "12.5"),
+        3 => (JsonValue::Number(f64::INFINITY), "null"),
+        _ => (
+            JsonValue::Array(vec![JsonValue::Bool(true), JsonValue::Null]),
+            "[true,null]",
+        ),
+    };
+    assert_eq!(to_json_string(&value), expected);
+    kani::cover!(case == 0, "serialized_string_kills_tab_to_newline");
+    kani::cover!(case == 2, "serialized_fraction_kills_rounding");
 }
