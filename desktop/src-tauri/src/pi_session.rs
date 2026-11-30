@@ -2784,10 +2784,10 @@ done
     }
 
     #[test]
-    fn stdout_eof_terminates_a_pi_that_is_still_running() {
+    fn stdout_reader_failure_terminates_a_pi_that_is_still_running() {
         let (tx, rx) = mpsc::channel();
         let sup = PiSessionSupervisor::spawn(
-            mock_sh_config("exec 1>&-; sleep 15"),
+            mock_sh_config("printf '\\377\\n'; sleep 15"),
             Arc::new(move |event| {
                 if matches!(event, PiUiEvent::ProcessExited { .. }) {
                     let _ = tx.send(());
