@@ -14,4 +14,3 @@ for invariant in NoStaleApply ShownIsConfirmed FailedSwitchKeepsState IdleMeansS
     test "$status" -ne 0
     grep -F "Invariant $invariant is violated." "$output/$invariant.log"
 done
-

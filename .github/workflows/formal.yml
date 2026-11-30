@@ -162,6 +162,12 @@ jobs:
       - name: Check base-revision counterexamples
         run: bash formal/tla/session/check-current.sh "$RUNNER_TEMP/tla2tools.jar" "$RUNNER_TEMP/session-counterexamples"
 
+      - name: Check v2 protocol counterexamples
+        working-directory: formal/tla/session
+        run: |
+          bash ../check-witnesses.sh "$RUNNER_TEMP/tla2tools.jar" SessionV2 V2 \
+            NoOrphanDialog NoStaleExecute ShownIsConfirmed
+
       - name: Check session reachability, inductiveness, and coverage
         working-directory: formal/tla/session
         run: |
@@ -170,9 +176,9 @@ jobs:
           java -XX:+UseParallelGC -jar "$RUNNER_TEMP/tla2tools.jar" \
             -metadir "$RUNNER_TEMP/tlc-session-inductive" -workers 1 -config Inductive.cfg SessionInduction.tla
           bash ../check-witnesses.sh "$RUNNER_TEMP/tla2tools.jar" Session Session \
-            LiteralShownIsConfirmed NotDropOldEvent NotDropOldReply NotDropFutureEvent \
-            NotFailedSwitch NotTurnEndedBusy NotDialogAnswered NotDialogCancelled \
-            NotResetQueued NotOldErrorAfterReset
+            NoOrphanDialog NotStaleEventDropped NotStaleRequestRefused NotPromotedDialogQueued \
+            NotDisconnectedReadOnly NotAliveFailureRetained NotStagedAnswer \
+            NotStagedDialogCancelled NotTurnEndedBusy
 
   kani:
     name: Kani proofs (formal/)
