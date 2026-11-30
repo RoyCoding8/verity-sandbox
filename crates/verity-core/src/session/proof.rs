@@ -91,15 +91,19 @@ verus! {
         let pending = queue(before);
         match command {
             SessionCommand::SendPrompt if before is Streaming && pending == 0 => after is Idle,
-            SessionCommand::Steer | SessionCommand::FollowUp if before is Streaming => {
-                &&& after is Streaming
-                &&& queue(after) == if pending == 0 { 0 } else { pending - 1 }
-                &&& deferred(after) == deferred(before)
+            SessionCommand::Steer | SessionCommand::FollowUp => {
+                if before is Streaming {
+                    &&& after is Streaming
+                    &&& queue(after) == if pending == 0 { 0 } else { pending - 1 }
+                    &&& deferred(after) == deferred(before)
+                } else {
+                    after == before
+                }
             }
             SessionCommand::Compact if before is Compacting => after is Idle,
             SessionCommand::SwitchSession | SessionCommand::NewSession
-            | SessionCommand::Fork | SessionCommand::CloneSession if before is SwitchingSession =>
-                after is Idle,
+            | SessionCommand::Fork | SessionCommand::CloneSession =>
+                if before is SwitchingSession { after is Idle } else { after == before },
             _ => after == before,
         }
     }

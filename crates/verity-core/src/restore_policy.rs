@@ -11,9 +11,11 @@ use vstd::string::StringSliceAdditionalSpecFns;
 #[cfg(verus_only)]
 pub(crate) mod proof;
 
-/// Unresolved placeholder session IDs that must never own a revert/redo checkpoint.
 #[cfg_attr(verus_only, verus_verify)]
-pub const UNRESOLVED_SESSION_IDS: &[&str] = &["default-session", "session-new", "session-revert"];
+const UNRESOLVED_IDS: [&str; 3] = ["default-session", "session-new", "session-revert"];
+
+/// Unresolved placeholder session IDs that must never own a revert/redo checkpoint.
+pub const UNRESOLVED_SESSION_IDS: &[&str] = &UNRESOLVED_IDS;
 
 /// Returns `Some(trimmed)` if `session_id` represents a real resolved session identity,
 /// or `None` if it is empty/whitespace or one of the unresolved placeholder IDs.
@@ -25,7 +27,7 @@ pub const UNRESOLVED_SESSION_IDS: &[&str] = &["default-session", "session-new", 
 ))]
 pub fn resolved_session_id(session_id: &str) -> Option<&str> {
     let trimmed = session_id.trim_ascii();
-    if trimmed.is_empty() || UNRESOLVED_SESSION_IDS.contains(&trimmed) {
+    if trimmed.is_empty() || UNRESOLVED_IDS.contains(&trimmed) {
         None
     } else {
         Some(trimmed)

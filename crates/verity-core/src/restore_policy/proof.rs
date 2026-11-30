@@ -1,7 +1,4 @@
-use super::{
-    CheckpointCandidate, CheckpointMatch, RestoreDiffStatus, RestoreEntryAction,
-    UNRESOLVED_SESSION_IDS,
-};
+use super::{CheckpointCandidate, CheckpointMatch, RestoreDiffStatus, RestoreEntryAction};
 use vstd::prelude::*;
 use vstd::string::StringSliceAdditionalSpecFns;
 
@@ -45,7 +42,8 @@ verus! {
 
     pub open spec fn resolved_session(chars: Seq<char>) -> Option<Seq<char>> {
         let trimmed = ascii_trimmed(chars);
-        if trimmed.len() == 0 || session_member(UNRESOLVED_SESSION_IDS@, trimmed) {
+        if trimmed.len() == 0 || trimmed == "default-session"@ || trimmed == "session-new"@
+            || trimmed == "session-revert"@ {
             None
         } else {
             Some(trimmed)

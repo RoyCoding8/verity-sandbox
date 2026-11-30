@@ -8,6 +8,7 @@ use vstd::prelude::*;
 pub(crate) mod proof;
 
 /// Maximum number of queued steer/follow-up turns while streaming.
+#[cfg_attr(verus_only, verus_verify)]
 pub const MAX_PENDING_QUEUE: u16 = u16::MAX;
 
 /// Pure Pi desktop session activity state machine.
