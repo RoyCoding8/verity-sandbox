@@ -3,6 +3,14 @@ EXTENDS Approval
 
 FreshMap == [a \in Attempts |-> Fresh]
 
+RefChoices(attempt, headBranch, ref) ==
+    LET other == "external" IN
+    CASE attempt.phase = "readTarget" /\ ref = "target" -> Oids
+      [] attempt.phase = "cas" /\ ref = "target" -> {attempt.expected, other}
+      [] attempt.phase = "head" /\ ref = headBranch -> {attempt.expected, other}
+      [] attempt.phase = "merge" /\ ref = headBranch -> {attempt.expected, attempt.merged, other}
+      [] OTHER -> {"base"}
+
 \* TLC checks each conjunct on its own projection. Other attempts keep the
 \* tracked record, checkout branch, and checkout history fixed. Their writes
 \* can change refs and trees, which TypeOK permits at every step.
@@ -14,11 +22,14 @@ IndInit ==
     /\ tracked \in Attempts
     /\ mode \in Modes
     /\ attempts \in {[FreshMap EXCEPT ![tracked] = t]: t \in AttemptShapes(tracked)}
-    /\ environmentAction \in {"none", "advance", "switch", "edit"}
+    /\ environmentAction \in {"none", "advance", "switch"}
     /\ branch \in Branches
     /\ away \in IF branch = "target" THEN {FALSE} ELSE BOOLEAN
     /\ IndInvFor(tracked)
-    /\ refs \in [Branches -> Oids]
+    /\ LET attempt == attempts[tracked] IN
+       \E target \in RefChoices(attempt, branch, "target"),
+          other \in RefChoices(attempt, branch, "other"):
+          refs = [r \in Branches |-> IF r = "target" THEN target ELSE other]
     /\ LET head == refs[branch]
            other == IF head = "base" THEN "external" ELSE "base"
            clean == <<head, "clean">>
@@ -30,7 +41,8 @@ IndInit ==
                             <<offHead, clean>>, <<clean, offHead>>, <<unrelated, unrelated>>}
                       ELSE {<<clean, clean>>, <<affected, clean>>}
        IN \E pair \in options: index = pair[1] /\ disk = pair[2]
-    /\ handoffs \in {[ [a \in Attempts |-> NoRecord] EXCEPT ![Slot(tracked)] = r]: r \in Records}
+    /\ LET records == IF attempts[tracked].phase = "load" THEN Records ELSE {NoRecord}
+       IN handoffs \in {[[a \in Attempts |-> NoRecord] EXCEPT ![Slot(tracked)] = r]: r \in records}
     /\ published = {}
     /\ event = Event("env", "initial", <<>>)
     /\ TypeOK

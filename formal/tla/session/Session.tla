@@ -20,33 +20,41 @@ TypeOK ==
            phase: Phases, run: Runs, queued: Envelopes \cup {Empty},
            applied: Generations \cup {None}, previous: Workspaces,
            uiIdle: BOOLEAN, kind: SwitchKinds, attempt: Attempts,
-           dialog: Attempts, answered: Attempts, recipient: Attempts]
+           dialog: Attempts, answered: Attempts, recipient: Attempts,
+           cancelled: BOOLEAN, interrupted: Generations \cup {None}]
 
 Init ==
     LET first == [gen |-> 0, id |-> "A"] IN
     s = [pi |-> first, backend |-> first, shown |-> first, phase |-> "ready",
          run |-> "idle", queued |-> Empty, applied |-> None, previous |-> first, uiIdle |-> TRUE, kind |-> "switch",
-         attempt |-> 0, dialog |-> 0, answered |-> 0, recipient |-> 0]
+         attempt |-> 0, dialog |-> 0, answered |-> 0, recipient |-> 0,
+         cancelled |-> FALSE, interrupted |-> None]
 
 Begin(kind) ==
     /\ s.phase = "ready" /\ (kind = "restart" \/ s.uiIdle)
     /\ s.backend.gen < MaxGeneration /\ s.attempt < MaxGeneration + 1
     /\ s' = [s EXCEPT !.phase = "pending", !.previous = s.shown,
-             !.kind = kind, !.attempt = @ + 1]
+             !.kind = kind, !.attempt = @ + 1, !.cancelled = FALSE]
 
 Confirm(id) ==
     /\ s.phase = "pending" /\ s.dialog = 0
     /\ LET confirmed == [gen |-> s.backend.gen + 1, id |-> id] IN
-       s' = [s EXCEPT !.pi = confirmed, !.backend = confirmed, !.phase = "confirmed"]
+       s' = [s EXCEPT !.pi = confirmed, !.backend = confirmed, !.phase = "confirmed",
+             !.interrupted = IF s.kind = "restart" /\ ~s.uiIdle THEN s.backend.gen ELSE @]
 
 Reject ==
     /\ s.phase = "pending"
-    /\ s' = [s EXCEPT !.phase = "failed", !.dialog = 0]
+    /\ s' = [s EXCEPT !.phase = "failed", !.dialog = 0, !.cancelled = (s.dialog # 0)]
 
 Install(kind) ==
     /\ s.phase = "confirmed" /\ s.kind = kind
     /\ s' = [s EXCEPT !.shown = s.backend, !.phase = "ready", !.applied = s.backend.gen,
              !.run = "idle", !.uiIdle = TRUE]
+
+DeliverInterruptedError ==
+    /\ s.interrupted # None
+    /\ s' = [s EXCEPT !.interrupted = None,
+             !.applied = IF s.interrupted = s.shown.gen THEN s.interrupted ELSE @]
 
 DeliverFailure ==
     /\ s.phase = "failed"
@@ -78,7 +86,7 @@ RunStep(from, to) ==
 
 Next ==
     \/ (\E kind \in SwitchKinds: Begin(kind) \/ Install(kind))
-    \/ (\E id \in Sessions: Confirm(id)) \/ Reject \/ DeliverFailure
+    \/ (\E id \in Sessions: Confirm(id)) \/ Reject \/ DeliverFailure \/ DeliverInterruptedError
     \/ OpenDialog \/ (\E attempt \in Attempts: AnswerDialog(attempt))
     \/ (\E kind \in {"event", "reply"}: Produce(kind)) \/ Deliver
     \/ RunStep("idle", "running") \/ RunStep("running", "turnEnded")
@@ -112,6 +120,8 @@ IndInv ==
     /\ s.phase = "pending" => s.backend.gen < MaxGeneration
     /\ s.previous.gen <= s.shown.gen
     /\ s.queued = Empty \/ s.queued.gen <= s.backend.gen
+    /\ s.interrupted = None \/ s.interrupted < s.backend.gen
+    /\ s.cancelled => s.dialog = 0 /\ s.phase \in {"ready", "failed"}
 
 DropOldEvent == s.queued.kind = "event" /\ s.queued.gen < s.shown.gen
 DropOldReply == s.queued.kind = "reply" /\ s.queued.gen < s.shown.gen
@@ -119,9 +129,9 @@ DropFutureEvent == s.queued.kind = "event" /\ s.queued.gen > s.shown.gen
 FailedSwitch == s.phase = "failed"
 TurnEndedBusy == s.run = "turnEnded" /\ ~UiIdle
 DialogAnswered == s.answered # 0
-DialogCancelled == s.phase = "failed" /\ s.kind = "switch" /\ s.dialog = 0
+DialogCancelled == s.phase = "failed" /\ s.cancelled /\ s.dialog = 0
 ResetQueued == s.phase = "confirmed" /\ s.kind = "restart"
-OldErrorAfterReset == s.phase = "ready" /\ s.kind = "restart" /\ DropOldReply
+OldErrorAfterReset == s.phase = "ready" /\ s.kind = "restart" /\ s.interrupted < s.shown.gen
 NotDropOldEvent == ~DropOldEvent
 NotDropOldReply == ~DropOldReply
 NotDropFutureEvent == ~DropFutureEvent
