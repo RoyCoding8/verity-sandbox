@@ -518,7 +518,7 @@ fn execute(
         let evidence = directory.join("baseline-checks");
         private_directory(&evidence)?;
         let mut number = 0;
-        for (index, check) in required.iter().enumerate() {
+        for check in required {
             let mut identities = vec![];
             let project = baseline.path.join(check.project_dir.trim_end_matches('/'));
             let cargo_targets = if check.adapter == TestAdapter::Cargo {
@@ -529,7 +529,7 @@ fn execute(
                     timeout: deadline.remaining(&options.cancelled)?,
                     cancelled: &options.cancelled,
                 };
-                let paths = checks::baseline_cargo_targets(&context, check, index)?;
+                let paths = checks::baseline_cargo_targets(&context, check)?;
                 checks::freeze_cargo_targets(repo, &base, check, &paths, &mut frozen)?;
                 paths
             } else {
