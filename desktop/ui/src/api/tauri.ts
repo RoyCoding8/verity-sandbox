@@ -379,13 +379,6 @@ export interface PiCycleThinkingPayload {
   readonly thinking_level?: string;
 }
 
-export interface TurnCheckpointView {
-  readonly entryId: string;
-  readonly promptPreview: string;
-  readonly hasCodeSnapshot: boolean;
-  readonly createdAt: string;
-}
-
 export interface SessionWithMessages {
   readonly session: PiSessionSummary;
   readonly messages: readonly PiChatMessage[];
@@ -1339,13 +1332,6 @@ export const tauriApi = {
     return invoke<PiCycleThinkingPayload | null>("pi_cycle_thinking_level");
   },
 
-  async piListCheckpoints(): Promise<TurnCheckpointView[]> {
-    if (!isTauriRuntime()) {
-      return previewRuntime.listCheckpoints();
-    }
-    return invoke<TurnCheckpointView[]>("pi_list_checkpoints");
-  },
-
   async piRevertTurn(
     entryId: string,
     revertCode: boolean,
@@ -1368,38 +1354,6 @@ export const tauriApi = {
       return previewRuntime.redoRevert();
     }
     return invoke<RedoRevertResult>("pi_redo_revert");
-  },
-
-  async piGetCommands(): Promise<PiCommandInfo[]> {
-    if (!isTauriRuntime()) {
-      return previewRuntime.getCommands();
-    }
-    const rawList = await invoke<unknown[]>("pi_get_commands");
-    if (!Array.isArray(rawList)) return [];
-    const normalized: PiCommandInfo[] = [];
-    for (const item of rawList) {
-      if (!isRecord(item)) continue;
-      const name = readString(item, "name");
-      if (!name) continue;
-      const triggerRaw = readString(item, "trigger");
-      const trigger: "/" | "$" = triggerRaw === "$" || name.startsWith("$") ? "$" : "/";
-      const description = readString(item, "description") ?? "";
-      const insertText =
-        readString(item, "insertText") ??
-        readString(item, "insert_text") ??
-        (name.startsWith("/") || name.startsWith("$") ? name : `${trigger}${name}`);
-      const source = readString(item, "source") ?? undefined;
-      const location = readString(item, "location") ?? undefined;
-      normalized.push({
-        trigger,
-        name,
-        description,
-        insertText,
-        source,
-        location,
-      });
-    }
-    return normalized;
   },
 
   async openExternalUrl(url: string): Promise<void> {
@@ -1449,15 +1403,6 @@ export const tauriApi = {
     return invoke<boolean>("delete_provider", { id });
   },
 
-  async validateProviderSignInUrl(url: string): Promise<string> {
-    if (!isTauriRuntime()) {
-      const err = validateExternalSignInUrl(url);
-      if (err) throw new Error(err);
-      return url;
-    }
-    return invoke<string>("validate_provider_sign_in_url", { url });
-  },
-
   // --- Verity Orchestration Commands (exact Rust commands in verity_bridge.rs) ---
   async listRunLog(repoPath: string): Promise<readonly string[]> {
     if (!isTauriRuntime()) {
@@ -1495,11 +1440,6 @@ export const tauriApi = {
       return [];
     }
     return invoke<HandoffView[]>("list_handoffs", { repoPath });
-  },
-
-  async getHandoff(repoPath: string, taskId: string): Promise<HandoffView> {
-    if (!isTauriRuntime()) throw new Error("Formal handoff review requires the native runtime");
-    return invoke<HandoffView>("get_handoff", { repoPath, taskId });
   },
 
   async approveAndMergeHandoff(args: {

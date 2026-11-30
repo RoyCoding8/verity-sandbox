@@ -109,17 +109,6 @@ pub struct SlashOrSkillCommand {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct PiCommandInfo {
-    pub name: String,
-    pub description: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub source: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub location: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct PiToolCallState {
     pub id: String,
     pub name: String,
@@ -176,15 +165,6 @@ pub struct SessionWithMessages {
 pub struct ExportHtmlResult {
     pub path: String,
     pub html: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TurnCheckpointView {
-    pub entry_id: String,
-    pub prompt_preview: String,
-    pub has_code_snapshot: bool,
-    pub created_at: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -877,18 +857,6 @@ pub fn parse_commands_list(val: &JsonValue) -> Vec<SlashOrSkillCommand> {
         .collect()
 }
 
-pub fn parse_command_info_list(val: &JsonValue) -> Vec<PiCommandInfo> {
-    parse_commands_list(val)
-        .into_iter()
-        .map(|cmd| PiCommandInfo {
-            name: cmd.name,
-            description: cmd.description,
-            source: cmd.source,
-            location: cmd.location,
-        })
-        .collect()
-}
-
 fn rpc_response_to_serde_value(resp: &PiRpcResponse) -> serde_json::Value {
     resp.data_json
         .as_deref()
@@ -1335,18 +1303,6 @@ impl PiAppState {
             .cloned()
             .unwrap_or_else(|| guard.projects[0].clone());
         (guard.projects.clone(), active)
-    }
-
-    /// Lazily spawns (or reuses an existing live) `PiSessionSupervisor` wired to `app.emit("pi:event", ...)`.
-    pub fn ensure_supervisor<R: Runtime>(
-        &self,
-        app: &AppHandle<R>,
-    ) -> Result<Arc<PiSessionSupervisor>, String> {
-        let app_handle = app.clone();
-        let sink: EventSink = Arc::new(move |event| {
-            let _ = app_handle.emit(PI_EVENT_NAME, event);
-        });
-        self.ensure_supervisor_with_sink(sink)
     }
 
     /// Notifies the running Pi supervisor that `providers.json` changed so Pi
@@ -2509,36 +2465,6 @@ impl PiAppState {
         Ok(())
     }
 
-    pub fn list_checkpoints(&self) -> Result<Vec<TurnCheckpointView>, String> {
-        let project_dir = self.project_path();
-        let store = load_checkpoint_store(&project_dir)?;
-        let active_session = self
-            .inner
-            .active_session_id
-            .lock()
-            .expect("active_session_id lock poisoned")
-            .clone();
-        let lineage = self.session_lineage(&project_dir, active_session.as_deref());
-        if lineage.is_empty() {
-            return Ok(Vec::new());
-        }
-        let lineage_set: HashSet<&str> = lineage.iter().map(String::as_str).collect();
-
-        let filtered: Vec<TurnCheckpointView> = store
-            .checkpoints
-            .iter()
-            .filter(|cp| lineage_set.contains(cp.session_id.trim()))
-            .map(|cp| TurnCheckpointView {
-                entry_id: cp.entry_id.clone(),
-                prompt_preview: cp.prompt_preview.clone(),
-                has_code_snapshot: cp.tree_oid.len() == 40,
-                created_at: cp.created_at.clone(),
-            })
-            .collect();
-
-        Ok(filtered)
-    }
-
     pub fn revert_turn_with_sink(
         &self,
         event_sink: EventSink,
@@ -3161,17 +3087,6 @@ impl PiAppState {
         }))
     }
 
-    pub fn get_commands_with_sink(
-        &self,
-        event_sink: EventSink,
-    ) -> Result<Vec<PiCommandInfo>, String> {
-        let sup = self.ensure_supervisor_with_sink(event_sink)?;
-        let resp = sup.get_commands().map_err(|e| e.to_string())?;
-        Ok(parse_data_json(&resp)
-            .map(|v| parse_command_info_list(&v))
-            .unwrap_or_default())
-    }
-
     fn resolve_session_summary(
         &self,
         sup: &PiSessionSupervisor,
@@ -3319,7 +3234,6 @@ pi_sink_commands! {
     pi_set_follow_up_mode(mode: String) -> () => set_follow_up_mode_with_sink;
     pi_cycle_model() -> serde_json::Value => cycle_model_with_sink;
     pi_cycle_thinking_level() -> serde_json::Value => cycle_thinking_level_with_sink;
-    pi_get_commands() -> Vec<PiCommandInfo> => get_commands_with_sink;
     pi_revert_turn(entry_id: String, revert_code: bool, user_turn_index: Option<usize>, prompt_text: Option<String>) -> RevertTurnResult => revert_turn_with_sink;
     pi_archive_session(session_id: String, archived: bool) -> PiBootstrapData => archive_session_with_sink;
     pi_delete_session(session_id: String) -> PiBootstrapData => delete_session_with_sink;
@@ -3355,14 +3269,6 @@ pub async fn pi_pick_project_folder(app: AppHandle) -> Result<Option<String>, St
             .map(|p| p.to_string_lossy().to_string()))
     })
     .await
-}
-
-#[tauri::command]
-pub async fn pi_list_checkpoints(
-    state: State<'_, PiAppState>,
-) -> Result<Vec<TurnCheckpointView>, String> {
-    let app_state = state.inner().clone();
-    run_blocking(move || app_state.list_checkpoints()).await
 }
 
 #[tauri::command]
@@ -5293,15 +5199,6 @@ done
         );
         assert_eq!(cmds[2].source.as_deref(), Some("extension"));
         assert_eq!(cmds[2].location, None);
-
-        let infos = parse_command_info_list(&cmds_val);
-        assert_eq!(infos.len(), 3);
-        assert_eq!(infos[0].name, "review");
-        assert_eq!(infos[0].source.as_deref(), Some("skill"));
-        assert_eq!(
-            infos[0].location.as_deref(),
-            Some("/home/user/.pi/skills/review/SKILL.md")
-        );
     }
 
     #[test]
@@ -5476,7 +5373,7 @@ done
             .unwrap();
         assert_eq!(cycled_thinking["level"], "high");
 
-        let cmds = state.get_commands_with_sink(Arc::clone(&sink)).unwrap();
+        let cmds = state.bootstrap_with_sink(Arc::clone(&sink)).commands;
         assert_eq!(cmds.len(), 1);
         assert_eq!(cmds[0].source.as_deref(), Some("skill"));
         assert_eq!(cmds[0].location.as_deref(), Some("/skills/review.md"));
@@ -5662,9 +5559,9 @@ done
         settled_rx
             .recv_timeout(Duration::from_secs(3))
             .expect("agent should settle after prompt");
-        let cps = state.list_checkpoints().unwrap();
+        let cps = load_checkpoint_store(&project_dir).unwrap().checkpoints;
         assert_eq!(cps.len(), 1);
-        assert!(cps[0].has_code_snapshot);
+        assert_eq!(cps[0].tree_oid.len(), 40);
         assert_eq!(cps[0].entry_id, "u-1");
         assert_eq!(cps[0].prompt_preview, "Refactor main");
 
@@ -6123,7 +6020,7 @@ done
         let boot = state.bootstrap_with_sink(Arc::clone(&sink));
         assert_eq!(boot.active_session_id, "sess-root");
 
-        // Record foreign + default-session checkpoints; list_checkpoints must never leak them.
+        // Foreign and default-session checkpoints share the first turn ID.
         crate::snapshots::record_turn_checkpoint(
             &project_dir,
             "sess-foreign".into(),
@@ -6142,7 +6039,6 @@ done
             "2222222222222222222222222222222222222222".into(),
         )
         .unwrap();
-        assert!(state.list_checkpoints().unwrap().is_empty());
 
         // Failed prompt must NOT persist an orphan checkpoint.
         assert!(state
@@ -6154,7 +6050,10 @@ done
                 "sess-root".to_string(),
             )
             .is_err());
-        assert!(state.list_checkpoints().unwrap().is_empty());
+        let checkpoints = load_checkpoint_store(&project_dir).unwrap().checkpoints;
+        assert_eq!(checkpoints.len(), 2);
+        assert_eq!(checkpoints[0].session_id, "sess-foreign");
+        assert_eq!(checkpoints[1].session_id, "default-session");
 
         // Turn 1 (captures v0 synchronously before prompt returns).
         state
@@ -6168,7 +6067,10 @@ done
             .unwrap();
         settled_rx.recv_timeout(Duration::from_secs(3)).unwrap();
         // Immediately visible without any polling sleep!
-        assert_eq!(state.list_checkpoints().unwrap().len(), 1);
+        let checkpoints = load_checkpoint_store(&project_dir).unwrap().checkpoints;
+        assert_eq!(checkpoints.len(), 3);
+        assert_eq!(checkpoints[2].session_id, "sess-root");
+        assert_eq!(checkpoints[2].entry_id, "u-1");
 
         // Turn 2 (captures v1 synchronously).
         fs::write(&code_file, "v1\n").unwrap();
@@ -6182,7 +6084,10 @@ done
             )
             .unwrap();
         settled_rx.recv_timeout(Duration::from_secs(3)).unwrap();
-        assert_eq!(state.list_checkpoints().unwrap().len(), 2);
+        let checkpoints = load_checkpoint_store(&project_dir).unwrap().checkpoints;
+        assert_eq!(checkpoints.len(), 4);
+        assert_eq!(checkpoints[3].session_id, "sess-root");
+        assert_eq!(checkpoints[3].entry_id, "u-2");
 
         // Edit to v2, then revert to Turn two -> forks into sess-fork-1 and restores v1.
         fs::write(&code_file, "v2\n").unwrap();
@@ -6220,9 +6125,6 @@ done
         assert!(rev_t2.code_reverted);
         assert_eq!(rev_t2.session.id, "sess-fork-1");
         assert_eq!(fs::read_to_string(&code_file).unwrap(), "v1\n");
-
-        // list_checkpoints on sess-fork-1 sees parent lineage checkpoints (2) and still excludes foreign/default.
-        assert_eq!(state.list_checkpoints().unwrap().len(), 2);
 
         // Add secret.env to .gitignore and edit it -> preflight collision must fail BEFORE forking Pi!
         fs::write(project_dir.join(".gitignore"), "secret.env\n").unwrap();

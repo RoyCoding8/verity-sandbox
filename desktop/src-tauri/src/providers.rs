@@ -667,16 +667,6 @@ pub async fn delete_provider(
     .map_err(|e| format!("blocking task failed: {}", e))?
 }
 
-#[tauri::command]
-pub async fn validate_provider_sign_in_url(url: String) -> Result<String, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        validate_external_sign_in_url(&url).map_err(|e| e.to_string())?;
-        Ok(url)
-    })
-    .await
-    .map_err(|e| format!("blocking task failed: {}", e))?
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
