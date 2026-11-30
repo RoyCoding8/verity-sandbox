@@ -106,6 +106,457 @@ fn options(scenario: &str) -> DelegateOptions {
 }
 
 #[test]
+fn conflicting_allowed_and_forbidden_commit_never_reaches_candidate_checker() {
+    let repo = Repository::new();
+    let mut request = repo.request("conflicting-scope", "tested");
+    let DelegationMode::Tested { forbidden, .. } = &mut request.mode else {
+        unreachable!()
+    };
+    forbidden.push("src/config.rs".into());
+    let result = delegate_with_options(request, options("out-of-scope")).unwrap();
+    assert_eq!(result.checking, CheckingOutcome::Failed);
+    assert!(result.reason.contains("src/config.rs"), "{}", result.reason);
+    assert!(result.checks.is_empty());
+    assert!(result.checked_commit.is_none());
+    assert_ne!(result.candidate_commit, result.base_commit);
+}
+
+#[test]
+fn missing_baseline_case_fails_even_when_unchanged_target_runs_another() {
+    let repo = Repository::new();
+    fs::write(
+        repo.0.join("tests/value.test.mjs"),
+        "import {test} from 'node:test'; import {value} from '../src/value.mjs';\n\
+         test('remaining', () => {});\n\
+         if (value === 1) test('required baseline case', () => {});\n",
+    )
+    .unwrap();
+    commit_worktree_changes(&repo.0, "baseline with two cases").unwrap();
+    let result = delegate_with_options(repo.request("omitted", "tested"), options("pass")).unwrap();
+    assert_eq!(result.checking, CheckingOutcome::Failed);
+    assert_eq!(result.checks[0].executed, 1);
+    assert!(
+        result
+            .reason
+            .contains("required baseline test case did not execute")
+            && result.reason.contains("required baseline case"),
+        "{}",
+        result.reason
+    );
+    assert_eq!(result.checked_commit, result.candidate_commit);
+}
+
+#[test]
+fn checker_head_drift_rejects_the_verdict_before_the_next_adapter() {
+    let repo = Repository::new();
+    fs::write(
+        repo.0.join("tests/value.test.mjs"),
+        "import {test} from 'node:test'; import assert from 'node:assert/strict';\n\
+         import {spawnSync} from 'node:child_process'; import {value} from '../src/value.mjs';\n\
+         test('required value', () => {\n\
+           if (value === 2) {\n\
+             const result = spawnSync('git', ['-c', 'user.name=Fixture', '-c',\n\
+               'user.email=fixture@example.invalid', 'commit', '--allow-empty', '-m', 'checker drift']);\n\
+             assert.equal(result.status, 0, String(result.stderr));\n\
+           }\n\
+         });\n",
+    )
+    .unwrap();
+    commit_worktree_changes(&repo.0, "baseline with checker drift control").unwrap();
+    let mut request = repo.request("checker-drift", "tested");
+    let DelegationMode::Tested { checks, .. } = &mut request.mode else {
+        unreachable!()
+    };
+    let mut second = checks[0].clone();
+    second.id = "second".into();
+    checks.push(second);
+    let result = delegate_with_options(request, options("pass")).unwrap();
+    assert_eq!(result.checking, CheckingOutcome::Failed);
+    assert!(
+        result.reason.contains("checker HEAD changed"),
+        "{}",
+        result.reason
+    );
+    assert!(result.checked_commit.is_none());
+    assert_eq!(result.checks.len(), 1);
+    assert_eq!(result.checks[0].outcome, CheckingOutcome::Failed);
+}
+
+#[test]
+fn trailing_checker_path_separators_cannot_exclude_baseline_inputs() {
+    let repo = Repository::new();
+    fs::create_dir_all(repo.0.join("gate/tests")).unwrap();
+    fs::create_dir_all(repo.0.join("gate/support")).unwrap();
+    for (path, source) in [
+        (
+            "gate/tests/required.mjs",
+            "import {test} from 'node:test'; test('required', () => {});\n",
+        ),
+        ("gate/tests/control.mjs", "export const control = true;\n"),
+        (
+            "gate/support/settings.mjs",
+            "export const enabled = true;\n",
+        ),
+    ] {
+        fs::write(repo.0.join(path), source).unwrap();
+    }
+    commit_worktree_changes(&repo.0, "nested baseline").unwrap();
+    for (scenario, project, protected, changed) in [
+        (
+            "trailing-project",
+            "gate/",
+            "support",
+            "gate/tests/control.mjs",
+        ),
+        (
+            "trailing-protected",
+            "gate",
+            "support/",
+            "gate/support/settings.mjs",
+        ),
+    ] {
+        let mut request = repo.request(scenario, "tested");
+        let DelegationMode::Tested {
+            checks,
+            write_scope,
+            ..
+        } = &mut request.mode
+        else {
+            unreachable!()
+        };
+        write_scope.push("gate".into());
+        checks[0].project_dir = project.into();
+        checks[0].targets = vec!["tests/required.mjs".into()];
+        checks[0].protected_paths = vec![protected.into()];
+        let result = delegate_with_options(request, options(scenario)).unwrap();
+        assert_eq!(result.checking, CheckingOutcome::Failed);
+        assert!(
+            result
+                .reason
+                .contains("required baseline test/config changed")
+                && result.reason.contains(changed),
+            "{}",
+            result.reason
+        );
+    }
+}
+
+#[test]
+fn dead_controller_marker_allows_cleanup_but_live_owner_blocks_it() {
+    let repo = Repository::new();
+    let result =
+        delegate_with_options(repo.request("abandoned", "unchecked"), options("pass")).unwrap();
+    let candidate = result.candidate_commit.as_deref().unwrap();
+    let active = repo.0.join(".git/verity-delegations/abandoned/active");
+    let mut interrupted = result.clone();
+    interrupted.lifecycle = Lifecycle::Running;
+    fs::write(active.with_file_name("result.json"), interrupted.to_json()).unwrap();
+
+    fs::write(&active, "locked\n").unwrap();
+    let ownership = fs::OpenOptions::new().write(true).open(&active).unwrap();
+    ownership.lock().unwrap();
+    assert!(cleanup(&repo.0, "abandoned", candidate)
+        .unwrap_err()
+        .contains("active"));
+    drop(ownership);
+
+    fs::write(&active, std::process::id().to_string()).unwrap();
+    assert!(cleanup(&repo.0, "abandoned", candidate)
+        .unwrap_err()
+        .contains("active"));
+
+    let mut exited = std::process::Command::new("git")
+        .arg("--version")
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let pid = exited.id();
+    assert!(exited.wait().unwrap().success());
+    drop(exited);
+    fs::write(&active, pid.to_string()).unwrap();
+    assert!(verity_runtime::delegation::cancel(&repo.0, "abandoned")
+        .unwrap_err()
+        .contains("not active"));
+    let cleaned = cleanup(&repo.0, "abandoned", candidate).unwrap();
+    assert!(cleaned.cleaned_up);
+    assert_eq!(cleaned.lifecycle, Lifecycle::Failed);
+    assert!(!active.exists());
+}
+
+fn tested_target(
+    repo: &Repository,
+    task: &str,
+    language: Language,
+    adapter: TestAdapter,
+    target: &str,
+    change: &str,
+) -> DelegationResult {
+    let mut request = repo.request(task, "tested");
+    let DelegationMode::Tested {
+        checks,
+        write_scope,
+        ..
+    } = &mut request.mode
+    else {
+        unreachable!()
+    };
+    write_scope.push(change.into());
+    checks[0].language = language;
+    checks[0].adapter = adapter;
+    checks[0].targets = vec![target.into()];
+    delegate_with_options(request, options(task)).unwrap()
+}
+
+fn committed_files(repo: &Repository, files: &[(&str, &str)]) {
+    for (name, content) in files {
+        let path = repo.0.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, content).unwrap();
+    }
+    commit_worktree_changes(&repo.0, "baseline checker fixtures").unwrap();
+}
+
+fn cargo_gate(repo: &Repository, name: &str, path: &str, harness: bool, source: &str) {
+    committed_files(repo, &[
+        ("Cargo.toml", &format!("[package]\nname = 'acceptance-fixture'\nversion = '0.1.0'\nedition = '2021'\n\n[[test]]\nname = '{name}'\npath = '{path}'\n'harness' = {harness}\n")),
+        ("Cargo.lock", "version = 4\n\n[[package]]\nname = \"acceptance-fixture\"\nversion = \"0.1.0\"\n"),
+        ("src/lib.rs", ""),
+        (path, source),
+    ]);
+}
+
+const PASSING_CUSTOM_HARNESS: &str = r#"fn main() {
+            if std::env::args().any(|arg| arg == "--list") {
+                println!("required: test");
+            } else {
+                println!("test required ... ok");
+                println!("test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s");
+            }
+        }"#;
+
+#[test]
+fn cargo_rejects_custom_harness_even_when_it_prints_a_passing_libtest_report() {
+    let repo = Repository::new();
+    cargo_gate(
+        &repo,
+        "custom",
+        "tests/custom.rs",
+        false,
+        PASSING_CUSTOM_HARNESS,
+    );
+    let result = tested_target(
+        &repo,
+        "cargo-custom",
+        Language::Rust,
+        TestAdapter::Cargo,
+        "test:custom",
+        "quality",
+    );
+    assert_eq!(result.checking, CheckingOutcome::Failed);
+    assert!(
+        result.reason.contains("custom Cargo test harness"),
+        "{}",
+        result.reason
+    );
+    assert!(result.checked_commit.is_none());
+}
+
+#[test]
+fn cargo_workspace_defaults_cannot_substitute_a_different_packages_harness() {
+    let repo = Repository::new();
+    committed_files(&repo, &[
+        ("Cargo.toml", "[package]\nname = 'root'\nversion = '0.1.0'\nedition = '2021'\n[workspace]\nmembers = ['member']\ndefault-members = ['member']\n"),
+        ("Cargo.lock", "version = 4\n\n[[package]]\nname = \"member\"\nversion = \"0.1.0\"\n\n[[package]]\nname = \"root\"\nversion = \"0.1.0\"\n"),
+        ("src/lib.rs", ""),
+        ("tests/custom.rs", "#[test] fn required() { assert_eq!(1, 2); }\n"),
+        ("member/Cargo.toml", "[package]\nname = 'member'\nversion = '0.1.0'\nedition = '2021'\n[[test]]\nname = 'custom'\nharness = false\n"),
+        ("member/tests/custom.rs", PASSING_CUSTOM_HARNESS),
+    ]);
+    let result = tested_target(
+        &repo,
+        "cargo-workspace",
+        Language::Rust,
+        TestAdapter::Cargo,
+        "test:custom",
+        "quality",
+    );
+    assert_eq!(result.checking, CheckingOutcome::Failed);
+    assert_eq!(result.checks[0].failed, 1, "{}", result.reason);
+    assert!(result.reason.contains("required tests did not pass"));
+}
+
+#[test]
+fn cargo_freezes_the_explicit_manifest_target_before_the_worker_runs() {
+    let repo = Repository::new();
+    committed_files(
+        &repo,
+        &[(
+            "quality/assertions.rs",
+            "#[test] fn original() { assert_eq!(1, 2); }\n",
+        )],
+    );
+    cargo_gate(
+        &repo,
+        "required",
+        "quality/verify.rs",
+        true,
+        "mod assertions;\n",
+    );
+    let result = tested_target(
+        &repo,
+        "cargo-explicit",
+        Language::Rust,
+        TestAdapter::Cargo,
+        "test:required",
+        "quality",
+    );
+    assert_eq!(result.checking, CheckingOutcome::Failed);
+    assert!(
+        result
+            .reason
+            .contains("required baseline test/config changed")
+            && result.reason.contains("quality/verify.rs"),
+        "{}",
+        result.reason
+    );
+    assert_ne!(result.candidate_commit, result.base_commit);
+}
+
+#[test]
+fn edited_rust_module_or_path_dependency_cannot_make_frozen_test_pass() {
+    for (scenario, declaration, helper) in [
+        (
+            "cargo-helper",
+            "#[path = \"../fixtures/support.inc\"] mod support;",
+            "fixtures/support.inc",
+        ),
+        (
+            "cargo-module",
+            "mod plain; use plain as support;",
+            "quality/plain.rs",
+        ),
+    ] {
+        let repo = Repository::new();
+        committed_files(&repo, &[(helper, "pub fn expected() -> u8 { 99 }\n")]);
+        cargo_gate(
+            &repo,
+            "required",
+            "quality/verify.rs",
+            true,
+            &format!(
+                "{declaration}\n#[test] fn required() {{ assert_eq!(support::expected(), 2); }}\n"
+            ),
+        );
+        let result = tested_target(
+            &repo,
+            scenario,
+            Language::Rust,
+            TestAdapter::Cargo,
+            "test:required",
+            helper,
+        );
+        assert_eq!(result.checking, CheckingOutcome::Failed);
+        assert!(
+            result
+                .reason
+                .contains("required baseline test/config changed")
+                && result.reason.contains(helper),
+            "{}",
+            result.reason
+        );
+    }
+}
+
+#[test]
+fn edited_node_relative_import_cannot_make_frozen_test_pass() {
+    let repo = Repository::new();
+    committed_files(&repo, &[
+        ("tests/value.test.mjs", "import {test} from 'node:test'; import assert from 'node:assert/strict'; import {expected} from '../fixtures/wrapper.mjs'; test('required', () => assert.equal(expected, 2));\n"),
+        ("fixtures/wrapper.mjs", "export {expected} from './node-helper.mjs';\n"),
+        ("fixtures/node-helper.mjs", "export const expected = 99;\n"),
+    ]);
+    let result = tested_target(
+        &repo,
+        "node-helper",
+        Language::JavaScript,
+        TestAdapter::Node,
+        "tests/value.test.mjs",
+        "fixtures",
+    );
+    assert_eq!(result.checking, CheckingOutcome::Failed);
+    assert!(
+        result
+            .reason
+            .contains("required baseline test/config changed")
+            && result.reason.contains("fixtures/node-helper.mjs"),
+        "{}",
+        result.reason
+    );
+}
+
+#[test]
+fn edited_python_relative_import_cannot_make_frozen_test_pass() {
+    let repo = Repository::new();
+    committed_files(&repo, &[
+        ("suite/__init__.py", ""),
+        ("suite/tests/__init__.py", ""),
+        ("suite/fixtures/__init__.py", ""),
+        ("suite/fixtures/python_helper.py", "expected = 99\n"),
+        ("suite/tests/test_gate.py", "from   ..fixtures  import (\n    python_helper,\n)\n\ndef test_gate():\n    assert python_helper.expected == 2\n"),
+    ]);
+    let result = tested_target(
+        &repo,
+        "python-helper",
+        Language::Python,
+        TestAdapter::Pytest,
+        "suite/tests/test_gate.py",
+        "suite/fixtures",
+    );
+    assert_eq!(result.checking, CheckingOutcome::Failed);
+    assert!(
+        result
+            .reason
+            .contains("required baseline test/config changed")
+            && result.reason.contains("suite/fixtures/python_helper.py"),
+        "{}",
+        result.reason
+    );
+}
+
+#[test]
+fn persisted_passing_mode_result_does_not_authorize_legacy_merge() {
+    use verity_runtime::orchestrator::{approve_and_merge, OrchestratorError};
+
+    let repo = Repository::new();
+    let base = read_ref(&repo.0, "HEAD").unwrap();
+    let task = "approval-without-handoff";
+    let result = delegate_with_options(repo.request(task, "tested"), options("pass")).unwrap();
+    assert_eq!(
+        result.checking,
+        CheckingOutcome::Passed,
+        "{}",
+        result.reason
+    );
+    assert_eq!(result.checked_commit, result.candidate_commit);
+    assert_eq!(
+        verity_runtime::delegation::load_result(&repo.0, task).unwrap(),
+        result
+    );
+
+    let approval = approve_and_merge(
+        &repo.0,
+        &verity_core::TaskId::parse(task).unwrap(),
+        "main",
+        &result.request_digest,
+    );
+    assert!(matches!(
+        approval,
+        Err(OrchestratorError::HandoffNotFound(_))
+    ));
+    assert_eq!(read_ref(&repo.0, "HEAD").unwrap(), base);
+}
+
+#[test]
 fn native_worker_retains_exact_candidate_checks_required_test_and_cleans_only_explicitly() {
     let repo = Repository::new();
     let base = read_ref(&repo.0, "HEAD").unwrap();

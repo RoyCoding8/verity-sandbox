@@ -159,7 +159,6 @@ fn check(
     statement: &str,
     artifacts: &[(&str, &str)],
     scope: ClaimScope,
-    bounds: &str,
 ) -> FormalCheck {
     FormalCheck {
         id: format!("live-{adapter:?}"),
@@ -178,8 +177,8 @@ fn check(
             })
             .collect(),
         scope,
-        assumptions: vec!["Git and the installed checker/toolchain are trusted".into()],
-        bounds: vec![bounds.into()],
+        assumptions: vec![],
+        bounds: vec![],
         allowed_axioms: vec![],
     }
 }
@@ -289,7 +288,6 @@ fn live_formal_kani_checks_candidate_and_rejects_invalid_controls() {
         "for every u8 n, candidate::identity(n) == n; input 42 is reachable",
         &[("proof.rs", KANI_PROOF)],
         ClaimScope::Code,
-        "all 256 u8 inputs; no loops, recursion, stubs, or input assumptions",
     );
     let fixture = Fixture::new(
         "kani-pass",
@@ -401,7 +399,6 @@ fn live_formal_lean_checks_candidate_and_rejects_invalid_controls() {
         "forall n : Nat, n = n",
         &[("lakefile.toml", LAKEFILE)],
         ClaimScope::Code,
-        "kernel theorem for every Nat; no extracted executable correspondence claim",
     );
     let fixture = lean_fixture("lean-pass", LEAN_PROOF);
     assert_pass(&fixture.run(&check), &check);
@@ -516,10 +513,9 @@ fn verus_check(source: &str) -> FormalCheck {
         FormalAdapter::Verus,
         &["Candidate.rs"],
         "required_identity",
-        "for every u8 n, required_identity(n) returns n",
+        "fn required_identity(n: u8) -> (out: u8)\n    ensures out == n,",
         &[("Candidate.rs", source)],
         ClaimScope::Code,
-        "all u8 inputs; straight-line function and one conditional; no external bodies or assumptions",
     )
 }
 
@@ -540,6 +536,7 @@ fn live_formal_verus_checks_candidate_and_rejects_invalid_controls() {
         ],
     );
     assert_pass(&fixture.run(&check), &check);
+    verus_rejects_a_declared_postcondition_absent_from_the_frozen_function(&fixture, &check);
     assert_missing_and_wrong_target(&fixture, &check, "Other.rs");
     assert_unavailable(&fixture, &check, "VERITY_VERUS");
 
@@ -568,6 +565,17 @@ fn live_formal_verus_checks_candidate_and_rejects_invalid_controls() {
     }
 }
 
+fn verus_rejects_a_declared_postcondition_absent_from_the_frozen_function(
+    fixture: &Fixture,
+    check: &FormalCheck,
+) {
+    let mut mismatched = check.clone();
+    mismatched.obligations[0].statement = mismatched.obligations[0]
+        .statement
+        .replace("out == n", "out != n");
+    assert_rejected(&fixture.run(&mismatched), "one frozen function declaration");
+}
+
 const TLC_MODEL: &str = r#"---- MODULE Counter ----
 EXTENDS Integers
 VARIABLE x
@@ -580,15 +588,16 @@ TypeOK == x \in {0, 1}
 const TLC_CONFIG: &str = "SPECIFICATION Spec\nINVARIANT TypeOK\n";
 
 fn tlc_check(model: &str, config: &str) -> FormalCheck {
-    check(
+    let mut check = check(
         FormalAdapter::Tlc,
         &["Counter.tla", "Counter.cfg"],
         "TypeOK",
         "the state variable x remains in {0, 1}",
         &[("Counter.tla", model), ("Counter.cfg", config)],
         ClaimScope::Model,
-        "exhaustive two-state model; one variable; no fairness or implementation correspondence claim",
-    )
+    );
+    check.bounds = vec!["reachable_states=2".into()];
+    check
 }
 
 #[test]
@@ -606,9 +615,12 @@ fn live_formal_tlc_checks_candidate_and_rejects_invalid_controls() {
                 "Other.tla",
                 "---- MODULE Other ----\nEXTENDS Integers\nVARIABLE x\nInit == x = 0\nNext == x' = 1 - x\nSpec == Init /\\ [][Next]_x\n====\n",
             ),
+            ("Other.cfg", "SPECIFICATION Spec\nINVARIANT Missing\n"),
         ],
     );
     assert_pass(&fixture.run(&check), &check);
+    tlc_rejects_additional_required_models_and_configs(&fixture, &check);
+    formal_evidence_rejects_unenforced_assumptions_and_mismatched_bounds(&fixture, &check);
     assert_missing_and_wrong_target(&fixture, &check, "Other.tla");
     assert_unavailable(&fixture, &check, "VERITY_TLC_JAR");
 
@@ -652,4 +664,34 @@ fn live_formal_tlc_checks_candidate_and_rejects_invalid_controls() {
     assert_eq!(result.outcome, CheckingOutcome::Failed, "{result:?}");
     assert!(result.unavailable, "{result:?}");
     assert!(result.reason.contains("model scope only"), "{result:?}");
+}
+
+fn tlc_rejects_additional_required_models_and_configs(fixture: &Fixture, check: &FormalCheck) {
+    for (path, content) in [
+        ("Other.tla", "---- MODULE Other ----\nEXTENDS Integers\nVARIABLE x\nInit == x = 0\nNext == x' = 1 - x\nSpec == Init /\\ [][Next]_x\n====\n"),
+        ("Other.cfg", "SPECIFICATION Spec\nINVARIANT Missing\n"),
+    ] {
+        let mut extra = check.clone();
+        extra.targets.push(path.into());
+        extra.artifacts.push(ContractArtifact { path: path.into(), content: content.into() });
+        assert_rejected(&fixture.run(&extra), "TLC requires exactly one");
+    }
+}
+
+fn formal_evidence_rejects_unenforced_assumptions_and_mismatched_bounds(
+    fixture: &Fixture,
+    check: &FormalCheck,
+) {
+    let mut bound = check.clone();
+    bound.bounds = vec!["reachable_states=1".into()];
+    let result = fixture.run(&bound);
+    assert_rejected(&result, "declared bound disagrees");
+    assert_checker_ran(&result);
+    assert!(result.bounds.is_empty());
+
+    let mut assumed = check.clone();
+    assumed.assumptions = vec!["Every reachable state has x = 0".into()];
+    let result = fixture.run(&assumed);
+    assert_rejected(&result, "declared formal assumptions");
+    assert!(result.assumptions.is_empty());
 }
