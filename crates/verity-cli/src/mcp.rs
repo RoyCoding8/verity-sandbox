@@ -1,12 +1,15 @@
+use std::collections::{btree_map::Entry, BTreeMap};
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 use verity_core::json::{escape_json_string, parse_json, to_json_string, JsonValue};
 use verity_core::mcp::{parse_mcp_envelope, validate_jsonrpc_id, McpEnvelope};
 use verity_core::TaskId;
 use verity_runtime::orchestrator::{approve_and_merge, handoff_to_json, load_handoff, MergeResult};
+use verity_runtime::process::join_until;
 
 fn jsonrpc_result(id_str: &str, result_json: &str) -> String {
     format!(
@@ -233,36 +236,89 @@ fn prune_finished_delegates(delegates: &mut Vec<JoinHandle<()>>) {
     }
 }
 
+type ActiveTasks = Arc<Mutex<BTreeMap<String, Arc<AtomicBool>>>>;
+
+fn cancel_active(tasks: &ActiveTasks) {
+    let tasks = tasks.lock().unwrap_or_else(|error| error.into_inner());
+    for token in tasks.values() {
+        token.store(true, Ordering::Relaxed);
+    }
+}
+
+enum StdioEvent {
+    Input(io::Result<String>),
+    Eof,
+    OutputError(io::Error),
+}
+
 /// Minimal local STDIO MCP server (JSON-RPC 2.0) exposing Verity's
 /// verified-subagent workflow to any MCP-compatible host coding agent.
 pub fn run_mcp_stdio() -> io::Result<()> {
-    let stdin = io::stdin();
     let stdout = Arc::new(Mutex::new(io::stdout()));
-    let active = Arc::new(Mutex::new(std::collections::BTreeMap::<
-        String,
-        Arc<AtomicBool>,
-    >::new()));
+    let active = ActiveTasks::default();
     let signal_tasks = active.clone();
-    ctrlc::set_handler(move || {
-        if let Ok(tasks) = signal_tasks.lock() {
-            for token in tasks.values() {
-                token.store(true, Ordering::Relaxed);
-            }
-        }
-    })
-    .map_err(io::Error::other)?;
-    let write = |response: &str| -> io::Result<()> {
+    ctrlc::set_handler(move || cancel_active(&signal_tasks)).map_err(io::Error::other)?;
+    let write = move |response: &str| -> io::Result<()> {
         let mut output = stdout
             .lock()
             .map_err(|_| io::Error::other("MCP output lock poisoned"))?;
         output.write_all(response.as_bytes())?;
         output.flush()
     };
-    let mut delegates: Vec<JoinHandle<()>> = vec![];
+    let (events, incoming) = mpsc::sync_channel(1);
+    let input = events.clone();
+    std::thread::Builder::new().spawn(move || {
+        for line in io::stdin().lock().lines() {
+            let failed = line.is_err();
+            if input.send(StdioEvent::Input(line)).is_err() || failed {
+                return;
+            }
+        }
+        let _ = input.send(StdioEvent::Eof);
+    })?;
+    serve_mcp(incoming, events, &active, write, handle_mcp_envelope)
+}
 
-    for line_res in stdin.lock().lines() {
-        prune_finished_delegates(&mut delegates);
-        let line = line_res?;
+fn serve_mcp(
+    incoming: mpsc::Receiver<StdioEvent>,
+    events: mpsc::SyncSender<StdioEvent>,
+    active: &ActiveTasks,
+    write: impl Fn(&str) -> io::Result<()> + Clone + Send + 'static,
+    handle: impl Fn(&JsonValue, McpEnvelope<'_>, Option<Arc<AtomicBool>>) -> Option<String>
+        + Clone
+        + Send
+        + 'static,
+) -> io::Result<()> {
+    let mut delegates: Vec<JoinHandle<()>> = vec![];
+    let result = monitor_mcp(&incoming, &events, active, &write, &handle, &mut delegates);
+    drop(incoming);
+    cancel_active(active);
+    let until = Instant::now() + Duration::from_secs(5);
+    let mut cleanup = Ok(());
+    for delegate in delegates {
+        cleanup = cleanup.and(join_until(delegate, until));
+    }
+    result.and(cleanup)
+}
+
+fn monitor_mcp(
+    incoming: &mpsc::Receiver<StdioEvent>,
+    events: &mpsc::SyncSender<StdioEvent>,
+    active: &ActiveTasks,
+    write: &(impl Fn(&str) -> io::Result<()> + Clone + Send + 'static),
+    handle: &(impl Fn(&JsonValue, McpEnvelope<'_>, Option<Arc<AtomicBool>>) -> Option<String>
+          + Clone
+          + Send
+          + 'static),
+    delegates: &mut Vec<JoinHandle<()>>,
+) -> io::Result<()> {
+    while let Ok(event) = incoming.recv() {
+        let line = match event {
+            StdioEvent::Input(line) => line?,
+            StdioEvent::Eof => break,
+            StdioEvent::OutputError(error) => return Err(error),
+        };
+        prune_finished_delegates(delegates);
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -310,51 +366,124 @@ pub fn run_mcp_stdio() -> io::Result<()> {
         {
             if let Some(id) = envelope.id {
                 let token = Arc::new(AtomicBool::new(false));
-                {
+                let inserted = {
                     let mut tasks = active
                         .lock()
                         .map_err(|_| io::Error::other("MCP task lock poisoned"))?;
-                    if tasks.contains_key(&id) {
-                        write(&jsonrpc_error(&id, -32600, "request id is already active"))?;
-                        continue;
+                    match tasks.entry(id.clone()) {
+                        Entry::Occupied(_) => false,
+                        Entry::Vacant(entry) => {
+                            entry.insert(token.clone());
+                            true
+                        }
                     }
-                    tasks.insert(id.clone(), token.clone());
+                };
+                if !inserted {
+                    write(&jsonrpc_error(&id, -32600, "request id is already active"))?;
+                    continue;
                 }
-                let output = stdout.clone();
+                let write = write.clone();
+                let handle = handle.clone();
+                let events = events.clone();
                 let tasks = active.clone();
                 delegates.push(std::thread::spawn(move || {
                     let delegate_envelope = McpEnvelope {
                         method: "tools/call",
                         id: Some(id.clone()),
                     };
-                    if let Some(response) =
-                        handle_mcp_envelope(&req, delegate_envelope, Some(token))
-                    {
-                        if let Ok(mut stdout) = output.lock() {
-                            let _ = stdout
-                                .write_all(response.as_bytes())
-                                .and_then(|_| stdout.flush());
-                        }
-                    }
+                    let result = handle(&req, delegate_envelope, Some(token))
+                        .map_or(Ok(()), |response| write(&response));
                     if let Ok(mut tasks) = tasks.lock() {
                         tasks.remove(&id);
+                    }
+                    if let Err(error) = result {
+                        cancel_active(&tasks);
+                        let _ = events.send(StdioEvent::OutputError(error));
                     }
                 }));
                 continue;
             }
         }
 
-        if let Some(response) = handle_mcp_envelope(&req, envelope, None) {
+        if let Some(response) = handle(&req, envelope, None) {
             write(&response)?;
         }
     }
-    if let Ok(tasks) = active.lock() {
-        for token in tasks.values() {
-            token.store(true, Ordering::Relaxed);
-        }
-    }
-    for delegate in delegates {
-        let _ = delegate.join();
-    }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn delegate_request(id: u32) -> StdioEvent {
+        StdioEvent::Input(Ok(format!(
+            r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/call","params":{{"name":"verity_delegate"}}}}"#
+        )))
+    }
+
+    fn stdio_failure_cancels_delegate(error_from_input: bool) {
+        let (events, incoming) = mpsc::sync_channel(1);
+        let worker_events = events.clone();
+        let (started, started_rx) = mpsc::channel();
+        let (finished, finished_rx) = mpsc::channel();
+        let (done, done_rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let result = serve_mcp(
+                incoming,
+                worker_events,
+                &ActiveTasks::default(),
+                |_| Err(io::Error::new(io::ErrorKind::BrokenPipe, "stdout failed")),
+                move |_, envelope, token| {
+                    if envelope.id.as_deref() != Some("1") {
+                        return Some("response".into());
+                    }
+                    started.send(()).unwrap();
+                    let until = Instant::now() + Duration::from_secs(8);
+                    let token = token.unwrap();
+                    while !token.load(Ordering::Relaxed) {
+                        if Instant::now() >= until {
+                            return None;
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    finished.send(()).unwrap();
+                    None
+                },
+            );
+            let _ = done.send(result);
+        });
+        events.send(delegate_request(1)).unwrap();
+        started_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        let expected = if error_from_input {
+            events
+                .send(StdioEvent::Input(Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "stdin failed",
+                ))))
+                .unwrap();
+            io::ErrorKind::InvalidData
+        } else {
+            events.send(delegate_request(2)).unwrap();
+            io::ErrorKind::BrokenPipe
+        };
+        let error = done_rx
+            .recv_timeout(Duration::from_secs(4))
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(error.kind(), expected);
+        finished_rx
+            .try_recv()
+            .expect("server returned before the active delegate stopped");
+    }
+
+    #[test]
+    fn stdin_failure_cancels_active_delegate() {
+        stdio_failure_cancels_delegate(true);
+    }
+
+    #[test]
+    fn worker_stdout_failure_cancels_active_delegate_with_stdin_open() {
+        stdio_failure_cancels_delegate(false);
+    }
 }

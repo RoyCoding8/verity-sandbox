@@ -1,3 +1,4 @@
+use crate::process::{cleanup_deadline, join_until, ProcessTree};
 use std::fmt;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
@@ -129,13 +130,12 @@ pub fn run_selected_pi_prompt(
         std::fs::File::create(evidence.with_extension("stderr"))
             .map_err(|e| PiRpcError::Io(e.to_string()))?,
     );
-    crate::process::prepare(&mut cmd);
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| PiRpcError::SpawnFailed(e.to_string()))?;
+    let mut tree =
+        ProcessTree::spawn(&mut cmd).map_err(|e| PiRpcError::SpawnFailed(e.to_string()))?;
     let mut writer = None;
     let mut reader_thread = None;
     let result: Result<PiPromptResult, PiRpcError> = (|| {
+        let child = tree.child();
         let mut stdin = child
             .stdin
             .take()
@@ -298,28 +298,30 @@ pub fn run_selected_pi_prompt(
             }
         }
     })();
-    crate::process::terminate(&mut child);
+    let until = cleanup_deadline();
+    let stopped = tree.stop(until).map_err(|e| PiRpcError::Io(e.to_string()));
     let write_result = writer
         .map(|thread| {
-            thread
-                .join()
-                .unwrap_or_else(|_| Err("RPC stdin writer panicked".into()))
+            join_until(thread, until)
+                .map_err(|e| e.to_string())
+                .and_then(|result| result)
         })
         .unwrap_or(Ok(()));
     if let Err(error) = &write_result {
         let _ = std::fs::write(evidence.with_extension("stdin-error"), error);
     }
     let read_result = reader_thread
-        .map(|thread| thread.join())
+        .map(|thread| join_until(thread, until))
         .transpose()
         .map(|_| ())
-        .map_err(|_| PiRpcError::Io("RPC stdout reader panicked".into()));
+        .map_err(|e| PiRpcError::Io(e.to_string()));
     if cancelled.load(Ordering::Relaxed) {
         Err(PiRpcError::Protocol("cancelled".into()))
     } else if started.elapsed() >= cfg.timeout {
         Err(PiRpcError::Timeout)
     } else {
         let output = result?;
+        stopped?;
         write_result.map_err(PiRpcError::Io)?;
         read_result?;
         Ok(output)
@@ -440,6 +442,24 @@ read -r unexpected || printf '%s\n' '{"type":"error","error":"stdin closed early
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(result, Err(PiRpcError::Timeout));
         assert!(started.elapsed() < Duration::from_secs(3));
+    }
+
+    #[test]
+    fn timeout_bounds_join_when_a_detached_process_holds_stdout() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let result = shell_prompt(
+                r#"read -r prompt
+python3 -c 'import os,time; os.setsid(); time.sleep(8)' &
+wait"#,
+            );
+            let _ = tx.send(result);
+        });
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(6))
+                .expect("stdout join hung"),
+            Err(PiRpcError::Timeout)
+        );
     }
 
     #[test]

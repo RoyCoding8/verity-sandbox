@@ -1,8 +1,12 @@
 use std::fs::{self, File};
+use std::io::{self, Read, Write};
 use std::path::Path;
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+
+const POLL_INTERVAL: Duration = Duration::from_millis(20);
 
 pub(crate) struct Deadline {
     started: Instant,
@@ -41,45 +45,301 @@ impl Deadline {
     }
 }
 
-pub fn terminate(child: &mut Child) {
-    #[cfg(unix)]
-    {
-        if let Ok(pgid) = i32::try_from(child.id()) {
-            if pgid > 0 {
-                unsafe extern "C" {
-                    fn kill(pid: i32, sig: i32) -> i32;
+pub struct ProcessTree {
+    child: Child,
+    signalled: bool,
+    #[cfg(windows)]
+    job: windows::Job,
+}
+
+impl ProcessTree {
+    pub fn spawn(command: &mut Command) -> io::Result<Self> {
+        #[cfg(unix)]
+        let child = {
+            use std::os::unix::process::CommandExt;
+            command.process_group(0).spawn()?
+        };
+        #[cfg(windows)]
+        let (child, job) = windows::Job::spawn(command)?;
+        Ok(Self {
+            child,
+            signalled: false,
+            #[cfg(windows)]
+            job,
+        })
+    }
+
+    pub fn child(&mut self) -> &mut Child {
+        &mut self.child
+    }
+
+    pub fn stop(&mut self, until: Instant) -> io::Result<ExitStatus> {
+        self.signal_tree()?;
+        loop {
+            if let Some(status) = self.child.try_wait()? {
+                #[cfg(unix)]
+                return Ok(status);
+                #[cfg(windows)]
+                if self.job.is_empty()? {
+                    return Ok(status);
                 }
-                unsafe {
-                    kill(-pgid, 9);
+            }
+            pause_until(until, "process tree did not stop")?;
+        }
+    }
+
+    fn signal_tree(&mut self) -> io::Result<()> {
+        if self.signalled {
+            return Ok(());
+        }
+        #[cfg(unix)]
+        {
+            unsafe extern "C" {
+                fn kill(pid: i32, signal: i32) -> i32;
+            }
+            let pid = self.child.id() as i32;
+            if unsafe { kill(-pid, 9) } != 0 {
+                let error = io::Error::last_os_error();
+                if error.raw_os_error() != Some(3) {
+                    return Err(error);
                 }
             }
         }
+        #[cfg(windows)]
+        self.job.terminate()?;
+        self.signalled = true;
+        Ok(())
     }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        let _ = Command::new("taskkill")
-            .creation_flags(0x0800_0000)
-            .args(["/PID", &child.id().to_string(), "/T", "/F"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+
+    fn wait(&mut self, deadline: &Deadline, cancelled: &AtomicBool) -> Result<ExitStatus, String> {
+        loop {
+            let remaining = deadline.remaining(cancelled)?;
+            if let Some(status) = self.child.try_wait().map_err(|e| e.to_string())? {
+                return Ok(status);
+            }
+            thread::sleep(remaining.min(POLL_INTERVAL));
+        }
     }
-    let _ = child.kill();
-    let _ = child.wait();
 }
 
-pub fn prepare(command: &mut Command) {
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        command.process_group(0);
+impl Drop for ProcessTree {
+    fn drop(&mut self) {
+        let _ = self.signal_tree();
+        let _ = self.child.try_wait();
     }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x0800_0000);
+}
+
+pub fn cleanup_deadline() -> Instant {
+    Instant::now() + Duration::from_secs(2)
+}
+
+fn pause_until(until: Instant, message: &str) -> io::Result<()> {
+    let remaining = until.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(io::Error::new(io::ErrorKind::TimedOut, message));
+    }
+    thread::sleep(remaining.min(POLL_INTERVAL));
+    Ok(())
+}
+
+pub fn join_until<T>(handle: JoinHandle<T>, until: Instant) -> io::Result<T> {
+    if handle.thread().id() == thread::current().id() {
+        return Err(io::Error::other("cannot join the current thread"));
+    }
+    while !handle.is_finished() {
+        pause_until(until, "I/O thread did not stop")?;
+    }
+    handle
+        .join()
+        .map_err(|_| io::Error::other("I/O thread panicked"))
+}
+
+#[cfg(windows)]
+mod windows {
+    use super::*;
+    use std::ffi::c_void;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
+    use std::os::windows::process::CommandExt;
+    use std::ptr::{null, null_mut};
+
+    const CREATE_SUSPENDED: u32 = 0x0000_0004;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+    const EXTENDED_LIMIT_INFORMATION: i32 = 9;
+    const BASIC_ACCOUNTING_INFORMATION: i32 = 1;
+    const SNAP_THREAD: u32 = 0x0000_0004;
+    const THREAD_SUSPEND_RESUME: u32 = 0x0000_0002;
+
+    #[derive(Default)]
+    #[repr(C)]
+    struct BasicLimits {
+        per_process_user_time: i64,
+        per_job_user_time: i64,
+        flags: u32,
+        min_working_set: usize,
+        max_working_set: usize,
+        active_process_limit: u32,
+        affinity: usize,
+        priority_class: u32,
+        scheduling_class: u32,
+    }
+
+    #[derive(Default)]
+    #[repr(C)]
+    struct ExtendedLimits {
+        basic: BasicLimits,
+        io_counters: [u64; 6],
+        process_memory_limit: usize,
+        job_memory_limit: usize,
+        peak_process_memory: usize,
+        peak_job_memory: usize,
+    }
+
+    #[derive(Default)]
+    #[repr(C)]
+    struct Accounting {
+        total_user_time: i64,
+        total_kernel_time: i64,
+        period_user_time: i64,
+        period_kernel_time: i64,
+        page_faults: u32,
+        total_processes: u32,
+        active_processes: u32,
+        terminated_processes: u32,
+    }
+
+    #[derive(Default)]
+    #[repr(C)]
+    struct ThreadEntry {
+        size: u32,
+        usage: u32,
+        thread_id: u32,
+        owner_pid: u32,
+        base_priority: i32,
+        delta_priority: i32,
+        flags: u32,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateJobObjectW(attributes: *const c_void, name: *const u16) -> RawHandle;
+        fn SetInformationJobObject(
+            job: RawHandle,
+            class: i32,
+            information: *const c_void,
+            length: u32,
+        ) -> i32;
+        fn QueryInformationJobObject(
+            job: RawHandle,
+            class: i32,
+            information: *mut c_void,
+            length: u32,
+            written: *mut u32,
+        ) -> i32;
+        fn AssignProcessToJobObject(job: RawHandle, process: RawHandle) -> i32;
+        fn TerminateJobObject(job: RawHandle, exit_code: u32) -> i32;
+        fn CreateToolhelp32Snapshot(flags: u32, pid: u32) -> RawHandle;
+        fn Thread32First(snapshot: RawHandle, entry: *mut ThreadEntry) -> i32;
+        fn Thread32Next(snapshot: RawHandle, entry: *mut ThreadEntry) -> i32;
+        fn OpenThread(access: u32, inherit: i32, id: u32) -> RawHandle;
+        fn ResumeThread(thread: RawHandle) -> u32;
+    }
+
+    pub(super) struct Job(OwnedHandle);
+
+    impl Job {
+        pub(super) fn spawn(command: &mut Command) -> io::Result<(Child, Self)> {
+            let job = Self(owned_handle(unsafe { CreateJobObjectW(null(), null()) })?);
+            let limits = ExtendedLimits {
+                basic: BasicLimits {
+                    flags: KILL_ON_JOB_CLOSE,
+                    ..BasicLimits::default()
+                },
+                ..ExtendedLimits::default()
+            };
+            check(unsafe {
+                SetInformationJobObject(
+                    job.0.as_raw_handle(),
+                    EXTENDED_LIMIT_INFORMATION,
+                    (&raw const limits).cast(),
+                    size_of::<ExtendedLimits>() as u32,
+                )
+            })?;
+
+            // The child must be in the job before any of its code can spawn descendants.
+            let mut child = command
+                .creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED)
+                .spawn()?;
+            let started = check(unsafe {
+                AssignProcessToJobObject(job.0.as_raw_handle(), child.as_raw_handle())
+            })
+            .and_then(|()| resume_primary_thread(child.id()));
+            if let Err(error) = started {
+                let _ = child.kill();
+                return Err(error);
+            }
+            Ok((child, job))
+        }
+
+        pub(super) fn terminate(&self) -> io::Result<()> {
+            check(unsafe { TerminateJobObject(self.0.as_raw_handle(), 1) })
+        }
+
+        pub(super) fn is_empty(&self) -> io::Result<bool> {
+            let mut accounting = Accounting::default();
+            check(unsafe {
+                QueryInformationJobObject(
+                    self.0.as_raw_handle(),
+                    BASIC_ACCOUNTING_INFORMATION,
+                    (&raw mut accounting).cast(),
+                    size_of::<Accounting>() as u32,
+                    null_mut(),
+                )
+            })?;
+            Ok(accounting.active_processes == 0)
+        }
+    }
+
+    fn check(success: i32) -> io::Result<()> {
+        if success == 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    }
+
+    fn owned_handle(handle: RawHandle) -> io::Result<OwnedHandle> {
+        if handle.is_null() || handle == (-1isize) as RawHandle {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(unsafe { OwnedHandle::from_raw_handle(handle) })
+        }
+    }
+
+    fn resume_primary_thread(pid: u32) -> io::Result<()> {
+        // std::process exposes the process handle only. Before resume it has one thread.
+        let snapshot = owned_handle(unsafe { CreateToolhelp32Snapshot(SNAP_THREAD, 0) })?;
+        let mut entry = ThreadEntry {
+            size: size_of::<ThreadEntry>() as u32,
+            ..ThreadEntry::default()
+        };
+        let mut found = unsafe { Thread32First(snapshot.as_raw_handle(), &mut entry) };
+        while found != 0 {
+            if entry.owner_pid == pid {
+                let thread =
+                    owned_handle(unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, entry.thread_id) })?;
+                return match unsafe { ResumeThread(thread.as_raw_handle()) } {
+                    1 => Ok(()),
+                    u32::MAX => Err(io::Error::last_os_error()),
+                    _ => Err(io::Error::other("unexpected suspended thread count")),
+                };
+            }
+            entry.size = size_of::<ThreadEntry>() as u32;
+            found = unsafe { Thread32Next(snapshot.as_raw_handle(), &mut entry) };
+        }
+        Err(io::Error::other(
+            "could not find the suspended child thread",
+        ))
     }
 }
 
@@ -144,23 +404,7 @@ pub fn capture(
     let stderr_path = evidence.with_extension("stderr");
     let stdout = File::create(&stdout_path).map_err(|e| e.to_string())?;
     let stderr = File::create(&stderr_path).map_err(|e| e.to_string())?;
-    command.stdin(Stdio::null()).stdout(stdout).stderr(stderr);
-    prepare(command);
-    let mut child = command.spawn().map_err(|e| format!("unavailable: {e}"))?;
-    let result = loop {
-        if let Err(reason) = deadline.remaining(cancelled) {
-            break Err(reason);
-        }
-        match child.try_wait() {
-            Ok(Some(status)) => break Ok(status),
-            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
-            Err(e) => break Err(e.to_string()),
-        }
-    };
-    if result.is_err() {
-        terminate(&mut child);
-    }
-    let status = result?;
+    let (status, _, _) = run(command, &deadline, cancelled, stdout, stderr)?;
     for path in [&stdout_path, &stderr_path] {
         if fs::metadata(path).map_err(|e| e.to_string())?.len() > 16 * 1024 * 1024 {
             return Err("checker output exceeds supported 16 MiB capture limit".into());
@@ -173,6 +417,66 @@ pub fn capture(
     };
     deadline.remaining(cancelled)?;
     Ok(captured)
+}
+
+pub(crate) fn output(
+    command: &mut Command,
+    deadline: &Deadline,
+    cancelled: &AtomicBool,
+) -> Result<Output, String> {
+    let (status, stdout, stderr) = run(command, deadline, cancelled, Vec::new(), Vec::new())?;
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+fn drain<W: Write + Send + 'static>(
+    mut pipe: impl Read + Send + 'static,
+    mut output: W,
+) -> io::Result<JoinHandle<io::Result<W>>> {
+    thread::Builder::new().spawn(move || {
+        io::copy(&mut pipe, &mut output)?;
+        Ok(output)
+    })
+}
+
+fn run<W: Write + Send + 'static>(
+    command: &mut Command,
+    deadline: &Deadline,
+    cancelled: &AtomicBool,
+    stdout: W,
+    stderr: W,
+) -> Result<(ExitStatus, W, W), String> {
+    deadline.remaining(cancelled)?;
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut tree = ProcessTree::spawn(command).map_err(|e| format!("unavailable: {e}"))?;
+    let stdout = drain(tree.child().stdout.take().expect("piped stdout"), stdout);
+    let stderr = drain(tree.child().stderr.take().expect("piped stderr"), stderr);
+    let status = match (&stdout, &stderr) {
+        (Err(error), _) | (_, Err(error)) => Err(error.to_string()),
+        _ => tree.wait(deadline, cancelled),
+    };
+    let until = cleanup_deadline();
+    let stopped = tree.stop(until);
+    let stdout = stdout
+        .and_then(|handle| join_until(handle, until))
+        .and_then(|result| result);
+    let stderr = stderr
+        .and_then(|handle| join_until(handle, until))
+        .and_then(|result| result);
+    let status = status?;
+    stopped.map_err(|e| e.to_string())?;
+    deadline.remaining(cancelled)?;
+    Ok((
+        status,
+        stdout.map_err(|e| e.to_string())?,
+        stderr.map_err(|e| e.to_string())?,
+    ))
 }
 
 #[cfg(test)]
