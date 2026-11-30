@@ -4,19 +4,22 @@ The formal workflow installs checksum-pinned `tla2tools` 1.7.4. Commands below u
 
 | Model directory | Reachability command | Induction command | Bound |
 |---|---|---|---|
-| `formal/tla/session` | `java -jar "$TLC_JAR" -workers 1 -config Session.cfg Session.tla` | `java -jar "$TLC_JAR" -workers 1 -config Inductive.cfg SessionInduction.tla` | Two session identities, generations 0–2, attempt IDs 1–3, one ordinary envelope, and one interrupted error |
+| `formal/tla/session` | `java -jar "$TLC_JAR" -workers 1 -config Session.cfg Session.tla` | `java -jar "$TLC_JAR" -workers 1 -config Inductive.cfg SessionInduction.tla` | Two session IDs, generations 0–2, two attempts, a FIFO of capacity two, and one outstanding request |
 | `formal/tla/approval` | `java -jar "$TLC_JAR" -workers 1 -config Competing.cfg Approval.tla` and `RepeatTask.cfg` | `java -jar "$TLC_JAR" -workers 1 -config Inductive.cfg ApprovalInduction.tla` | Two attempts, two branches, three evidence verdicts, six abstract OIDs, one external action, and `UseExpectedOid = TRUE` |
 | `formal/tla/restore` | `java -jar "$TLC_JAR" -workers 1 -config Restore.cfg Restore.tla` | `java -jar "$TLC_JAR" -workers 1 -config Inductive.cfg RestoreInduction.tla` | Two affected file positions, one sibling, two session identities, zero or one old redo record, at most one crash, and `SkipStaleCheck = FALSE` |
 
-## Session
+## Session v3
 
-- `NoStaleApply` uses the generation of the last applied envelope as a history variable. The strengthening relates the shown and backend generations and bounds queued message provenance. Switch replies and reset events install their snapshots atomically in the UI. The base model applies a replacement child's event while still displaying the previous generation.
-- `ShownIsConfirmed` allows the previous confirmed workspace while the success reply or reset is in flight. `LiteralShownIsConfirmed` fails after Pi confirms and before the UI receives the snapshot. This is an ambiguity in the protocol text. The base also shows a disk session after Pi startup fails, even when no success is in flight.
-- `FailedSwitchKeepsState` needs the previous workspace fixed from attempt start through failure and a matching backend/UI snapshot until confirmation. The base publishes the project and hydrates the fallback disk session despite the failed Pi startup.
-- `IdleMeansSettled` needs the UI idle bit to agree with the run phase. A run starts with the UI marked busy. The model orders turn and settle within one workspace and gates new runs on observed settle. A restart installs a fresh idle run snapshot. The base makes the UI idle on `turn_end` while Pi is still running.
-- `DialogBelongsToAttempt` needs every open dialog to belong to the one pending staged attempt. The response and delivery recipient carry that attempt identity. Rejection or abandonment closes the dialog. The base staged attempt can fail while its forwarded dialog remains open.
+- `NoStaleApply` records the incoming generation and the UI generation at application. The ordered queue carries a workspace event before any ordinary event from its generation. The late-callback witness reaches and drops an old event.
+- `NoStaleExecute` records the requested and selected generation in one modeled backend action. The witness issues under A, then processes the request after promotion. The backend returns the stale result.
+- `ShownIsConfirmed` relates the UI session and all queued snapshots to the confirmed session history indexed by generation. Disconnect retains that identity and marks the snapshot read-only.
+- `FailedSwitchKeepsState` uses the generation and phase carried by the ordered failure event. A live prior child yields the previous connected snapshot. A failed replacement without a live child yields the previously confirmed snapshot in the disconnected phase.
+- `IdleMeansSettled` distinguishes run start, turn end, settle and idle display. The witness reaches turn end while the UI remains busy. The model treats the current run as the run installed by the ordered stream.
+- Literal `NoOrphanDialog` fails while the child is already blocked and the dialog event is in transit. `NoOrphanDialogWithDelivery` permits that interval. It checks ownership on answer and requires each blocking dialog to be visible or queued for the same child. Ending the attempt cancels its open dialog. A delivery guarantee or a cancellation path for a stalled stream is a separate liveness obligation.
 
-The witnesses exercise stale and future envelopes, rejection, turn end while busy, dialog answer and cancellation, reset, and an old interrupted error after reset. Session identities stand for the confirmed workspace and transcript. The transport models a single staged mutation and bounded buffering. Production serialization, delivery ordering, and cancellation need separate evidence.
+The strengthening relates the backend state to the result of consuming the pending stream from the UI state. It constrains request provenance and the confirmed history. Receipt predicates record completed actions, so the induction wrapper picks a representative incoming receipt. TLC checks the actual next receipt. Pi and filesystem confirmation, the atomic supervisor selection and generation check, and the stream sender's ordering are model assumptions. The snapshot identity abstracts all transcript data.
+
+[Current behavior traces](../../formal/tla/session/current-counterexamples.txt) cover the implementation at `fb1d18f`. [Protocol v2 traces](../../formal/tla/session/v2-counterexamples.txt) reproduce the dropped promoted-child dialog, the unfenced stale request, and the failed replacement that leaves a disconnected UI without a disconnected phase. CI checks each expected violation by name.
 
 ## Approval
 
@@ -37,7 +40,7 @@ The formal workflow runs `cargo kani -p verity-formal` using Kani 0.68.0.
 | Harness | Domain | Mutation exposed by the assertion |
 |---|---|---|
 | `prove_restore_policy_laws` | Two three-byte paths over a, b, slash and backslash | Component equality alone returns false for `/a/` vs. `a/b`. |
-| `prove_accept_counts_and_policy_laws` | Both process statuses, arbitrary count inputs, successful summaries with symbolic single-digit counts | Ignoring the failed status would accept a syntactically valid summary on the failed-exit branch. |
+| `prove_accept_counts_and_policy_laws` | Both process statuses, arbitrary count inputs, a symbolic choice of two successful summaries | Ignoring the failed status would accept a syntactically valid summary on the failed-exit branch. |
 | `prove_provider_url_injection_and_scheme_laws` | Arbitrary inputs through 24 bytes, with a DNS-plus-port and an IPv6-plus-port acceptance assertion | A ten-byte URL cap would reject `https://api.example:443` and `https://[::1]:443`. |
 | `prove_json_number_serialization_and_escape_laws`, `prove_json_serializer_output` | Symbolic scalar classification and sampled production serialization of escapes, scalars and array punctuation | Emitting newline for tab, altering the fraction, or changing array punctuation disagrees with the expected serialized output. |
 

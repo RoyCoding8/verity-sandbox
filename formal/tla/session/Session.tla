@@ -2,35 +2,38 @@
 EXTENDS Naturals, Sequences
 
 CONSTANTS MaxGeneration, MaxAttempt, Capacity
-VARIABLES ui, backend, stream, request, receipt
+VARIABLES ui, backend, stream, request, receipt, confirmed
 
 Generations == 0..MaxGeneration
 Attempts == 0..MaxAttempt
 Phases == {"connected", "switching", "disconnected"}
 Runs == {"idle", "running", "turnEnded", "settled"}
+Sessions == {"A", "B"}
 
 \* Each generation names its immutable confirmed snapshot. Different
 \* generations may represent the same session ID with different snapshots.
-View(gen, phase, attempt) ==
-    [gen |-> gen, phase |-> phase, attempt |-> attempt, run |-> "idle",
-     idle |-> TRUE, readOnly |-> phase # "connected", dialog |-> FALSE]
+View(gen, session, phase, attempt) ==
+    [gen |-> gen, session |-> session, phase |-> phase, attempt |-> attempt, run |-> "idle",
+     idle |-> TRUE, readOnly |-> phase # "connected", dialog |-> FALSE, priorLive |-> FALSE]
 
 Valid(view) ==
     /\ (view.phase = "connected") <=> ~view.readOnly
     /\ view.phase # "switching" \/ view.attempt > 0
     /\ view.phase # "disconnected" \/ (~view.dialog /\ view.run = "idle")
     /\ view.idle <=> view.run = "idle"
+    /\ view.priorLive => view.phase = "switching"
 
 Views ==
-    {v \in [gen: Generations, phase: Phases, attempt: Attempts, run: Runs,
-            idle: BOOLEAN, readOnly: BOOLEAN, dialog: BOOLEAN]: Valid(v)}
+    {v \in [gen: Generations, session: Sessions, phase: Phases, attempt: Attempts, run: Runs,
+            idle: BOOLEAN, readOnly: BOOLEAN, dialog: BOOLEAN, priorLive: BOOLEAN]: Valid(v)}
 
 NoOwner == <<"none", 0>>
 Owner(view) == IF view.phase = "switching" THEN <<"attempt", view.attempt>>
                ELSE <<"child", view.gen>>
 Owners == {NoOwner} \cup {<<"attempt", a>>: a \in Attempts} \cup {<<"child", g>>: g \in Generations}
-NoRequest == [gen |-> MaxGeneration + 1, owner |-> NoOwner]
-Requests == [gen: Generations, owner: Owners] \cup {NoRequest}
+RequestKinds == {"run", "switch", "dialog"}
+NoRequest == [gen |-> MaxGeneration + 1, owner |-> NoOwner, kind |-> "none"]
+Requests == [gen: Generations, owner: Owners, kind: RequestKinds] \cup {NoRequest}
 
 Receipt(kind, tag, expected, owner, recipient) ==
     [kind |-> kind, tag |-> tag, expected |-> expected,
@@ -38,7 +41,8 @@ Receipt(kind, tag, expected, owner, recipient) ==
 EmptyReceipt == Receipt("none", 0, 0, NoOwner, NoOwner)
 
 Init ==
-    /\ ui = View(0, "connected", 0)
+    /\ ui = View(0, "A", "connected", 0)
+    /\ confirmed = [g \in Generations |-> "A"]
     /\ backend = ui
     /\ stream = <<>>
     /\ request = NoRequest
@@ -51,14 +55,16 @@ Ordinary(reason, view) == Event("ordinary", reason, view)
 WorkspaceEvents(v) ==
     (IF v.phase # "switching" /\ v.attempt < MaxAttempt
      THEN {Workspace("begin", [v EXCEPT !.phase = "switching", !.attempt = @ + 1,
-                                !.readOnly = TRUE, !.dialog = FALSE])}
+                                !.readOnly = TRUE, !.dialog = FALSE, !.priorLive = (v.phase = "connected")])}
      ELSE {}) \cup
     (IF v.phase = "switching"
-     THEN {Workspace("failedAlive", [v EXCEPT !.phase = "connected",
-                                    !.readOnly = FALSE, !.dialog = FALSE]),
-           Workspace("failedDead", View(v.gen, "disconnected", v.attempt))} \cup
+     THEN {Workspace("failedDead", View(v.gen, v.session, "disconnected", v.attempt))} \cup
+          (IF v.priorLive
+           THEN {Workspace("failedAlive", [v EXCEPT !.phase = "connected", !.priorLive = FALSE,
+                                           !.readOnly = FALSE, !.dialog = FALSE])} ELSE {}) \cup
           (IF v.gen < MaxGeneration
-           THEN {Workspace("confirmed", View(v.gen + 1, "connected", v.attempt))}
+           THEN {Workspace("confirmed", View(v.gen + 1, session, "connected", v.attempt)):
+                 session \in Sessions}
            ELSE {})
      ELSE {})
 
@@ -89,6 +95,9 @@ Emit ==
        /\ e.reason \notin {"answer", "start"}
        /\ stream' = Append(stream, e)
        /\ backend' = After(backend, e)
+       /\ confirmed' = IF e.reason = "confirmed"
+                       THEN [confirmed EXCEPT ![e.view.gen] = e.view.session]
+                       ELSE confirmed
        /\ UNCHANGED <<ui, request, receipt>>
 
 Receive ==
@@ -101,34 +110,44 @@ Receive ==
                           THEN Receipt("dropped", e.view.gen, ui.gen, NoOwner, NoOwner)
                           ELSE Receipt(e.reason, e.view.gen, ui.gen, NoOwner, NoOwner)
     /\ stream' = Tail(stream)
-    /\ UNCHANGED <<backend, request>>
+    /\ UNCHANGED <<backend, request, confirmed>>
 
-Issue(owner) ==
+Issue(kind) ==
     /\ request = NoRequest
-    /\ IF owner = NoOwner THEN ui.phase = "connected" ELSE ui.dialog /\ owner = Owner(ui)
-    /\ request' = [gen |-> ui.gen, owner |-> owner]
-    /\ UNCHANGED <<ui, backend, stream, receipt>>
+    /\ CASE kind = "dialog" -> ui.dialog
+          [] kind = "run" -> ui.phase = "connected"
+          [] OTHER -> ui.phase # "switching"
+    /\ request' = [gen |-> ui.gen, kind |-> kind,
+                    owner |-> IF kind = "dialog" THEN Owner(ui) ELSE NoOwner]
+    /\ UNCHANGED <<ui, backend, stream, receipt, confirmed>>
+
+SelectedEvents ==
+    CASE request.kind = "dialog" /\ backend.dialog /\ request.owner = Owner(backend) ->
+             {e \in OrdinaryEvents(backend): e.reason = "answer"}
+      [] request.kind = "run" /\ backend.phase = "connected" ->
+             {e \in OrdinaryEvents(backend): e.reason = "start"}
+      [] request.kind = "switch" ->
+             {e \in WorkspaceEvents(backend): e.reason = "begin"}
+      [] OTHER -> {}
 
 Execute ==
     /\ request # NoRequest
     /\ IF request.gen # backend.gen
        THEN /\ receipt' = Receipt("stale", request.gen, backend.gen, NoOwner, NoOwner)
             /\ UNCHANGED <<backend, stream>>
-       ELSE IF (request.owner # NoOwner /\ backend.dialog /\ request.owner = Owner(backend))
-               \/ (request.owner = NoOwner /\ backend.phase = "connected" /\ backend.run = "idle")
+       ELSE IF SelectedEvents # {}
             THEN /\ Len(stream) < Capacity
-                 /\ \E e \in OrdinaryEvents(backend):
-                    /\ e.reason = IF request.owner = NoOwner THEN "start" ELSE "answer"
+                 /\ \E e \in SelectedEvents:
                     /\ backend' = After(backend, e)
                     /\ stream' = Append(stream, e)
                     /\ receipt' = Receipt("executed", request.gen, backend.gen, request.owner,
-                                           IF request.owner = NoOwner THEN NoOwner ELSE Owner(backend))
+                                           IF request.kind = "dialog" THEN Owner(backend) ELSE NoOwner)
             ELSE /\ receipt' = Receipt("unavailable", request.gen, backend.gen, NoOwner, NoOwner)
                  /\ UNCHANGED <<backend, stream>>
     /\ request' = NoRequest
-    /\ UNCHANGED ui
+    /\ UNCHANGED <<ui, confirmed>>
 
-Next == Emit \/ Receive \/ (\E owner \in Owners: Issue(owner)) \/ Execute
+Next == Emit \/ Receive \/ (\E kind \in RequestKinds: Issue(kind)) \/ Execute
 
 RECURSIVE Streams(_, _), Frontier(_, _)
 Streams(v, n) ==
@@ -142,12 +161,14 @@ Frontier(v, queue) ==
 TypeOK ==
     /\ ui \in Views /\ backend \in Views
     /\ request \in Requests
+    /\ confirmed \in [Generations -> Sessions]
     /\ Len(stream) <= Capacity
 
 NoStaleApply == receipt.kind = "applied" => receipt.tag = receipt.expected
 NoStaleExecute == receipt.kind = "executed" => receipt.tag = receipt.expected
 ShownIsConfirmed ==
     /\ ui.gen <= backend.gen
+    /\ ui.session = confirmed[ui.gen]
     /\ (ui.phase = "disconnected" => ui.readOnly)
 FailedSwitchKeepsState ==
     /\ (receipt.kind = "failedAlive" => ui.phase = "connected" /\ ui.gen = receipt.expected)
@@ -169,7 +190,11 @@ IndInv ==
     /\ IdleMeansSettled /\ NoOrphanDialogWithDelivery
     /\ stream \in Streams(ui, Capacity)
     /\ backend = Frontier(ui, stream)
-    /\ request = NoRequest \/ request.gen <= ui.gen
+    /\ backend.session = confirmed[backend.gen]
+    /\ \A n \in DOMAIN stream:
+         stream[n].kind # "late" => stream[n].view.session = confirmed[stream[n].view.gen]
+    /\ request = NoRequest \/
+          (request.gen <= ui.gen /\ ((request.kind = "dialog") <=> (request.owner # NoOwner)))
 
 StaleEventDropped == receipt.kind = "dropped"
 StaleRequestRefused == receipt.kind = "stale"
