@@ -1217,9 +1217,7 @@ function applyPiEvent(state: PiWorkspaceState, event: PiUiEvent): PiWorkspaceSta
         );
         return {
           ...state,
-          isStreaming: false,
           retryBanner: null,
-          pendingQueueCount: 0,
           liveTools: [],
           messages,
           extensionSnackbars: [...state.extensionSnackbars.slice(-3), snackbar],
@@ -1243,9 +1241,7 @@ function applyPiEvent(state: PiWorkspaceState, event: PiUiEvent): PiWorkspaceSta
       );
       return {
         ...state,
-        isStreaming: false,
         retryBanner: null,
-        pendingQueueCount: 0,
         liveTools: [],
         messages,
         extensionSnackbars: [...state.extensionSnackbars.slice(-3), snackbar],
@@ -2121,7 +2117,7 @@ export function usePiWorkspace() {
       const targetPath = matched?.path ?? pathOrId;
       try {
         const data = await tauriApi.piSwitchProject(targetPath, stateRef.current.generation);
-        if (!tauriApi.isDesktop()) hydrateBootstrap(data);
+        if (data) hydrateBootstrap(data);
       } catch (err: unknown) {
         notify(`Failed to switch project: ${formatErrorMessage(err)}`, "error");
       }
@@ -2135,7 +2131,7 @@ export function usePiWorkspace() {
       if (!trimmed) return;
       try {
         const data = await tauriApi.piAddProject(trimmed, stateRef.current.generation);
-        if (!tauriApi.isDesktop()) hydrateBootstrap(data);
+        if (data) hydrateBootstrap(data);
         notify(`Added project "${trimmed}"`);
       } catch (err: unknown) {
         notify(`Failed to add project: ${formatErrorMessage(err)}`, "error");
@@ -2161,7 +2157,7 @@ export function usePiWorkspace() {
       if (!trimmed) return;
       try {
         const data = await tauriApi.piRemoveProject(trimmed, stateRef.current.generation);
-        if (!tauriApi.isDesktop()) hydrateBootstrap(data);
+        if (data) hydrateBootstrap(data);
         notify(`Removed project "${trimmed}"`);
       } catch (err: unknown) {
         notify(`Failed to remove project: ${formatErrorMessage(err)}`, "error");
@@ -2250,7 +2246,7 @@ export function usePiWorkspace() {
     async (sessionId: string, archived: boolean) => changeWorkspace(async () => {
       try {
         const data = await tauriApi.piArchiveSession(sessionId, archived, stateRef.current.generation);
-        if (!tauriApi.isDesktop()) hydrateBootstrap(data);
+        if (data) hydrateBootstrap(data);
         pushToast(archived ? "Chat archived." : "Chat restored.");
       } catch (err: unknown) {
         notify(
@@ -2266,7 +2262,7 @@ export function usePiWorkspace() {
     async (sessionId: string) => changeWorkspace(async () => {
       try {
         const data = await tauriApi.piDeleteSession(sessionId, stateRef.current.generation);
-        if (!tauriApi.isDesktop()) hydrateBootstrap(data);
+        if (data) hydrateBootstrap(data);
         pushToast("Chat deleted.");
       } catch (err: unknown) {
         notify(`Failed to delete chat: ${formatErrorMessage(err)}`, "error");
@@ -2307,8 +2303,8 @@ export function usePiWorkspace() {
     async (entryId: string) => changeWorkspace(async () => {
       try {
         const result = await tauriApi.forkSession(entryId, stateRef.current.generation);
-        if (!tauriApi.isDesktop()) dispatch({ type: "session_created", ...result });
-        notify(`Forked session "${result.session.name}"`);
+        if (result) dispatch({ type: "session_created", ...result });
+        notify(result ? `Forked session "${result.session.name}"` : "Forked session.");
       } catch (err: unknown) {
         notify(`Failed to fork session: ${formatErrorMessage(err)}`, "error");
       }
@@ -2319,8 +2315,8 @@ export function usePiWorkspace() {
   const cloneCurrentSession = useCallback(async () => changeWorkspace(async () => {
     try {
       const result = await tauriApi.cloneSession(undefined, stateRef.current.generation);
-      if (!tauriApi.isDesktop()) dispatch({ type: "session_created", ...result });
-      notify(`Cloned session "${result.session.name}"`);
+      if (result) dispatch({ type: "session_created", ...result });
+      notify(result ? `Cloned session "${result.session.name}"` : "Cloned session.");
     } catch (err: unknown) {
       notify(`Failed to clone session: ${formatErrorMessage(err)}`, "error");
     }
@@ -2630,7 +2626,7 @@ export function usePiWorkspace() {
           fallbackPromptText,
           stateRef.current.generation,
         );
-        if (!tauriApi.isDesktop()) dispatch({ ...result, type: "turn_reverted",
+        if ("session" in result) dispatch({ ...result, type: "turn_reverted",
           restoredPrompt: result.restoredPrompt ?? fallbackPromptText ?? null,
         });
         if (result.codeRevertNote) {

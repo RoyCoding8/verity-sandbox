@@ -759,10 +759,13 @@ async function main() {
         },
         "S7.retry_end_false"
       );
-      assert.equal(s.isStreaming, false);
+      assert.equal(s.isStreaming, true);
       assert.equal(s.retryBanner, null);
-      assert.equal(s.pendingQueueCount, 0);
+      assert.equal(s.pendingQueueCount, 2);
       assert.equal(hasVisibleError(s), true);
+      s = dispatchEvent(s, { type: "agent_settled" }, "S7.settled");
+      assert.equal(s.isStreaming, false);
+      assert.equal(s.pendingQueueCount, 0);
       assert.equal(s.messages.some((m) => m.streaming), false);
     }]);
 
@@ -1753,15 +1756,19 @@ async function main() {
               },
             },
           };
-          assert.equal(await tauriApi.switchSession(session), null);
-          assert.equal(await tauriApi.newSession(session.projectId), null);
-          await tauriApi.renameSession(session, "Renamed chat");
-          await tauriApi.sendPrompt("Check the project", [], target);
+          const expectedGeneration = "17";
+          assert.equal(await tauriApi.switchSession(session, expectedGeneration), null);
+          assert.equal(await tauriApi.newSession(session.projectId, undefined, expectedGeneration), null);
+          await tauriApi.renameSession(session, "Renamed chat", expectedGeneration);
+          await tauriApi.sendPrompt("Check the project", [], target, expectedGeneration);
+          const bash = parseBashPrefix("!!echo review");
+          await tauriApi.piBash(bash.command, bash.excludeFromContext, expectedGeneration);
           assert.deepEqual(calls, [
-            ["pi_switch_session", target],
-            ["pi_new_session", { projectId: target.projectId, parentSession: null }],
-            ["pi_set_session_name", { ...target, name: "Renamed chat" }],
-            ["pi_prompt", { ...target, message: "Check the project", images: [] }],
+            ["pi_switch_session", { ...target, expectedGeneration }],
+            ["pi_new_session", { projectId: target.projectId, parentSession: null, expectedGeneration }],
+            ["pi_set_session_name", { ...target, name: "Renamed chat", expectedGeneration }],
+            ["pi_prompt", { ...target, message: "Check the project", images: [], expectedGeneration }],
+            ["pi_bash", { command: "echo review", excludeFromContext: true, expectedGeneration }],
           ]);
         } finally {
           if (before === undefined) delete globalThis.window;

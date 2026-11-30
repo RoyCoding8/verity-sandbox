@@ -379,9 +379,15 @@ impl PiRpcCommand {
                     );
                 }
             }
-            Self::Bash { command, exclude_from_context } => {
+            Self::Bash {
+                command,
+                exclude_from_context,
+            } => {
                 map.insert("command".to_string(), JsonValue::String(command.clone()));
-                map.insert("excludeFromContext".to_string(), JsonValue::Bool(*exclude_from_context));
+                map.insert(
+                    "excludeFromContext".to_string(),
+                    JsonValue::Bool(*exclude_from_context),
+                );
             }
             Self::SetAutoCompaction { enabled } | Self::SetAutoRetry { enabled } => {
                 map.insert("enabled".to_string(), JsonValue::Bool(*enabled));
@@ -3152,7 +3158,9 @@ done
             Some("echo hi")
         );
         assert_eq!(
-            bash_json.get("excludeFromContext").and_then(JsonValue::as_bool),
+            bash_json
+                .get("excludeFromContext")
+                .and_then(JsonValue::as_bool),
             Some(true)
         );
 

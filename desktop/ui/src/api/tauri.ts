@@ -407,6 +407,8 @@ export interface RevertTurnResult extends SessionWithMessages {
   readonly codeRevertNote: string | null;
 }
 
+type RevertTurnReport = Pick<RevertTurnResult, "codeReverted" | "revertedFiles" | "codeRevertNote">;
+
 export interface RedoRevertResult {
   readonly restoredFiles: readonly string[];
 }
@@ -1103,20 +1105,22 @@ export const tauriApi = {
     if (!isTauriRuntime()) {
       return previewRuntime.switchSession(session.id);
     }
-    return invoke<SessionWithMessages | null>("pi_switch_session", { expectedGeneration,
+    await invoke<void>("pi_switch_session", { expectedGeneration,
       sessionId: session.id,
       projectId: session.projectId,
     });
+    return null;
   },
 
   async newSession(projectId: string, parentSession?: string, expectedGeneration = "0"): Promise<SessionWithMessages | null> {
     if (!isTauriRuntime()) {
       return { session: previewRuntime.newSession(projectId, parentSession), messages: [] };
     }
-    return invoke<SessionWithMessages | null>("pi_new_session", { expectedGeneration,
+    await invoke<void>("pi_new_session", { expectedGeneration,
       projectId,
       parentSession: parentSession ?? null,
     });
+    return null;
   },
 
   async renameSession(
@@ -1125,25 +1129,28 @@ export const tauriApi = {
     if (!isTauriRuntime()) {
       return previewRuntime.renameSession(session.id, name);
     }
-    return invoke<PiSessionSummary>("pi_set_session_name", { expectedGeneration,
+    await invoke<void>("pi_set_session_name", { expectedGeneration,
       projectId: session.projectId,
       sessionId: session.id,
       name,
     });
+    return null;
   },
 
-  async piArchiveSession(sessionId: string, archived: boolean, expectedGeneration = "0"): Promise<PiBootstrapData> {
+  async piArchiveSession(sessionId: string, archived: boolean, expectedGeneration = "0"): Promise<PiBootstrapData | null> {
     if (!isTauriRuntime()) {
       return previewRuntime.archiveSession(sessionId, archived);
     }
-    return invoke<PiBootstrapData>("pi_archive_session", { expectedGeneration, sessionId, archived });
+    await invoke<void>("pi_archive_session", { expectedGeneration, sessionId, archived });
+    return null;
   },
 
-  async piDeleteSession(sessionId: string, expectedGeneration = "0"): Promise<PiBootstrapData> {
+  async piDeleteSession(sessionId: string, expectedGeneration = "0"): Promise<PiBootstrapData | null> {
     if (!isTauriRuntime()) {
       return previewRuntime.deleteSession(sessionId);
     }
-    return invoke<PiBootstrapData>("pi_delete_session", { expectedGeneration, sessionId });
+    await invoke<void>("pi_delete_session", { expectedGeneration, sessionId });
+    return null;
   },
 
   async getHistoryTree(expectedGeneration = "0"): Promise<readonly HistoryTreeNode[]> {
@@ -1161,23 +1168,25 @@ export const tauriApi = {
   },
 
   async forkSession(
-    entryId: string, expectedGeneration = "0"): Promise<SessionWithMessages> {
+    entryId: string, expectedGeneration = "0"): Promise<SessionWithMessages | null> {
     if (!isTauriRuntime()) {
       return previewRuntime.forkAt(entryId);
     }
-    return invoke<{ session: PiSessionSummary; messages: PiChatMessage[] }>("pi_fork", { expectedGeneration,
+    await invoke<void>("pi_fork", { expectedGeneration,
       entryId,
     });
+    return null;
   },
 
   async cloneSession(
-    entryId?: string, expectedGeneration = "0"): Promise<SessionWithMessages> {
+    entryId?: string, expectedGeneration = "0"): Promise<SessionWithMessages | null> {
     if (!isTauriRuntime()) {
       return previewRuntime.cloneSession();
     }
-    return invoke<{ session: PiSessionSummary; messages: PiChatMessage[] }>("pi_clone", { expectedGeneration,
+    await invoke<void>("pi_clone", { expectedGeneration,
       entryId: entryId ?? null,
     });
+    return null;
   },
 
   async exportSessionHtml(outputPath?: string, expectedGeneration = "0"): Promise<ExportHtmlResult> {
@@ -1271,25 +1280,28 @@ export const tauriApi = {
     return invoke<string | null>("pi_pick_project_folder");
   },
 
-  async piAddProject(path: string, expectedGeneration = "0"): Promise<PiBootstrapData> {
+  async piAddProject(path: string, expectedGeneration = "0"): Promise<PiBootstrapData | null> {
     if (!isTauriRuntime()) {
       return previewRuntime.addProject(path);
     }
-    return invoke<PiBootstrapData>("pi_add_project", { expectedGeneration, path });
+    await invoke<void>("pi_add_project", { expectedGeneration, path });
+    return null;
   },
 
-  async piRemoveProject(path: string, expectedGeneration = "0"): Promise<PiBootstrapData> {
+  async piRemoveProject(path: string, expectedGeneration = "0"): Promise<PiBootstrapData | null> {
     if (!isTauriRuntime()) {
       return previewRuntime.removeProject(path);
     }
-    return invoke<PiBootstrapData>("pi_remove_project", { expectedGeneration, path });
+    await invoke<void>("pi_remove_project", { expectedGeneration, path });
+    return null;
   },
 
-  async piSwitchProject(path: string, expectedGeneration = "0"): Promise<PiBootstrapData> {
+  async piSwitchProject(path: string, expectedGeneration = "0"): Promise<PiBootstrapData | null> {
     if (!isTauriRuntime()) {
       return previewRuntime.switchProject(path);
     }
-    return invoke<PiBootstrapData>("pi_switch_project", { expectedGeneration, path });
+    await invoke<void>("pi_switch_project", { expectedGeneration, path });
+    return null;
   },
 
   async piBash(command: string, excludeFromContext = false, expectedGeneration = "0"): Promise<PiBashResult | null> {
@@ -1368,11 +1380,11 @@ export const tauriApi = {
     entryId: string,
     revertCode: boolean,
     userTurnIndex?: number,
-    promptText?: string, expectedGeneration = "0"): Promise<RevertTurnResult> {
+    promptText?: string, expectedGeneration = "0"): Promise<RevertTurnResult | RevertTurnReport> {
     if (!isTauriRuntime()) {
       return previewRuntime.revertTurn(entryId, revertCode, userTurnIndex, promptText);
     }
-    return invoke<RevertTurnResult>("pi_revert_turn", { expectedGeneration,
+    return invoke<RevertTurnReport>("pi_revert_turn", { expectedGeneration,
       entryId,
       revertCode,
       userTurnIndex: userTurnIndex ?? null,
