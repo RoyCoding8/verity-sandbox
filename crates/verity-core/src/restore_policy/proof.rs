@@ -24,6 +24,7 @@ verus! {
 
     pub open spec fn ascii_trimmed(chars: Seq<char>) -> Seq<char> {
         let (start, end) = choose|start: int, end: int| {
+            #![trigger chars[start], chars[end - 1]]
             &&& 0 <= start <= end <= chars.len()
             &&& forall|i: int| 0 <= i < start || end <= i < chars.len() ==>
                 ascii_whitespace(#[trigger] chars[i])
