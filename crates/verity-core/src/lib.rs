@@ -1,7 +1,6 @@
 pub mod attachments;
 #[cfg(not(verus_only))]
 pub mod check_policy;
-#[cfg(not(verus_only))]
 pub mod delegation;
 pub mod extension_ui_core;
 pub mod git_parse;

@@ -1,9 +1,14 @@
+#[cfg(not(verus_only))]
 use crate::{RelPath, SpecDigest, TaskId};
+#[cfg(not(verus_only))]
 use serde::{Deserialize, Serialize};
+#[cfg(not(verus_only))]
 use std::collections::BTreeSet;
 
+#[cfg(not(verus_only))]
 pub const SCHEMA_VERSION: u32 = 1;
 
+#[cfg(not(verus_only))]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct DelegationRequest {
@@ -16,6 +21,7 @@ pub struct DelegationRequest {
     pub mode: DelegationMode,
 }
 
+#[cfg(not(verus_only))]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Execution {
@@ -26,6 +32,7 @@ pub struct Execution {
     pub max_tool_calls: usize,
 }
 
+#[cfg(not(verus_only))]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum DelegationMode {
@@ -51,6 +58,7 @@ pub enum DelegationMode {
     },
 }
 
+#[cfg(not(verus_only))]
 impl DelegationMode {
     pub fn mode_kind(&self) -> ModeKind {
         match self {
@@ -95,6 +103,7 @@ impl DelegationMode {
     }
 }
 
+#[cfg(not(verus_only))]
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Language {
@@ -106,6 +115,7 @@ pub enum Language {
     Rust,
 }
 
+#[cfg(not(verus_only))]
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum TestAdapter {
@@ -116,6 +126,7 @@ pub enum TestAdapter {
     Cargo,
 }
 
+#[cfg(not(verus_only))]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct TestCheck {
@@ -128,6 +139,7 @@ pub struct TestCheck {
     pub protected_paths: Vec<String>,
 }
 
+#[cfg(not(verus_only))]
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum FormalAdapter {
@@ -138,6 +150,7 @@ pub enum FormalAdapter {
     Tlaps,
 }
 
+#[cfg(not(verus_only))]
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ClaimScope {
@@ -146,6 +159,7 @@ pub enum ClaimScope {
     Correspondence,
 }
 
+#[cfg(not(verus_only))]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ContractArtifact {
@@ -153,6 +167,7 @@ pub struct ContractArtifact {
     pub content: String,
 }
 
+#[cfg(not(verus_only))]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Obligation {
@@ -160,6 +175,7 @@ pub struct Obligation {
     pub statement: String,
 }
 
+#[cfg(not(verus_only))]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct FormalCheck {
@@ -175,6 +191,7 @@ pub struct FormalCheck {
     pub allowed_axioms: Vec<String>,
 }
 
+#[cfg(not(verus_only))]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct FormalContract {
@@ -182,6 +199,7 @@ pub struct FormalContract {
     pub checks: Vec<FormalCheck>,
 }
 
+#[cfg(not(verus_only))]
 impl DelegationRequest {
     pub fn from_json(raw: &str) -> Result<Self, String> {
         let request: Self = serde_json::from_str(raw).map_err(|e| e.to_string())?;
@@ -319,6 +337,7 @@ impl DelegationRequest {
     }
 }
 
+#[cfg(not(verus_only))]
 fn nonempty(value: &str, field: &str) -> Result<(), String> {
     if value.trim().is_empty() {
         Err(format!("{field} must not be empty"))
@@ -327,10 +346,12 @@ fn nonempty(value: &str, field: &str) -> Result<(), String> {
     }
 }
 
+#[cfg(not(verus_only))]
 fn parse_rel(path: &str) -> Result<RelPath, String> {
     RelPath::parse(path).map_err(|e| format!("invalid path {path}: {e}"))
 }
 
+#[cfg(not(verus_only))]
 pub fn relative(path: &str, allow_root: bool) -> Result<(), String> {
     if allow_root && path == "." {
         return Ok(());
@@ -338,6 +359,7 @@ pub fn relative(path: &str, allow_root: bool) -> Result<(), String> {
     parse_rel(path).map(|_| ())
 }
 
+#[cfg(not(verus_only))]
 fn identifier(value: &str) -> bool {
     !value.is_empty()
         && value
@@ -345,6 +367,7 @@ fn identifier(value: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
+#[cfg(not(verus_only))]
 fn qualified_identifier(value: &str) -> bool {
     !value.is_empty()
         && value
@@ -352,6 +375,7 @@ fn qualified_identifier(value: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b':' || b == b'.' || b == b'\'')
 }
 
+#[cfg(not(verus_only))]
 fn ids<'a>(values: impl Iterator<Item = &'a str>) -> Result<(), String> {
     let mut seen = BTreeSet::new();
     for id in values {
@@ -366,6 +390,7 @@ fn ids<'a>(values: impl Iterator<Item = &'a str>) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(not(verus_only))]
 fn project_targets(project: &str, targets: &[String]) -> Result<(), String> {
     relative(project, true)?;
     if targets.is_empty() {
@@ -378,8 +403,20 @@ fn project_targets(project: &str, targets: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
+#[cfg(verus_only)]
+use self::proof::outcome_law;
+#[cfg(verus_only)]
+use vstd::prelude::*;
+#[cfg(verus_only)]
+pub(crate) mod proof;
+
+#[cfg_attr(verus_only, verus_verify)]
+#[cfg_attr(
+    not(verus_only),
+    derive(Serialize, Deserialize),
+    serde(rename_all = "snake_case")
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Lifecycle {
     Running,
     Completed,
@@ -388,14 +425,20 @@ pub enum Lifecycle {
     TimedOut,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
+#[cfg_attr(verus_only, verus_verify)]
+#[cfg_attr(
+    not(verus_only),
+    derive(Serialize, Deserialize),
+    serde(rename_all = "snake_case")
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CheckingOutcome {
     Passed,
     Failed,
     NotChecked,
 }
 
+#[cfg_attr(verus_only, verus_verify)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AbortSignal {
     None,
@@ -403,6 +446,7 @@ pub enum AbortSignal {
     TimedOut,
 }
 
+#[cfg_attr(verus_only, verus_verify)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ModeKind {
     Audit,
@@ -414,6 +458,10 @@ pub enum ModeKind {
 /// Pure delegation outcome transition enforcing abort precedence (`Cancelled` >
 /// `TimedOut` > failure), fail-closed checking for `Tested`/`Formal`, and
 /// `CheckingOutcome::NotChecked` for `Audit`/`Unchecked`.
+#[cfg_attr(verus_only, verus_spec(outcome =>
+    ensures outcome_law(abort, mode, worker_ok, checks_passed, outcome),
+    no_unwind
+))]
 pub fn resolve_delegation_outcome(
     abort: AbortSignal,
     mode: ModeKind,
@@ -434,7 +482,7 @@ pub fn resolve_delegation_outcome(
     };
     let checking = if !checked_mode {
         CheckingOutcome::NotChecked
-    } else if abort == AbortSignal::None && worker_ok && checks_passed {
+    } else if matches!(abort, AbortSignal::None) && worker_ok && checks_passed {
         CheckingOutcome::Passed
     } else {
         CheckingOutcome::Failed
@@ -442,6 +490,7 @@ pub fn resolve_delegation_outcome(
     (lifecycle, checking)
 }
 
+#[cfg(not(verus_only))]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CheckResult {
     pub id: String,
@@ -460,6 +509,7 @@ pub struct CheckResult {
     pub bounds: Vec<String>,
 }
 
+#[cfg(not(verus_only))]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DelegationResult {
     pub schema_version: u32,
@@ -486,6 +536,7 @@ pub struct DelegationResult {
     pub cleaned_up: bool,
 }
 
+#[cfg(not(verus_only))]
 impl DelegationResult {
     pub fn from_json(raw: &str) -> Result<Self, String> {
         serde_json::from_str(raw).map_err(|e| e.to_string())
@@ -495,6 +546,7 @@ impl DelegationResult {
     }
 }
 
+#[cfg(not(verus_only))]
 pub fn capabilities() -> serde_json::Value {
     serde_json::json!({
         "schema_version": SCHEMA_VERSION,
@@ -514,6 +566,7 @@ pub fn capabilities() -> serde_json::Value {
     })
 }
 
+#[cfg(not(verus_only))]
 pub fn request_schema() -> serde_json::Value {
     use serde_json::json;
     let text = json!({"type":"string","minLength":1});

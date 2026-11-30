@@ -240,6 +240,7 @@ impl TaskId {
     }
 }
 
+#[cfg_attr(verus_only, verus_verify)]
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CommitOid(String);
 
@@ -299,8 +300,18 @@ impl RelPath {
     }
 }
 
+#[cfg_attr(verus_only, verus_verify)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SpecDigest([u8; 32]);
+
+#[cfg(verus_only)]
+verus! {
+    impl SpecDigest {
+        pub closed spec fn digest_bytes(&self) -> Seq<u8> {
+            self.0@
+        }
+    }
+}
 
 impl SpecDigest {
     pub fn parse_hex(raw: &str) -> Result<Self, TypeError> {
@@ -323,6 +334,10 @@ impl SpecDigest {
         Self(bytes)
     }
 
+    #[cfg_attr(verus_only, verus_spec(result =>
+        ensures result@ == self.digest_bytes(),
+        no_unwind
+    ))]
     pub fn as_bytes(&self) -> &[u8; 32] {
         &self.0
     }

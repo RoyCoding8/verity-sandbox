@@ -1,11 +1,19 @@
 use std::fmt;
 
+#[cfg(verus_only)]
+use self::proof::{deferred, queue, rollback_law, session_invariant, transition_law};
+#[cfg(verus_only)]
+use vstd::prelude::*;
+#[cfg(verus_only)]
+pub(crate) mod proof;
+
 /// Maximum number of queued steer/follow-up turns while streaming.
 pub const MAX_PENDING_QUEUE: u16 = u16::MAX;
 
 /// Pure Pi desktop session activity state machine.
 /// Illegal combinations (such as a non-zero pending queue or deferred reload
 /// while idle, compacting, or switching sessions) are unrepresentable by type.
+#[cfg_attr(verus_only, verus_verify)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionActivity {
     Idle,
@@ -26,6 +34,7 @@ impl SessionActivity {
         matches!(self, Self::Streaming { .. })
     }
 
+    #[cfg_attr(verus_only, verus_spec(result => ensures result == queue(*self), no_unwind))]
     pub fn pending_queue(&self) -> u16 {
         match *self {
             Self::Streaming { pending_queue, .. } => pending_queue,
@@ -33,6 +42,7 @@ impl SessionActivity {
         }
     }
 
+    #[cfg_attr(verus_only, verus_spec(result => ensures result == deferred(*self), no_unwind))]
     pub fn reload_deferred(&self) -> bool {
         match *self {
             Self::Streaming {
@@ -43,6 +53,7 @@ impl SessionActivity {
     }
 }
 
+#[cfg_attr(verus_only, verus_verify)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionCommand {
     SendPrompt,
@@ -62,6 +73,7 @@ pub enum SessionCommand {
     ProcessExited,
 }
 
+#[cfg_attr(verus_only, verus_verify)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionError {
     NotIdle,
@@ -87,6 +99,7 @@ impl fmt::Display for SessionError {
 
 impl std::error::Error for SessionError {}
 
+#[cfg_attr(verus_only, verus_verify)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SessionTransition {
     pub activity: SessionActivity,
@@ -96,6 +109,16 @@ pub struct SessionTransition {
 /// Applies a single `SessionCommand` to `activity`, enforcing session exclusivity,
 /// bounded queue increments, deferred provider reloads during streaming, and
 /// universal idempotent recovery on `Abort` and `ProcessExited`.
+#[cfg_attr(verus_only, verus_spec(result =>
+    ensures
+        session_invariant(activity),
+        transition_law(activity, command, result),
+        match result {
+            Ok(step) => session_invariant(step.activity),
+            Err(_) => session_invariant(activity),
+        },
+    no_unwind
+))]
 pub fn transition_session(
     activity: SessionActivity,
     command: SessionCommand,
@@ -238,6 +261,10 @@ pub fn transition_session(
 
 /// Rolls back a pre-send state transition when dispatching `command` fails,
 /// without clobbering queued steer/follow-up turns or unrelated states.
+#[cfg_attr(verus_only, verus_spec(result =>
+    ensures session_invariant(result), rollback_law(activity, command, result),
+    no_unwind
+))]
 pub fn rollback_session_command(
     activity: SessionActivity,
     command: SessionCommand,

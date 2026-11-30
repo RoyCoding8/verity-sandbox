@@ -1,6 +1,8 @@
 //! Pure Git output parsers, branch ref normalization, and merge decision logic.
 
 use crate::types::{CommitOid, RelPath};
+#[cfg(verus_only)]
+use vstd::prelude::*;
 
 /// Result of a 3-way `git merge-tree --write-tree` computation.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -10,6 +12,7 @@ pub enum MergeOutcome {
 }
 
 /// Pure decision for whether an approved candidate can be merged onto a target ref.
+#[cfg_attr(verus_only, verus_verify)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MergeAction {
     AlreadyMerged,
@@ -20,6 +23,15 @@ pub enum MergeAction {
 /// Decides the approval merge action from ancestry and base-commit equality.
 /// If the candidate is already an ancestor of the target, approval is idempotent
 /// regardless of whether the target has since moved.
+#[cfg_attr(verus_only, verus_spec(action =>
+    ensures
+        (action == MergeAction::AlreadyMerged) == candidate_is_ancestor_of_target,
+        (action == MergeAction::ProceedToMerge) ==
+            (!candidate_is_ancestor_of_target && target_equals_base),
+        (action == MergeAction::TargetMoved) ==
+            (!candidate_is_ancestor_of_target && !target_equals_base),
+    no_unwind
+))]
 pub fn decide_merge_action(
     candidate_is_ancestor_of_target: bool,
     target_equals_base: bool,

@@ -1,3 +1,5 @@
+#[cfg(verus_only)]
+use self::proof::approval_law;
 use crate::hygiene::{hygiene_lint_lean, hygiene_lint_rust};
 use crate::json::{escape_json_string, parse_json, JsonValue};
 use crate::mcp::MAX_SAFE_JSONRPC_ID;
@@ -6,7 +8,12 @@ use crate::verdict::{
     can_approve_gate_core, CheckerVerdict, GateError, HygieneReport, HygieneViolation,
     VerdictStatus,
 };
+#[cfg(verus_only)]
+use vstd::prelude::*;
+#[cfg(verus_only)]
+pub(crate) mod proof;
 
+#[cfg_attr(verus_only, verus_verify)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SpecHandoff {
     pub candidate_commit: CommitOid,
@@ -26,24 +33,39 @@ pub struct PersistedHandoff {
     pub handoff: SpecHandoff,
 }
 
+#[cfg_attr(verus_only, verus_verify)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HandoffApprovalError {
     DigestMismatch,
     Gate(GateError),
 }
 
+#[cfg_attr(verus_only, verus_spec(result =>
+    ensures approval_law(
+        expected_digest, approved_digest, hygiene_violations as nat, verdict_status, result,
+    ),
+))]
 pub fn can_approve_with_digest_core(
     expected_digest: SpecDigest,
     approved_digest: SpecDigest,
     hygiene_violations: usize,
     verdict_status: VerdictStatus,
 ) -> Result<(), HandoffApprovalError> {
-    if expected_digest != approved_digest {
+    if expected_digest.as_bytes() != approved_digest.as_bytes() {
         return Err(HandoffApprovalError::DigestMismatch);
     }
-    can_approve_gate_core(hygiene_violations, verdict_status).map_err(HandoffApprovalError::Gate)
+    match can_approve_gate_core(hygiene_violations, verdict_status) {
+        Ok(()) => Ok(()),
+        Err(error) => Err(HandoffApprovalError::Gate(error)),
+    }
 }
 
+#[cfg_attr(verus_only, verus_spec(result =>
+    ensures approval_law(
+        handoff.spec_digest, *approved_digest, handoff.hygiene.violations@.len(),
+        handoff.verdict.status, result,
+    ),
+))]
 pub fn can_approve_with_digest(
     handoff: &SpecHandoff,
     approved_digest: &SpecDigest,
