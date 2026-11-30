@@ -445,24 +445,6 @@ read -r unexpected || printf '%s\n' '{"type":"error","error":"stdin closed early
     }
 
     #[test]
-    fn timeout_bounds_join_when_a_detached_process_holds_stdout() {
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let result = shell_prompt(
-                r#"read -r prompt
-python3 -c 'import os,time; os.setsid(); time.sleep(8)' &
-wait"#,
-            );
-            let _ = tx.send(result);
-        });
-        assert_eq!(
-            rx.recv_timeout(Duration::from_secs(6))
-                .expect("stdout join hung"),
-            Err(PiRpcError::Timeout)
-        );
-    }
-
-    #[test]
     fn rejects_malformed_output_and_close_before_settlement() {
         for body in [
             r#"read -r prompt; printf '%s\n' 'invalid JSON' '{"type":"agent_end"}'"#,
@@ -491,5 +473,170 @@ printf '%s\n' '{"type":"agent_end","messages":[{"role":"assistant","content":[{"
         )
         .unwrap();
         assert_eq!(result.final_text, "final answer");
+    }
+}
+
+#[cfg(all(test, any(unix, windows)))]
+mod pipe_join_tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+    use verity_core::delegation::Execution;
+
+    #[test]
+    #[ignore = "spawned by the pipe-join regression"]
+    fn hold_pipe_fixture() {
+        let ready = PathBuf::from(std::env::var_os("VERITY_TEST_PIPE_READY").unwrap());
+        #[cfg(unix)]
+        let payload = String::new();
+        #[cfg(windows)]
+        let payload = duplicate_pipe_into_test_process().to_string();
+
+        let pending = ready.with_extension("pending");
+        std::fs::write(&pending, payload).unwrap();
+        std::fs::rename(pending, &ready).unwrap();
+        let until = Instant::now() + Duration::from_secs(15);
+        while ready.is_file() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[cfg(windows)]
+    fn duplicate_pipe_into_test_process() -> usize {
+        use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
+        use std::ptr::null_mut;
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn OpenProcess(access: u32, inherit: i32, pid: u32) -> RawHandle;
+            fn GetCurrentProcess() -> RawHandle;
+            fn GetStdHandle(which: u32) -> RawHandle;
+            fn DuplicateHandle(
+                source_process: RawHandle,
+                source: RawHandle,
+                target_process: RawHandle,
+                target: *mut RawHandle,
+                access: u32,
+                inherit: i32,
+                options: u32,
+            ) -> i32;
+        }
+
+        const PROCESS_DUP_HANDLE: u32 = 0x0040;
+        const STD_ERROR_HANDLE: u32 = -12_i32 as u32;
+        const DUPLICATE_SAME_ACCESS: u32 = 0x0002;
+        let pid = std::env::var("VERITY_TEST_PIPE_OWNER")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let process = unsafe { OpenProcess(PROCESS_DUP_HANDLE, 0, pid) };
+        assert!(!process.is_null(), "{}", std::io::Error::last_os_error());
+        let process = unsafe { OwnedHandle::from_raw_handle(process) };
+        let mut pipe = null_mut();
+        // Windows jobs also kill detached descendants, so retain the pipe in the test process.
+        let duplicated = unsafe {
+            DuplicateHandle(
+                GetCurrentProcess(),
+                GetStdHandle(STD_ERROR_HANDLE),
+                process.as_raw_handle(),
+                &mut pipe,
+                0,
+                0,
+                DUPLICATE_SAME_ACCESS,
+            )
+        };
+        assert_ne!(duplicated, 0, "{}", std::io::Error::last_os_error());
+        pipe as usize
+    }
+
+    #[test]
+    fn timeout_bounds_join_when_a_detached_process_holds_stdout() {
+        let epoch = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("verity-pipe-join-{}-{epoch}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let ready = dir.join("holder-ready");
+        let script = r#"
+const {spawn} = require("node:child_process");
+const [testExe, ready, owner] = process.argv.slice(1);
+const send = (value) => process.stdout.write(JSON.stringify(value) + "\n");
+require("node:readline").createInterface({input:process.stdin}).on("line", (line) => {
+  const request = JSON.parse(line);
+  if (request.type === "prompt") {
+    const holder = spawn(testExe, [
+      "--exact", "pi_rpc::pipe_join_tests::hold_pipe_fixture", "--ignored"
+    ], {
+      detached:true,
+      stdio:["ignore", "ignore", 1],
+      env:{...process.env, VERITY_TEST_PIPE_READY:ready, VERITY_TEST_PIPE_OWNER:owner}
+    });
+    holder.unref();
+    return;
+  }
+  send({type:"response", id:request.id, success:true, data:{model:{provider:"fixture", id:"model"}}});
+});
+"#;
+        let config = PiRpcConfig {
+            program: "node".into(),
+            args: vec![
+                "-e".into(),
+                script.into(),
+                "--".into(),
+                std::env::current_exe()
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .to_owned(),
+                ready.to_str().unwrap().to_owned(),
+                std::process::id().to_string(),
+            ],
+            cwd: dir.clone(),
+            timeout: Duration::from_secs(4),
+            max_tool_calls: 2,
+        };
+        let evidence = dir.join("worker");
+        let execution = Execution {
+            provider: "fixture".into(),
+            model: "model".into(),
+            thinking: None,
+            timeout_secs: 4,
+            max_tool_calls: 2,
+        };
+        let (send, recv) = mpsc::channel();
+        let until = Instant::now() + Duration::from_secs(8);
+        std::thread::spawn(move || {
+            let result = run_selected_pi_prompt(
+                &config,
+                &execution,
+                &[],
+                "test message",
+                &AtomicBool::new(false),
+                &evidence,
+            );
+            let _ = send.send(result);
+        });
+        let payload = loop {
+            if let Ok(payload) = std::fs::read_to_string(&ready) {
+                break payload;
+            }
+            assert!(Instant::now() < until, "stdout holder did not start");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        #[cfg(windows)]
+        let held_pipe = {
+            use std::os::windows::io::{FromRawHandle, OwnedHandle, RawHandle};
+            let handle = payload.parse::<usize>().unwrap() as RawHandle;
+            unsafe { OwnedHandle::from_raw_handle(handle) }
+        };
+        #[cfg(unix)]
+        assert!(payload.is_empty());
+
+        let result = recv.recv_timeout(until.saturating_duration_since(Instant::now()));
+        #[cfg(windows)]
+        drop(held_pipe);
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(result.expect("stdout join hung"), Err(PiRpcError::Timeout));
     }
 }
