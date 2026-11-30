@@ -264,6 +264,7 @@ pub fn is_legacy_checkpoint(entry_id: &str) -> bool {
     let mut index = 5;
     #[cfg_attr(verus_only, verus_spec(
         invariant
+            bytes@ == entry_id.spec_bytes(),
             5 <= index <= bytes@.len(),
             bytes@.len() > 5,
             bytes@[0] == b't',
@@ -277,6 +278,10 @@ pub fn is_legacy_checkpoint(entry_id: &str) -> bool {
     while index < bytes.len() {
         let byte = bytes[index];
         if !(b'0'..=b'9').contains(&byte) {
+            #[cfg(verus_only)]
+            proof! {
+                assert(!(b'0' <= bytes@[index as int] <= b'9'));
+            }
             return false;
         }
         index += 1;
