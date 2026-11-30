@@ -80,7 +80,35 @@ pub fn load_archived_session_ids_from(meta_path: &Path) -> HashSet<String> {
 pub(crate) fn try_load_archived_session_ids_from(
     meta_path: &Path,
 ) -> Result<HashSet<String>, String> {
-    let store: SessionMetaStore = read_json_or_default(meta_path, "session meta")?;
+    let _guard = SESSION_META_WRITE_LOCK
+        .lock()
+        .expect("session meta write lock poisoned");
+    load_archived_session_ids_unlocked(meta_path)
+}
+
+fn load_archived_session_ids_unlocked(meta_path: &Path) -> Result<HashSet<String>, String> {
+    let path = meta_path.display();
+    let raw = match fs::read(meta_path) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(HashSet::new()),
+        Err(err) => return Err(format!("failed to read session meta {path}: {err}")),
+    };
+    let store: SessionMetaStore = match std::str::from_utf8(&raw)
+        .map_err(|err| err.to_string())
+        .and_then(|text| serde_json::from_str(text).map_err(|err| err.to_string()))
+    {
+        Ok(store) => store,
+        Err(err) => {
+            let error = format!("failed to parse session meta {path}: {err}");
+            let backup = quarantine_store(meta_path)
+                .map_err(|err| format!("{error}. Could not preserve session meta: {err}"))?;
+            eprintln!(
+                "Warning: {error}. Preserved session meta at {}.",
+                backup.display()
+            );
+            return Ok(HashSet::new());
+        }
+    };
     Ok(store
         .archived_session_ids
         .into_iter()
@@ -103,7 +131,7 @@ pub fn set_session_archived_at(
         .lock()
         .expect("session meta write lock poisoned");
 
-    let mut set = try_load_archived_session_ids_from(meta_path)?;
+    let mut set = load_archived_session_ids_unlocked(meta_path)?;
     if archived {
         set.insert(sid.to_string());
     } else {
@@ -373,10 +401,10 @@ impl ProjectRegistry {
     }
 }
 
-fn quarantine_projects_store(store_path: &Path) -> io::Result<PathBuf> {
+fn quarantine_store(store_path: &Path) -> io::Result<PathBuf> {
     let file_type = fs::symlink_metadata(store_path)?.file_type();
     if !file_type.is_file() && !file_type.is_symlink() {
-        return Err(io::Error::other("projects store is not a file"));
+        return Err(io::Error::other("store path is not a file"));
     }
     let mut timestamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -405,7 +433,7 @@ pub fn load_or_init_projects(store_path: &Path, default_cwd: &Path) -> ProjectRe
     let (mut registry, can_save) = match ProjectRegistry::load(store_path) {
         Ok(registry) => (registry, true),
         Err(err) => {
-            let can_save = match quarantine_projects_store(store_path) {
+            let can_save = match quarantine_store(store_path) {
                 Ok(backup) => {
                     eprintln!(
                         "Warning: {err}. Preserved the projects store at {}.",
@@ -764,14 +792,46 @@ mod tests {
     }
 
     #[test]
-    fn archive_update_preserves_malformed_session_metadata() {
+    fn archive_update_quarantines_malformed_session_metadata() {
         let root = unique_temp_dir("corrupt-session-meta");
         let meta_path = root.join("session-meta.json");
         let corrupt = b"{malformed session meta";
         fs::write(&meta_path, corrupt).unwrap();
 
+        set_session_archived_at(&meta_path, "session-a", true).unwrap();
+        let metadata: serde_json::Value =
+            serde_json::from_slice(&fs::read(&meta_path).unwrap()).unwrap();
+        assert_eq!(
+            metadata,
+            serde_json::json!({"archivedSessionIds": ["session-a"]})
+        );
+
+        let backups: Vec<_> = fs::read_dir(&root)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .filter(|name| {
+                name.to_string_lossy()
+                    .strip_prefix("session-meta.json.corrupt-")
+                    .is_some_and(|suffix| suffix.parse::<u128>().is_ok())
+            })
+            .collect();
+        assert_eq!(backups.len(), 1);
+        assert_eq!(fs::read(root.join(&backups[0])).unwrap(), corrupt);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn archive_update_refuses_to_write_when_session_metadata_cannot_be_quarantined() {
+        let root = unique_temp_dir("blocked-session-meta-backup");
+        // The original name fits within 255 characters, but the quarantine suffix exceeds it.
+        let meta_path = root.join(format!("{}-session-meta.json", "a".repeat(222)));
+        let corrupt = b"{malformed session meta";
+        fs::write(&meta_path, corrupt).unwrap();
+
         let error = set_session_archived_at(&meta_path, "session-a", true).unwrap_err();
         assert!(error.contains("failed to parse session meta"), "{error}");
+        assert!(error.contains("Could not preserve session meta"), "{error}");
         assert_eq!(fs::read(&meta_path).unwrap(), corrupt);
 
         let _ = fs::remove_dir_all(&root);
