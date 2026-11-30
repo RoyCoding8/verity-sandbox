@@ -226,6 +226,53 @@ jobs:
           "$RUNNER_TEMP/verus-x86-linux/verus" --cfg verus_only --edition 2021 --crate-type lib \
             '-Zcrate-attr=feature(proc_macro_hygiene,sized_hierarchy)' --time crates/verity-core/src/lib.rs
 
+      - name: Check production proof mutations
+        if: steps.affected.outputs.run == 'true'
+        run: |
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+          import subprocess
+
+          cases = [
+              ("session non-streaming queue", "session.rs", "Self::Idle | Self::Compacting | Self::SwitchingSession => 0,", "Self::Idle | Self::Compacting | Self::SwitchingSession => 1,"),
+              ("session enqueue", "session.rs", "pending_queue.checked_add(1)", "pending_queue.checked_add(0)"),
+              ("session recovery", "session.rs", "(_, SessionCommand::ProcessExited) => Ok(SessionTransition {\n            activity: SessionActivity::Idle,", "(_, SessionCommand::ProcessExited) => Ok(SessionTransition {\n            activity: SessionActivity::Compacting,"),
+              ("session deferred reload", "session.rs", "reload_deferred: true,\n            },\n            run_provider_reload: false,", "reload_deferred: true,\n            },\n            run_provider_reload: true,"),
+              ("session rollback", "session.rs", "pending_queue: pending_queue.saturating_sub(1),", "pending_queue,"),
+              ("delegation fails closed", "delegation.rs", "} else if matches!(abort, AbortSignal::None) && worker_ok && checks_passed {", "} else if matches!(abort, AbortSignal::None) && worker_ok {"),
+              ("delegation cancellation", "delegation.rs", "AbortSignal::Cancelled => Lifecycle::Cancelled,", "AbortSignal::Cancelled => Lifecycle::TimedOut,"),
+              ("merge target", "git_parse.rs", "} else if !target_equals_base {", "} else if target_equals_base {"),
+              ("merge idempotency", "git_parse.rs", "if candidate_is_ancestor_of_target {", "if candidate_is_ancestor_of_target && target_equals_base {"),
+              ("approval digest", "handoff.rs", "if expected_digest.as_bytes() != approved_digest.as_bytes() {", "if expected_digest.as_bytes() == approved_digest.as_bytes() {"),
+              ("approval hygiene", "verdict.rs", "if hygiene_violations > 0 {", "if hygiene_violations == 0 {"),
+              ("approval verdict", "verdict.rs", "VerdictStatus::Pass => Ok(()),\n        _ => Err(GateError::VerdictNotPass(verdict_status)),", "VerdictStatus::Pass => Ok(()),\n        _ => Ok(()),"),
+              ("restore overwrite", "restore_policy.rs", "RestoreDiffStatus::Deleted => RestoreEntryAction::RefuseIfPresent,", "RestoreDiffStatus::Deleted => RestoreEntryAction::RestoreOverwrite,"),
+              ("restore checkpoint validity", "restore_policy.rs", "    candidate.valid_tree_oid\n        && in_lineage", "    in_lineage"),
+              ("restore checkpoint ambiguity", "restore_policy.rs", "return CheckpointMatch::Ambiguous;", "return CheckpointMatch::None;"),
+          ]
+          root = Path('crates/verity-core/src')
+          command = [
+              os.environ['RUNNER_TEMP'] + '/verus-x86-linux/verus',
+              '--cfg', 'verus_only', '--edition', '2021', '--crate-type', 'lib',
+              '-Zcrate-attr=feature(proc_macro_hygiene,sized_hierarchy)', '--time', str(root / 'lib.rs'),
+          ]
+          for name, filename, old, new in cases:
+              path = root / filename
+              original = path.read_text()
+              assert original.count(old) == 1, (name, original.count(old))
+              try:
+                  path.write_text(original.replace(old, new, 1))
+                  result = subprocess.run(command, capture_output=True, text=True)
+              finally:
+                  path.write_text(original)
+              print(f'MUTATION {name}', flush=True)
+              print('\n'.join(line for line in result.stderr.splitlines()
+                              if 'error' in line or '-->' in line or 'this postcondition failed' in line),
+                    flush=True)
+              assert result.returncode != 0 and 'postcondition not satisfied' in result.stderr, name
+          PY
+
       - name: Qualify native Verus delegation checks
         if: steps.affected.outputs.run == 'true'
         env:
