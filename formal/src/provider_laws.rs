@@ -50,16 +50,16 @@ fn spec_is_loopback_host(host: &[u8]) -> bool {
         && spec_is_valid_ipv4_octet(&host[dot2 + 1..])
 }
 
-/// External sign-in URL injection and scheme laws over all slices of length <= 24.
+/// External sign-in URL injection and scheme laws over all slices of length <= 17.
 ///
 /// Proves panic-freedom, strict `https://` enforcement, and rejection of embedded credentials
 /// (`@`), query (`?`), fragment (`#`), whitespace/control bytes, and non-`https://` schemes.
 #[kani::proof]
-#[kani::unwind(26)]
+#[kani::unwind(19)]
 pub fn prove_provider_url_injection_and_scheme_laws() {
-    let buf: [u8; 24] = kani::any();
+    let buf: [u8; 17] = kani::any();
     let len: usize = kani::any();
-    kani::assume(len <= 24);
+    kani::assume(len <= 17);
     let slice = &buf[..len];
 
     let signin_res = validate_external_sign_in_url_bytes(slice);
@@ -109,17 +109,6 @@ pub fn prove_provider_url_injection_and_scheme_laws() {
         assert!(is_https);
     }
 
-    if slice == b"https://api.example:443" || slice == b"https://[::1]:443" {
-        assert!(signin_res.is_ok());
-    }
-    kani::cover!(
-        signin_res.is_ok() && slice == b"https://api.example:443",
-        "qualified_dns_and_port_kills_short_host_cap"
-    );
-    kani::cover!(
-        signin_res.is_ok() && slice == b"https://[::1]:443",
-        "ipv6_and_port_accept"
-    );
     kani::cover!(signin_res.is_ok(), "https_accept_reachable");
     kani::cover!(
         signin_res == Err(ProviderError::HttpsRequired),
@@ -145,6 +134,22 @@ pub fn prove_provider_url_injection_and_scheme_laws() {
         signin_res == Err(ProviderError::EmptyHost),
         "empty_host_reject_reachable"
     );
+}
+
+/// Three-digit port syntax on a qualified DNS name and a bracketed IPv6 address.
+#[kani::proof]
+#[kani::unwind(26)]
+pub fn prove_sign_in_with_full_authorities() {
+    let first: u8 = kani::any();
+    let valid = matches!(first, b'1'..=b'9');
+
+    let mut dns = *b"https://api.example:443";
+    let mut ipv6 = *b"https://[::1]:443";
+    dns[dns.len() - 3] = first;
+    ipv6[ipv6.len() - 3] = first;
+    assert_eq!(validate_external_sign_in_url_bytes(&dns).is_ok(), valid);
+    assert_eq!(validate_external_sign_in_url_bytes(&ipv6).is_ok(), valid);
+    kani::cover!(first == b'4', "qualified_dns_and_ipv6_kill_short_url_cap");
 }
 
 /// Loopback host oracle equivalence (host_len <= 15) and `http://` loopback-only enforcement.

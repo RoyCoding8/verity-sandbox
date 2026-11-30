@@ -45,7 +45,7 @@ fn path_components(path: &[u8; 3]) -> ([u32; 3], usize) {
 
 /// Compare restore overlap with nonempty component-prefix semantics.
 #[kani::proof]
-#[kani::unwind(8)]
+#[kani::unwind(18)]
 pub fn prove_restore_policy_laws() {
     assert_eq!(resolved_session_id(""), None);
     assert_eq!(resolved_session_id("default-session"), None);
