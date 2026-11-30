@@ -29,15 +29,15 @@ pub use git_parse::{
     parse_raw_diff_z, MergeAction, MergeOutcome,
 };
 pub use handoff::{
-    build_spec_handoff, can_approve, can_approve_with_digest, can_approve_with_digest_core,
+    build_spec_handoff, can_approve_with_digest, can_approve_with_digest_core,
     candidate_spec_digest, extract_spec_only, handoff_to_json, parse_handoff_json,
     parse_verdict_status, parse_verifier_kind, verdict_status_str, verifier_kind_str,
     HandoffApprovalError, PersistedHandoff, SpecHandoff,
 };
 pub use kani_export::{
-    classify_kani_export_with_crate, discover_kani_proofs, extract_cover_label, is_kani_proof_attr,
-    no_checker_evidence, normalize_kani_source_path, parse_kani_export,
-    validate_kani_export_summary_core, KaniExport, KaniProofTarget,
+    classify_kani_export_with_crate, discover_kani_proofs, no_checker_evidence,
+    normalize_kani_source_path, parse_kani_export, validate_kani_export_summary_core, KaniExport,
+    KaniProofTarget,
 };
 pub use mcp::{
     is_valid_jsonrpc_number_id, parse_mcp_envelope, validate_jsonrpc_id, McpEnvelope,
@@ -52,18 +52,16 @@ pub use restore_policy::{
     classify_restore_entry, select_checkpoint_index, CheckpointCandidate, CheckpointMatch,
     RestoreDiffStatus, RestoreEntryAction,
 };
-pub use scope::{
-    check_scope, check_scope_core, within, within_str, ScopeError, ScopeViolationKind,
-};
+pub use scope::{check_scope, check_scope_core, within_str, ScopeError, ScopeViolationKind};
 pub use session::{
     rollback_session_command, transition_session, SessionActivity, SessionCommand, SessionError,
     SessionTransition, MAX_PENDING_QUEUE,
 };
 pub use types::{sha256_bytes, CommitOid, RelPath, SpecDigest, TaskId, TypeError, VerifierKind};
 pub use verdict::{
-    can_approve_gate, can_approve_gate_core, classify_kani_core, classify_kani_report, CheckKind,
-    CheckStatus, CheckView, CheckerVerdict, GateError, HygieneReport, HygieneViolation, KaniCheck,
-    KaniCheckRef, KaniReport, VerdictCore, VerdictReason, VerdictStatus,
+    can_approve_gate_core, classify_kani_core, classify_kani_report, CheckKind, CheckStatus,
+    CheckView, CheckerVerdict, GateError, HygieneReport, HygieneViolation, KaniCheck, KaniCheckRef,
+    KaniReport, VerdictCore, VerdictReason, VerdictStatus,
 };
 
 #[cfg(test)]

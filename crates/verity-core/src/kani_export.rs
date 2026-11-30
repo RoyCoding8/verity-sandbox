@@ -34,7 +34,7 @@ pub struct KaniExport {
 
 /// Scans `kani::cover!(...)` starting at the opening delimiter `(`, `[`, or `{`
 /// and returns `(optional_label, index_after_closing_delim)`.
-pub fn extract_cover_label(source: &str, open_pos: usize) -> (Option<String>, usize) {
+fn extract_cover_label(source: &str, open_pos: usize) -> (Option<String>, usize) {
     let bytes = source.as_bytes();
     let len = bytes.len();
     let mut i = open_pos + 1;
@@ -82,7 +82,7 @@ pub fn extract_cover_label(source: &str, open_pos: usize) -> (Option<String>, us
 }
 
 /// Returns true if a whitespace-stripped outer attribute body denotes a Kani proof harness.
-pub fn is_kani_proof_attr(compact: &str) -> bool {
+fn is_kani_proof_attr(compact: &str) -> bool {
     if compact == "kani::proof" {
         return true;
     }

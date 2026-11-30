@@ -420,10 +420,3 @@ pub fn can_approve_gate_core(
     }
     Ok(())
 }
-
-pub fn can_approve_gate(
-    hygiene: &HygieneReport,
-    verdict: &CheckerVerdict,
-) -> Result<(), GateError> {
-    can_approve_gate_core(hygiene.violations.len(), verdict.status)
-}

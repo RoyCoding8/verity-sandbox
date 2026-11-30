@@ -86,15 +86,6 @@ pub fn within_str(path: &str, prefix: &str) -> bool {
     within_bytes(path.as_bytes(), prefix.as_bytes())
 }
 
-/// Returns true if `path` equals `prefix` or sits directly beneath `prefix/`.
-#[cfg_attr(verus_only, verus_spec(result =>
-    ensures result == within_prefix(path_bytes(path), path_bytes(prefix)),
-    no_unwind
-))]
-pub fn within(path: &RelPath, prefix: &RelPath) -> bool {
-    within_str(path.as_str(), prefix.as_str())
-}
-
 #[cfg_attr(verus_only, verus_spec(result =>
     requires stable_path_view::<P>(),
     ensures result == matches_prefix(path.spec_bytes(), prefixes@),

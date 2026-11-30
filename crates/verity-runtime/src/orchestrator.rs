@@ -7,7 +7,10 @@ use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 use verity_core::git_parse::{decide_merge_action, normalize_branch_ref, MergeAction};
-use verity_core::{can_approve, CommitOid, GateError, RelPath, SpecDigest, TaskId};
+use verity_core::{
+    can_approve_with_digest, CommitOid, GateError, HandoffApprovalError, RelPath, SpecDigest,
+    TaskId,
+};
 
 pub use verity_core::handoff::{
     handoff_to_json, parse_handoff_json, parse_verdict_status, parse_verifier_kind,
@@ -116,14 +119,13 @@ pub fn approve_and_merge(
     let approved = SpecDigest::parse_hex(approved_digest)
         .map_err(|e| OrchestratorError::InvalidDigest(e.to_string()))?;
 
-    if record.handoff.spec_digest != approved {
-        return Err(OrchestratorError::DigestMismatch {
+    can_approve_with_digest(&record.handoff, &approved).map_err(|err| match err {
+        HandoffApprovalError::DigestMismatch => OrchestratorError::DigestMismatch {
             expected: record.handoff.spec_digest.to_hex(),
             actual: approved_digest.to_string(),
-        });
-    }
-
-    can_approve(&record.handoff).map_err(OrchestratorError::GateFailed)?;
+        },
+        HandoffApprovalError::Gate(err) => OrchestratorError::GateFailed(err),
+    })?;
 
     let target_ref = normalize_branch_ref(target_ref);
     if !run_git(repo_dir, &["check-ref-format", &target_ref])?
@@ -172,5 +174,101 @@ pub fn approve_and_merge(
             }
             Ok(MergeResult::Conflict { conflicted_paths })
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+    use verity_core::{build_spec_handoff, CheckerVerdict, VerdictStatus, VerifierKind};
+
+    #[test]
+    fn approve_and_merge_rejects_gate_failures_without_moving_target() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let repo =
+            std::env::temp_dir().join(format!("verity-approval-{}-{nonce}", std::process::id()));
+        fs::create_dir(&repo).unwrap();
+        for args in [
+            ["init", "-b", "main"].as_slice(),
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@local",
+                "commit",
+                "--allow-empty",
+                "--no-gpg-sign",
+                "-m",
+                "base",
+            ],
+        ] {
+            let output = run_git(&repo, args).unwrap();
+            assert!(
+                output.status.success(),
+                "{args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+
+        let target = "refs/heads/main";
+        let base = read_ref(&repo, target).unwrap().unwrap();
+        let tree = read_ref(&repo, "HEAD^{tree}").unwrap().unwrap();
+        let candidate = commit_tree(&repo, &tree, &[&base], "candidate").unwrap();
+        let task_id = TaskId::parse("reject-approval").unwrap();
+        let path = handoff_path_for(&repo, &task_id);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let write_handoff = |source: &str| {
+            let verifier = VerifierKind::RustKani;
+            let handoff = build_spec_handoff(
+                candidate.clone(),
+                &[(RelPath::parse("candidate.rs").unwrap(), source.into())],
+                verifier,
+                CheckerVerdict {
+                    status: VerdictStatus::Inconclusive,
+                    reason: "fixture".into(),
+                    checks_passed: 0,
+                    probes_satisfied: 0,
+                },
+                None,
+            );
+            let digest = handoff.spec_digest.to_hex();
+            fs::write(
+                &path,
+                handoff_to_json(&PersistedHandoff {
+                    task_id: task_id.clone(),
+                    base_commit: base.clone(),
+                    verifier,
+                    handoff,
+                }),
+            )
+            .unwrap();
+            digest
+        };
+        let assert_rejected = |approved: &str, expected: &str| {
+            let error = approve_and_merge(&repo, &task_id, target, approved).unwrap_err();
+            assert_eq!(error.to_string(), expected);
+            assert_eq!(read_ref(&repo, target).unwrap().as_ref(), Some(&base));
+        };
+
+        let dirty_digest = write_handoff("pub fn check() { kani::assume(false); }\n");
+        let wrong_digest = "f".repeat(64);
+        assert_rejected(
+            &wrong_digest,
+            &format!("approved digest mismatch: expected {dirty_digest}, got {wrong_digest}"),
+        );
+        assert_rejected(
+            &dirty_digest,
+            "gate failed: spec hygiene check failed with 1 violation(s)",
+        );
+        let clean_digest = write_handoff("pub fn check() {}\n");
+        assert_rejected(
+            &clean_digest,
+            "gate failed: machine checker verdict is Inconclusive, not Pass",
+        );
+        fs::remove_dir_all(&repo).unwrap();
     }
 }

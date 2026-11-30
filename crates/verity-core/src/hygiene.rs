@@ -411,13 +411,6 @@ fn split_lines_nonempty(text: &str) -> Vec<String> {
     lines
 }
 
-/// Strips Rust comments, string literals, and char literals while preserving
-/// 1-to-1 line numbering.
-pub fn scan_rust_lines(source: &str) -> Vec<String> {
-    let stripped = strip_rust_source(source, true);
-    split_lines_nonempty(&stripped)
-}
-
 /// Visits each token and its 1-based line number in comment- and literal-stripped
 /// Rust source in a single zero-allocation pass. Preserves `r#use`, `r#as`, and
 /// `r#self` so raw identifiers do not spoof Rust keywords and corrupt import state,
@@ -892,14 +885,6 @@ fn strip_lean_source(source: &str) -> String {
     out
 }
 
-/// Strips Lean 4 line comments (`--`), nested block comments (`/- ... -/`),
-/// char literals (`'...'`), and string literals (`"..."`) while preserving
-/// 1-to-1 line numbering.
-pub fn scan_lean_lines(source: &str) -> Vec<String> {
-    let stripped = strip_lean_source(source);
-    split_lines_nonempty(&stripped)
-}
-
 fn check_lean_banned_token(token: &str) -> Option<(&'static str, &'static str)> {
     match token {
         "sorry" => Some(("no-sorry", "proof contains sorry")),
@@ -1228,7 +1213,7 @@ std::include!(r#"nested/other.inc"#);
             "\"a\\\"\\\nb",
             "/- 界 -/",
         ] {
-            assert!(!scan_lean_lines(lean).is_empty(), "{lean:?}");
+            assert!(hygiene_lint_lean("p.lean", lean).is_clean(), "{lean:?}");
         }
 
         for tla in [
@@ -1250,7 +1235,7 @@ std::include!(r#"nested/other.inc"#);
             "\"a\\\"\\",
             "'a' '\\'' '\"'",
         ] {
-            assert!(!scan_rust_lines(rust).is_empty(), "{rust:?}");
+            assert!(hygiene_lint_rust("p.rs", rust).is_clean(), "{rust:?}");
         }
         assert_eq!(parse_rust_string_literal("r#\"界", 0), None);
         assert_eq!(parse_rust_string_literal("\"a\\", 0), None);
