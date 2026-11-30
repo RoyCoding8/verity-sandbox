@@ -326,13 +326,12 @@ pub fn run_selected_pi_prompt(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use verity_core::delegation::Execution;
 
-    #[cfg(unix)]
     fn test_execution() -> Execution {
         Execution {
             provider: "openai".into(),
@@ -343,7 +342,6 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
     fn selected_script(body: &str) -> String {
         format!(
             r#"read -r m
@@ -354,7 +352,6 @@ printf '%s\n' '{{"type":"response","id":"verity-state","success":true,"data":{{"
         )
     }
 
-    #[cfg(unix)]
     fn shell_config(cwd: PathBuf, script: &str) -> PiRpcConfig {
         PiRpcConfig {
             program: "/bin/sh".into(),
@@ -365,7 +362,6 @@ printf '%s\n' '{{"type":"response","id":"verity-state","success":true,"data":{{"
         }
     }
 
-    #[cfg(unix)]
     fn shell_prompt(body: &str) -> Result<PiPromptResult, PiRpcError> {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let seq = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -387,7 +383,6 @@ printf '%s\n' '{{"type":"response","id":"verity-state","success":true,"data":{{"
         res
     }
 
-    #[cfg(unix)]
     #[test]
     fn waits_for_settlement_after_retry() {
         let result = shell_prompt(
@@ -402,7 +397,6 @@ printf '%s\n' '{"type":"agent_settled","aborted":false}'"#,
         assert_eq!(result.final_text, "answer");
     }
 
-    #[cfg(unix)]
     #[test]
     fn propagates_matching_prompt_rejection() {
         let result = shell_prompt(
@@ -414,7 +408,6 @@ printf '%s\n' '{"type":"agent_end"}'"#,
         assert_eq!(result, Err(PiRpcError::Protocol("no model".into())));
     }
 
-    #[cfg(unix)]
     #[test]
     fn keeps_stdin_open_until_settled() {
         let result = shell_prompt(
@@ -426,7 +419,6 @@ read -r unexpected || printf '%s\n' '{"type":"error","error":"stdin closed early
         assert_eq!(result.final_text, "done");
     }
 
-    #[cfg(unix)]
     #[test]
     fn times_out_when_worker_does_not_read_prompt() {
         let dir = std::env::temp_dir().join(format!("verity-pirpc-to-{}", std::process::id()));
@@ -450,7 +442,6 @@ read -r unexpected || printf '%s\n' '{"type":"error","error":"stdin closed early
         assert!(started.elapsed() < Duration::from_secs(3));
     }
 
-    #[cfg(unix)]
     #[test]
     fn rejects_malformed_output_and_close_before_settlement() {
         for body in [
@@ -461,7 +452,6 @@ read -r unexpected || printf '%s\n' '{"type":"error","error":"stdin closed early
         }
     }
 
-    #[cfg(unix)]
     #[test]
     fn rejects_assistant_failure_at_settlement() {
         let result = shell_prompt(
@@ -473,7 +463,6 @@ printf '%s\n' '{"type":"agent_settled"}'"#,
         assert_eq!(result, Err(PiRpcError::Protocol("provider failed".into())));
     }
 
-    #[cfg(unix)]
     #[test]
     fn uses_final_assistant_message_when_no_text_was_streamed() {
         let result = shell_prompt(
