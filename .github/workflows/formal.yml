@@ -200,7 +200,7 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Select scope verification
+      - name: Select core verification
         id: affected
         env:
           EVENT_NAME: ${{ github.event_name }}
@@ -213,7 +213,7 @@ jobs:
             echo 'run=true' >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Install pinned Verus and prove the scope decision
+      - name: Install pinned Verus and prove core decisions
         if: steps.affected.outputs.run == 'true'
         run: |
           version=0.2026.11.22.1ce6a59

@@ -1,5 +1,8 @@
 use std::fmt;
+#[cfg(verus_only)]
+use vstd::prelude::*;
 
+#[cfg_attr(verus_only, verus_verify)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HygieneViolation {
     pub rule: String,
@@ -8,6 +11,7 @@ pub struct HygieneViolation {
     pub detail: String,
 }
 
+#[cfg_attr(verus_only, verus_verify)]
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct HygieneReport {
     pub violations: Vec<HygieneViolation>,
@@ -93,6 +97,7 @@ pub struct KaniReport {
     pub checks: Vec<KaniCheck>,
 }
 
+#[cfg_attr(verus_only, verus_verify)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VerdictStatus {
     Pass,
@@ -136,6 +141,7 @@ pub struct VerdictCore {
     pub probes_satisfied: usize,
 }
 
+#[cfg_attr(verus_only, verus_verify)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckerVerdict {
     pub status: VerdictStatus,
@@ -144,6 +150,7 @@ pub struct CheckerVerdict {
     pub probes_satisfied: usize,
 }
 
+#[cfg_attr(verus_only, verus_verify)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GateError {
     HygieneFailed(usize),
@@ -408,6 +415,16 @@ pub fn classify_kani_report(report: &KaniReport, expected_probes: &[&str]) -> Ch
 }
 
 /// Allocation-free core approval gate verified directly by Kani.
+#[cfg_attr(verus_only, verus_spec(result =>
+    ensures result == if hygiene_violations != 0 {
+        Err(GateError::HygieneFailed(hygiene_violations))
+    } else if verdict_status is Pass {
+        Ok(())
+    } else {
+        Err(GateError::VerdictNotPass(verdict_status))
+    },
+    no_unwind
+))]
 pub fn can_approve_gate_core(
     hygiene_violations: usize,
     verdict_status: VerdictStatus,
@@ -415,8 +432,8 @@ pub fn can_approve_gate_core(
     if hygiene_violations > 0 {
         return Err(GateError::HygieneFailed(hygiene_violations));
     }
-    if verdict_status != VerdictStatus::Pass {
-        return Err(GateError::VerdictNotPass(verdict_status));
+    match verdict_status {
+        VerdictStatus::Pass => Ok(()),
+        _ => Err(GateError::VerdictNotPass(verdict_status)),
     }
-    Ok(())
 }

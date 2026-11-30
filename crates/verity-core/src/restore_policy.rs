@@ -1,13 +1,33 @@
 //! Pure restore-policy helpers shared between the desktop snapshot engine and Kani proofs.
 
+#[cfg(verus_only)]
+use self::proof::{
+    checkpoint_law, eligible_checkpoint, entry_action_law, legacy_checkpoint, resolved_session,
+};
+#[cfg(verus_only)]
+use vstd::prelude::*;
+#[cfg(verus_only)]
+use vstd::string::StringSliceAdditionalSpecFns;
+#[cfg(verus_only)]
+pub(crate) mod proof;
+
+#[cfg_attr(verus_only, verus_verify)]
+const UNRESOLVED_IDS: [&str; 3] = ["default-session", "session-new", "session-revert"];
+
 /// Unresolved placeholder session IDs that must never own a revert/redo checkpoint.
-pub const UNRESOLVED_SESSION_IDS: &[&str] = &["default-session", "session-new", "session-revert"];
+pub const UNRESOLVED_SESSION_IDS: &[&str] = &UNRESOLVED_IDS;
 
 /// Returns `Some(trimmed)` if `session_id` represents a real resolved session identity,
 /// or `None` if it is empty/whitespace or one of the unresolved placeholder IDs.
+#[cfg_attr(verus_only, verus_spec(result =>
+    ensures match result {
+        Some(id) => resolved_session(session_id@) == Some(id@),
+        None => resolved_session(session_id@) is None,
+    },
+))]
 pub fn resolved_session_id(session_id: &str) -> Option<&str> {
     let trimmed = session_id.trim_ascii();
-    if trimmed.is_empty() || UNRESOLVED_SESSION_IDS.contains(&trimmed) {
+    if trimmed.is_empty() || UNRESOLVED_IDS.contains(&trimmed) {
         None
     } else {
         Some(trimmed)
@@ -15,6 +35,7 @@ pub fn resolved_session_id(session_id: &str) -> Option<&str> {
 }
 
 /// Git diff-tree status class for a path changed between a target snapshot and the current tree.
+#[cfg_attr(verus_only, verus_verify)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RestoreDiffStatus {
     Added,
@@ -24,6 +45,7 @@ pub enum RestoreDiffStatus {
 }
 
 /// Action required to restore a single path to its state in the target snapshot tree.
+#[cfg_attr(verus_only, verus_verify)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RestoreEntryAction {
     RemoveOnly,
@@ -33,6 +55,10 @@ pub enum RestoreEntryAction {
 
 /// Classifies the filesystem restore action for a diff entry given whether the path exists
 /// as a blob in the target snapshot tree.
+#[cfg_attr(verus_only, verus_spec(action =>
+    ensures entry_action_law(status, in_target_tree, action),
+    no_unwind
+))]
 pub fn classify_restore_entry(
     status: RestoreDiffStatus,
     in_target_tree: bool,
@@ -50,6 +76,7 @@ pub fn classify_restore_entry(
 }
 
 /// Result of selecting a checkpoint candidate for a target Pi entry within a session lineage.
+#[cfg_attr(verus_only, verus_verify)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CheckpointMatch {
     Matched(usize),
@@ -58,6 +85,7 @@ pub enum CheckpointMatch {
 }
 
 /// Minimal metadata for a stored turn checkpoint used during lineage matching.
+#[cfg_attr(verus_only, verus_verify)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CheckpointCandidate<'a> {
     pub session_id: &'a str,
@@ -69,6 +97,9 @@ pub struct CheckpointCandidate<'a> {
 ///
 /// Rejects legacy `turn-<digits>` entry IDs, invalid tree OIDs, and unresolved session IDs,
 /// and returns [`CheckpointMatch::Ambiguous`] if multiple valid in-lineage candidates match.
+#[cfg_attr(verus_only, verus_spec(result =>
+    ensures checkpoint_law(candidates@, lineage_session_ids@, target_entry_id, result),
+))]
 pub fn select_checkpoint_index(
     candidates: &[CheckpointCandidate<'_>],
     lineage_session_ids: &[&str],
@@ -79,16 +110,31 @@ pub fn select_checkpoint_index(
     }
     let mut matched: Option<usize> = None;
     let mut idx = 0usize;
+    #[cfg_attr(verus_only, verus_spec(
+        invariant
+            idx <= candidates@.len(),
+            target_entry_id@.len() != 0,
+            !legacy_checkpoint(target_entry_id.spec_bytes()),
+            match matched {
+                Some(i) => i < idx && eligible_checkpoint(
+                    candidates@[i as int], lineage_session_ids@, target_entry_id,
+                ),
+                None => true,
+            },
+            forall|i: int| 0 <= i < idx &&
+                #[trigger] eligible_checkpoint(candidates@[i], lineage_session_ids@, target_entry_id)
+                ==> matched == Some(i as usize),
+        decreases candidates@.len() - idx,
+    ))]
     while idx < candidates.len() {
-        let candidate = &candidates[idx];
-        let in_lineage = resolved_session_id(candidate.session_id)
-            .is_some_and(|sid| lineage_session_ids.contains(&sid));
-        if candidate.valid_tree_oid
-            && in_lineage
-            && !is_legacy_checkpoint(candidate.entry_id)
-            && candidate.entry_id == target_entry_id
-        {
-            if matched.is_some() {
+        if matches_checkpoint(&candidates[idx], lineage_session_ids, target_entry_id) {
+            if let Some(previous) = matched {
+                #[cfg(verus_only)]
+                proof! {
+                    assert(previous < idx);
+                    assert(eligible_checkpoint(candidates@[idx as int], lineage_session_ids@, target_entry_id));
+                }
+                let _ = previous;
                 return CheckpointMatch::Ambiguous;
             }
             matched = Some(idx);
@@ -99,6 +145,20 @@ pub fn select_checkpoint_index(
         Some(i) => CheckpointMatch::Matched(i),
         None => CheckpointMatch::None,
     }
+}
+
+#[cfg_attr(verus_only, verus_spec(result =>
+    ensures result == eligible_checkpoint(*candidate, lineage@, target),
+))]
+fn matches_checkpoint(candidate: &CheckpointCandidate<'_>, lineage: &[&str], target: &str) -> bool {
+    let in_lineage = match resolved_session_id(candidate.session_id) {
+        Some(session) => lineage.contains(&session),
+        None => false,
+    };
+    candidate.valid_tree_oid
+        && in_lineage
+        && !is_legacy_checkpoint(candidate.entry_id)
+        && candidate.entry_id == target
 }
 
 /// Collects all strict ancestor directory paths of `rel_path`, splitting on both `/` and `\`
@@ -187,10 +247,46 @@ pub fn paths_overlap_bytes(a: &[u8], b: &[u8]) -> bool {
 }
 
 /// Returns `true` iff `entry_id` uses the legacy ordinal format `turn-<digits>`.
+#[cfg_attr(verus_only, verus_spec(result =>
+    ensures result == legacy_checkpoint(entry_id.spec_bytes()),
+))]
 pub fn is_legacy_checkpoint(entry_id: &str) -> bool {
-    entry_id
-        .strip_prefix("turn-")
-        .is_some_and(|number| !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()))
+    let bytes = entry_id.as_bytes();
+    if bytes.len() <= 5
+        || bytes[0] != b't'
+        || bytes[1] != b'u'
+        || bytes[2] != b'r'
+        || bytes[3] != b'n'
+        || bytes[4] != b'-'
+    {
+        return false;
+    }
+    let mut index = 5;
+    #[cfg_attr(verus_only, verus_spec(
+        invariant
+            bytes@ == entry_id.spec_bytes(),
+            5 <= index <= bytes@.len(),
+            bytes@.len() > 5,
+            bytes@[0] == b't',
+            bytes@[1] == b'u',
+            bytes@[2] == b'r',
+            bytes@[3] == b'n',
+            bytes@[4] == b'-',
+            forall|i: int| 5 <= i < index ==> b'0' <= #[trigger] bytes@[i] <= b'9',
+        decreases bytes@.len() - index,
+    ))]
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if !byte.is_ascii_digit() {
+            #[cfg(verus_only)]
+            proof! {
+                assert(!(b'0' <= bytes@[index as int] <= b'9'));
+            }
+            return false;
+        }
+        index += 1;
+    }
+    true
 }
 
 #[cfg(test)]
