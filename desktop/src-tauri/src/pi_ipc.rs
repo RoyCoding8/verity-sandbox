@@ -8,7 +8,7 @@ use crate::projects::{
     default_pi_sessions_root, default_projects_store_path, default_session_meta_path,
     delete_session_file_with_root, load_archived_session_ids_from, load_or_init_projects,
     merge_live_and_disk_sessions, project_from_path, scan_project_sessions_with_archived,
-    set_session_archived_at, ProjectRegistry,
+    set_session_archived_at, try_load_archived_session_ids_from, ProjectRegistry,
 };
 pub use crate::projects::{PiProject, PiSessionSummary};
 use crate::providers::{
@@ -1930,7 +1930,7 @@ impl PiAppState {
         let _workspace = self.lock_workspace();
         let session_id = require_non_empty("sessionId", &session_id)?;
         let (projects, active_project) = self.snapshot_projects();
-        let archived_ids = load_archived_session_ids_from(&self.inner.session_meta_path);
+        let archived_ids = try_load_archived_session_ids_from(&self.inner.session_meta_path)?;
         let disk_sessions = self.scan_all_project_sessions(&projects, &archived_ids);
 
         let target_disk = disk_sessions.iter().find(|s| s.id == session_id);
@@ -2511,7 +2511,7 @@ impl PiAppState {
 
     pub fn list_checkpoints(&self) -> Result<Vec<TurnCheckpointView>, String> {
         let project_dir = self.project_path();
-        let store = load_checkpoint_store(&project_dir);
+        let store = load_checkpoint_store(&project_dir)?;
         let active_session = self
             .inner
             .active_session_id
@@ -2550,6 +2550,10 @@ impl PiAppState {
         let entry_id = require_non_empty("entryId", &entry_id)?;
         let _workspace = self.lock_workspace();
         self.require_idle_supervisor()?;
+        let project_dir = self.project_path();
+        let checkpoint_store = revert_code
+            .then(|| load_checkpoint_store(&project_dir))
+            .transpose()?;
         let sup = self.ensure_supervisor_with_sink(Arc::clone(&event_sink))?;
 
         let session_id = self
@@ -2619,18 +2623,15 @@ impl PiAppState {
             ));
         };
 
-        let project_dir = self.project_path();
-
         let pending_code_outcome = if let (
-            true,
+            Some(store),
             RevertTargetPlan::Fork {
                 target_entry_id,
                 target_preview,
                 ..
             },
-        ) = (revert_code, &plan)
+        ) = (checkpoint_store, &plan)
         {
-            let store = load_checkpoint_store(&project_dir);
             let lineage = self.session_lineage(&project_dir, session_id.as_deref());
             let preview = target_preview
                 .as_deref()
@@ -3794,7 +3795,10 @@ lines.on("line", (line) => {
                     fs::read_to_string(env.project.join("z.txt")).unwrap(),
                     if stale { "Checkpoint\n" } else { "Before\n" }
                 );
-                assert!(load_checkpoint_store(&env.project).last_redo.is_none());
+                assert!(load_checkpoint_store(&env.project)
+                    .unwrap()
+                    .last_redo
+                    .is_none());
                 observe(if stale {
                     "CompensationStale"
                 } else {
@@ -3812,11 +3816,17 @@ lines.on("line", (line) => {
                         .code_revert_note
                         .unwrap()
                         .contains("failed to write temp checkpoints file"));
-                    assert!(load_checkpoint_store(&env.project).last_redo.is_none());
+                    assert!(load_checkpoint_store(&env.project)
+                        .unwrap()
+                        .last_redo
+                        .is_none());
                     observe("RedoSaveFailed");
                 } else {
                     assert!(reverted.can_redo);
-                    let persisted = load_checkpoint_store(&env.project).last_redo.unwrap();
+                    let persisted = load_checkpoint_store(&env.project)
+                        .unwrap()
+                        .last_redo
+                        .unwrap();
                     assert_eq!(persisted.session_id.as_deref(), Some("Child"));
                     assert_eq!(persisted.target_tree_oid.as_deref(), Some(target.as_str()));
                     assert_eq!(persisted.redo_tree_oid, before);
@@ -3840,7 +3850,10 @@ lines.on("line", (line) => {
                             "{err}"
                         );
                         assert_eq!(
-                            load_checkpoint_store(&env.project).last_redo.as_ref(),
+                            load_checkpoint_store(&env.project)
+                                .unwrap()
+                                .last_redo
+                                .as_ref(),
                             Some(&persisted)
                         );
                         observe("RedoClearFailed");
@@ -3855,7 +3868,10 @@ lines.on("line", (line) => {
                             ["a.txt", "z.txt"]
                         );
                         assert_eq!(env.capture(), before);
-                        assert!(load_checkpoint_store(&env.project).last_redo.is_none());
+                        assert!(load_checkpoint_store(&env.project)
+                            .unwrap()
+                            .last_redo
+                            .is_none());
                         observe("RedoCleared");
                         assert!(state
                             .redo_revert_with_sink()
@@ -6249,7 +6265,7 @@ done
         assert!(ambiguous.contains("Unable to resolve entry ID"));
         assert_eq!(fs::read_to_string(&code_file).unwrap(), "child-after\n");
 
-        let project_store = crate::snapshots::load_checkpoint_store(&project_dir);
+        let project_store = crate::snapshots::load_checkpoint_store(&project_dir).unwrap();
         let mut legacy = project_store.clone();
         for (index, checkpoint) in legacy.checkpoints.iter_mut().enumerate() {
             if matches!(checkpoint.entry_id.as_str(), "u-1" | "u-child") {

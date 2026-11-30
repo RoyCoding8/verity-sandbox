@@ -1,4 +1,4 @@
-use crate::fs_util::{atomic_write_bytes_with_tmp, default_verity_home};
+use crate::fs_util::{atomic_write_bytes_with_tmp, default_verity_home, read_json_or_default};
 use crate::projects::normalize_project_path;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -716,21 +716,15 @@ fn now_epoch_secs_string() -> String {
 }
 
 fn load_checkpoint_store_unlocked(project_dir: &Path) -> Result<CheckpointStore, String> {
-    let path = checkpoints_path_for_project(project_dir);
-    match fs::read_to_string(&path) {
-        Ok(raw) => serde_json::from_str(&raw)
-            .map_err(|e| format!("failed to parse checkpoints file {}: {e}", path.display())),
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(CheckpointStore::default()),
-        Err(e) => Err(format!(
-            "failed to read checkpoints file {}: {e}",
-            path.display()
-        )),
-    }
+    read_json_or_default(
+        &checkpoints_path_for_project(project_dir),
+        "checkpoints file",
+    )
 }
 
-pub fn load_checkpoint_store(project_dir: &Path) -> CheckpointStore {
+pub fn load_checkpoint_store(project_dir: &Path) -> Result<CheckpointStore, String> {
     let _guard = SNAPSHOT_GIT_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-    load_checkpoint_store_unlocked(project_dir).unwrap_or_default()
+    load_checkpoint_store_unlocked(project_dir)
 }
 
 pub fn save_checkpoint_store(project_dir: &Path, store: &CheckpointStore) -> Result<(), String> {
@@ -976,7 +970,7 @@ pub(crate) mod tests {
             [read("a.txt"), read("z.txt")],
             read("sibling.txt"),
             session.into(),
-            load_checkpoint_store(project).last_redo.is_some(),
+            load_checkpoint_store(project).unwrap().last_redo.is_some(),
         )
     }
 
@@ -1334,7 +1328,10 @@ pub(crate) mod tests {
             .unwrap_err()
             .contains("stale redo"));
         assert_eq!(env.read("affected.txt"), "v3-later");
-        assert!(load_checkpoint_store(&env.project).last_redo.is_some());
+        assert!(load_checkpoint_store(&env.project)
+            .unwrap()
+            .last_redo
+            .is_some());
 
         env.write("affected.txt", "v1");
         env.write("unrelated.txt", "u2-unrelated");
@@ -1344,7 +1341,10 @@ pub(crate) mod tests {
         );
         assert_eq!(env.read("affected.txt"), "v2");
         assert_eq!(env.read("unrelated.txt"), "u2-unrelated");
-        assert!(load_checkpoint_store(&env.project).last_redo.is_none());
+        assert!(load_checkpoint_store(&env.project)
+            .unwrap()
+            .last_redo
+            .is_none());
     }
 
     #[test]
@@ -1423,6 +1423,63 @@ pub(crate) mod tests {
         assert!(cmd
             .get_envs()
             .any(|(k, v)| k == "GIT_TERMINAL_PROMPT" && v == Some(std::ffi::OsStr::new("0"))));
+    }
+
+    #[test]
+    fn revert_with_code_rejects_malformed_checkpoints_and_accepts_missing_checkpoints() {
+        use crate::pi_ipc::PiAppState;
+        use crate::pi_session::{EventSink, PiSessionConfig};
+        use std::sync::Arc;
+
+        let env = TestEnv::new("revert-checkpoints", false);
+        let path = checkpoints_path_for_project(&env.project);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let corrupt = b"{malformed checkpoints";
+        fs::write(&path, corrupt).unwrap();
+
+        let script = r#"
+const replies = {
+  get_state: { id: "original-chat" },
+  get_fork_messages: { messages: [{ entryId: "u-1", role: "user", preview: "Hello" }] },
+  fork: { id: "forked-chat", messages: [] },
+};
+require("node:readline").createInterface({ input: process.stdin }).on("line", (line) => {
+  const { id, type } = JSON.parse(line);
+  console.log(JSON.stringify({ id, type: "response", command: type, success: true, data: replies[type] }));
+});
+"#;
+        let state = PiAppState::with_config(
+            env.project.clone(),
+            env.root.join("providers.json"),
+            PiSessionConfig {
+                program: "node".into(),
+                args: vec!["-e".into(), script.into()],
+                cwd: env.project.clone(),
+                env: Vec::new(),
+                command_timeout: Duration::from_secs(5),
+                no_session: false,
+            },
+        );
+        let sink: EventSink = Arc::new(|_| {});
+        let revert =
+            || state.revert_turn_with_sink(Arc::clone(&sink), "u-1".into(), true, None, None);
+
+        let error = revert().unwrap_err();
+        assert!(
+            error.contains("failed to parse checkpoints file"),
+            "{error}"
+        );
+        assert_eq!(fs::read(&path).unwrap(), corrupt);
+
+        fs::remove_file(&path).unwrap();
+        let result = revert().unwrap();
+        assert_eq!(result.session.id, "forked-chat");
+        assert!(!result.code_reverted);
+        assert_eq!(
+            result.code_revert_note.as_deref(),
+            Some("No code snapshot was recorded for this turn.")
+        );
+        state.shutdown();
     }
 
     #[test]

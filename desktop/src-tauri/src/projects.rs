@@ -1,13 +1,13 @@
-use crate::fs_util::atomic_write_bytes;
 pub use crate::fs_util::default_verity_home;
+use crate::fs_util::{atomic_write_bytes, read_json_or_default};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::env;
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, ErrorKind};
+use std::io::{self, BufRead, BufReader, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::UNIX_EPOCH;
+use std::time::{SystemTime, UNIX_EPOCH};
 use verity_core::json::{parse_json, JsonValue};
 
 static PROJECTS_WRITE_LOCK: Mutex<()> = Mutex::new(());
@@ -71,25 +71,22 @@ pub fn default_session_meta_path() -> PathBuf {
 
 /// Loads archived session IDs from an explicit `session-meta.json` path.
 pub fn load_archived_session_ids_from(meta_path: &Path) -> HashSet<String> {
-    if !meta_path.exists() {
-        return HashSet::new();
-    }
-    let Ok(raw) = fs::read_to_string(meta_path) else {
-        return HashSet::new();
-    };
-    if raw.trim().is_empty() {
-        return HashSet::new();
-    }
-    serde_json::from_str::<SessionMetaStore>(&raw)
-        .map(|store| {
-            store
-                .archived_session_ids
-                .into_iter()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect()
-        })
-        .unwrap_or_default()
+    try_load_archived_session_ids_from(meta_path).unwrap_or_else(|err| {
+        eprintln!("{err}");
+        HashSet::new()
+    })
+}
+
+pub(crate) fn try_load_archived_session_ids_from(
+    meta_path: &Path,
+) -> Result<HashSet<String>, String> {
+    let store: SessionMetaStore = read_json_or_default(meta_path, "session meta")?;
+    Ok(store
+        .archived_session_ids
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect())
 }
 
 /// Atomically updates the archived flag for `session_id` at an explicit `session-meta.json` path.
@@ -106,7 +103,7 @@ pub fn set_session_archived_at(
         .lock()
         .expect("session meta write lock poisoned");
 
-    let mut set = load_archived_session_ids_from(meta_path);
+    let mut set = try_load_archived_session_ids_from(meta_path)?;
     if archived {
         set.insert(sid.to_string());
     } else {
@@ -282,16 +279,7 @@ pub fn project_from_path(path: &Path) -> PiProject {
 impl ProjectRegistry {
     /// Loads a `ProjectRegistry` from disk, returning default empty registry if file does not exist.
     pub fn load(store_path: &Path) -> Result<Self, String> {
-        if !store_path.exists() {
-            return Ok(Self::default());
-        }
-        let raw = fs::read_to_string(store_path)
-            .map_err(|e| format!("failed to read projects store: {}", e))?;
-        if raw.trim().is_empty() {
-            return Ok(Self::default());
-        }
-        serde_json::from_str::<Self>(&raw)
-            .map_err(|e| format!("failed to parse projects store: {}", e))
+        read_json_or_default(store_path, "projects store")
     }
 
     /// Atomically persists the project registry to disk.
@@ -299,6 +287,11 @@ impl ProjectRegistry {
         let _guard = PROJECTS_WRITE_LOCK
             .lock()
             .expect("projects write lock poisoned");
+        Self::load(store_path)?;
+        self.save_atomic_unlocked(store_path)
+    }
+
+    fn save_atomic_unlocked(&self, store_path: &Path) -> Result<(), String> {
         let json = serde_json::to_string_pretty(self)
             .map_err(|e| format!("failed to serialize projects store: {}", e))?;
         atomic_write_bytes(store_path, json.as_bytes(), false)
@@ -380,9 +373,56 @@ impl ProjectRegistry {
     }
 }
 
-/// Loads the project registry from `store_path`, or initializes it with `default_cwd` if empty/missing.
+fn quarantine_projects_store(store_path: &Path) -> io::Result<PathBuf> {
+    let file_type = fs::symlink_metadata(store_path)?.file_type();
+    if !file_type.is_file() && !file_type.is_symlink() {
+        return Err(io::Error::other("projects store is not a file"));
+    }
+    let mut timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    loop {
+        let mut name = store_path.as_os_str().to_os_string();
+        name.push(format!(".corrupt-{timestamp}"));
+        let backup = PathBuf::from(name);
+        match fs::symlink_metadata(&backup) {
+            Ok(_) => timestamp += 1,
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                fs::rename(store_path, &backup)?;
+                return Ok(backup);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+/// Loads the project registry, using `default_cwd` when no projects can be loaded.
 pub fn load_or_init_projects(store_path: &Path, default_cwd: &Path) -> ProjectRegistry {
-    let mut registry = ProjectRegistry::load(store_path).unwrap_or_default();
+    let _guard = PROJECTS_WRITE_LOCK
+        .lock()
+        .expect("projects write lock poisoned");
+    let (mut registry, can_save) = match ProjectRegistry::load(store_path) {
+        Ok(registry) => (registry, true),
+        Err(err) => {
+            let can_save = match quarantine_projects_store(store_path) {
+                Ok(backup) => {
+                    eprintln!(
+                        "Warning: {err}. Preserved the projects store at {}.",
+                        backup.display()
+                    );
+                    true
+                }
+                Err(backup_err) => {
+                    eprintln!(
+                        "Warning: {err}. Could not preserve the projects store: {backup_err}"
+                    );
+                    false
+                }
+            };
+            (ProjectRegistry::default(), can_save)
+        }
+    };
 
     // Deduplicate any stale duplicate entries while preserving order.
     let mut seen = HashSet::new();
@@ -394,11 +434,8 @@ pub fn load_or_init_projects(store_path: &Path, default_cwd: &Path) -> ProjectRe
     });
 
     if registry.projects.is_empty() {
-        let initial = project_from_path(default_cwd);
-        registry.active_project_path = Some(initial.path.clone());
-        registry.projects.push(initial);
-        let _ = registry.save_atomic(store_path);
-        return registry;
+        registry.projects.push(project_from_path(default_cwd));
+        registry.active_project_path = None;
     }
 
     let has_valid_active = registry
@@ -407,7 +444,11 @@ pub fn load_or_init_projects(store_path: &Path, default_cwd: &Path) -> ProjectRe
         .is_some_and(|active| registry.projects.iter().any(|p| p.path == active));
     if !has_valid_active {
         registry.active_project_path = registry.projects.first().map(|p| p.path.clone());
-        let _ = registry.save_atomic(store_path);
+        if can_save {
+            if let Err(err) = registry.save_atomic_unlocked(store_path) {
+                eprintln!("Warning: {err}");
+            }
+        }
     }
 
     registry
@@ -667,7 +708,6 @@ pub fn merge_live_and_disk_sessions(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::SystemTime;
 
     fn unique_temp_dir(label: &str) -> PathBuf {
         let nanos = SystemTime::now()
@@ -682,6 +722,59 @@ mod tests {
         ));
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn startup_preserves_malformed_projects_and_initializes_missing_projects() {
+        let root = unique_temp_dir("registry-recovery");
+        let project = root.join("default-project");
+        fs::create_dir_all(&project).unwrap();
+        let store_path = root.join("projects.json");
+
+        let missing = load_or_init_projects(&store_path, &project);
+        assert_eq!(missing.projects.len(), 1);
+        assert_eq!(missing.active_project().unwrap().name, "default-project");
+        assert_eq!(ProjectRegistry::load(&store_path).unwrap(), missing);
+
+        let corrupt = b"{malformed projects";
+        fs::write(&store_path, corrupt).unwrap();
+        let recovered = load_or_init_projects(&store_path, &project);
+        assert_eq!(recovered, missing);
+        assert_eq!(ProjectRegistry::load(&store_path).unwrap(), missing);
+
+        let backups: Vec<_> = fs::read_dir(&root)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                path.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .strip_prefix("projects.json.corrupt-")
+                    .is_some_and(|suffix| suffix.parse::<u128>().is_ok())
+            })
+            .collect();
+        assert_eq!(backups.len(), 1);
+        assert_eq!(fs::read(&backups[0]).unwrap(), corrupt);
+
+        fs::write(&store_path, corrupt).unwrap();
+        assert!(recovered.save_atomic(&store_path).is_err());
+        assert_eq!(fs::read(&store_path).unwrap(), corrupt);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn archive_update_preserves_malformed_session_metadata() {
+        let root = unique_temp_dir("corrupt-session-meta");
+        let meta_path = root.join("session-meta.json");
+        let corrupt = b"{malformed session meta";
+        fs::write(&meta_path, corrupt).unwrap();
+
+        let error = set_session_archived_at(&meta_path, "session-a", true).unwrap_err();
+        assert!(error.contains("failed to parse session meta"), "{error}");
+        assert_eq!(fs::read(&meta_path).unwrap(), corrupt);
+
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
