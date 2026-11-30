@@ -1198,6 +1198,18 @@ pub type ReloadHook = Arc<dyn Fn() + Send + Sync>;
 type PendingMap = HashMap<RequestId, mpsc::Sender<Result<PiRpcResponse, PiSessionError>>>;
 type StdinSender = Mutex<Option<mpsc::Sender<(String, mpsc::Sender<io::Result<()>>)>>>;
 
+fn queue_jsonl(stdin: &StdinSender, line: String) -> io::Result<mpsc::Receiver<io::Result<()>>> {
+    let (done, completion) = mpsc::channel();
+    stdin
+        .lock()
+        .expect("stdin lock poisoned")
+        .as_ref()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "Pi stdin closed"))?
+        .send((line, done))
+        .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "Pi stdin writer stopped"))?;
+    Ok(completion)
+}
+
 fn close_transport(
     child: &Mutex<Option<ProcessTree>>,
     stdin: &StdinSender,
@@ -1461,11 +1473,29 @@ impl PiSessionSupervisor {
                                     }
                                 }
                                 PiUiEvent::ExtensionUiRequest { .. } => {
-                                    if let Ok(dlg) = parse_extension_ui_request(&val) {
-                                        let mut tracker =
-                                            r_ext_ui.lock().expect("extension_ui lock poisoned");
-                                        let _ = tracker.register(dlg);
+                                    let state = *r_shutdown.lock().expect("shutdown lock poisoned");
+                                    match state {
+                                        ShutdownState::Running => {
+                                            if let Ok(dlg) = parse_extension_ui_request(&val) {
+                                                let _ = r_ext_ui
+                                                    .lock()
+                                                    .expect("extension_ui lock poisoned")
+                                                    .register(dlg);
+                                            }
+                                            r_sink(event);
+                                        }
+                                        ShutdownState::Draining => {
+                                            if let Ok(dlg) = parse_extension_ui_request(&val) {
+                                                let response = ExtensionUiResponse {
+                                                    id: dlg.id,
+                                                    answer: ExtensionUiAnswer::Cancelled,
+                                                };
+                                                let _ = queue_jsonl(&r_stdin, response.to_jsonl());
+                                            }
+                                        }
+                                        ShutdownState::Stopped => {}
                                     }
+                                    continue;
                                 }
                                 _ => {}
                             }
@@ -1741,7 +1771,14 @@ impl PiSessionSupervisor {
     /// Sends any of the 24 typed Pi RPC commands, enforcing `verity_core::session::transition_session`
     /// and awaiting the correlated RPC response (except `extension_ui_response`, which is fire-and-forget).
     pub fn send_command(&self, cmd: PiRpcCommand) -> Result<Option<PiRpcResponse>, PiSessionError> {
-        if *self.shutdown_state.lock().expect("shutdown lock poisoned") != ShutdownState::Running {
+        let state = self.shutdown_status();
+        let cancels_dialog = matches!(
+            &cmd,
+            PiRpcCommand::ExtensionUiResponse(response)
+                if response.answer == ExtensionUiAnswer::Cancelled
+        );
+        if state != ShutdownState::Running && !(state == ShutdownState::Draining && cancels_dialog)
+        {
             if matches!(cmd, PiRpcCommand::Abort) {
                 self.force_abort_recovery()?;
                 return Ok(Some(PiRpcResponse {
@@ -2199,7 +2236,10 @@ impl PiSessionSupervisor {
             .expect("delegation lock poisoned")
             .is_empty()
         {
-            let _ = self.queue_jsonl(PiRpcCommand::Abort.to_jsonl(&self.allocate_request_id()));
+            let _ = queue_jsonl(
+                &self.stdin,
+                PiRpcCommand::Abort.to_jsonl(&self.allocate_request_id()),
+            );
         }
         let started = Instant::now();
         // Give the first pass time to send cancellation markers even when the drain
@@ -2301,18 +2341,6 @@ impl PiSessionSupervisor {
         RequestId(format!("req-{}", n))
     }
 
-    fn queue_jsonl(&self, line: String) -> io::Result<mpsc::Receiver<io::Result<()>>> {
-        let (done, completion) = mpsc::channel();
-        self.stdin
-            .lock()
-            .expect("stdin lock poisoned")
-            .as_ref()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "Pi stdin closed"))?
-            .send((line, done))
-            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "Pi stdin writer stopped"))?;
-        Ok(completion)
-    }
-
     fn write_jsonl_until(&self, line: String, deadline: Instant) -> io::Result<()> {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
@@ -2321,7 +2349,7 @@ impl PiSessionSupervisor {
                 "Pi stdin write timed out",
             ));
         }
-        self.queue_jsonl(line)?
+        queue_jsonl(&self.stdin, line)?
             .recv_timeout(deadline.saturating_duration_since(Instant::now()))
             .map_err(|error| match error {
                 mpsc::RecvTimeoutError::Timeout => {
@@ -2928,6 +2956,96 @@ exit 1
             assert!(sup.stderr_handle.lock().unwrap().is_none());
             assert!(sup.delegations.lock().unwrap().is_empty());
             std::fs::remove_dir_all(repo).unwrap();
+        }
+    }
+
+    #[test]
+    fn cancelled_switch_cancels_blocking_dialogs_from_retained_draining_pi() {
+        let repo = delegation_test_repo();
+        write_delegation_test_result(&repo, "completed");
+        let active = repo.join(".git/verity-delegations/fixture/active");
+        std::fs::write(&active, "fixture controller").unwrap();
+        let script = r#"
+const fs = require("node:fs");
+const send = (event) => process.stdout.write(JSON.stringify(event) + "\n");
+const confirm = (id) => send({type:"extension_ui_request", id, method:"confirm", title:"Continue?"});
+let promptedDuringDrain = false;
+require("node:readline").createInterface({input:process.stdin}).on("line", (line) => {
+  const request = JSON.parse(line);
+  switch (request.type) {
+    case "get_state":
+      confirm("visible");
+      break;
+    case "new_session":
+      send({type:"tool_execution_start", toolCallId:"tc", toolName:"verity_delegate", args:{repo_path:".", task_id:"fixture"}});
+      send({type:"tool_execution_end", toolCallId:"tc", toolName:"verity_delegate", isError:true});
+      send({type:"agent_end"});
+      break;
+    case "abort":
+      if (!promptedDuringDrain) {
+        promptedDuringDrain = true;
+        confirm("suppressed");
+      }
+      return;
+    case "extension_ui_response":
+      fs.writeFileSync(request.id + ".json", line);
+      return;
+  }
+  send({type:"response", id:request.id, command:request.type, success:true,
+    data:request.type === "new_session" ? {cancelled:true} : {}});
+});
+"#;
+        let config = PiSessionConfig {
+            program: "node".into(),
+            args: vec!["-e".into(), script.into()],
+            cwd: repo.clone(),
+            env: vec![],
+            command_timeout: Duration::from_secs(5),
+            no_session: false,
+        };
+        let (dialogs, shown) = mpsc::channel();
+        let sink: EventSink = Arc::new(move |event| {
+            if matches!(event, PiUiEvent::ExtensionUiRequest { .. }) {
+                let _ = dialogs.send(());
+            }
+        });
+        let supervisor = PiSessionSupervisor::spawn(config, sink, Arc::new(|| {})).unwrap();
+        supervisor.get_state().unwrap();
+        shown.recv_timeout(Duration::from_secs(2)).unwrap();
+        let switched = supervisor.new_session(None).unwrap();
+        assert_eq!(switched.data_json.as_deref(), Some(r#"{"cancelled":true}"#));
+        supervisor.shutdown_until(Instant::now());
+        assert!(supervisor.shutdown_status() == ShutdownState::Draining);
+
+        let visible = DialogId::parse("visible").unwrap();
+        let rejected =
+            supervisor.extension_ui_response(&visible, ExtensionUiAnswer::Confirmed(true));
+        let allowed = supervisor.extension_ui_response(&visible, ExtensionUiAnswer::Cancelled);
+        let until = Instant::now() + Duration::from_secs(3);
+        let received = ["suppressed", "visible"].map(|id| loop {
+            let response = std::fs::read_to_string(repo.join(format!("{id}.json")))
+                .ok()
+                .and_then(|line| serde_json::from_str::<serde_json::Value>(&line).ok());
+            if response.is_some() || Instant::now() >= until {
+                break response;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        });
+        std::fs::remove_file(active).unwrap();
+        supervisor.shutdown_until(Instant::now() + Duration::from_secs(2));
+        std::fs::remove_dir_all(repo).unwrap();
+
+        assert_eq!(rejected, Err(PiSessionError::AlreadyShutdown));
+        assert_eq!(allowed.unwrap().answer, ExtensionUiAnswer::Cancelled);
+        assert!(shown.try_recv().is_err(), "draining dialog was forwarded");
+        for (id, response) in ["suppressed", "visible"].into_iter().zip(received) {
+            assert_eq!(
+                response,
+                Some(
+                    serde_json::json!({"type":"extension_ui_response", "id":id, "cancelled":true})
+                ),
+                "Pi did not receive cancellation for {id}",
+            );
         }
     }
 
