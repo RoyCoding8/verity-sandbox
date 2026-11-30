@@ -48,7 +48,6 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Run Clippy
-        if: matrix.os == 'ubuntu-latest'
         run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Run workspace tests
