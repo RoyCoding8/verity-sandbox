@@ -100,6 +100,7 @@ export interface PiWorkspaceState {
   readonly draft: string;
   readonly attachments: readonly PendingAttachment[];
   readonly recall: ComposerRecallState;
+  readonly composerEdit: number;
   readonly modal: ActiveModal;
   readonly extensionDialogs: readonly QueuedExtensionDialog[];
   readonly extensionSnackbars: readonly ExtensionSnackbar[];
@@ -439,6 +440,7 @@ export function createInitialPiState(): PiWorkspaceState {
     draft: "",
     attachments: [],
     recall: { history: [], index: null, draftSnapshot: "" },
+    composerEdit: 0,
     modal: { kind: "none" },
     extensionDialogs: [],
     extensionSnackbars: [],
@@ -526,6 +528,7 @@ export type PiAction =
   | { readonly type: "clear_composer" }
   | {
       readonly type: "restore_composer";
+      readonly composerEdit: number;
       readonly draft: string;
       readonly attachments: readonly PendingAttachment[];
     }
@@ -536,6 +539,7 @@ export type PiAction =
   | { readonly type: "prompt_submitted"; readonly message: PiChatMessage }
   | {
       readonly type: "prompt_failed";
+      readonly composerEdit?: number;
       readonly messageId?: string;
       readonly draft?: string;
       readonly attachments?: readonly PendingAttachment[];
@@ -1036,9 +1040,6 @@ function applyPiEvent(state: PiWorkspaceState, event: PiUiEvent): PiWorkspaceSta
           ...state,
           messages,
           liveTools: [],
-          isStreaming: isTerminalStop ? false : state.isStreaming,
-          pendingQueueCount: isTerminalStop ? 0 : state.pendingQueueCount,
-          retryBanner: isTerminalStop ? null : state.retryBanner,
         };
       }
       const hasError =
@@ -1050,9 +1051,6 @@ function applyPiEvent(state: PiWorkspaceState, event: PiUiEvent): PiWorkspaceSta
         }
         return {
           ...state,
-          isStreaming: false,
-          pendingQueueCount: 0,
-          retryBanner: null,
           liveTools: [],
           messages: state.messages.map((m) => finalizeMessageThinking(m, nowMs)),
         };
@@ -1076,9 +1074,6 @@ function applyPiEvent(state: PiWorkspaceState, event: PiUiEvent): PiWorkspaceSta
         ...state,
         messages: [...baseMessages, completed],
         liveTools: [],
-        isStreaming: isTerminalStop ? false : state.isStreaming,
-        pendingQueueCount: isTerminalStop ? 0 : state.pendingQueueCount,
-        retryBanner: isTerminalStop ? null : state.retryBanner,
       };
     }
 
@@ -1288,6 +1283,8 @@ function applyPiEvent(state: PiWorkspaceState, event: PiUiEvent): PiWorkspaceSta
     }
 
     case "turn_end":
+      return state;
+
     case "agent_settled": {
       const settledTools = settleRunningTools(state.liveTools);
       const finalized = attachToolsAndClearStreaming(state.messages, settledTools).filter(
@@ -1559,11 +1556,14 @@ export function piReducer(state: PiWorkspaceState, action: PiAction): PiWorkspac
           return piReducer(state, { type: "bash_started", command: event.payload });
         case "bash_finished": {
           const { command, response } = event.payload;
-          if (!response) return piReducer(state, { type: "bash_aborted" });
           return piReducer(state, { type: "bash_finished", command, result: response });
         }
         case "bash_aborted":
           return piReducer(state, { type: "bash_aborted" });
+        case "turn_reverted":
+          return piReducer(state, { type: "turn_reverted", ...event.payload });
+        case "revert_redone":
+          return piReducer(state, { type: "revert_redone" });
       }
     }
 
@@ -1708,6 +1708,7 @@ export function piReducer(state: PiWorkspaceState, action: PiAction): PiWorkspac
       return {
         ...state,
         draft: action.draft,
+        composerEdit: state.composerEdit + 1,
         recall: { ...state.recall, index: null },
       };
 
@@ -1720,6 +1721,7 @@ export function piReducer(state: PiWorkspaceState, action: PiAction): PiWorkspac
       };
 
     case "restore_composer":
+      if (action.composerEdit !== state.composerEdit) return state;
       return {
         ...state,
         draft: action.draft,
@@ -1729,12 +1731,12 @@ export function piReducer(state: PiWorkspaceState, action: PiAction): PiWorkspac
 
     case "recall_up": {
       const res = recallUp(state.recall, state.draft);
-      return { ...state, draft: res.nextDraft, recall: res.recall };
+      return { ...state, draft: res.nextDraft, recall: res.recall, composerEdit: state.composerEdit + 1 };
     }
 
     case "recall_down": {
       const res = recallDown(state.recall, state.draft);
-      return { ...state, draft: res.nextDraft, recall: res.recall };
+      return { ...state, draft: res.nextDraft, recall: res.recall, composerEdit: state.composerEdit + 1 };
     }
 
     case "add_attachment":
@@ -1744,12 +1746,14 @@ export function piReducer(state: PiWorkspaceState, action: PiAction): PiWorkspac
       return {
         ...state,
         attachments: [...state.attachments, action.attachment],
+        composerEdit: state.composerEdit + 1,
       };
 
     case "remove_attachment":
       return {
         ...state,
         attachments: state.attachments.filter((a) => a.filename !== action.filename),
+        composerEdit: state.composerEdit + 1,
       };
 
     case "prompt_submitted": {
@@ -1783,10 +1787,8 @@ export function piReducer(state: PiWorkspaceState, action: PiAction): PiWorkspac
         retryBanner: null,
         pendingQueueCount: 0,
         messages: filteredMessages.map((m) => finalizeMessageThinking(m, nowMs)),
-        ...(action.draft !== undefined ? { draft: action.draft } : {}),
-        ...(action.attachments !== undefined ? { attachments: action.attachments } : {}),
-        ...(action.draft !== undefined || action.attachments !== undefined
-          ? { recall: { ...state.recall, index: null } }
+        ...(action.composerEdit === state.composerEdit
+          ? { draft: action.draft ?? state.draft, attachments: action.attachments ?? state.attachments }
           : {}),
       };
     }
@@ -2355,7 +2357,7 @@ export function usePiWorkspace() {
   );
 
   const runBash = useCallback(
-    async (command: string) => {
+    async (command: string, excludeFromContext = false) => {
       const trimmed = command.trim();
       if (!trimmed) return;
       const generation = stateRef.current.generation;
@@ -2364,8 +2366,8 @@ export function usePiWorkspace() {
         kind: "bash_started", generation, payload: trimmed,
       } });
       try {
-        const response = await tauriApi.piBash(trimmed, generation);
-        if (preview) dispatch({ type: "workspace_event", event: {
+        const response = await tauriApi.piBash(trimmed, excludeFromContext, generation);
+        if (preview && response) dispatch({ type: "workspace_event", event: {
           kind: "bash_finished", generation, payload: { command: trimmed, response },
         } });
       } catch (err: unknown) {
@@ -2628,14 +2630,8 @@ export function usePiWorkspace() {
           fallbackPromptText,
           stateRef.current.generation,
         );
-        const restoredPrompt = result.restoredPrompt ?? fallbackPromptText ?? null;
-        dispatch({
-          type: "turn_reverted",
-          session: result.session,
-          messages: result.messages,
-          restoredPrompt,
-          canRedo: result.canRedo,
-          revertedFiles: result.revertedFiles,
+        if (!tauriApi.isDesktop()) dispatch({ ...result, type: "turn_reverted",
+          restoredPrompt: result.restoredPrompt ?? fallbackPromptText ?? null,
         });
         if (result.codeRevertNote) {
           pushToast(result.codeRevertNote, "warning");
@@ -2657,7 +2653,7 @@ export function usePiWorkspace() {
   const redoRevert = useCallback(async () => changeWorkspace(async () => {
     try {
       const result = await tauriApi.piRedoRevert(stateRef.current.generation);
-      dispatch({ type: "revert_redone" });
+      if (!tauriApi.isDesktop()) dispatch({ type: "revert_redone" });
       const count = result.restoredFiles.length;
       pushToast(
         count === 1 ? "Restored 1 reverted file." : `Restored ${count} reverted files.`
@@ -2731,8 +2727,7 @@ export function usePiWorkspace() {
 
   const steerPrompt = useCallback(async () => {
     if (submittingRef.current || changingWorkspaceRef.current) return;
-    const prevDraft = stateRef.current.draft;
-    const prevAttachments = stateRef.current.attachments;
+    const { draft: prevDraft, attachments: prevAttachments, composerEdit } = stateRef.current;
     const text = prevDraft.trim();
     if (!text) return;
 
@@ -2741,7 +2736,7 @@ export function usePiWorkspace() {
     try {
       await tauriApi.steer(text, prevAttachments, stateRef.current.generation);
     } catch (err: unknown) {
-      dispatch({ type: "restore_composer", draft: prevDraft, attachments: prevAttachments });
+      dispatch({ type: "restore_composer", composerEdit, draft: prevDraft, attachments: prevAttachments });
       notify(`Failed to send steering instruction: ${formatErrorMessage(err)}`, "error");
     } finally {
       submittingRef.current = false;
@@ -2750,8 +2745,7 @@ export function usePiWorkspace() {
 
   const followUpPrompt = useCallback(async () => {
     if (submittingRef.current || changingWorkspaceRef.current) return;
-    const prevDraft = stateRef.current.draft;
-    const prevAttachments = stateRef.current.attachments;
+    const { draft: prevDraft, attachments: prevAttachments, composerEdit } = stateRef.current;
     const text = prevDraft.trim();
     if (!text) return;
 
@@ -2760,7 +2754,7 @@ export function usePiWorkspace() {
     try {
       await tauriApi.followUp(text, prevAttachments, stateRef.current.generation);
     } catch (err: unknown) {
-      dispatch({ type: "restore_composer", draft: prevDraft, attachments: prevAttachments });
+      dispatch({ type: "restore_composer", composerEdit, draft: prevDraft, attachments: prevAttachments });
       notify(`Failed to queue follow-up: ${formatErrorMessage(err)}`, "error");
     } finally {
       submittingRef.current = false;
@@ -2791,7 +2785,7 @@ export function usePiWorkspace() {
     } catch (err: unknown) {
       notify(`Failed to abort turn: ${formatErrorMessage(err)}`, "error");
     } finally {
-      dispatch({ type: "turn_aborted" });
+      if (!tauriApi.isDesktop()) dispatch({ type: "turn_aborted" });
     }
   }, [notify]);
 
@@ -2801,7 +2795,7 @@ export function usePiWorkspace() {
     } catch (err: unknown) {
       notify(`Failed to cancel retry: ${formatErrorMessage(err)}`, "error");
     } finally {
-      dispatch({ type: "turn_aborted" });
+      if (!tauriApi.isDesktop()) dispatch({ type: "turn_aborted" });
     }
   }, [notify]);
 
@@ -2811,15 +2805,14 @@ export function usePiWorkspace() {
       notify("Wait for the current chat operation to finish.", "error");
       return;
     }
-    const prevDraft = stateRef.current.draft;
+    const { draft: prevDraft, attachments, composerEdit } = stateRef.current;
     const text = prevDraft.trim();
-    const attachments = stateRef.current.attachments;
     if (!text && attachments.length === 0) return;
 
     const bashInvocation = parseBashPrefix(text);
     if (bashInvocation) {
       dispatch({ type: "set_draft", draft: "" });
-      await runBash(bashInvocation.command);
+      await runBash(bashInvocation.command, bashInvocation.excludeFromContext);
       return;
     }
 
@@ -2933,6 +2926,7 @@ export function usePiWorkspace() {
       dispatch({
         type: "prompt_failed",
         messageId: optimisticMsg.id,
+        composerEdit,
         draft: prevDraft,
         attachments,
       });
@@ -3025,9 +3019,9 @@ export function usePiWorkspace() {
 
   const respondExtensionDialog = useCallback(
     async (dialogId: string, answer: ExtensionUiAnswer) => {
-      dispatch({ type: "shift_extension_dialog", dialogId });
       try {
         await tauriApi.respondExtensionUi(dialogId, answer, stateRef.current.generation);
+        dispatch({ type: "shift_extension_dialog", dialogId });
       } catch (err: unknown) {
         notify(`Failed to send dialog response: ${formatErrorMessage(err)}`, "error");
       }

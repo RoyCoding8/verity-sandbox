@@ -366,9 +366,11 @@ export type PiWorkspaceEvent =
   | { readonly kind: "pi"; readonly generation: string; readonly payload: PiUiEvent }
   | { readonly kind: "bash_started"; readonly generation: string; readonly payload: string }
   | { readonly kind: "bash_finished"; readonly generation: string; readonly payload: {
-      readonly command: string; readonly response: PiBashResult | null;
+      readonly command: string; readonly response: PiBashResult;
     } }
-  | { readonly kind: "bash_aborted"; readonly generation: string };
+  | { readonly kind: "bash_aborted"; readonly generation: string }
+  | { readonly kind: "turn_reverted"; readonly generation: string; readonly payload: RevertTurnResult }
+  | { readonly kind: "revert_redone"; readonly generation: string };
 
 export interface ExportHtmlResult {
   readonly path: string;
@@ -1011,6 +1013,17 @@ export function parsePiUiEventPayload(raw: unknown): PiUiEvent | null {
   }
 }
 
+export function parsePiBashResult(raw: unknown): PiBashResult {
+  const data = isRecord(raw) ? raw : {};
+  return {
+    output: readString(data, "output") ?? "",
+    exitCode: readNumber(data, "exitCode"),
+    cancelled: data.cancelled === true,
+    truncated: data.truncated === true,
+    fullOutputPath: readString(data, "fullOutputPath"),
+  };
+}
+
 export function validateProviderBaseUrl(url: string): string | null {
   const trimmed = url.trim();
   if (!trimmed) return "Base URL is required.";
@@ -1069,6 +1082,9 @@ export const tauriApi = {
       if (event.kind === "pi") {
         const parsed = parsePiUiEventPayload(event.payload);
         if (parsed) handler({ ...event, payload: parsed });
+      } else if (event.kind === "bash_finished") {
+        const { command, response } = event.payload;
+        handler({ ...event, payload: { command, response: parsePiBashResult(response) } });
       } else {
         handler(event);
       }
@@ -1276,11 +1292,11 @@ export const tauriApi = {
     return invoke<PiBootstrapData>("pi_switch_project", { expectedGeneration, path });
   },
 
-  async piBash(command: string, expectedGeneration = "0"): Promise<PiBashResult | null> {
+  async piBash(command: string, excludeFromContext = false, expectedGeneration = "0"): Promise<PiBashResult | null> {
     if (!isTauriRuntime()) {
       return previewRuntime.runBash(command);
     }
-    await invoke<void>("pi_bash", { command, expectedGeneration });
+    await invoke<void>("pi_bash", { command, excludeFromContext, expectedGeneration });
     return null;
   },
 

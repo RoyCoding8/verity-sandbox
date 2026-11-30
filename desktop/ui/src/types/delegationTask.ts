@@ -1,6 +1,14 @@
 import type { DelegationResult } from "./delegation";
 import type { SpawnSubagentRequest, SubagentTaskItem } from "./verity";
 
+export function appendMissingDelegations(
+  current: readonly SubagentTaskItem[],
+  loaded: readonly SubagentTaskItem[],
+): SubagentTaskItem[] {
+  const ids = new Set(current.map(task => task.taskId));
+  return [...current, ...loaded.filter(task => !ids.has(task.taskId))];
+}
+
 export function delegationTask(result: DelegationResult, request?: SpawnSubagentRequest): SubagentTaskItem {
   return {
     taskId: result.task_id, goal: request?.goal ?? result.task_id, mode: result.mode,

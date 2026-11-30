@@ -21,7 +21,7 @@ test("four-mode desktop boundaries and review preserve runtime evidence", async 
     server: { middlewareMode: true, ws: false }, optimizeDeps: { noDiscovery: true, include: [] }, appType: "custom", logLevel: "error" });
   t.after(() => server.close());
   const { parseDelegationResult, parseDelegationMode } = await server.ssrLoadModule("/src/types/delegation.ts");
-  const { delegationTask } = await server.ssrLoadModule("/src/types/delegationTask.ts");
+  const { appendMissingDelegations, delegationTask } = await server.ssrLoadModule("/src/types/delegationTask.ts");
   const { DelegationReview } = await server.ssrLoadModule("/src/components/DelegationReview.tsx");
   const { SubagentRail } = await server.ssrLoadModule("/src/components/SubagentRail.tsx");
   const { tauriApi } = await server.ssrLoadModule("/src/api/tauri.ts");
@@ -98,6 +98,20 @@ test("four-mode desktop boundaries and review preserve runtime evidence", async 
     assert.throws(() => parseDelegationResult({ ...active, mode, lifecycle: "completed" }), /checking verdict/);
     assert.throws(() => parseDelegationResult({ ...result, mode, lifecycle: "running" }), /Active tasks/);
   }
+  await t.test("delayed initial handoffs preserve the completed result already shown by polling", () => {
+    const tasks = appendMissingDelegations([task], [
+      { ...task, result: undefined, goal: "Stale handoff", status: "awaiting_spec_review" },
+      { ...task, result: undefined, taskId: "older", goal: "Older handoff", status: "awaiting_spec_review" },
+    ]);
+    assert.deepEqual(tasks.map(({ taskId, status }) => [taskId, status]), [
+      ["fixture", "completed"], ["older", "awaiting_spec_review"],
+    ]);
+    const markup = renderToStaticMarkup(createElement(SubagentRail, {
+      tasks, selectedTaskId: task.taskId, onSelectTask() {},
+    }));
+    assert.match(markup, /Older handoff/);
+    assert.doesNotMatch(markup, /Stale handoff/);
+  });
   const rail = renderToStaticMarkup(createElement(SubagentRail, { tasks: [task], selectedTaskId: task.taskId, onSelectTask() {} }));
   assert.ok(rail.includes("7 tools"));
   await assert.rejects(tauriApi.delegate({}), /No worker or checker ran/);

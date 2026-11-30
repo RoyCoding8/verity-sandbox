@@ -247,7 +247,7 @@ async function main() {
     const storeMod = await server.ssrLoadModule("/src/state/piStore.ts");
     const slashMod = await server.ssrLoadModule("/src/lib/slashCommands.ts");
 
-    const { parsePiUiEventPayload, tauriApi } = tauriMod;
+    const { parsePiUiEventPayload, parsePiBashResult, tauriApi } = tauriMod;
     const { createInitialPiState, piReducer, resolveCycledModel, resolveCycledThinkingLevel, formatChatTranscriptMarkdown } = storeMod;
     const {
       normalizeSlashName,
@@ -351,6 +351,31 @@ async function main() {
     }]);
 
     // ------------------------------------------------------------
+    scenarios.push(["failed send preserves draft typed while the request was pending", () => {
+      let state = piReducer(createInitialPiState(), { type: "set_draft", draft: "First draft" });
+      const composerEdit = state.composerEdit;
+      state = piReducer(state, { type: "prompt_submitted", message: {
+        id: "pending", role: "user", content: "First draft", timestamp: "",
+      } });
+      state = piReducer(state, { type: "set_draft", draft: "New draft" });
+      state = piReducer(state, {
+        type: "prompt_failed", messageId: "pending", composerEdit, draft: "First draft", attachments: [],
+      });
+      assert.equal(state.draft, "New draft");
+      assert.deepEqual(state.messages, []);
+    }]);
+
+    scenarios.push(["null bash response completes with an empty result", () => {
+      let state = piReducer(createInitialPiState(), { type: "bash_started", command: "echo ok" });
+      state = piReducer(state, { type: "workspace_event", event: {
+        kind: "bash_finished", generation: "0", payload: {
+          command: "echo ok", response: parsePiBashResult(null),
+        },
+      } });
+      assert.equal(state.bashRunning, false);
+      assert.match(state.messages[0].content, /\(no output\)/);
+    }]);
+
     // Scenario 1: OpenRouter streaming with surrogate-pair emojis,
     // thinking_delta + reasoning_delta -> text_delta -> message_end(stop) -> turn_end -> agent_end
     // ------------------------------------------------------------
@@ -455,14 +480,17 @@ async function main() {
       const msg = s.messages.find((m) => m.id === "or-msg-1");
       assert.ok(msg, "S1: assistant message must exist");
       assert.equal(msg.streaming, false, "S1: message.streaming must be false after message_end(stop)");
-      assert.equal(s.isStreaming, false, "S1: isStreaming must be false after message_end(stop)");
+      assert.equal(s.isStreaming, true, "S1: completing a message leaves the run active");
       assert.equal(msg.content, "Hello 🌍✨ — OpenRouter works! 🎉");
       assert.equal(msg.thinking, "Planning 🚀 + math ∑");
 
+      s = dispatchEvent(s, { type: "queue_update", pending_count: 2 }, "S1.queue");
       s = dispatchEvent(s, { type: "turn_end" }, "S1.turn_end");
-      assert.equal(s.isStreaming, false);
+      assert.equal(s.isStreaming, true);
+      assert.equal(s.pendingQueueCount, 2);
       s = dispatchEvent(s, { type: "agent_end" }, "S1.agent_end");
       assert.equal(s.isStreaming, false);
+      assert.equal(s.pendingQueueCount, 0);
     }]);
 
     // ------------------------------------------------------------
@@ -510,7 +538,7 @@ async function main() {
       assert.equal(msg.thinking, "Computed offline.");
       assert.equal(msg.streaming, false);
       assert.equal(msg.stopReason, "end_turn");
-      assert.equal(s.isStreaming, false);
+      assert.equal(s.isStreaming, true);
 
       // Multi-block content arrays join with "\n" matching Rust's extract_message_end_content.
       const multiBlock = parsePiUiEventPayload({
@@ -535,7 +563,7 @@ async function main() {
     // ------------------------------------------------------------
     // Scenario 3: Terminal vs non-terminal stop_reason handling
     // ------------------------------------------------------------
-    scenarios.push(["Terminal stop_reasons settle isStreaming; toolUse keeps streaming", () => {
+    scenarios.push(["IdleMeansSettled keeps the queue through terminal message reasons", () => {
       for (const stopReason of ["stop", "end_turn", "length", "max_tokens", "error", "aborted", "cancelled", "canceled"]) {
         let s = createInitialPiState();
         s = dispatchAction(
@@ -560,8 +588,8 @@ async function main() {
           },
           `S3.${stopReason}.end`
         );
-        assert.equal(s.isStreaming, false, `S3: ${stopReason} must settle isStreaming`);
-        assert.equal(s.pendingQueueCount, 0, `S3: ${stopReason} must clear pendingQueueCount`);
+        assert.equal(s.isStreaming, true, `S3: ${stopReason} must keep the run active`);
+        assert.equal(s.pendingQueueCount, 2, `S3: ${stopReason} must keep pendingQueueCount`);
         assert.equal(s.messages.some((m) => m.streaming), false, `S3: ${stopReason} must clear message.streaming`);
       }
 
@@ -643,8 +671,9 @@ async function main() {
         },
         "S5.end"
       );
-      assert.equal(s.isStreaming, false);
+      assert.equal(s.isStreaming, true);
       s = dispatchEvent(s, { type: "agent_settled", summary: null }, "S5.settled");
+      assert.equal(s.isStreaming, false);
       const errMsg = s.messages.find((m) => m.id === "m-500");
       assert.ok(errMsg, "S5: error assistant message must survive agent_settled");
       assert.equal(errMsg.stopReason, "error");
@@ -922,7 +951,7 @@ async function main() {
       s = dispatchEvent(s, { type: "message_update", message_id: "m-c", delta: "Fresh reply!" }, "S10.updateC");
       s = dispatchEvent(s, { type: "message_end", message_id: "m-c", stop_reason: "stop" }, "S10.endC");
       assert.equal(s.messages.find((m) => m.id === "m-c")?.content, "Fresh reply!");
-      assert.equal(s.isStreaming, false);
+      assert.equal(s.isStreaming, true);
     }]);
 
     // Run all deterministic scenarios
@@ -1624,7 +1653,7 @@ async function main() {
           { type: "message_end", message_id: "m-19", role: "assistant", stop_reason: "stop" },
           "S19.end"
         );
-        assert.equal(s.isStreaming, false);
+        assert.equal(s.isStreaming, true);
         assert.equal(s.messages.find((m) => m.id === "m-19")?.streaming, false);
         assert.equal(s.messages.find((m) => m.id === "m-19")?.content, "Hello world\nLine 2");
 
@@ -1821,6 +1850,7 @@ async function main() {
           {
             type: "prompt_failed",
             messageId: optimisticMsg.id,
+            composerEdit: s.composerEdit,
             draft: "  Retry this prompt  ",
             attachments: [attachment],
           },

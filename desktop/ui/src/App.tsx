@@ -36,7 +36,7 @@ import {
 import { Sidebar } from "./components/Sidebar";
 import { SpecReviewDrawer } from "./components/SpecReviewDrawer";
 import { DelegationReview } from "./components/DelegationReview";
-import { delegationTask } from "./types/delegationTask";
+import { appendMissingDelegations, delegationTask } from "./types/delegationTask";
 import { SubagentRail } from "./components/SubagentRail";
 import { displaySlashName, mergeSlashCommands } from "./lib/slashCommands";
 import { usePiWorkspace } from "./state/piStore";
@@ -141,10 +141,7 @@ function ProjectShell({ workspace }: { workspace: ReturnType<typeof usePiWorkspa
           verdict: { ...h.verdict, status: parseVerdictStatus(h.verdict.status) },
         },
       }));
-      setSubagents(previous => [
-        ...previous,
-        ...mapped.filter(task => !previous.some(current => current.taskId === task.taskId)),
-      ]);
+      setSubagents(previous => appendMissingDelegations(previous, mapped));
       setSelectedTaskId(previous => previous ?? mapped[0]?.taskId ?? null);
       setRawLogLines(previous => [...new Set([...previous, ...logs])]);
     }).catch(error => { if (!cancelled) setShellError(`Cannot load delegation review: ${String(error)}`); });
@@ -783,7 +780,6 @@ function ProjectShell({ workspace }: { workspace: ReturnType<typeof usePiWorkspa
                   onCleanup={async expectedCandidate => {
                     if (!activeProjectPath) throw new Error("Select a project before cleanup");
                     const cleaned = await tauriApi.cleanupDelegation(activeProjectPath, selectedTask.taskId, expectedCandidate);
-                    if (projectPathRef.current !== activeProjectPath) return;
                     setSubagents(prev => prev.map(task => task.taskId === cleaned.task_id && task.result
                       ? { ...task, result: cleaned } : task));
                   }}
