@@ -124,7 +124,7 @@ pub fn freeze_baseline(
         };
         for path in &files {
             if relevant_config(path, &check.project_dir) {
-                frozen.insert(path.clone(), blob(repo, base, path)?);
+                test_inputs.push(path.clone());
                 continue;
             }
             let Some(local) = path.strip_prefix(&prefix) else {
@@ -142,7 +142,6 @@ pub fn freeze_baseline(
                     local == protected || local.starts_with(&format!("{protected}/"))
                 })
             {
-                frozen.insert(path.clone(), blob(repo, base, path)?);
                 test_inputs.push(path.clone());
             }
         }
@@ -195,6 +194,7 @@ fn freeze_test_dependencies(
             TestAdapter::Node | TestAdapter::Vitest => source
                 .split(['\'', '"', '`'])
                 .filter(|text| text.starts_with("./") || text.starts_with("../"))
+                .map(|text| text.split(['?', '#']).next().unwrap_or(text))
                 .filter_map(|text| repo_relative(&parent.join(text)))
                 .flat_map(|stem| {
                     let mut paths = vec![stem.clone()];
@@ -287,37 +287,45 @@ fn rust_test_dependencies(parent: &Path, source: &str, files: &[String]) -> Vec<
 
 fn python_test_dependencies(parent: &Path, source: &str) -> Vec<String> {
     let mut paths = Vec::new();
-    for (offset, _) in source.match_indices("from .") {
-        let import = &source[offset + "from ".len()..];
-        let Some((module, names)) = import.split_once(" import ") else {
-            continue;
-        };
-        if module.contains(char::is_whitespace) {
+    let source = source.replace("\\\n", " ");
+    let tokens = rust_tokens_from_stripped(&source);
+    for (offset, &(_, import_line)) in tokens
+        .iter()
+        .enumerate()
+        .filter(|(_, token)| token.0 == "from")
+    {
+        let rest = &tokens[offset + 1..];
+        let depth = rest.iter().take_while(|token| token.0 == ".").count();
+        if depth == 0 {
             continue;
         }
-        let module_name = module.trim_start_matches('.');
-        let mut root = parent.join("../".repeat(module.len() - module_name.len() - 1));
-        if !module_name.is_empty() {
-            for segment in module_name.split('.') {
-                root.push(segment);
-                if let Some(path) = repo_relative(&root) {
-                    paths.extend([format!("{path}.py"), format!("{path}/__init__.py")]);
-                }
-            }
-        }
-        let names = names.trim_start();
-        let names = if let Some(names) = names.strip_prefix('(') {
-            names.split(')').next().unwrap_or_default()
-        } else {
-            names.lines().next().unwrap_or_default()
+        let module = &rest[depth..];
+        let Some(import) = module
+            .iter()
+            .take_while(|token| token.1 == import_line)
+            .position(|token| token.0 == "import")
+        else {
+            continue;
         };
-        for name in names
-            .split(',')
-            .filter_map(|entry| entry.split_whitespace().next())
-        {
-            if let Some(path) = repo_relative(&root.join(name)) {
+        let mut root = parent.join("../".repeat(depth - 1));
+        for &(segment, _) in module[..import].iter().filter(|token| token.0 != ".") {
+            root.push(segment);
+            if let Some(path) = repo_relative(&root) {
                 paths.extend([format!("{path}.py"), format!("{path}/__init__.py")]);
             }
+        }
+        let names = &module[import + 1..];
+        let multiline = names.first().is_some_and(|token| token.0 == "(");
+        for path in names
+            .iter()
+            .take_while(|&&(text, line)| {
+                text != ")" && text != ";" && (multiline || line == import_line)
+            })
+            .map(|token| token.0)
+            .filter(|name| name.chars().all(|c| c == '_' || c.is_alphanumeric()))
+            .filter_map(|name| repo_relative(&root.join(name)))
+        {
+            paths.extend([format!("{path}.py"), format!("{path}/__init__.py")]);
         }
     }
     paths
@@ -540,10 +548,8 @@ pub fn run_test(context: &CheckContext<'_>, check: &TestCheck, index: usize) -> 
             if check.targets.is_empty() {
                 return Err("Cargo test check requires at least one target".into());
             }
-            if resolve_cargo_targets(context, &project, check, &stem)?
-                .iter()
-                .any(Option::is_none)
-            {
+            let targets = resolve_cargo_targets(context, &project, check, &stem)?;
+            if targets.paths.iter().any(Option::is_none) {
                 return Err("Cargo test target source is missing".into());
             }
             result.version = Some(version(
@@ -559,6 +565,10 @@ pub fn run_test(context: &CheckContext<'_>, check: &TestCheck, index: usize) -> 
                     "--offline".into(),
                     "--locked".into(),
                     "--color=never".into(),
+                    "--manifest-path".into(),
+                    "Cargo.toml".into(),
+                    "--package".into(),
+                    targets.package.clone(),
                 ];
                 if target == "lib" {
                     args.push("--lib".into());
@@ -779,6 +789,12 @@ pub(crate) fn baseline_cargo_targets(
         check,
         &format!("cargo-{index}"),
     )
+    .map(|targets| targets.paths)
+}
+
+struct CargoTargets {
+    package: String,
+    paths: Vec<Option<String>>,
 }
 
 fn resolve_cargo_targets(
@@ -786,7 +802,7 @@ fn resolve_cargo_targets(
     project: &Path,
     check: &TestCheck,
     stem: &str,
-) -> Result<Vec<Option<String>>, String> {
+) -> Result<CargoTargets, String> {
     let root = context.checkout.canonicalize().map_err(|e| e.to_string())?;
     let manifest = inside(project, "Cargo.toml", false)?;
     let output = run(
@@ -811,12 +827,12 @@ fn resolve_cargo_targets(
             output.stderr.trim()
         ));
     }
-    let paths: Vec<Option<String>> =
+    let (package, paths): (String, Vec<Option<String>>) =
         serde_json::from_str(&output.stdout).map_err(|error| error.to_string())?;
     if paths.len() != check.targets.len() {
         return Err("Cargo test manifest did not resolve every target".into());
     }
-    paths
+    let paths = paths
         .into_iter()
         .map(|path| {
             path.map(|path| {
@@ -836,7 +852,8 @@ fn resolve_cargo_targets(
             })
             .transpose()
         })
-        .collect()
+        .collect::<Result<_, String>>()?;
+    Ok(CargoTargets { package, paths })
 }
 
 fn normalize_vitest(value: &Value, targets: &[PathBuf], project: &Path) -> Result<Value, String> {
@@ -1245,6 +1262,7 @@ pub fn run_formal(context: &CheckContext<'_>, check: &FormalCheck, index: usize)
                 }
                 let mut imported_modules = Vec::with_capacity(check.targets.len());
                 for (number, target) in check.targets.iter().enumerate() {
+                    let target = target.trim_end_matches('/');
                     let target_path = inside(&project, target, false)?;
                     let module = target
                         .strip_suffix(".lean")

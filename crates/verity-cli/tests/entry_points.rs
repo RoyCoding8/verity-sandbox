@@ -280,7 +280,11 @@ fn current_mcp_delegate_refuses_executable_and_checker_command_before_launch() {
     });
     let replies = mcp_exchange(&requests);
     assert_eq!(replies.len(), 2);
-    for (reply, field) in replies.iter().zip(["pi_bin", "command"]) {
+    for (id, field) in [(1.0, "pi_bin"), (2.0, "command")] {
+        let reply = replies
+            .iter()
+            .find(|reply| reply.get("id") == Some(&JsonValue::Number(id)))
+            .unwrap();
         let message = tool_text(reply, true);
         assert!(
             message.contains(&format!("unknown field `{field}`")),

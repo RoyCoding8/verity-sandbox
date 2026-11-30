@@ -179,6 +179,7 @@ fn checker_head_drift_rejects_the_verdict_before_the_next_adapter() {
     );
     assert!(result.checked_commit.is_none());
     assert_eq!(result.checks.len(), 1);
+    assert_eq!(result.checks[0].outcome, CheckingOutcome::Failed);
 }
 
 #[test]
@@ -247,6 +248,18 @@ fn dead_controller_marker_allows_cleanup_but_live_owner_blocks_it() {
         delegate_with_options(repo.request("abandoned", "unchecked"), options("pass")).unwrap();
     let candidate = result.candidate_commit.as_deref().unwrap();
     let active = repo.0.join(".git/verity-delegations/abandoned/active");
+    let mut interrupted = result.clone();
+    interrupted.lifecycle = Lifecycle::Running;
+    fs::write(active.with_file_name("result.json"), interrupted.to_json()).unwrap();
+
+    fs::write(&active, "locked\n").unwrap();
+    let ownership = fs::OpenOptions::new().write(true).open(&active).unwrap();
+    ownership.lock().unwrap();
+    assert!(cleanup(&repo.0, "abandoned", candidate)
+        .unwrap_err()
+        .contains("active"));
+    drop(ownership);
+
     fs::write(&active, std::process::id().to_string()).unwrap();
     assert!(cleanup(&repo.0, "abandoned", candidate)
         .unwrap_err()
@@ -264,7 +277,9 @@ fn dead_controller_marker_allows_cleanup_but_live_owner_blocks_it() {
     assert!(verity_runtime::delegation::cancel(&repo.0, "abandoned")
         .unwrap_err()
         .contains("not active"));
-    assert!(cleanup(&repo.0, "abandoned", candidate).unwrap().cleaned_up);
+    let cleaned = cleanup(&repo.0, "abandoned", candidate).unwrap();
+    assert!(cleaned.cleaned_up);
+    assert_eq!(cleaned.lifecycle, Lifecycle::Failed);
     assert!(!active.exists());
 }
 
@@ -310,6 +325,15 @@ fn cargo_gate(repo: &Repository, name: &str, path: &str, harness: bool, source: 
     ]);
 }
 
+const PASSING_CUSTOM_HARNESS: &str = r#"fn main() {
+            if std::env::args().any(|arg| arg == "--list") {
+                println!("required: test");
+            } else {
+                println!("test required ... ok");
+                println!("test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s");
+            }
+        }"#;
+
 #[test]
 fn cargo_rejects_custom_harness_even_when_it_prints_a_passing_libtest_report() {
     let repo = Repository::new();
@@ -318,14 +342,7 @@ fn cargo_rejects_custom_harness_even_when_it_prints_a_passing_libtest_report() {
         "custom",
         "tests/custom.rs",
         false,
-        r#"fn main() {
-            if std::env::args().any(|arg| arg == "--list") {
-                println!("required: test");
-            } else {
-                println!("test required ... ok");
-                println!("test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s");
-            }
-        }"#,
+        PASSING_CUSTOM_HARNESS,
     );
     let result = tested_target(
         &repo,
@@ -342,6 +359,30 @@ fn cargo_rejects_custom_harness_even_when_it_prints_a_passing_libtest_report() {
         result.reason
     );
     assert!(result.checked_commit.is_none());
+}
+
+#[test]
+fn cargo_workspace_defaults_cannot_substitute_a_different_packages_harness() {
+    let repo = Repository::new();
+    committed_files(&repo, &[
+        ("Cargo.toml", "[package]\nname = 'root'\nversion = '0.1.0'\nedition = '2021'\n[workspace]\nmembers = ['member']\ndefault-members = ['member']\n"),
+        ("Cargo.lock", "version = 4\n\n[[package]]\nname = \"member\"\nversion = \"0.1.0\"\n\n[[package]]\nname = \"root\"\nversion = \"0.1.0\"\n"),
+        ("src/lib.rs", ""),
+        ("tests/custom.rs", "#[test] fn required() { assert_eq!(1, 2); }\n"),
+        ("member/Cargo.toml", "[package]\nname = 'member'\nversion = '0.1.0'\nedition = '2021'\n[[test]]\nname = 'custom'\nharness = false\n"),
+        ("member/tests/custom.rs", PASSING_CUSTOM_HARNESS),
+    ]);
+    let result = tested_target(
+        &repo,
+        "cargo-workspace",
+        Language::Rust,
+        TestAdapter::Cargo,
+        "test:custom",
+        "quality",
+    );
+    assert_eq!(result.checking, CheckingOutcome::Failed);
+    assert_eq!(result.checks[0].failed, 1, "{}", result.reason);
+    assert!(result.reason.contains("required tests did not pass"));
 }
 
 #[test]
@@ -430,7 +471,8 @@ fn edited_rust_module_or_path_dependency_cannot_make_frozen_test_pass() {
 fn edited_node_relative_import_cannot_make_frozen_test_pass() {
     let repo = Repository::new();
     committed_files(&repo, &[
-        ("tests/value.test.mjs", "import {test} from 'node:test'; import assert from 'node:assert/strict'; import {expected} from '../fixtures/node-helper.mjs'; test('required', () => assert.equal(expected, 2));\n"),
+        ("tests/value.test.mjs", "import {test} from 'node:test'; import assert from 'node:assert/strict'; import {expected} from '../fixtures/wrapper.mjs'; test('required', () => assert.equal(expected, 2));\n"),
+        ("fixtures/wrapper.mjs", "export {expected} from './node-helper.mjs';\n"),
         ("fixtures/node-helper.mjs", "export const expected = 99;\n"),
     ]);
     let result = tested_target(
@@ -460,7 +502,7 @@ fn edited_python_relative_import_cannot_make_frozen_test_pass() {
         ("suite/tests/__init__.py", ""),
         ("suite/fixtures/__init__.py", ""),
         ("suite/fixtures/python_helper.py", "expected = 99\n"),
-        ("suite/tests/test_gate.py", "from ..fixtures import python_helper\n\ndef test_gate():\n    assert python_helper.expected == 2\n"),
+        ("suite/tests/test_gate.py", "from   ..fixtures  import (\n    python_helper,\n)\n\ndef test_gate():\n    assert python_helper.expected == 2\n"),
     ]);
     let result = tested_target(
         &repo,

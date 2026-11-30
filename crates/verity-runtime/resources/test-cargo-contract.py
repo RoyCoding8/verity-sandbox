@@ -27,4 +27,4 @@ for target in targets:
         sys.exit(f"custom Cargo test harness is unsupported: {target}")
     paths.append(next((path for path in ([entry["path"]] if "path" in entry else defaults)
                        if (root / path).is_file()), None))
-print(json.dumps(paths))
+print(json.dumps([config["package"]["name"], paths]))

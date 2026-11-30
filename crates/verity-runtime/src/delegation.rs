@@ -130,13 +130,10 @@ fn controller_active(marker: &Path) -> Result<bool, String> {
     if owner == "locked\n" {
         return Ok(false);
     }
-    let pid = owner
-        .parse::<u32>()
-        .map_err(|_| "unknown controller owner")?;
-    if pid == 0 {
-        return Err("unknown controller owner".into());
+    match owner.parse::<u32>() {
+        Ok(pid) if pid != 0 => legacy_controller_alive(pid),
+        _ => Ok(true),
     }
-    legacy_controller_alive(pid)
 }
 
 #[cfg(unix)]
@@ -741,6 +738,16 @@ fn execute(
     if let DelegationMode::Formal { contract, .. } = &request.mode {
         checks::validate_formal_artifacts(&checker.path, &contract.checks)?;
     }
+    let mut record = |mut checked: CheckResult| -> Result<(), String> {
+        let verified = verify_checker_checkout(&checker.path, &head);
+        if let Err(reason) = &verified {
+            checked.outcome = CheckingOutcome::Failed;
+            checked.reason.clone_from(reason);
+        }
+        result.checks.push(checked);
+        verified?;
+        deadline.remaining(&options.cancelled).map(|_| ())
+    };
     match &request.mode {
         DelegationMode::Tested { checks, .. } => {
             for (index, check) in checks.iter().enumerate() {
@@ -762,9 +769,7 @@ fn execute(
                             format!("required baseline test case did not execute: {missing}");
                     }
                 }
-                result.checks.push(checked);
-                deadline.remaining(&options.cancelled)?;
-                verify_checker_checkout(&checker.path, &head)?;
+                record(checked)?;
             }
         }
         DelegationMode::Formal { contract, .. } => {
@@ -776,11 +781,7 @@ fn execute(
                     timeout: deadline.remaining(&options.cancelled)?,
                     cancelled: &options.cancelled,
                 };
-                result
-                    .checks
-                    .push(checks::run_formal(&context, check, index));
-                deadline.remaining(&options.cancelled)?;
-                verify_checker_checkout(&checker.path, &head)?;
+                record(checks::run_formal(&context, check, index))?;
             }
         }
         _ => unreachable!(),
