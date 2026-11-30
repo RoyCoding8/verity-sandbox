@@ -3025,6 +3025,7 @@ export function usePiWorkspace() {
       redoRevert,
       copyFullChat,
       copyLastAssistantText,
+      notify,
       dismissToast,
       openSettingsModal,
       closeSettingsModal,

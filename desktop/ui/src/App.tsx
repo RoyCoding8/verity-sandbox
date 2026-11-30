@@ -724,6 +724,7 @@ export function App() {
                 isStreaming={state.isStreaming}
                 liveTools={state.liveTools}
                 retryBanner={state.retryBanner}
+                onExternalLinkError={actions.notify}
                 isCompacting={state.isCompacting}
                 canRedoRevert={state.canRedoRevert}
                 lastRevertedFiles={state.lastRevertedFiles}

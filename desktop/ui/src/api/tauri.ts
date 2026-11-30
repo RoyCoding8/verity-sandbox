@@ -104,11 +104,6 @@ export interface ExtensionToastItem {
   readonly timestamp: string;
 }
 
-export interface ExtensionWidgetItem {
-  readonly key: string;
-  readonly lines: readonly string[];
-}
-
 export interface PiProject {
   readonly id: string;
   readonly name: string;
