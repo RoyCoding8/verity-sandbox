@@ -2739,7 +2739,6 @@ impl PiAppState {
         let project = self.snapshot_projects().1;
         let parent = self.active_session_summary(&sup, &project.id)?;
         self.require_confirmed_parent(&parent)?;
-        let session_id = Some(parent.id.as_str());
 
         let fork_candidates = checkpoint_candidates(&sup).unwrap_or_default();
 
@@ -2804,7 +2803,7 @@ impl PiAppState {
             },
         ) = (checkpoint_store, &plan)
         {
-            let lineage = self.session_lineage(&project_dir, session_id.as_deref());
+            let lineage = self.session_lineage(&project_dir, Some(&parent.id));
             let preview = target_preview
                 .as_deref()
                 .or(prompt_text.as_deref())
@@ -2894,13 +2893,8 @@ impl PiAppState {
             };
 
         if forked_from_parent {
-            if let Some(parent_id) = session
-                .parent_session_id
-                .as_deref()
-                .or(session_id.as_deref())
-            {
-                self.record_session_parent(&session.id, parent_id);
-            }
+            let parent_id = session.parent_session_id.as_deref().unwrap_or(&parent.id);
+            self.record_session_parent(&session.id, parent_id);
         }
 
         *self
@@ -4497,6 +4491,9 @@ const lines = require("node:readline").createInterface({ input: process.stdin })
 const project = basename(process.cwd());
 let active = project;
 let pending;
+let transcripts = 0;
+const transcript = () => ({ messages: [{ role: "user", content: active }] });
+const confirm = (id, title) => console.log(JSON.stringify({ type: "extension_ui_request", id, method: "confirm", title }));
 function reply(input, data) {
   console.log(JSON.stringify({ type: "response", id: input.id, command: input.type, success: true, data }));
 }
@@ -4504,13 +4501,23 @@ lines.on("line", (line) => {
   const input = JSON.parse(line);
   switch (input.type) {
     case "get_state": return reply(input, { sessionId: active });
-    case "get_messages": return reply(input, { messages: [{ role: "user", content: active }] });
+    case "get_messages":
+      if (active.endsWith("-new") && ++transcripts === 2) {
+        pending = input;
+        return confirm("promoted", "Finish " + project + "?");
+      }
+      return reply(input, transcript());
     case "new_session":
       if (input.parentSession === "cancel") return reply(input, { cancelled: true });
       pending = input;
-      return console.log(JSON.stringify({ type: "extension_ui_request", id: "approval",
-        method: "confirm", title: "Open " + project + "?" }));
+      return confirm("approval", "Open " + project + "?");
     case "extension_ui_response":
+      if (input.id === "promoted") {
+        fs.writeFileSync("promoted.json", line);
+        confirm("expires", "Close at promotion");
+        return reply(pending, transcript());
+      }
+      if (input.id === "expires") return fs.writeFileSync("cancelled.json", line);
       fs.writeFileSync("answer.json", line);
       active = project + "-new";
       reply(pending, {});
@@ -4583,6 +4590,16 @@ lines.on("line", (line) => {
         state
             .answer_workspace_dialog(1, dialog.clone(), ExtensionUiAnswer::Confirmed(true))
             .unwrap();
+        let promoted = take();
+        assert_eq!(promoted["generation"], "1");
+        assert_eq!(promoted["attempt"], early["attempt"]);
+        assert_eq!(promoted["payload"]["title"], "Finish beta?");
+        let promoted_id = promoted["payload"]["id"].as_str().unwrap().to_string();
+        state
+            .answer_workspace_dialog(1, promoted_id, ExtensionUiAnswer::Confirmed(true))
+            .unwrap();
+        let expires = take();
+        assert_eq!(expires["payload"]["title"], "Close at promotion");
         let next = take();
         assert_eq!(next["generation"], "2");
         assert_eq!(next["payload"]["data"]["activeSessionId"], "beta-new");
@@ -4618,6 +4635,14 @@ lines.on("line", (line) => {
             fs::read_to_string(beta.join("bash.txt")).unwrap(),
             "current:true\n"
         );
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(
+                &fs::read_to_string(beta.join("cancelled.json")).unwrap()
+            )
+            .unwrap()["cancelled"],
+            true
+        );
+        assert!(beta.join("promoted.json").is_file());
         assert!(state.shutdown());
         let _ = fs::remove_dir_all(root);
     }
