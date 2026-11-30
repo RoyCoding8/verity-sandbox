@@ -277,7 +277,7 @@ pub fn is_legacy_checkpoint(entry_id: &str) -> bool {
     ))]
     while index < bytes.len() {
         let byte = bytes[index];
-        if !(b'0'..=b'9').contains(&byte) {
+        if !byte.is_ascii_digit() {
             #[cfg(verus_only)]
             proof! {
                 assert(!(b'0' <= bytes@[index as int] <= b'9'));

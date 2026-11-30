@@ -37,6 +37,10 @@ verus! {
         ensures trimmed@ == ascii_trimmed(text@),
         no_unwind;
 
+    pub assume_specification[u8::is_ascii_digit](byte: &u8) -> (result: bool)
+        ensures result == (b'0' <= *byte <= b'9'),
+        no_unwind;
+
     pub open spec fn session_member(sessions: Seq<&str>, id: Seq<char>) -> bool {
         exists|i: int| 0 <= i < sessions.len() && #[trigger] sessions[i]@ == id
     }
