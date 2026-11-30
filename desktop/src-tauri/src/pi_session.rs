@@ -6,15 +6,16 @@ use crate::extension_ui::{
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use verity_core::json::{parse_json, to_json_string, JsonValue};
 use verity_core::session::{transition_session, SessionActivity, SessionCommand, SessionError};
+use verity_runtime::process::{cleanup_deadline, join_until, ProcessTree};
 
 const MAX_STDERR_LINES: usize = 32;
 const MAX_STDERR_LINE_BYTES: usize = 512;
@@ -1195,6 +1196,21 @@ pub type EventSink = Arc<dyn Fn(PiUiEvent) + Send + Sync>;
 pub type ReloadHook = Arc<dyn Fn() + Send + Sync>;
 
 type PendingMap = HashMap<RequestId, mpsc::Sender<Result<PiRpcResponse, PiSessionError>>>;
+type StdinSender = Mutex<Option<mpsc::Sender<(String, mpsc::Sender<io::Result<()>>)>>>;
+
+fn close_transport(
+    child: &Mutex<Option<ProcessTree>>,
+    stdin: &StdinSender,
+    until: Instant,
+) -> Option<i32> {
+    stdin.lock().expect("stdin lock poisoned").take();
+    child
+        .lock()
+        .expect("child lock poisoned")
+        .take()
+        .and_then(|mut child| child.stop(until).ok())
+        .and_then(|status| status.code())
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ShutdownState {
@@ -1221,8 +1237,9 @@ fn delegation_is_inactive(task: &TrackedDelegation) -> bool {
 /// Long-lived supervisor managing a `pi --mode rpc --no-session` child process.
 pub struct PiSessionSupervisor {
     config: PiSessionConfig,
-    child: Arc<Mutex<Option<Child>>>,
-    stdin: Mutex<Option<ChildStdin>>,
+    child: Arc<Mutex<Option<ProcessTree>>>,
+    stdin: Arc<StdinSender>,
+    writer_handle: Mutex<Option<JoinHandle<()>>>,
     reader_handle: Mutex<Option<JoinHandle<()>>>,
     stderr_handle: Mutex<Option<JoinHandle<()>>>,
     stderr_buf: Arc<Mutex<VecDeque<String>>>,
@@ -1257,12 +1274,11 @@ impl PiSessionSupervisor {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        verity_runtime::process::prepare(&mut cmd);
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| PiSessionError::SpawnFailed(e.to_string()))?;
+        let mut tree =
+            ProcessTree::spawn(&mut cmd).map_err(|e| PiSessionError::SpawnFailed(e.to_string()))?;
 
-        let stdin = child
+        let child = tree.child();
+        let mut pipe = child
             .stdin
             .take()
             .ok_or_else(|| PiSessionError::Io("missing child stdin pipe".to_string()))?;
@@ -1275,7 +1291,28 @@ impl PiSessionSupervisor {
             .take()
             .ok_or_else(|| PiSessionError::Io("missing child stderr pipe".to_string()))?;
 
-        let child_arc = Arc::new(Mutex::new(Some(child)));
+        let (send, writes) = mpsc::channel::<(String, mpsc::Sender<io::Result<()>>)>();
+        let stdin = Arc::new(Mutex::new(Some(send)));
+        let writer_handle = std::thread::Builder::new()
+            .name("pi-rpc-stdin".to_string())
+            .spawn(move || {
+                while let Ok((line, done)) = writes.recv() {
+                    let result = pipe
+                        .write_all(line.as_bytes())
+                        .and_then(|_| pipe.write_all(b"\n"))
+                        .and_then(|_| pipe.flush());
+                    let failed = result.is_err();
+                    let _ = done.send(result);
+                    if failed {
+                        break;
+                    }
+                }
+            })
+            .map_err(|error| {
+                let _ = tree.stop(cleanup_deadline());
+                PiSessionError::SpawnFailed(error.to_string())
+            })?;
+        let child_arc = Arc::new(Mutex::new(Some(tree)));
         let stderr_buf = Arc::new(Mutex::new(VecDeque::with_capacity(MAX_STDERR_LINES)));
         let activity = Arc::new(Mutex::new(SessionActivity::Idle));
         let pending: Arc<Mutex<PendingMap>> = Arc::new(Mutex::new(HashMap::new()));
@@ -1297,13 +1334,12 @@ impl PiSessionSupervisor {
                 }
             })
             .map_err(|e| {
-                if let Some(mut c) = child_arc.lock().expect("child lock poisoned").take() {
-                    verity_runtime::process::terminate(&mut c);
-                }
+                close_transport(&child_arc, &stdin, cleanup_deadline());
                 PiSessionError::SpawnFailed(e.to_string())
             })?;
 
         let r_child = Arc::clone(&child_arc);
+        let r_stdin = Arc::clone(&stdin);
         let r_stderr = Arc::clone(&stderr_buf);
         let r_activity = Arc::clone(&activity);
         let r_pending = Arc::clone(&pending);
@@ -1317,152 +1353,165 @@ impl PiSessionSupervisor {
         let reader_handle = match std::thread::Builder::new()
             .name("pi-rpc-stdout".to_string())
             .spawn(move || {
-                let mut reader = BufReader::with_capacity(4096, stdout);
-                let mut line = String::new();
-                loop {
-                    line.clear();
-                    match reader.read_line(&mut line) {
-                        Ok(0) | Err(_) => break,
-                        Ok(_) => {}
-                    }
-                    let trimmed = line.trim().trim_start_matches('\u{feff}');
-                    if trimmed.is_empty() {
-                        continue;
-                    }
-                    let Some(val) = parse_jsonl_line(trimmed) else {
-                        continue;
-                    };
-
-                    if let Some(resp) = parse_rpc_response(&val) {
-                        let waiter = {
-                            let mut map = r_pending.lock().expect("pending lock poisoned");
-                            map.remove(&resp.id)
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let mut reader = BufReader::with_capacity(4096, stdout);
+                    let mut line = String::new();
+                    loop {
+                        line.clear();
+                        match reader.read_line(&mut line) {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) => {}
+                        }
+                        let trimmed = line.trim().trim_start_matches('\u{feff}');
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        let Some(val) = parse_jsonl_line(trimmed) else {
+                            continue;
                         };
-                        if let Some(tx) = waiter {
-                            let _ = tx.send(Ok(resp));
-                        }
-                        continue;
-                    }
 
-                    if let Some(err_event) = parse_idless_response_error(&val, trimmed) {
-                        if *r_shutdown.lock().expect("shutdown lock poisoned")
-                            == ShutdownState::Running
-                        {
-                            r_sink(err_event);
+                        if let Some(resp) = parse_rpc_response(&val) {
+                            let waiter = {
+                                let mut map = r_pending.lock().expect("pending lock poisoned");
+                                map.remove(&resp.id)
+                            };
+                            if let Some(tx) = waiter {
+                                let _ = tx.send(Ok(resp));
+                            }
+                            continue;
                         }
-                        continue;
-                    }
 
-                    if let Some(event) = parse_pi_ui_event(&val, trimmed) {
-                        let mut trigger_reload = false;
-                        match &event {
-                            PiUiEvent::ToolExecutionStart {
-                                tool_call_id: Some(id),
-                                tool_name: Some(name),
-                                ..
-                            } if name == "verity_delegate" => {
-                                if let Some(args) = val.get("args") {
-                                    if let Some(task) = args
-                                        .get("task_id")
-                                        .and_then(JsonValue::as_str)
-                                        .filter(|task| verity_core::TaskId::parse(task).is_ok())
-                                    {
-                                        let repo = args
-                                            .get("repo_path")
+                        if let Some(err_event) = parse_idless_response_error(&val, trimmed) {
+                            if *r_shutdown.lock().expect("shutdown lock poisoned")
+                                == ShutdownState::Running
+                            {
+                                r_sink(err_event);
+                            }
+                            continue;
+                        }
+
+                        if let Some(event) = parse_pi_ui_event(&val, trimmed) {
+                            let mut trigger_reload = false;
+                            match &event {
+                                PiUiEvent::ToolExecutionStart {
+                                    tool_call_id: Some(id),
+                                    tool_name: Some(name),
+                                    ..
+                                } if name == "verity_delegate" => {
+                                    if let Some(args) = val.get("args") {
+                                        if let Some(task) = args
+                                            .get("task_id")
                                             .and_then(JsonValue::as_str)
-                                            .filter(|repo| !repo.trim().is_empty())
-                                            .map(|repo| delegation_cwd.join(repo.trim()))
-                                            .unwrap_or_else(|| delegation_cwd.clone());
-                                        r_delegations
-                                            .lock()
-                                            .expect("delegation lock poisoned")
-                                            .insert(
-                                                id.clone(),
-                                                TrackedDelegation {
-                                                    repo,
-                                                    task: task.to_string(),
-                                                    launch_finished: false,
-                                                },
-                                            );
+                                            .filter(|task| verity_core::TaskId::parse(task).is_ok())
+                                        {
+                                            let repo = args
+                                                .get("repo_path")
+                                                .and_then(JsonValue::as_str)
+                                                .filter(|repo| !repo.trim().is_empty())
+                                                .map(|repo| delegation_cwd.join(repo.trim()))
+                                                .unwrap_or_else(|| delegation_cwd.clone());
+                                            r_delegations
+                                                .lock()
+                                                .expect("delegation lock poisoned")
+                                                .insert(
+                                                    id.clone(),
+                                                    TrackedDelegation {
+                                                        repo,
+                                                        task: task.to_string(),
+                                                        launch_finished: false,
+                                                    },
+                                                );
+                                        }
                                     }
                                 }
-                            }
-                            PiUiEvent::ToolExecutionEnd {
-                                tool_call_id: Some(id),
-                                ..
-                            } => {
-                                let mut tasks =
-                                    r_delegations.lock().expect("delegation lock poisoned");
-                                if let Some(task) = tasks.get_mut(id) {
-                                    task.launch_finished = true;
-                                    if delegation_is_inactive(task) {
-                                        tasks.remove(id);
+                                PiUiEvent::ToolExecutionEnd {
+                                    tool_call_id: Some(id),
+                                    ..
+                                } => {
+                                    let mut tasks =
+                                        r_delegations.lock().expect("delegation lock poisoned");
+                                    if let Some(task) = tasks.get_mut(id) {
+                                        task.launch_finished = true;
+                                        if delegation_is_inactive(task) {
+                                            tasks.remove(id);
+                                        }
                                     }
                                 }
+                                PiUiEvent::AgentSettled { .. } => {
+                                    let mut tasks =
+                                        r_delegations.lock().expect("delegation lock poisoned");
+                                    for task in tasks.values_mut() {
+                                        task.launch_finished = true;
+                                    }
+                                    tasks.retain(|_, task| !delegation_is_inactive(task));
+                                    if !tasks.is_empty()
+                                        || *r_shutdown.lock().expect("shutdown lock poisoned")
+                                            != ShutdownState::Running
+                                    {
+                                        continue;
+                                    }
+                                    drop(tasks);
+                                    let mut act =
+                                        r_activity.lock().expect("activity lock poisoned");
+                                    if let Ok(tr) =
+                                        transition_session(*act, SessionCommand::AgentSettled)
+                                    {
+                                        *act = tr.activity;
+                                        trigger_reload = tr.run_provider_reload;
+                                    }
+                                }
+                                PiUiEvent::ExtensionUiRequest { .. } => {
+                                    if let Ok(dlg) = parse_extension_ui_request(&val) {
+                                        let mut tracker =
+                                            r_ext_ui.lock().expect("extension_ui lock poisoned");
+                                        let _ = tracker.register(dlg);
+                                    }
+                                }
+                                _ => {}
                             }
-                            PiUiEvent::AgentSettled { .. } => {
-                                let mut tasks =
-                                    r_delegations.lock().expect("delegation lock poisoned");
-                                for task in tasks.values_mut() {
-                                    task.launch_finished = true;
-                                }
-                                tasks.retain(|_, task| !delegation_is_inactive(task));
-                                if !tasks.is_empty()
-                                    || *r_shutdown.lock().expect("shutdown lock poisoned")
-                                        != ShutdownState::Running
-                                {
-                                    continue;
-                                }
-                                drop(tasks);
-                                let mut act = r_activity.lock().expect("activity lock poisoned");
-                                if let Ok(tr) =
-                                    transition_session(*act, SessionCommand::AgentSettled)
-                                {
-                                    *act = tr.activity;
-                                    trigger_reload = tr.run_provider_reload;
-                                }
-                            }
-                            PiUiEvent::ExtensionUiRequest { .. } => {
-                                if let Ok(dlg) = parse_extension_ui_request(&val) {
-                                    let mut tracker =
-                                        r_ext_ui.lock().expect("extension_ui lock poisoned");
-                                    let _ = tracker.register(dlg);
-                                }
-                            }
-                            _ => {}
-                        }
 
-                        if *r_shutdown.lock().expect("shutdown lock poisoned")
-                            == ShutdownState::Running
-                        {
-                            r_sink(event);
-                            if trigger_reload {
-                                r_reload();
+                            if *r_shutdown.lock().expect("shutdown lock poisoned")
+                                == ShutdownState::Running
+                            {
+                                r_sink(event);
+                                if trigger_reload {
+                                    r_reload();
+                                }
                             }
                         }
                     }
-                }
-
+                }));
                 let was_shutdown = {
-                    let tasks = r_delegations.lock().expect("delegation lock poisoned");
                     let mut state = r_shutdown.lock().expect("shutdown lock poisoned");
-                    if !tasks.is_empty() {
+                    let was_shutdown = *state != ShutdownState::Running;
+                    if !was_shutdown {
                         *state = ShutdownState::Draining;
                     }
-                    *state != ShutdownState::Running
+                    was_shutdown
                 };
+                let exit_code = close_transport(&r_child, &r_stdin, cleanup_deadline());
                 let tail = format_stderr_tail(&r_stderr);
 
                 if !was_shutdown {
-                    {
-                        let mut act = r_activity.lock().expect("activity lock poisoned");
-                        if let Ok(tr) = transition_session(*act, SessionCommand::ProcessExited) {
-                            *act = tr.activity;
-                        }
+                    let tasks = r_delegations.lock().expect("delegation lock poisoned");
+                    let drained = tasks.is_empty();
+                    if drained {
+                        *r_shutdown.lock().expect("shutdown lock poisoned") =
+                            ShutdownState::Stopped;
                     }
-                    {
-                        let mut tracker = r_ext_ui.lock().expect("extension_ui lock poisoned");
-                        *tracker = ExtensionUiTracker::new();
+                    drop(tasks);
+                    if drained {
+                        {
+                            let mut act = r_activity.lock().expect("activity lock poisoned");
+                            if let Ok(tr) = transition_session(*act, SessionCommand::ProcessExited)
+                            {
+                                *act = tr.activity;
+                            }
+                        }
+                        {
+                            let mut tracker = r_ext_ui.lock().expect("extension_ui lock poisoned");
+                            *tracker = ExtensionUiTracker::new();
+                        }
                     }
                 }
 
@@ -1476,13 +1525,9 @@ impl PiSessionSupervisor {
                     }
                 }
 
-                if !was_shutdown {
-                    let exit_code = r_child.try_lock().ok().and_then(|mut guard| {
-                        guard
-                            .as_mut()
-                            .and_then(|c| c.try_wait().ok().flatten())
-                            .and_then(|status| status.code())
-                    });
+                if !was_shutdown
+                    && *r_shutdown.lock().expect("shutdown lock poisoned") == ShutdownState::Stopped
+                {
                     r_sink(PiUiEvent::ProcessExited {
                         exit_code,
                         stderr_tail: tail,
@@ -1491,10 +1536,10 @@ impl PiSessionSupervisor {
             }) {
             Ok(h) => h,
             Err(e) => {
-                if let Some(mut c) = child_arc.lock().expect("child lock poisoned").take() {
-                    verity_runtime::process::terminate(&mut c);
-                }
-                let _ = stderr_handle.join();
+                let until = cleanup_deadline();
+                close_transport(&child_arc, &stdin, until);
+                let _ = join_until(stderr_handle, until);
+                let _ = join_until(writer_handle, until);
                 return Err(PiSessionError::SpawnFailed(e.to_string()));
             }
         };
@@ -1502,7 +1547,8 @@ impl PiSessionSupervisor {
         Ok(Self {
             config,
             child: child_arc,
-            stdin: Mutex::new(Some(stdin)),
+            stdin,
+            writer_handle: Mutex::new(Some(writer_handle)),
             reader_handle: Mutex::new(Some(reader_handle)),
             stderr_handle: Mutex::new(Some(stderr_handle)),
             stderr_buf,
@@ -1547,7 +1593,7 @@ impl PiSessionSupervisor {
         }
         let mut child_guard = self.child.lock().expect("child lock poisoned");
         let child_running = match child_guard.as_mut() {
-            Some(child) => matches!(child.try_wait(), Ok(None)),
+            Some(child) => matches!(child.child().try_wait(), Ok(None)),
             None => false,
         };
         child_running
@@ -1710,9 +1756,23 @@ impl PiSessionSupervisor {
         }
 
         if let PiRpcCommand::ExtensionUiResponse(ref resp) = cmd {
-            self.write_jsonl(&resp.to_jsonl())?;
+            let deadline = Instant::now() + self.config.command_timeout;
+            if let Err(error) = self.write_jsonl_until(resp.to_jsonl(), deadline) {
+                if error.kind() == io::ErrorKind::TimedOut {
+                    self.shutdown_unresponsive_transport();
+                }
+                return Err(PiSessionError::Io(error.to_string()));
+            }
             return Ok(None);
         }
+
+        let timeout = match &cmd {
+            PiRpcCommand::Abort | PiRpcCommand::AbortRetry | PiRpcCommand::AbortBash => {
+                self.config.command_timeout.min(ABORT_COMMAND_TIMEOUT)
+            }
+            _ => self.config.command_timeout,
+        };
+        let deadline = Instant::now() + timeout;
 
         // Apply pre-send state machine transition where applicable.
         let pre_transition = match &cmd {
@@ -1747,13 +1807,27 @@ impl PiSessionSupervisor {
             map.insert(request_id.clone(), tx);
         }
 
-        if let Err(err) = self.write_jsonl(&line) {
+        let wait_result = match self.write_jsonl_until(line, deadline) {
+            Ok(()) => rx.recv_timeout(deadline.saturating_duration_since(Instant::now())),
+            Err(error) if error.kind() == io::ErrorKind::TimedOut => {
+                Err(mpsc::RecvTimeoutError::Timeout)
+            }
+            Err(error) => {
+                self.pending
+                    .lock()
+                    .expect("pending lock poisoned")
+                    .remove(&request_id);
+                Ok(Err(PiSessionError::Io(error.to_string())))
+            }
+        };
+        if matches!(wait_result, Err(mpsc::RecvTimeoutError::Timeout)) {
             self.pending
                 .lock()
                 .expect("pending lock poisoned")
                 .remove(&request_id);
+            self.shutdown_unresponsive_transport();
             if matches!(cmd, PiRpcCommand::Abort) {
-                self.force_abort_recovery()?;
+                self.finish_abort_recovery()?;
                 return Ok(Some(PiRpcResponse {
                     id: request_id,
                     command: Some("abort".to_string()),
@@ -1762,19 +1836,12 @@ impl PiSessionSupervisor {
                     error: None,
                 }));
             }
-            if let Some(prev) = previous_activity {
-                self.rollback_pre_transition(&cmd, prev);
-            }
-            return Err(err);
+            return Err(PiSessionError::Timeout {
+                request_id,
+                command: cmd.command_type().to_string(),
+                stderr_tail: self.stderr_tail(),
+            });
         }
-
-        let timeout = match &cmd {
-            PiRpcCommand::Abort | PiRpcCommand::AbortRetry | PiRpcCommand::AbortBash => {
-                self.config.command_timeout.min(ABORT_COMMAND_TIMEOUT)
-            }
-            _ => self.config.command_timeout,
-        };
-        let wait_result = rx.recv_timeout(timeout);
 
         // Complete synchronous exclusive transitions (Compacting / SwitchingSession) regardless of outcome.
         match &cmd {
@@ -1842,28 +1909,7 @@ impl PiSessionSupervisor {
                 Err(e)
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                self.pending
-                    .lock()
-                    .expect("pending lock poisoned")
-                    .remove(&request_id);
-                if matches!(cmd, PiRpcCommand::Abort) {
-                    self.force_abort_recovery()?;
-                    return Ok(Some(PiRpcResponse {
-                        id: request_id,
-                        command: Some("abort".to_string()),
-                        success: true,
-                        data_json: None,
-                        error: None,
-                    }));
-                }
-                if let Some(prev) = previous_activity {
-                    self.rollback_pre_transition(&cmd, prev);
-                }
-                Err(PiSessionError::Timeout {
-                    request_id,
-                    command: cmd.command_type().to_string(),
-                    stderr_tail: self.stderr_tail(),
-                })
+                unreachable!("timeout handled before settlement")
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 if matches!(cmd, PiRpcCommand::Abort) {
@@ -2106,8 +2152,40 @@ impl PiSessionSupervisor {
         self.shutdown_until(Instant::now() + Duration::from_secs(30));
     }
 
+    fn shutdown_unresponsive_transport(&self) {
+        {
+            let mut state = self.shutdown_state.lock().expect("shutdown lock poisoned");
+            if *state == ShutdownState::Stopped {
+                return;
+            }
+            *state = ShutdownState::Draining;
+        }
+        let until = cleanup_deadline();
+        close_transport(&self.child, &self.stdin, until);
+        self.shutdown_until(until);
+        if self.shutdown_status() == ShutdownState::Stopped {
+            let mut activity = self.activity.lock().expect("activity lock poisoned");
+            if let Ok(transition) = transition_session(*activity, SessionCommand::ProcessExited) {
+                *activity = transition.activity;
+            }
+            *self
+                .extension_ui
+                .lock()
+                .expect("extension_ui lock poisoned") = ExtensionUiTracker::new();
+        }
+    }
+
     fn shutdown_until(&self, deadline: Instant) {
-        let _shutdown = self.shutdown_lock.lock().expect("shutdown lock poisoned");
+        let _shutdown = loop {
+            match self.shutdown_lock.try_lock() {
+                Ok(guard) => break guard,
+                Err(std::sync::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(std::sync::TryLockError::WouldBlock) => return,
+                Err(std::sync::TryLockError::Poisoned(_)) => panic!("shutdown lock poisoned"),
+            }
+        };
         {
             let mut state = self.shutdown_state.lock().expect("shutdown lock poisoned");
             if *state == ShutdownState::Stopped {
@@ -2121,8 +2199,15 @@ impl PiSessionSupervisor {
             .expect("delegation lock poisoned")
             .is_empty()
         {
-            let _ = self.write_jsonl(&PiRpcCommand::Abort.to_jsonl(&self.allocate_request_id()));
+            let _ = self.queue_jsonl(PiRpcCommand::Abort.to_jsonl(&self.allocate_request_id()));
         }
+        let started = Instant::now();
+        // Give the first pass time to send cancellation markers even when the drain
+        // deadline has already expired.
+        let cancel_budget = deadline
+            .saturating_duration_since(started)
+            .max(Duration::from_millis(500));
+        let cancel = Arc::new(AtomicBool::new(false));
         loop {
             let tasks: Vec<_> = self
                 .delegations
@@ -2139,9 +2224,13 @@ impl PiSessionSupervisor {
                 .lock()
                 .expect("child lock poisoned")
                 .as_mut()
-                .is_none_or(|child| matches!(child.try_wait(), Ok(Some(_))));
+                .is_none_or(|child| matches!(child.child().try_wait(), Ok(Some(_))));
             for (id, task) in tasks {
-                match verity_runtime::delegation::cancel(&task.repo, &task.task) {
+                let requested =
+                    verity_runtime::git::with_deadline(started, cancel_budget, &cancel, || {
+                        verity_runtime::delegation::cancel(&task.repo, &task.task)
+                    });
+                match requested {
                     Err(error)
                         if error == "task is not active" && (task.launch_finished || pi_exited) =>
                     {
@@ -2178,19 +2267,8 @@ impl PiSessionSupervisor {
             }
             std::thread::sleep(Duration::from_millis(100));
         }
-        // Close stdin first to signal clean EOF.
-        {
-            let mut stdin_guard = self.stdin.lock().expect("stdin lock poisoned");
-            stdin_guard.take();
-        }
-
-        // Terminate process tree and reap child if still present.
-        {
-            let mut child_guard = self.child.lock().expect("child lock poisoned");
-            if let Some(mut child) = child_guard.take() {
-                verity_runtime::process::terminate(&mut child);
-            }
-        }
+        let until = deadline.min(cleanup_deadline());
+        close_transport(&self.child, &self.stdin, until);
 
         // Drain any remaining waiters.
         {
@@ -2200,25 +2278,14 @@ impl PiSessionSupervisor {
             }
         }
 
-        // Join stdout reader thread.
-        {
-            let mut handle_guard = self
-                .reader_handle
-                .lock()
-                .expect("reader_handle lock poisoned");
-            if let Some(handle) = handle_guard.take() {
-                let _ = handle.join();
-            }
-        }
-
-        // Join stderr reader thread.
-        {
-            let mut handle_guard = self
-                .stderr_handle
-                .lock()
-                .expect("stderr_handle lock poisoned");
-            if let Some(handle) = handle_guard.take() {
-                let _ = handle.join();
+        for slot in [
+            &self.writer_handle,
+            &self.reader_handle,
+            &self.stderr_handle,
+        ] {
+            let handle = slot.lock().expect("I/O thread lock poisoned").take();
+            if let Some(handle) = handle {
+                let _ = join_until(handle, until);
             }
         }
         *self.shutdown_state.lock().expect("shutdown lock poisoned") = ShutdownState::Stopped;
@@ -2234,16 +2301,44 @@ impl PiSessionSupervisor {
         RequestId(format!("req-{}", n))
     }
 
-    fn write_jsonl(&self, line: &str) -> Result<(), PiSessionError> {
-        let mut stdin_guard = self.stdin.lock().expect("stdin lock poisoned");
-        let stdin = stdin_guard
-            .as_mut()
-            .ok_or(PiSessionError::AlreadyShutdown)?;
-        stdin
-            .write_all(line.as_bytes())
-            .and_then(|_| stdin.write_all(b"\n"))
-            .and_then(|_| stdin.flush())
-            .map_err(|e| PiSessionError::Io(e.to_string()))
+    fn queue_jsonl(&self, line: String) -> io::Result<mpsc::Receiver<io::Result<()>>> {
+        let (done, completion) = mpsc::channel();
+        self.stdin
+            .lock()
+            .expect("stdin lock poisoned")
+            .as_ref()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "Pi stdin closed"))?
+            .send((line, done))
+            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "Pi stdin writer stopped"))?;
+        Ok(completion)
+    }
+
+    fn write_jsonl_until(&self, line: String, deadline: Instant) -> io::Result<()> {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "Pi stdin write timed out",
+            ));
+        }
+        self.queue_jsonl(line)?
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .map_err(|error| match error {
+                mpsc::RecvTimeoutError::Timeout => {
+                    io::Error::new(io::ErrorKind::TimedOut, "Pi stdin write timed out")
+                }
+                mpsc::RecvTimeoutError::Disconnected => {
+                    io::Error::new(io::ErrorKind::BrokenPipe, "Pi stdin writer stopped")
+                }
+            })?
+    }
+
+    #[cfg(test)]
+    fn write_jsonl(&self, line: &str) -> io::Result<()> {
+        self.write_jsonl_until(
+            line.to_string(),
+            Instant::now() + self.config.command_timeout,
+        )
     }
 }
 
@@ -2651,6 +2746,77 @@ done
     }
 
     #[test]
+    fn shutdown_finishes_while_pi_is_not_reading_stdin() {
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let sup = Arc::new(
+            PiSessionSupervisor::spawn(
+                mock_sh_config("printf '%s\\n' '{\"type\":\"agent_start\"}'; sleep 15"),
+                Arc::new(move |_| {
+                    let _ = ready_tx.send(());
+                }),
+                Arc::new(|| {}),
+            )
+            .unwrap(),
+        );
+        ready_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        let writer = sup.clone();
+        let (write_tx, write_rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = write_tx.send(writer.prompt("x".repeat(1024 * 1024), vec![]));
+        });
+        assert!(matches!(
+            write_rx.recv_timeout(Duration::from_millis(200)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ));
+
+        let (done_tx, done_rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            sup.shutdown();
+            let _ = done_tx.send(sup.is_alive());
+        });
+        assert!(!done_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("shutdown blocked behind a pipe write"));
+        assert!(write_rx
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap()
+            .is_err());
+    }
+
+    #[test]
+    fn stdout_reader_failure_terminates_a_pi_that_is_still_running() {
+        let (tx, rx) = mpsc::channel();
+        let sup = PiSessionSupervisor::spawn(
+            mock_sh_config("printf '\\377\\n'; sleep 15"),
+            Arc::new(move |event| {
+                if matches!(event, PiUiEvent::ProcessExited { .. }) {
+                    let _ = tx.send(());
+                }
+            }),
+            Arc::new(|| {}),
+        )
+        .unwrap();
+        rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert!(!sup.is_alive());
+    }
+
+    #[test]
+    fn missing_prompt_reply_stops_pi_before_returning_to_idle() {
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut cfg = mock_sh_config("read -r prompt; sleep 15");
+            cfg.command_timeout = Duration::from_millis(300);
+            let sup = PiSessionSupervisor::spawn(cfg, Arc::new(|_| {}), Arc::new(|| {})).unwrap();
+            let result = sup.prompt("start", vec![]);
+            let _ = tx.send((result, sup.activity(), sup.is_alive()));
+        });
+        let (result, activity, alive) = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert!(matches!(result, Err(PiSessionError::Timeout { .. })));
+        assert_eq!(activity, SessionActivity::Idle);
+        assert!(!alive);
+    }
+
+    #[test]
     fn abort_timeout_kills_wedged_process_resets_idle_and_emits_agent_settled() {
         let script = r#"
 while IFS= read -r line; do
@@ -2745,7 +2911,17 @@ exit 1
                     .unwrap(),
                 repo.canonicalize().unwrap()
             );
-            sup.child.lock().unwrap().as_mut().unwrap().wait().unwrap();
+            let until = Instant::now() + Duration::from_secs(2);
+            while sup
+                .child
+                .lock()
+                .unwrap()
+                .as_mut()
+                .is_some_and(|tree| matches!(tree.child().try_wait(), Ok(None)))
+            {
+                assert!(Instant::now() < until, "mock Pi did not exit");
+                std::thread::sleep(Duration::from_millis(20));
+            }
             sup.shutdown_until(Instant::now() + Duration::from_secs(1));
             assert!(!sup.is_alive());
             assert!(sup.reader_handle.lock().unwrap().is_none());
@@ -2781,7 +2957,13 @@ done
         assert!(sup.is_alive());
         assert!(!sup.activity().is_idle());
         assert!(matches!(
-            sup.child.lock().unwrap().as_mut().unwrap().try_wait(),
+            sup.child
+                .lock()
+                .unwrap()
+                .as_mut()
+                .unwrap()
+                .child()
+                .try_wait(),
             Ok(None)
         ));
         assert!(sup.finish_abort_recovery().is_err());
@@ -2835,7 +3017,13 @@ done
             .iter()
             .any(|event| matches!(event, PiUiEvent::AgentSettled { .. })));
         assert!(matches!(
-            sup.child.lock().unwrap().as_mut().unwrap().try_wait(),
+            sup.child
+                .lock()
+                .unwrap()
+                .as_mut()
+                .unwrap()
+                .child()
+                .try_wait(),
             Ok(None)
         ));
         std::fs::remove_file(directory.join("active")).unwrap();

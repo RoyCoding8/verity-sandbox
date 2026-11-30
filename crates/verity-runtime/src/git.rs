@@ -1,6 +1,10 @@
+use crate::process::{self, Deadline};
+use std::cell::RefCell;
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Command, Output};
+use std::sync::{atomic::AtomicBool, Arc};
+use std::time::{Duration, Instant};
 use verity_core::git_parse::{parse_merge_tree_z, parse_raw_diff_z};
 use verity_core::{CommitOid, RelPath, TaskId};
 
@@ -40,11 +44,33 @@ impl fmt::Display for GitError {
 
 impl std::error::Error for GitError {}
 
+thread_local! {
+    static BUDGET: RefCell<Option<(Deadline, Arc<AtomicBool>)>> = const { RefCell::new(None) };
+}
+
+/// Apply one absolute budget to synchronous Git calls on the current thread.
+pub fn with_deadline<T>(
+    started: Instant,
+    timeout: Duration,
+    cancelled: &Arc<AtomicBool>,
+    run: impl FnOnce() -> T,
+) -> T {
+    struct RestoreBudget(Option<(Deadline, Arc<AtomicBool>)>);
+    impl Drop for RestoreBudget {
+        fn drop(&mut self) {
+            BUDGET.replace(self.0.take());
+        }
+    }
+
+    let _restore =
+        RestoreBudget(BUDGET.replace(Some((Deadline::new(started, timeout), cancelled.clone()))));
+    run()
+}
+
 /// Runs git with scrubbed environment variables and disabled hooks/prompts.
 pub fn run_git(repo_dir: &Path, args: &[&str]) -> Result<Output, GitError> {
     let mut cmd = Command::new("git");
     cmd.current_dir(repo_dir)
-        .stdin(Stdio::null())
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
         .env_remove("GIT_INDEX_FILE")
@@ -60,14 +86,16 @@ pub fn run_git(repo_dir: &Path, args: &[&str]) -> Result<Output, GitError> {
         .arg("core.hooksPath=/dev/null")
         .args(args);
 
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-
-    let output = cmd.output().map_err(|e| GitError::Io(e.to_string()))?;
+    let output = BUDGET
+        .with_borrow(|budget| match budget {
+            Some((deadline, cancelled)) => process::output(&mut cmd, deadline, cancelled),
+            None => process::output(
+                &mut cmd,
+                &Deadline::new(Instant::now(), Duration::from_secs(30)),
+                &AtomicBool::new(false),
+            ),
+        })
+        .map_err(GitError::Io)?;
     #[cfg(test)]
     approval_trace::after_command(repo_dir, args, &output);
     Ok(output)
