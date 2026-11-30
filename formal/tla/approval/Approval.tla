@@ -283,37 +283,125 @@ Next ==
 
 Spec == Init /\ [][Next]_vars
 
-ReviewedEvidence ==
-    \A a \in Attempts:
-        LET attempt == attempts[a] IN
-        attempt.result \in {"new", "already", "conflict"} =>
-            /\ attempt.record.evidence = "accepted"
-            /\ attempt.digest = attempt.record.candidate
-            /\ IF attempt.result = "already"
-               THEN Includes(attempt.oid, attempt.record.candidate)
-               ELSE attempt.expected = attempt.record.base
-            /\ (attempt.result = "new" => Includes(attempt.oid, attempt.record.candidate))
+ReviewedEvidenceFor(a) ==
+    LET attempt == attempts[a] IN
+    attempt.result \in {"new", "already", "conflict"} =>
+        /\ attempt.record.evidence = "accepted"
+        /\ attempt.digest = attempt.record.candidate
+        /\ IF attempt.result = "already"
+           THEN Includes(attempt.oid, attempt.record.candidate)
+           ELSE attempt.expected = attempt.record.base
+        /\ (attempt.result = "new" => Includes(attempt.oid, attempt.record.candidate))
 
-PreservesRefUpdates ==
-    \A a \in Attempts:
-        LET attempt == attempts[a] IN
-        attempt.written # "none" => attempt.before = attempt.expected
+PreservesRefUpdatesFor(a) ==
+    LET attempt == attempts[a] IN
+    attempt.written # "none" => attempt.before = attempt.expected
 
-RepeatHasNoWrite ==
-    \A a \in Attempts:
-        LET attempt == attempts[a] IN
-        attempt.result = "already" =>
-            /\ attempt.oid = attempt.expected
-            /\ attempt.written = "none"
+RepeatHasNoWriteFor(a) ==
+    LET attempt == attempts[a] IN
+    /\ (attempt.result = "already" =>
+          attempt.oid = attempt.expected /\ attempt.written = "none")
+    /\ (attempt.phase \in {"finish", "observe", "done"} /\
+        attempt.record.evidence = "accepted" /\
+        attempt.digest = attempt.record.candidate /\
+        Includes(attempt.expected, attempt.record.candidate) =>
+          attempt.result = "already")
 
-\* Checkout ownership can change after lookup. The intended ref and checkout
-\* effect guarantee requires stable ownership through integration.
-StableCheckoutEffects ==
+StableCheckoutEffectsFor(a) ==
+    LET attempt == attempts[a] IN
+    environmentAction # "switch" /\ attempt.written # "none" =>
+        /\ attempt.written = "target"
+        /\ (attempt.route = "cas" => attempt.headBranchAtEffect # "target")
+
+ReviewedEvidence == \A a \in Attempts: ReviewedEvidenceFor(a)
+PreservesRefUpdates == \A a \in Attempts: PreservesRefUpdatesFor(a)
+RepeatHasNoWrite == \A a \in Attempts: RepeatHasNoWriteFor(a)
+StableCheckoutEffects == \A a \in Attempts: StableCheckoutEffectsFor(a)
+
+Oids == {"base", "external"} \cup UNION {MergeOids(a): a \in Attempts}
+Places == {"target", "other", "elsewhere"}
+Edits == {"clean", "affected", "unrelated"}
+Trees == Oids \X Edits
+EnvironmentActions == {"none", "advance", "switch", "edit"}
+Records == {NoRecord} \cup
+    {[candidate |-> a, base |-> "base", evidence |-> e]: a \in Attempts, e \in Evidence}
+Terminal == {"finish", "observe", "done"}
+SetPhase(s, p) == [s EXCEPT !.phase = p]
+
+FinishShapes(s) == {SetPhase(s, p): p \in Terminal}
+
+GateShapes ==
+    UNION {{[Fresh EXCEPT !.record = record, !.phase = "gate"]} \cup
+           IF record = NoRecord \/ record.candidate # digest \/ record.evidence # "accepted"
+           THEN FinishShapes([Fresh EXCEPT !.record = record, !.digest = digest,
+                    !.result = IF record = NoRecord THEN "missing"
+                               ELSE IF record.candidate # digest THEN "digest" ELSE "gate"])
+           ELSE {[Fresh EXCEPT !.record = record, !.digest = digest, !.phase = "readTarget"]}:
+           record \in Records, digest \in Attempts}
+
+TargetShapes ==
+    UNION {{[s EXCEPT !.phase = "ancestry", !.expected = oid]} \cup
+           IF Includes(oid, s.record.candidate)
+           THEN FinishShapes([s EXCEPT !.expected = oid, !.oid = oid, !.result = "already"])
+           ELSE IF oid # s.record.base
+           THEN FinishShapes([s EXCEPT !.expected = oid, !.result = "moved"])
+           ELSE {[s EXCEPT !.expected = oid, !.phase = "tree"],
+                 [s EXCEPT !.expected = oid, !.phase = "commit"]} \cup
+                UNION {FinishShapes([s EXCEPT !.expected = oid, !.result = result]):
+                       result \in {"conflict", "gitError"}}:
+           s \in {g \in GateShapes: g.phase = "readTarget"}, oid \in Oids}
+
+IntegrationShapes(s, route) ==
+    LET routed == [s EXCEPT !.route = route]
+        phases == IF route = "cas" THEN {"cas"} ELSE {"symbolic", "head", "status", "merge"}
+        heads == Branches
+    IN {SetPhase(routed, p): p \in phases} \cup
+       FinishShapes([routed EXCEPT !.result = "gitError"]) \cup
+       UNION {FinishShapes([routed EXCEPT !.result = "gitError", !.headBranchAtEffect = head]):
+              head \in Branches} \cup
+       UNION {FinishShapes([routed EXCEPT !.result = "new", !.oid = s.merged,
+                            !.headBranchAtEffect = head]):
+              head \in Branches} \cup
+       UNION {FinishShapes([routed EXCEPT !.result = "new", !.oid = s.merged,
+                            !.written = ref, !.before = s.expected, !.headBranchAtEffect = head]):
+              <<head, ref>> \in {pair \in heads \X Branches:
+                 pair[2] = (IF route = "cas" THEN "target" ELSE pair[1])}}
+
+AttemptShapes(a) ==
+    {Fresh} \cup GateShapes \cup TargetShapes \cup
+    UNION {LET committed == [s EXCEPT !.phase = "lookup", !.merged = oid]
+           IN {committed} \cup IntegrationShapes(committed, "local") \cup
+              IntegrationShapes(committed, "cas"):
+           <<s, oid>> \in {pair \in ({g \in TargetShapes: g.phase = "commit"} \X Oids):
+               pair[2] \in IF a = pair[1].record.candidate THEN {"merge" \o a} ELSE MergeOids(pair[1].record.candidate)}}
+
+CheckoutHistory(a) ==
+    LET t == attempts[a] IN
     environmentAction # "switch" =>
-        \A a \in Attempts:
-            LET attempt == attempts[a] IN
-            attempt.written # "none" =>
-                /\ attempt.written = "target"
-                /\ (attempt.route = "cas" => attempt.headBranchAtEffect # "target")
+        /\ (t.phase = "cas" => branch # "target")
+        /\ (t.phase \in {"head", "status", "merge"} => branch = "target")
+
+IndInvFor(a) ==
+    /\ attempts[a] \in AttemptShapes(a)
+    /\ CheckoutHistory(a)
+    /\ ReviewedEvidenceFor(a)
+    /\ PreservesRefUpdatesFor(a)
+    /\ RepeatHasNoWriteFor(a)
+    /\ StableCheckoutEffectsFor(a)
+
+TypeOK ==
+    /\ mode \in Modes
+    /\ refs \in [Branches -> Oids]
+    /\ branch \in Branches /\ away \in BOOLEAN
+    /\ index \in Trees /\ disk \in Trees
+    /\ handoffs \in [Attempts -> Records]
+    /\ published \subseteq Attempts
+    /\ environmentAction \in EnvironmentActions
+    /\ (away => branch = "other")
+
+IndInv == TypeOK /\ \A a \in Attempts: IndInvFor(a)
+
+RepeatObserved == \E a \in Attempts: RepeatHasNoWriteFor(a) /\ attempts[a].result = "already"
+NotRepeatObserved == ~RepeatObserved
 
 =============================================================================

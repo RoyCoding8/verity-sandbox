@@ -29,11 +29,23 @@ fn any_path_array<const N: usize>() -> [u8; N] {
     buf
 }
 
-/// Law: `restore_policy` rejects empty/placeholder session IDs, classifies legacy checkpoints,
-/// and `paths_overlap_bytes` is symmetric, reflexive for non-empty paths, separator-invariant
-/// across `/` and `\`, and never overlaps empty/separator-only paths.
+fn path_components(path: &[u8; 3]) -> ([u32; 3], usize) {
+    let mut keys = [0; 3];
+    let mut count = 0;
+    for component in path.split(|byte| matches!(byte, b'/' | b'\\')) {
+        if !component.is_empty() {
+            keys[count] = component
+                .iter()
+                .fold(0, |key, &byte| (key << 8) | u32::from(byte));
+            count += 1;
+        }
+    }
+    (keys, count)
+}
+
 #[kani::proof]
-pub fn prove_restore_policy_laws() {
+#[kani::unwind(18)]
+pub fn prove_restore_session_identifiers() {
     assert_eq!(resolved_session_id(""), None);
     assert_eq!(resolved_session_id("default-session"), None);
     assert_eq!(resolved_session_id("session-new"), None);
@@ -44,45 +56,26 @@ pub fn prove_restore_policy_laws() {
     assert!(is_legacy_checkpoint("turn-42"));
     assert!(!is_legacy_checkpoint("turn-"));
     assert!(!is_legacy_checkpoint("entry-1"));
+}
 
-    // Fixed-length symbolic 3-byte arrays over {'a', 'b', '/', '\\'} cover all 0-, 1-, and
-    // 2-segment relative paths (empty via "///", single-segment via "/a/", ancestor/descendant
-    // via "/a/" vs "a/b", mixed separators via "a\\b" vs "a/b") with concrete loop bound 7.
+/// Compare restore overlap with nonempty component-prefix semantics.
+#[kani::proof]
+#[kani::unwind(8)]
+pub fn prove_restore_policy_laws() {
     let buf_a = any_path_array::<3>();
     let buf_b = any_path_array::<3>();
-
-    let ab = paths_overlap_bytes(&buf_a, &buf_b);
-    let ba = paths_overlap_bytes(&buf_b, &buf_a);
-    assert_eq!(ab, ba, "paths_overlap must be symmetric");
-
-    let mut has_seg_a = false;
-    let mut norm_a = buf_a;
-    for i in 0..3 {
-        if buf_a[i] != b'/' && buf_a[i] != b'\\' {
-            has_seg_a = true;
-        }
-        if norm_a[i] == b'\\' {
-            norm_a[i] = b'/';
-        }
-    }
-
-    assert_eq!(
-        paths_overlap_bytes(&buf_a, &buf_a),
-        has_seg_a,
-        "paths_overlap must be reflexive iff path has a non-empty segment"
+    let (a, a_len) = path_components(&buf_a);
+    let (b, b_len) = path_components(&buf_b);
+    let common = a_len.min(b_len);
+    let overlap = common > 0 && (0..common).all(|index| a[index] == b[index]);
+    assert_eq!(paths_overlap_bytes(&buf_a, &buf_b), overlap);
+    kani::cover!(
+        overlap && a_len != b_len,
+        "strict_prefix_kills_equality_only"
     );
-    if !has_seg_a {
-        assert!(!ab, "empty or separator-only path must never overlap");
-    }
-    assert_eq!(
-        paths_overlap_bytes(&norm_a, &buf_b),
-        ab,
-        "paths_overlap must be invariant across '/' and '\\'"
-    );
-
-    kani::cover!(ab && has_seg_a, "paths_overlap_true");
-    kani::cover!(!ab && has_seg_a, "paths_overlap_false");
-    kani::cover!(!has_seg_a, "paths_overlap_empty");
+    kani::cover!(overlap && a_len == b_len, "equal_paths_overlap");
+    kani::cover!(!overlap && common > 0, "disjoint_paths");
+    kani::cover!(a_len == 0, "empty_path");
 }
 
 fn any_dialog_kind() -> DialogKindCore {

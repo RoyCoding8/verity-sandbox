@@ -135,7 +135,7 @@ Required baseline tests and runner configuration are fixed before launch. Candid
 
 Baseline protection freezes whole files. Tested mode therefore rejects changes to production files that also contain baseline tests, including Rust modules with embedded tests.
 
-Formal checks name the adapter, project directory, targets, obligations, authoritative artifact contents, claim scope, assumptions, bounds, and allowed axioms. The controller checks an exact committed candidate and records those limits with the verdict. Kani checks bounded Rust properties, Lean checks the requested statements and allowed axioms, Verus checks named proof obligations, and TLC checks an explicit finite model. TLC evidence concerns the model. Production-code verification requires a code claim or a checked correspondence. TLAPS is unavailable until its acceptance policy is qualified.
+Formal checks name the adapter, project directory, targets, obligations, authoritative artifact contents, claim scope, assumptions, bounds, and allowed axioms. The controller checks an exact committed candidate and records those limits with the verdict. Kani checks bounded Rust properties, Lean checks the requested statements and allowed axioms, Verus checks named proof obligations, and TLC checks named operators in the frozen model configuration. TLC evidence concerns the model. Production-code verification requires a code claim or a checked correspondence. TLAPS is unavailable until its acceptance policy is qualified.
 
 Configure trusted checker paths outside worker worktrees:
 
@@ -152,7 +152,7 @@ The hygiene scanners reject recognized admissions and bypasses. A worker comment
 
 Project proof CI verifies Verity's own codebase independently of the app checkers that run on user write tasks. Verity's verification suite has three layers:
 
-1. **Formal verification.** Kani `0.68.0` harnesses in [`formal/src/`](formal/src) check bounded properties for scope policy, paths, Pi session transitions, verifier verdicts, provider URLs, and JSON helpers. A Verus proof in [`crates/verity-core/src/scope/proof.rs`](crates/verity-core/src/scope/proof.rs) verifies the shared Rust scope decision across all supported input lengths, assuming stable, non-unwinding `AsRef` path views as specified in that proof. TLA+ models in [`formal/tla/approval/`](formal/tla/approval) and [`formal/tla/restore/`](formal/tla/restore) check approval and desktop restore state machines, and CI validates recorded production traces against them.
+1. **Formal verification.** Kani `0.68.0` harnesses in [`formal/src/`](formal/src) check bounded properties for path validation, Pi session transitions, verifier verdicts, provider URLs, restore paths, and JSON. A Verus proof in [`crates/verity-core/src/scope/proof.rs`](crates/verity-core/src/scope/proof.rs) verifies the shared Rust scope decision across all supported input lengths, assuming stable, non-unwinding `AsRef` path views as specified in that proof. CI checks reachability and finite-domain inductiveness for approval, desktop restore, and the desktop session protocol. Path-filtered jobs on pull requests replay recorded Git approval and native restore traces. Restore also checks synthetic restart traces. The [verification obligations](docs/verification/obligations.md) document the scope of each check.
 2. **Runtime and desktop backend tests.** Tests in [`crates/verity-runtime/tests/`](crates/verity-runtime/tests) and [`desktop/src-tauri/`](desktop/src-tauri) exercise real Git worktrees and `merge-tree`, native worker lifecycle and dedicated editing restrictions, handoff digests, Kani and Lean export parsing, targeted snapshot restore and redo, and Pi JSONL commands.
 3. **Frontend and Pi extension tests.** Tests in [`desktop/ui/src/verify/`](desktop/ui/src/verify) check the TypeScript event parser and store laws, render approval and merge views, and exercise the bundled Pi extension offline.
 
@@ -184,7 +184,7 @@ Run the Kani `0.68.0` proofs in `formal/`:
 npm run formal
 ```
 
-The workflows in [`.github/workflows/formal.yml`](.github/workflows/formal.yml), [`.github/workflows/desktop.yml`](.github/workflows/desktop.yml), and [`.github/workflows/tests.yml`](.github/workflows/tests.yml) run Verus on the shared scope policy, live Linux Kani, Lean, Verus, and TLC adapter checks, and the approval and restore TLA+ models. Native harness jobs exercise Pi delegation, supported test runners, cancellation, and worktree retention on Linux, Windows, and macOS. To install TLC locally with Java available, run `bash formal/tla/install-tool.sh /tmp/tla2tools.jar`.
+The workflows in [`.github/workflows/formal.yml`](.github/workflows/formal.yml), [`.github/workflows/desktop.yml`](.github/workflows/desktop.yml), and [`.github/workflows/tests.yml`](.github/workflows/tests.yml) run Verus on the shared scope policy, live Linux Kani, Lean, Verus, and TLC adapter checks, and the approval, restore, and session TLA+ models. Native harness jobs exercise Pi delegation, supported test runners, cancellation, and worktree retention on Linux, Windows, and macOS. To install TLC locally with Java available, run `bash formal/tla/install-tool.sh /tmp/tla2tools.jar`.
 
 ### Validate a local branch on GitHub
 

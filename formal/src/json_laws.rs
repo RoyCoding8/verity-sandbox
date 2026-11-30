@@ -131,6 +131,7 @@ pub fn prove_json_number_syntax_laws() {
 /// classification never passes through control chars (< 0x20), `"`, or `\`.
 #[cfg(kani)]
 #[kani::proof]
+#[kani::unwind(6)]
 pub fn prove_json_number_serialization_and_escape_laws() {
     // 1. All non-finite IEEE-754 bit patterns (sign=0/1, exp=0x7ff, any mantissa) -> NonFinite.
     let sign: u64 = kani::any();
@@ -164,7 +165,7 @@ pub fn prove_json_number_serialization_and_escape_laws() {
     let frac_f = (half_base as f64) + 0.5;
     match classify_json_number(frac_f) {
         JsonNumberKind::Float(f) => {
-            assert!(f.is_finite());
+            assert_eq!(f.to_bits(), frac_f.to_bits());
         }
         _ => unreachable!("x + 0.5 for i16 must classify as finite Float"),
     }
@@ -180,8 +181,18 @@ pub fn prove_json_number_serialization_and_escape_laws() {
     }
     match esc {
         JsonEscape::Static(s) => {
-            assert!(s.as_bytes()[0] == b'\\');
-            assert!(matches!(ch, '"' | '\\' | '\n' | '\r' | '\t'));
+            let expected = match ch {
+                '"' => br#"\""#,
+                '\\' => br"\\",
+                '\n' => br"\n",
+                '\r' => br"\r",
+                '\t' => br"\t",
+                _ => unreachable!("unexpected static escape"),
+            };
+            assert_eq!(s.len(), expected.len());
+            for index in 0..expected.len() {
+                assert_eq!(s.as_bytes()[index], expected[index]);
+            }
         }
         JsonEscape::UnicodeControl(b) => {
             assert!(b < 0x20);

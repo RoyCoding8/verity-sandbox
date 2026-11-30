@@ -31,6 +31,13 @@ jobs:
           java -XX:+UseParallelGC -jar "$RUNNER_TEMP/tla2tools.jar" \
             -metadir "$RUNNER_TEMP/tlc-competing" -workers 1 -config Competing.cfg Approval.tla
 
+      - name: Check approval inductiveness and coverage
+        working-directory: formal/tla/approval
+        run: |
+          java -XX:+UseParallelGC -jar "$RUNNER_TEMP/tla2tools.jar" \
+            -metadir "$RUNNER_TEMP/tlc-approval-inductive" -workers 1 -config Inductive.cfg ApprovalInduction.tla
+          bash ../check-witnesses.sh "$RUNNER_TEMP/tla2tools.jar" Approval RepeatTask NotRepeatObserved
+
       - name: Select extended approval checks
         id: affected
         env:
@@ -96,6 +103,13 @@ jobs:
           java -XX:+UseParallelGC -jar "$RUNNER_TEMP/tla2tools.jar" \
             -metadir "$RUNNER_TEMP/tlc-restore" -workers 1 -config Restore.cfg Restore.tla
 
+      - name: Check restore inductiveness and coverage
+        working-directory: formal/tla/restore
+        run: |
+          java -XX:+UseParallelGC -jar "$RUNNER_TEMP/tla2tools.jar" \
+            -metadir "$RUNNER_TEMP/tlc-restore-inductive" -workers 1 -config Inductive.cfg RestoreInduction.tla
+          bash ../check-witnesses.sh "$RUNNER_TEMP/tla2tools.jar" Restore Restore NotOldRedoRetained NotOldRedoReplaced NotOldRedoAfterCompensation NotOldRedoAfterRestart NotAncestorRefused NotDescendantRefused
+
       - name: Select extended restore checks
         id: affected
         env:
@@ -134,6 +148,37 @@ jobs:
       - name: Validate production restore traces
         if: steps.affected.outputs.run == 'true'
         run: python3 formal/tla/restore/check_traces.py "$RUNNER_TEMP/tla2tools.jar"
+
+  tla-session:
+    name: TLA+ session protocol
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install pinned TLC
+        run: bash formal/tla/install-tool.sh "$RUNNER_TEMP/tla2tools.jar"
+
+      - name: Check base-revision counterexamples
+        run: bash formal/tla/session/check-current.sh "$RUNNER_TEMP/tla2tools.jar" "$RUNNER_TEMP/session-counterexamples"
+
+      - name: Check v2 protocol counterexamples
+        working-directory: formal/tla/session
+        run: |
+          bash ../check-witnesses.sh "$RUNNER_TEMP/tla2tools.jar" SessionV2 V2 \
+            NoOrphanDialog NoStaleExecute ShownIsConfirmed
+
+      - name: Check session reachability, inductiveness, and coverage
+        working-directory: formal/tla/session
+        run: |
+          java -XX:+UseParallelGC -jar "$RUNNER_TEMP/tla2tools.jar" \
+            -metadir "$RUNNER_TEMP/tlc-session" -workers 1 -config Session.cfg Session.tla
+          java -XX:+UseParallelGC -jar "$RUNNER_TEMP/tla2tools.jar" \
+            -metadir "$RUNNER_TEMP/tlc-session-inductive" -workers 1 -config Inductive.cfg SessionInduction.tla
+          bash ../check-witnesses.sh "$RUNNER_TEMP/tla2tools.jar" Session Session \
+            NoOrphanDialog NotStaleEventDropped NotStaleRequestRefused NotPromotedDialogQueued \
+            NotDisconnectedReadOnly NotAliveFailureRetained NotStagedAnswer \
+            NotStagedDialogCancelled NotTurnEndedBusy
 
   kani:
     name: Kani proofs (formal/)

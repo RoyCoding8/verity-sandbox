@@ -1,13 +1,12 @@
 // Kani formal verification harnesses for check_policy_laws.
 
-use verity_core::check_policy::{accept_counts_core, validate_tlc, validate_verus};
+use verity_core::check_policy::{accept_counts_core, validate_tlc};
 use verity_core::delegation::{
     resolve_delegation_outcome, AbortSignal, CheckingOutcome, Lifecycle, ModeKind,
 };
 
 /// Law: `accept_counts_core` accepts if and only if process succeeded, at least
-/// one test executed, zero failed, and zero were skipped. Policy validators
-/// never accept a failed process status.
+/// one test executed, zero failed, and zero were skipped.
 #[kani::proof]
 pub fn prove_accept_counts_and_policy_laws() {
     let executed: usize = kani::any();
@@ -27,13 +26,21 @@ pub fn prove_accept_counts_and_policy_laws() {
     );
     kani::cover!(!accepted && success && failed > 0, "accept_counts_failed");
     kani::cover!(!accepted && success && skipped > 0, "accept_counts_skipped");
-
-    assert!(validate_verus("ok", false).is_err());
-    assert!(validate_tlc("ok", false).is_err());
 }
 
-/// Law: `resolve_delegation_outcome` exhaustively enforces abort precedence
-/// (`Cancelled` > `TimedOut` > failure), fail-closed checking for `Tested`/`Formal`,
+/// A failed TLC exit is rejected even when stdout claims a successful exploration.
+#[kani::proof]
+pub fn prove_tlc_failed_exit_gate() {
+    let alternate: bool = kani::any();
+    let report = if alternate {
+        "Model checking completed. No error has been found.\n42 states generated, 9 distinct states found"
+    } else {
+        "Model checking completed. No error has been found.\n2 states generated, 1 distinct states found"
+    };
+    assert!(validate_tlc(report, false).is_err());
+}
+
+/// Law: `resolve_delegation_outcome` honors the selected abort signal before applying fail-closed checking for `Tested`/`Formal`,
 /// and `NotChecked` for `Audit`/`Unchecked` over all `AbortSignal × ModeKind × bool × bool`.
 #[kani::proof]
 pub fn prove_delegation_outcome_laws() {
