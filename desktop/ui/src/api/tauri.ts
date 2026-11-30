@@ -357,6 +357,21 @@ export interface PiBootstrapData {
   readonly providers: readonly PublicProviderProfile[];
 }
 
+export type PiWorkspaceEvent =
+  | { readonly kind: "workspace"; readonly generation: string; readonly payload: {
+      readonly phase: "connected" | "switching" | "disconnected";
+      readonly data: PiBootstrapData | null;
+      readonly streaming: boolean;
+    } }
+  | { readonly kind: "pi"; readonly generation: string; readonly payload: PiUiEvent }
+  | { readonly kind: "bash_started"; readonly generation: string; readonly payload: string }
+  | { readonly kind: "bash_finished"; readonly generation: string; readonly payload: {
+      readonly command: string; readonly response: PiBashResult;
+    } }
+  | { readonly kind: "bash_aborted"; readonly generation: string }
+  | { readonly kind: "turn_reverted"; readonly generation: string; readonly payload: RevertTurnResult }
+  | { readonly kind: "revert_redone"; readonly generation: string };
+
 export interface ExportHtmlResult {
   readonly path: string;
   readonly html: string;
@@ -379,13 +394,6 @@ export interface PiCycleThinkingPayload {
   readonly thinking_level?: string;
 }
 
-export interface TurnCheckpointView {
-  readonly entryId: string;
-  readonly promptPreview: string;
-  readonly hasCodeSnapshot: boolean;
-  readonly createdAt: string;
-}
-
 export interface SessionWithMessages {
   readonly session: PiSessionSummary;
   readonly messages: readonly PiChatMessage[];
@@ -398,6 +406,8 @@ export interface RevertTurnResult extends SessionWithMessages {
   readonly canRedo: boolean;
   readonly codeRevertNote: string | null;
 }
+
+type RevertTurnReport = Pick<RevertTurnResult, "codeReverted" | "revertedFiles" | "codeRevertNote">;
 
 export interface RedoRevertResult {
   readonly restoredFiles: readonly string[];
@@ -1005,6 +1015,17 @@ export function parsePiUiEventPayload(raw: unknown): PiUiEvent | null {
   }
 }
 
+export function parsePiBashResult(raw: unknown): PiBashResult {
+  const data = isRecord(raw) ? raw : {};
+  return {
+    output: readString(data, "output") ?? "",
+    exitCode: readNumber(data, "exitCode"),
+    cancelled: data.cancelled === true,
+    truncated: data.truncated === true,
+    fullOutputPath: readString(data, "fullOutputPath"),
+  };
+}
+
 export function validateProviderBaseUrl(url: string): string | null {
   const trimmed = url.trim();
   if (!trimmed) return "Base URL is required.";
@@ -1053,189 +1074,201 @@ export const tauriApi = {
     if (!isTauriRuntime()) {
       return previewRuntime.subscribe(handler);
     }
-    return listen<unknown>("pi:event", (ev) => {
-      const parsed = parsePiUiEventPayload(ev.payload);
-      if (parsed) handler(parsed);
+    return tauriApi.listenWorkspaceEvents(event => {
+      if (event.kind === "pi") handler(event.payload);
     });
   },
 
-  async bootstrapPiWorkspace(): Promise<PiBootstrapData> {
+  async listenWorkspaceEvents(handler: (event: PiWorkspaceEvent) => void): Promise<UnlistenFn> {
+    return listen<PiWorkspaceEvent>("pi:event", ({ payload: event }) => {
+      if (event.kind === "pi") {
+        const parsed = parsePiUiEventPayload(event.payload);
+        if (parsed) handler({ ...event, payload: parsed });
+      } else if (event.kind === "bash_finished") {
+        const { command, response } = event.payload;
+        handler({ ...event, payload: { command, response: parsePiBashResult(response) } });
+      } else {
+        handler(event);
+      }
+    });
+  },
+
+  async bootstrapPiWorkspace(expectedGeneration = "0"): Promise<PiBootstrapData | null> {
     if (!isTauriRuntime()) {
       return previewRuntime.bootstrap();
     }
-    const state = await invoke<PiBootstrapData>("pi_bootstrap");
-    if (Array.isArray(state.providers)) {
-      return state;
-    }
-    const providers = await invoke<PublicProviderProfile[]>("list_providers");
-    return { ...state, providers };
+    await invoke<void>("pi_bootstrap", { expectedGeneration });
+    return null;
   },
 
-  async switchSession(session: PiSessionSummary): Promise<SessionWithMessages | null> {
+  async switchSession(session: PiSessionSummary, expectedGeneration = "0"): Promise<SessionWithMessages | null> {
     if (!isTauriRuntime()) {
       return previewRuntime.switchSession(session.id);
     }
-    return invoke<SessionWithMessages | null>("pi_switch_session", {
+    await invoke<void>("pi_switch_session", { expectedGeneration,
       sessionId: session.id,
       projectId: session.projectId,
     });
+    return null;
   },
 
-  async newSession(projectId: string, parentSession?: string): Promise<SessionWithMessages | null> {
+  async newSession(projectId: string, parentSession?: string, expectedGeneration = "0"): Promise<SessionWithMessages | null> {
     if (!isTauriRuntime()) {
       return { session: previewRuntime.newSession(projectId, parentSession), messages: [] };
     }
-    return invoke<SessionWithMessages | null>("pi_new_session", {
+    await invoke<void>("pi_new_session", { expectedGeneration,
       projectId,
       parentSession: parentSession ?? null,
     });
+    return null;
   },
 
   async renameSession(
     session: PiSessionSummary,
-    name: string
-  ): Promise<PiSessionSummary | null> {
+    name: string, expectedGeneration = "0"): Promise<PiSessionSummary | null> {
     if (!isTauriRuntime()) {
       return previewRuntime.renameSession(session.id, name);
     }
-    return invoke<PiSessionSummary>("pi_set_session_name", {
+    await invoke<void>("pi_set_session_name", { expectedGeneration,
       projectId: session.projectId,
       sessionId: session.id,
       name,
     });
+    return null;
   },
 
-  async piArchiveSession(sessionId: string, archived: boolean): Promise<PiBootstrapData> {
+  async piArchiveSession(sessionId: string, archived: boolean, expectedGeneration = "0"): Promise<PiBootstrapData | null> {
     if (!isTauriRuntime()) {
       return previewRuntime.archiveSession(sessionId, archived);
     }
-    return invoke<PiBootstrapData>("pi_archive_session", { sessionId, archived });
+    await invoke<void>("pi_archive_session", { expectedGeneration, sessionId, archived });
+    return null;
   },
 
-  async piDeleteSession(sessionId: string): Promise<PiBootstrapData> {
+  async piDeleteSession(sessionId: string, expectedGeneration = "0"): Promise<PiBootstrapData | null> {
     if (!isTauriRuntime()) {
       return previewRuntime.deleteSession(sessionId);
     }
-    return invoke<PiBootstrapData>("pi_delete_session", { sessionId });
+    await invoke<void>("pi_delete_session", { expectedGeneration, sessionId });
+    return null;
   },
 
-  async getHistoryTree(): Promise<readonly HistoryTreeNode[]> {
+  async getHistoryTree(expectedGeneration = "0"): Promise<readonly HistoryTreeNode[]> {
     if (!isTauriRuntime()) {
       return previewRuntime.getHistoryTree();
     }
-    return invoke<HistoryTreeNode[]>("pi_get_tree");
+    return invoke<HistoryTreeNode[]>("pi_get_tree", { expectedGeneration });
   },
 
-  async getForkCandidates(): Promise<readonly ForkCandidate[]> {
+  async getForkCandidates(expectedGeneration = "0"): Promise<readonly ForkCandidate[]> {
     if (!isTauriRuntime()) {
       return previewRuntime.getForkCandidates();
     }
-    return invoke<ForkCandidate[]>("pi_get_fork_messages");
+    return invoke<ForkCandidate[]>("pi_get_fork_messages", { expectedGeneration });
   },
 
   async forkSession(
-    entryId: string
-  ): Promise<SessionWithMessages> {
+    entryId: string, expectedGeneration = "0"): Promise<SessionWithMessages | null> {
     if (!isTauriRuntime()) {
       return previewRuntime.forkAt(entryId);
     }
-    return invoke<{ session: PiSessionSummary; messages: PiChatMessage[] }>("pi_fork", {
+    await invoke<void>("pi_fork", { expectedGeneration,
       entryId,
     });
+    return null;
   },
 
   async cloneSession(
-    entryId?: string
-  ): Promise<SessionWithMessages> {
+    entryId?: string, expectedGeneration = "0"): Promise<SessionWithMessages | null> {
     if (!isTauriRuntime()) {
       return previewRuntime.cloneSession();
     }
-    return invoke<{ session: PiSessionSummary; messages: PiChatMessage[] }>("pi_clone", {
+    await invoke<void>("pi_clone", { expectedGeneration,
       entryId: entryId ?? null,
     });
+    return null;
   },
 
-  async exportSessionHtml(outputPath?: string): Promise<ExportHtmlResult> {
+  async exportSessionHtml(outputPath?: string, expectedGeneration = "0"): Promise<ExportHtmlResult> {
     if (!isTauriRuntime()) {
       return previewRuntime.exportHtml();
     }
-    return invoke<ExportHtmlResult>("pi_export_html", {
+    return invoke<ExportHtmlResult>("pi_export_html", { expectedGeneration,
       outputPath: outputPath ?? null,
     });
   },
 
-  async setModel(provider: string, modelId: string): Promise<ModelOption> {
+  async setModel(provider: string, modelId: string, expectedGeneration = "0"): Promise<ModelOption> {
     if (!isTauriRuntime()) {
       return previewRuntime.setModel(provider, modelId);
     }
-    return invoke<ModelOption>("pi_set_model", { provider, modelId });
+    return invoke<ModelOption>("pi_set_model", { expectedGeneration, provider, modelId });
   },
 
-  async setThinkingLevel(level: ThinkingLevel): Promise<ThinkingLevel> {
+  async setThinkingLevel(level: ThinkingLevel, expectedGeneration = "0"): Promise<ThinkingLevel> {
     if (!isTauriRuntime()) {
       return previewRuntime.setThinkingLevel(level);
     }
-    return invoke<ThinkingLevel>("pi_set_thinking_level", { level });
+    return invoke<ThinkingLevel>("pi_set_thinking_level", { expectedGeneration, level });
   },
 
   async sendPrompt(
     message: string,
     images: readonly PendingAttachment[],
-    target: { readonly projectId: string; readonly sessionId: string }
-  ): Promise<void> {
+    target: { readonly projectId: string; readonly sessionId: string }, expectedGeneration = "0"): Promise<void> {
     if (!isTauriRuntime()) {
       previewRuntime.sendPrompt(message, images);
       return;
     }
-    await invoke<void>("pi_prompt", { message, images, ...target });
+    await invoke<void>("pi_prompt", { expectedGeneration, message, images, ...target });
   },
 
-  async steer(message: string, images: readonly PendingAttachment[]): Promise<void> {
+  async steer(message: string, images: readonly PendingAttachment[], expectedGeneration = "0"): Promise<void> {
     if (!isTauriRuntime()) {
       previewRuntime.steer(message);
       return;
     }
-    await invoke<void>("pi_steer", { message, images });
+    await invoke<void>("pi_steer", { expectedGeneration, message, images });
   },
 
-  async followUp(message: string, images: readonly PendingAttachment[]): Promise<void> {
+  async followUp(message: string, images: readonly PendingAttachment[], expectedGeneration = "0"): Promise<void> {
     if (!isTauriRuntime()) {
       previewRuntime.followUp(message);
       return;
     }
-    await invoke<void>("pi_follow_up", { message, images });
+    await invoke<void>("pi_follow_up", { expectedGeneration, message, images });
   },
 
-  async clearQueue(): Promise<void> {
+  async clearQueue(expectedGeneration = "0"): Promise<void> {
     if (!isTauriRuntime()) {
       previewRuntime.clearQueue();
       return;
     }
-    await invoke<void>("pi_clear_queue");
+    await invoke<void>("pi_clear_queue", { expectedGeneration });
   },
 
-  async abort(): Promise<void> {
+  async abort(expectedGeneration = "0"): Promise<void> {
     if (!isTauriRuntime()) {
       previewRuntime.abort();
       return;
     }
-    await invoke<void>("pi_abort");
+    await invoke<void>("pi_abort", { expectedGeneration });
   },
 
-  async abortRetry(): Promise<void> {
+  async abortRetry(expectedGeneration = "0"): Promise<void> {
     if (!isTauriRuntime()) {
       previewRuntime.abortRetry();
       return;
     }
-    await invoke<void>("pi_abort_retry");
+    await invoke<void>("pi_abort_retry", { expectedGeneration });
   },
 
-  async compactSession(customInstructions?: string): Promise<void> {
+  async compactSession(customInstructions?: string, expectedGeneration = "0"): Promise<void> {
     if (!isTauriRuntime()) {
       previewRuntime.compactSession(customInstructions);
       return;
     }
-    await invoke<void>("pi_compact", {
+    await invoke<void>("pi_compact", { expectedGeneration,
       customInstructions: customInstructions ?? null,
     });
   },
@@ -1247,115 +1280,111 @@ export const tauriApi = {
     return invoke<string | null>("pi_pick_project_folder");
   },
 
-  async piAddProject(path: string): Promise<PiBootstrapData> {
+  async piAddProject(path: string, expectedGeneration = "0"): Promise<PiBootstrapData | null> {
     if (!isTauriRuntime()) {
       return previewRuntime.addProject(path);
     }
-    return invoke<PiBootstrapData>("pi_add_project", { path });
+    await invoke<void>("pi_add_project", { expectedGeneration, path });
+    return null;
   },
 
-  async piRemoveProject(path: string): Promise<PiBootstrapData> {
+  async piRemoveProject(path: string, expectedGeneration = "0"): Promise<PiBootstrapData | null> {
     if (!isTauriRuntime()) {
       return previewRuntime.removeProject(path);
     }
-    return invoke<PiBootstrapData>("pi_remove_project", { path });
+    await invoke<void>("pi_remove_project", { expectedGeneration, path });
+    return null;
   },
 
-  async piSwitchProject(path: string): Promise<PiBootstrapData> {
+  async piSwitchProject(path: string, expectedGeneration = "0"): Promise<PiBootstrapData | null> {
     if (!isTauriRuntime()) {
       return previewRuntime.switchProject(path);
     }
-    return invoke<PiBootstrapData>("pi_switch_project", { path });
+    await invoke<void>("pi_switch_project", { expectedGeneration, path });
+    return null;
   },
 
-  async piBash(command: string): Promise<PiBashResult> {
+  async piBash(command: string, excludeFromContext = false, expectedGeneration = "0"): Promise<PiBashResult | null> {
     if (!isTauriRuntime()) {
       return previewRuntime.runBash(command);
     }
-    return invoke<PiBashResult>("pi_bash", { command });
+    await invoke<void>("pi_bash", { command, excludeFromContext, expectedGeneration });
+    return null;
   },
 
-  async piAbortBash(): Promise<void> {
+  async piAbortBash(expectedGeneration = "0"): Promise<void> {
     if (!isTauriRuntime()) {
       previewRuntime.abortBash();
       return;
     }
-    await invoke<void>("pi_abort_bash");
+    await invoke<void>("pi_abort_bash", { expectedGeneration });
   },
 
-  async piGetSessionStats(): Promise<PiSessionStats> {
+  async piGetSessionStats(expectedGeneration = "0"): Promise<PiSessionStats> {
     if (!isTauriRuntime()) {
       return previewRuntime.getSessionStats();
     }
-    return invoke<PiSessionStats>("pi_get_session_stats");
+    return invoke<PiSessionStats>("pi_get_session_stats", { expectedGeneration });
   },
 
-  async piGetLastAssistantText(): Promise<string | null> {
+  async piGetLastAssistantText(expectedGeneration = "0"): Promise<string | null> {
     if (!isTauriRuntime()) {
       return previewRuntime.getLastAssistantText();
     }
-    return invoke<string | null>("pi_get_last_assistant_text");
+    return invoke<string | null>("pi_get_last_assistant_text", { expectedGeneration });
   },
 
-  async piSetAutoCompaction(enabled: boolean): Promise<void> {
+  async piSetAutoCompaction(enabled: boolean, expectedGeneration = "0"): Promise<void> {
     if (!isTauriRuntime()) {
       return;
     }
-    await invoke<void>("pi_set_auto_compaction", { enabled });
+    await invoke<void>("pi_set_auto_compaction", { expectedGeneration, enabled });
   },
 
-  async piSetAutoRetry(enabled: boolean): Promise<void> {
+  async piSetAutoRetry(enabled: boolean, expectedGeneration = "0"): Promise<void> {
     if (!isTauriRuntime()) {
       return;
     }
-    await invoke<void>("pi_set_auto_retry", { enabled });
+    await invoke<void>("pi_set_auto_retry", { expectedGeneration, enabled });
   },
 
-  async piSetSteeringMode(mode: PiQueueMode): Promise<void> {
+  async piSetSteeringMode(mode: PiQueueMode, expectedGeneration = "0"): Promise<void> {
     if (!isTauriRuntime()) {
       return;
     }
-    await invoke<void>("pi_set_steering_mode", { mode });
+    await invoke<void>("pi_set_steering_mode", { expectedGeneration, mode });
   },
 
-  async piSetFollowUpMode(mode: PiQueueMode): Promise<void> {
+  async piSetFollowUpMode(mode: PiQueueMode, expectedGeneration = "0"): Promise<void> {
     if (!isTauriRuntime()) {
       return;
     }
-    await invoke<void>("pi_set_follow_up_mode", { mode });
+    await invoke<void>("pi_set_follow_up_mode", { expectedGeneration, mode });
   },
 
-  async piCycleModel(): Promise<PiCycleModelPayload | null> {
+  async piCycleModel(expectedGeneration = "0"): Promise<PiCycleModelPayload | null> {
     if (!isTauriRuntime()) {
       return previewRuntime.cycleModel();
     }
-    return invoke<PiCycleModelPayload | null>("pi_cycle_model");
+    return invoke<PiCycleModelPayload | null>("pi_cycle_model", { expectedGeneration });
   },
 
-  async piCycleThinkingLevel(): Promise<PiCycleThinkingPayload | null> {
+  async piCycleThinkingLevel(expectedGeneration = "0"): Promise<PiCycleThinkingPayload | null> {
     if (!isTauriRuntime()) {
       return previewRuntime.cycleThinkingLevel();
     }
-    return invoke<PiCycleThinkingPayload | null>("pi_cycle_thinking_level");
-  },
-
-  async piListCheckpoints(): Promise<TurnCheckpointView[]> {
-    if (!isTauriRuntime()) {
-      return previewRuntime.listCheckpoints();
-    }
-    return invoke<TurnCheckpointView[]>("pi_list_checkpoints");
+    return invoke<PiCycleThinkingPayload | null>("pi_cycle_thinking_level", { expectedGeneration });
   },
 
   async piRevertTurn(
     entryId: string,
     revertCode: boolean,
     userTurnIndex?: number,
-    promptText?: string
-  ): Promise<RevertTurnResult> {
+    promptText?: string, expectedGeneration = "0"): Promise<RevertTurnResult | RevertTurnReport> {
     if (!isTauriRuntime()) {
       return previewRuntime.revertTurn(entryId, revertCode, userTurnIndex, promptText);
     }
-    return invoke<RevertTurnResult>("pi_revert_turn", {
+    return invoke<RevertTurnReport>("pi_revert_turn", { expectedGeneration,
       entryId,
       revertCode,
       userTurnIndex: userTurnIndex ?? null,
@@ -1363,43 +1392,11 @@ export const tauriApi = {
     });
   },
 
-  async piRedoRevert(): Promise<RedoRevertResult> {
+  async piRedoRevert(expectedGeneration = "0"): Promise<RedoRevertResult> {
     if (!isTauriRuntime()) {
       return previewRuntime.redoRevert();
     }
-    return invoke<RedoRevertResult>("pi_redo_revert");
-  },
-
-  async piGetCommands(): Promise<PiCommandInfo[]> {
-    if (!isTauriRuntime()) {
-      return previewRuntime.getCommands();
-    }
-    const rawList = await invoke<unknown[]>("pi_get_commands");
-    if (!Array.isArray(rawList)) return [];
-    const normalized: PiCommandInfo[] = [];
-    for (const item of rawList) {
-      if (!isRecord(item)) continue;
-      const name = readString(item, "name");
-      if (!name) continue;
-      const triggerRaw = readString(item, "trigger");
-      const trigger: "/" | "$" = triggerRaw === "$" || name.startsWith("$") ? "$" : "/";
-      const description = readString(item, "description") ?? "";
-      const insertText =
-        readString(item, "insertText") ??
-        readString(item, "insert_text") ??
-        (name.startsWith("/") || name.startsWith("$") ? name : `${trigger}${name}`);
-      const source = readString(item, "source") ?? undefined;
-      const location = readString(item, "location") ?? undefined;
-      normalized.push({
-        trigger,
-        name,
-        description,
-        insertText,
-        source,
-        location,
-      });
-    }
-    return normalized;
+    return invoke<RedoRevertResult>("pi_redo_revert", { expectedGeneration });
   },
 
   async openExternalUrl(url: string): Promise<void> {
@@ -1412,12 +1409,12 @@ export const tauriApi = {
     await invoke<void>("pi_open_external_url", { url });
   },
 
-  async respondExtensionUi(dialogId: string, answer: ExtensionUiAnswer): Promise<void> {
+  async respondExtensionUi(dialogId: string, answer: ExtensionUiAnswer, expectedGeneration = "0"): Promise<void> {
     if (!isTauriRuntime()) {
       previewRuntime.respondExtensionUi(dialogId, answer);
       return;
     }
-    await invoke<void>("pi_extension_ui_response", { dialogId, answer });
+    await invoke<void>("pi_extension_ui_response", { expectedGeneration, dialogId, answer });
   },
 
   // --- Provider CRUD (exact Rust commands in desktop/src-tauri/src/providers.rs) ---
@@ -1447,15 +1444,6 @@ export const tauriApi = {
       return previewRuntime.deleteProvider(id);
     }
     return invoke<boolean>("delete_provider", { id });
-  },
-
-  async validateProviderSignInUrl(url: string): Promise<string> {
-    if (!isTauriRuntime()) {
-      const err = validateExternalSignInUrl(url);
-      if (err) throw new Error(err);
-      return url;
-    }
-    return invoke<string>("validate_provider_sign_in_url", { url });
   },
 
   // --- Verity Orchestration Commands (exact Rust commands in verity_bridge.rs) ---
@@ -1495,11 +1483,6 @@ export const tauriApi = {
       return [];
     }
     return invoke<HandoffView[]>("list_handoffs", { repoPath });
-  },
-
-  async getHandoff(repoPath: string, taskId: string): Promise<HandoffView> {
-    if (!isTauriRuntime()) throw new Error("Formal handoff review requires the native runtime");
-    return invoke<HandoffView>("get_handoff", { repoPath, taskId });
   },
 
   async approveAndMergeHandoff(args: {

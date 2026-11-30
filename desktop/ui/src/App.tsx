@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import "./md3-tokens.css";
 import "./components/AppShell.css";
 import {
@@ -36,7 +36,7 @@ import {
 import { Sidebar } from "./components/Sidebar";
 import { SpecReviewDrawer } from "./components/SpecReviewDrawer";
 import { DelegationReview } from "./components/DelegationReview";
-import { delegationTask } from "./types/delegationTask";
+import { appendMissingDelegations, delegationTask } from "./types/delegationTask";
 import { SubagentRail } from "./components/SubagentRail";
 import { displaySlashName, mergeSlashCommands } from "./lib/slashCommands";
 import { usePiWorkspace } from "./state/piStore";
@@ -76,7 +76,12 @@ function toSessionStatsView(stats: PiSessionStats | null): SessionStatsView | nu
 }
 
 export function App() {
-  const { state, activeSession, actions } = usePiWorkspace();
+  const workspace = usePiWorkspace();
+  return <ProjectShell key={workspace.state.activeProjectId} workspace={workspace} />;
+}
+
+function ProjectShell({ workspace }: { workspace: ReturnType<typeof usePiWorkspace> }) {
+  const { state, activeSession, actions } = workspace;
   const desktopRuntime = isTauriRuntime();
 
   const [verityPanelOpen, setVerityPanelOpen] = useState(false);
@@ -109,29 +114,17 @@ export function App() {
     () => state.projects.find((p) => p.id === state.activeProjectId) ?? null,
     [state.projects, state.activeProjectId]
   );
-  const activeProjectId = activeProject?.id ?? null;
   const activeProjectPath = activeProject?.path ?? null;
-  const projectPathRef = useRef(activeProjectPath);
-  projectPathRef.current = activeProjectPath;
-
-  useEffect(() => {
-    setMergeEntries([]);
-    setApprovedIds({});
-    setSubagents([]);
-    setSelectedTaskId(null);
-    setRawLogLines([]);
-  }, [activeProjectId]);
 
   useEffect(() => {
     if (!desktopRuntime || !activeProjectPath) return;
     let cancelled = false;
     Promise.all([
       tauriApi.listHandoffs(activeProjectPath),
-      tauriApi.listDelegationResults(activeProjectPath),
       tauriApi.listRunLog(activeProjectPath).catch(() => []),
-    ]).then(([handoffs, results, logs]) => {
+    ]).then(([handoffs, logs]) => {
       if (cancelled) return;
-      const mapped: SubagentTaskItem[] = handoffs.filter(h => !results.some(r => r.task_id === h.task_id)).map((h) => ({
+      const mapped: SubagentTaskItem[] = handoffs.map((h) => ({
         taskId: h.task_id,
         goal: `Write task ${h.task_id}`,
         mode: "formal",
@@ -148,15 +141,14 @@ export function App() {
           verdict: { ...h.verdict, status: parseVerdictStatus(h.verdict.status) },
         },
       }));
-      mapped.unshift(...results.map(result => delegationTask(result)));
-      setSubagents(mapped);
-      setSelectedTaskId(mapped[0]?.taskId ?? null);
-      setRawLogLines([...logs]);
+      setSubagents(previous => appendMissingDelegations(previous, mapped));
+      setSelectedTaskId(previous => previous ?? mapped[0]?.taskId ?? null);
+      setRawLogLines(previous => [...new Set([...previous, ...logs])]);
     }).catch(error => { if (!cancelled) setShellError(`Cannot load delegation review: ${String(error)}`); });
     return () => {
       cancelled = true;
     };
-  }, [desktopRuntime, activeProjectId, activeProjectPath]);
+  }, [desktopRuntime, activeProjectPath]);
 
   const watchingDelegations = spawning || state.isStreaming || subagents.some(task => task.status === "running");
   useEffect(() => {
@@ -177,6 +169,7 @@ export function App() {
           });
           return [...current, ...previous.filter(task => !results.some(result => result.task_id === task.taskId))];
         });
+        setSelectedTaskId(previous => previous ?? results[0]?.task_id ?? null);
       } catch (error) {
         if (!cancelled) setShellError(`Cannot refresh delegation results: ${String(error)}`);
       } finally { loading = false; }
@@ -304,7 +297,6 @@ export function App() {
         execution: { provider: state.selectedModel.provider, model: state.selectedModel.modelId,
           thinking: state.thinkingLevel, timeout_secs: req.timeoutSecs, max_tool_calls: req.maxToolCalls },
       });
-      if (projectPathRef.current !== activeProjectPath) return;
       const item = delegationTask(result, req);
       setSubagents(prev => [item, ...prev.filter(t => t.taskId !== item.taskId)]);
       setSelectedTaskId(item.taskId);
@@ -445,7 +437,9 @@ export function App() {
   const rightRailOpen = verityPanelOpen || runLogOpen;
 
   const composerElement = (variant: "hero" | "docked") => (
-    <Composer
+    state.connectionState === "disconnected" ? (
+      <button type="button" onClick={actions.retryBootstrap}>Reconnect</button>
+    ) : state.connectionState === "connecting" ? null : <Composer
       draft={state.draft}
       attachments={state.attachments}
       models={state.models}
@@ -513,7 +507,7 @@ export function App() {
             {hasMessages && (
               <>
                 <h1 className="verity-topbar-title">
-                  {activeSession?.name ?? "Verity"}
+                  {state.extensionTitle ?? activeSession?.name ?? "Verity"}
                 </h1>
                 {state.isStreaming && (
                   <span className="verity-status-pill" role="status">
@@ -786,7 +780,6 @@ export function App() {
                   onCleanup={async expectedCandidate => {
                     if (!activeProjectPath) throw new Error("Select a project before cleanup");
                     const cleaned = await tauriApi.cleanupDelegation(activeProjectPath, selectedTask.taskId, expectedCandidate);
-                    if (projectPathRef.current !== activeProjectPath) return;
                     setSubagents(prev => prev.map(task => task.taskId === cleaned.task_id && task.result
                       ? { ...task, result: cleaned } : task));
                   }}

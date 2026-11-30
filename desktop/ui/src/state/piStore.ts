@@ -18,6 +18,7 @@ import {
   type PiSessionSummary,
   type PiToolCallState,
   type PiUiEvent,
+  type PiWorkspaceEvent,
   type ProviderProfileInput,
   type PublicProviderProfile,
   type SessionWithMessages,
@@ -75,6 +76,7 @@ export interface ComposerRecallState {
 }
 
 export interface PiWorkspaceState {
+  readonly generation: string;
   readonly theme: ThemeMode;
   readonly connectionState: ConnectionState;
   readonly loading: boolean;
@@ -98,10 +100,12 @@ export interface PiWorkspaceState {
   readonly draft: string;
   readonly attachments: readonly PendingAttachment[];
   readonly recall: ComposerRecallState;
+  readonly composerEdit: number;
   readonly modal: ActiveModal;
   readonly extensionDialogs: readonly QueuedExtensionDialog[];
   readonly extensionSnackbars: readonly ExtensionSnackbar[];
   readonly extensionWidgets: readonly ExtensionWidget[];
+  readonly extensionTitle: string | null;
   readonly extensionWidgetLines: Readonly<Record<string, readonly string[]>>;
   readonly extensionToasts: readonly ExtensionToastItem[];
   readonly extensionStatus: Readonly<Record<string, string>>;
@@ -412,6 +416,7 @@ ${content}`);
 
 export function createInitialPiState(): PiWorkspaceState {
   return {
+    generation: "0",
     theme: readStoredTheme(),
     connectionState: "connecting",
     loading: true,
@@ -435,10 +440,12 @@ export function createInitialPiState(): PiWorkspaceState {
     draft: "",
     attachments: [],
     recall: { history: [], index: null, draftSnapshot: "" },
+    composerEdit: 0,
     modal: { kind: "none" },
     extensionDialogs: [],
     extensionSnackbars: [],
     extensionWidgets: [],
+    extensionTitle: null,
     extensionWidgetLines: {},
     extensionToasts: [],
     extensionStatus: {},
@@ -504,6 +511,8 @@ export function recallDown(
 // ============================================================
 
 export type PiAction =
+  | { readonly type: "workspace_event"; readonly event: PiWorkspaceEvent }
+  | { readonly type: "workspace_modal"; readonly generation: string; readonly modal: ActiveModal }
   | { readonly type: "bootstrap_start" }
   | { readonly type: "bootstrap_loaded"; readonly data: PiBootstrapData }
   | { readonly type: "set_error"; readonly error: string | null }
@@ -519,6 +528,7 @@ export type PiAction =
   | { readonly type: "clear_composer" }
   | {
       readonly type: "restore_composer";
+      readonly composerEdit: number;
       readonly draft: string;
       readonly attachments: readonly PendingAttachment[];
     }
@@ -529,6 +539,7 @@ export type PiAction =
   | { readonly type: "prompt_submitted"; readonly message: PiChatMessage }
   | {
       readonly type: "prompt_failed";
+      readonly composerEdit?: number;
       readonly messageId?: string;
       readonly draft?: string;
       readonly attachments?: readonly PendingAttachment[];
@@ -1029,9 +1040,6 @@ function applyPiEvent(state: PiWorkspaceState, event: PiUiEvent): PiWorkspaceSta
           ...state,
           messages,
           liveTools: [],
-          isStreaming: isTerminalStop ? false : state.isStreaming,
-          pendingQueueCount: isTerminalStop ? 0 : state.pendingQueueCount,
-          retryBanner: isTerminalStop ? null : state.retryBanner,
         };
       }
       const hasError =
@@ -1043,9 +1051,6 @@ function applyPiEvent(state: PiWorkspaceState, event: PiUiEvent): PiWorkspaceSta
         }
         return {
           ...state,
-          isStreaming: false,
-          pendingQueueCount: 0,
-          retryBanner: null,
           liveTools: [],
           messages: state.messages.map((m) => finalizeMessageThinking(m, nowMs)),
         };
@@ -1069,9 +1074,6 @@ function applyPiEvent(state: PiWorkspaceState, event: PiUiEvent): PiWorkspaceSta
         ...state,
         messages: [...baseMessages, completed],
         liveTools: [],
-        isStreaming: isTerminalStop ? false : state.isStreaming,
-        pendingQueueCount: isTerminalStop ? 0 : state.pendingQueueCount,
-        retryBanner: isTerminalStop ? null : state.retryBanner,
       };
     }
 
@@ -1215,9 +1217,7 @@ function applyPiEvent(state: PiWorkspaceState, event: PiUiEvent): PiWorkspaceSta
         );
         return {
           ...state,
-          isStreaming: false,
           retryBanner: null,
-          pendingQueueCount: 0,
           liveTools: [],
           messages,
           extensionSnackbars: [...state.extensionSnackbars.slice(-3), snackbar],
@@ -1241,9 +1241,7 @@ function applyPiEvent(state: PiWorkspaceState, event: PiUiEvent): PiWorkspaceSta
       );
       return {
         ...state,
-        isStreaming: false,
         retryBanner: null,
-        pendingQueueCount: 0,
         liveTools: [],
         messages,
         extensionSnackbars: [...state.extensionSnackbars.slice(-3), snackbar],
@@ -1281,6 +1279,8 @@ function applyPiEvent(state: PiWorkspaceState, event: PiUiEvent): PiWorkspaceSta
     }
 
     case "turn_end":
+      return state;
+
     case "agent_settled": {
       const settledTools = settleRunningTools(state.liveTools);
       const finalized = attachToolsAndClearStreaming(state.messages, settledTools).filter(
@@ -1487,6 +1487,10 @@ function applyPiEvent(state: PiWorkspaceState, event: PiUiEvent): PiWorkspaceSta
         };
       }
 
+      if (method === "set_title" || method === "setTitle") {
+        return { ...state, extensionTitle: event.title?.trim() || null };
+      }
+
       if (method === "set_editor_text" || method === "setEditorText") {
         const text = event.text ?? event.message ?? "";
         return {
@@ -1505,8 +1509,63 @@ function applyPiEvent(state: PiWorkspaceState, event: PiUiEvent): PiWorkspaceSta
   }
 }
 
+function resetWorkspaceEffects() {
+  return {
+    extensionDialogs: [],
+    extensionTitle: null,
+    extensionWidgets: [],
+    extensionWidgetLines: {},
+    extensionStatus: {},
+    bashRunning: false,
+    bashOutput: "",
+    modal: { kind: "none" } satisfies ActiveModal,
+  };
+}
+
 export function piReducer(state: PiWorkspaceState, action: PiAction): PiWorkspaceState {
   switch (action.type) {
+    case "workspace_event": {
+      const { event } = action;
+      if (event.kind === "workspace") {
+        if (BigInt(event.generation) < BigInt(state.generation)) return state;
+        const { data, phase, streaming } = event.payload;
+        const changed = event.generation !== state.generation;
+        const confirmed = data && (changed || state.projects.length === 0)
+          ? piReducer(state, { type: "bootstrap_loaded", data })
+          : state;
+        return {
+          ...confirmed,
+          ...(changed ? resetWorkspaceEffects() : {}),
+          generation: event.generation,
+          loading: false,
+          connectionState: phase === "switching" ? "connecting" : phase,
+          isStreaming: streaming,
+          pendingQueueCount: streaming ? confirmed.pendingQueueCount : 0,
+          extensionDialogs: phase === "switching" ? confirmed.extensionDialogs : [],
+        };
+      }
+      if (event.generation !== state.generation) return state;
+      switch (event.kind) {
+        case "pi":
+          return applyPiEvent(state, event.payload);
+        case "bash_started":
+          return piReducer(state, { type: "bash_started", command: event.payload });
+        case "bash_finished": {
+          const { command, response } = event.payload;
+          return piReducer(state, { type: "bash_finished", command, result: response });
+        }
+        case "bash_aborted":
+          return piReducer(state, { type: "bash_aborted" });
+        case "turn_reverted":
+          return piReducer(state, { type: "turn_reverted", ...event.payload });
+        case "revert_redone":
+          return piReducer(state, { type: "revert_redone" });
+      }
+    }
+
+    case "workspace_modal":
+      if (action.generation !== state.generation || state.connectionState === "connecting") return state;
+      return { ...state, modal: action.modal };
     case "bootstrap_start":
       return {
         ...state,
@@ -1518,8 +1577,12 @@ export function piReducer(state: PiWorkspaceState, action: PiAction): PiWorkspac
     case "bootstrap_loaded": {
       const listenerAlreadyFailed =
         state.connectionState === "disconnected" && state.error !== null;
+      const changed = state.activeSessionId !== action.data.activeSessionId
+        || state.activeProjectId !== action.data.activeProjectId;
       return {
         ...state,
+        ...(changed ? resetWorkspaceEffects() : {}),
+        generation: changed ? String(BigInt(state.generation) + 1n) : state.generation,
         loading: false,
         error: listenerAlreadyFailed ? state.error : null,
         connectionState: listenerAlreadyFailed ? "disconnected" : "connected",
@@ -1613,6 +1676,8 @@ export function piReducer(state: PiWorkspaceState, action: PiAction): PiWorkspac
         : [session, ...state.sessions.filter((s) => s.id !== session.id)];
       return {
         ...state,
+        ...resetWorkspaceEffects(),
+        generation: String(BigInt(state.generation) + 1n),
         sessions,
         activeProjectId: session.projectId,
         activeSessionId: session.id,
@@ -1622,7 +1687,6 @@ export function piReducer(state: PiWorkspaceState, action: PiAction): PiWorkspac
         liveTools: [],
         retryBanner: null,
         pendingQueueCount: 0,
-        modal: action.type === "session_created" ? { kind: "none" } : state.modal,
         canRedoRevert: false,
         lastRevertedFiles: [],
       };
@@ -1640,6 +1704,7 @@ export function piReducer(state: PiWorkspaceState, action: PiAction): PiWorkspac
       return {
         ...state,
         draft: action.draft,
+        composerEdit: state.composerEdit + 1,
         recall: { ...state.recall, index: null },
       };
 
@@ -1652,6 +1717,7 @@ export function piReducer(state: PiWorkspaceState, action: PiAction): PiWorkspac
       };
 
     case "restore_composer":
+      if (action.composerEdit !== state.composerEdit) return state;
       return {
         ...state,
         draft: action.draft,
@@ -1661,12 +1727,12 @@ export function piReducer(state: PiWorkspaceState, action: PiAction): PiWorkspac
 
     case "recall_up": {
       const res = recallUp(state.recall, state.draft);
-      return { ...state, draft: res.nextDraft, recall: res.recall };
+      return { ...state, draft: res.nextDraft, recall: res.recall, composerEdit: state.composerEdit + 1 };
     }
 
     case "recall_down": {
       const res = recallDown(state.recall, state.draft);
-      return { ...state, draft: res.nextDraft, recall: res.recall };
+      return { ...state, draft: res.nextDraft, recall: res.recall, composerEdit: state.composerEdit + 1 };
     }
 
     case "add_attachment":
@@ -1676,12 +1742,14 @@ export function piReducer(state: PiWorkspaceState, action: PiAction): PiWorkspac
       return {
         ...state,
         attachments: [...state.attachments, action.attachment],
+        composerEdit: state.composerEdit + 1,
       };
 
     case "remove_attachment":
       return {
         ...state,
         attachments: state.attachments.filter((a) => a.filename !== action.filename),
+        composerEdit: state.composerEdit + 1,
       };
 
     case "prompt_submitted": {
@@ -1715,10 +1783,8 @@ export function piReducer(state: PiWorkspaceState, action: PiAction): PiWorkspac
         retryBanner: null,
         pendingQueueCount: 0,
         messages: filteredMessages.map((m) => finalizeMessageThinking(m, nowMs)),
-        ...(action.draft !== undefined ? { draft: action.draft } : {}),
-        ...(action.attachments !== undefined ? { attachments: action.attachments } : {}),
-        ...(action.draft !== undefined || action.attachments !== undefined
-          ? { recall: { ...state.recall, index: null } }
+        ...(action.composerEdit === state.composerEdit
+          ? { draft: action.draft ?? state.draft, attachments: action.attachments ?? state.attachments }
           : {}),
       };
     }
@@ -1964,9 +2030,18 @@ export function usePiWorkspace() {
 
     void (async () => {
       try {
-        const fn = await tauriApi.listenPiEvents((event) => {
-          if (active) dispatch({ type: "pi_event", event });
-        });
+        const fn = tauriApi.isDesktop()
+          ? await tauriApi.listenWorkspaceEvents((event) => {
+              if (!active) return;
+              if (event.kind === "workspace" && event.payload.data) {
+                lastConfirmedModelRef.current = event.payload.data.selectedModel;
+                lastConfirmedThinkingRef.current = event.payload.data.thinkingLevel;
+              }
+              dispatch({ type: "workspace_event", event });
+            })
+          : await tauriApi.listenPiEvents((event) => {
+              if (active) dispatch({ type: "pi_event", event });
+            });
         if (active) {
           unlisten = fn;
         } else {
@@ -1983,8 +2058,8 @@ export function usePiWorkspace() {
       }
 
       try {
-        const data = await tauriApi.bootstrapPiWorkspace();
-        if (!active) return;
+        const data = await tauriApi.bootstrapPiWorkspace(stateRef.current.generation);
+        if (!active || !data) return;
         lastConfirmedModelRef.current = data.selectedModel;
         lastConfirmedThinkingRef.current = data.thinkingLevel;
         dispatch({ type: "bootstrap_loaded", data });
@@ -2041,8 +2116,8 @@ export function usePiWorkspace() {
       );
       const targetPath = matched?.path ?? pathOrId;
       try {
-        const data = await tauriApi.piSwitchProject(targetPath);
-        hydrateBootstrap(data);
+        const data = await tauriApi.piSwitchProject(targetPath, stateRef.current.generation);
+        if (data) hydrateBootstrap(data);
       } catch (err: unknown) {
         notify(`Failed to switch project: ${formatErrorMessage(err)}`, "error");
       }
@@ -2055,8 +2130,8 @@ export function usePiWorkspace() {
       const trimmed = path.trim();
       if (!trimmed) return;
       try {
-        const data = await tauriApi.piAddProject(trimmed);
-        hydrateBootstrap(data);
+        const data = await tauriApi.piAddProject(trimmed, stateRef.current.generation);
+        if (data) hydrateBootstrap(data);
         notify(`Added project "${trimmed}"`);
       } catch (err: unknown) {
         notify(`Failed to add project: ${formatErrorMessage(err)}`, "error");
@@ -2081,8 +2156,8 @@ export function usePiWorkspace() {
       const trimmed = path.trim();
       if (!trimmed) return;
       try {
-        const data = await tauriApi.piRemoveProject(trimmed);
-        hydrateBootstrap(data);
+        const data = await tauriApi.piRemoveProject(trimmed, stateRef.current.generation);
+        if (data) hydrateBootstrap(data);
         notify(`Removed project "${trimmed}"`);
       } catch (err: unknown) {
         notify(`Failed to remove project: ${formatErrorMessage(err)}`, "error");
@@ -2110,8 +2185,8 @@ export function usePiWorkspace() {
   const switchSession = useCallback(
     async (session: PiSessionSummary) => changeWorkspace(async () => {
       try {
-        const result = await tauriApi.switchSession(session);
-        if (result) await activateSession("session_switched", result);
+        const result = await tauriApi.switchSession(session, stateRef.current.generation);
+        if (result && !tauriApi.isDesktop()) await activateSession("session_switched", result);
       } catch (err: unknown) {
         notify(`Failed to switch session: ${formatErrorMessage(err)}`, "error");
       }
@@ -2142,8 +2217,8 @@ export function usePiWorkspace() {
           (p) => p.path === projectPathOrId || p.id === (projectPathOrId ?? current.activeProjectId)
         );
         if (!project) throw new Error("Select a project first.");
-        const result = await tauriApi.newSession(project.id);
-        if (result) await activateSession("session_created", result);
+        const result = await tauriApi.newSession(project.id, undefined, stateRef.current.generation);
+        if (result && !tauriApi.isDesktop()) await activateSession("session_created", result);
       } catch (err: unknown) {
         notify(`Failed to create session: ${formatErrorMessage(err)}`, "error");
       }
@@ -2156,7 +2231,7 @@ export function usePiWorkspace() {
       try {
         const session = stateRef.current.sessions.find((entry) => entry.id === sessionId);
         if (!session) throw new Error("The selected chat is unavailable.");
-        const updated = await tauriApi.renameSession(session, name);
+        const updated = await tauriApi.renameSession(session, name, stateRef.current.generation);
         if (updated) {
           dispatch({ type: "session_renamed", session: updated });
         }
@@ -2170,8 +2245,8 @@ export function usePiWorkspace() {
   const archiveSession = useCallback(
     async (sessionId: string, archived: boolean) => changeWorkspace(async () => {
       try {
-        const data = await tauriApi.piArchiveSession(sessionId, archived);
-        hydrateBootstrap(data);
+        const data = await tauriApi.piArchiveSession(sessionId, archived, stateRef.current.generation);
+        if (data) hydrateBootstrap(data);
         pushToast(archived ? "Chat archived." : "Chat restored.");
       } catch (err: unknown) {
         notify(
@@ -2186,8 +2261,8 @@ export function usePiWorkspace() {
   const deleteSession = useCallback(
     async (sessionId: string) => changeWorkspace(async () => {
       try {
-        const data = await tauriApi.piDeleteSession(sessionId);
-        hydrateBootstrap(data);
+        const data = await tauriApi.piDeleteSession(sessionId, stateRef.current.generation);
+        if (data) hydrateBootstrap(data);
         pushToast("Chat deleted.");
       } catch (err: unknown) {
         notify(`Failed to delete chat: ${formatErrorMessage(err)}`, "error");
@@ -2198,8 +2273,9 @@ export function usePiWorkspace() {
 
   const openHistoryTree = useCallback(async () => {
     try {
-      const nodes = await tauriApi.getHistoryTree();
-      dispatch({ type: "set_modal", modal: { kind: "history_tree", nodes } });
+      const generation = stateRef.current.generation;
+      const nodes = await tauriApi.getHistoryTree(generation);
+      dispatch({ type: "workspace_modal", generation, modal: { kind: "history_tree", nodes } });
     } catch (err: unknown) {
       notify(`Failed to load history tree: ${formatErrorMessage(err)}`, "error");
     }
@@ -2207,8 +2283,9 @@ export function usePiWorkspace() {
 
   const openForkModal = useCallback(async () => {
     try {
-      const candidates = await tauriApi.getForkCandidates();
-      dispatch({ type: "set_modal", modal: { kind: "fork", candidates } });
+      const generation = stateRef.current.generation;
+      const candidates = await tauriApi.getForkCandidates(generation);
+      dispatch({ type: "workspace_modal", generation, modal: { kind: "fork", candidates } });
     } catch (err: unknown) {
       notify(`Failed to load fork points: ${formatErrorMessage(err)}`, "error");
     }
@@ -2225,13 +2302,9 @@ export function usePiWorkspace() {
   const forkAtEntry = useCallback(
     async (entryId: string) => changeWorkspace(async () => {
       try {
-        const result = await tauriApi.forkSession(entryId);
-        dispatch({
-          type: "session_created",
-          session: result.session,
-          messages: result.messages,
-        });
-        notify(`Forked session "${result.session.name}"`);
+        const result = await tauriApi.forkSession(entryId, stateRef.current.generation);
+        if (result) dispatch({ type: "session_created", ...result });
+        notify(result ? `Forked session "${result.session.name}"` : "Forked session.");
       } catch (err: unknown) {
         notify(`Failed to fork session: ${formatErrorMessage(err)}`, "error");
       }
@@ -2241,13 +2314,9 @@ export function usePiWorkspace() {
 
   const cloneCurrentSession = useCallback(async () => changeWorkspace(async () => {
     try {
-      const result = await tauriApi.cloneSession();
-      dispatch({
-        type: "session_created",
-        session: result.session,
-        messages: result.messages,
-      });
-      notify(`Cloned session "${result.session.name}"`);
+      const result = await tauriApi.cloneSession(undefined, stateRef.current.generation);
+      if (result) dispatch({ type: "session_created", ...result });
+      notify(result ? `Cloned session "${result.session.name}"` : "Cloned session.");
     } catch (err: unknown) {
       notify(`Failed to clone session: ${formatErrorMessage(err)}`, "error");
     }
@@ -2255,7 +2324,7 @@ export function usePiWorkspace() {
 
   const exportSessionHtml = useCallback(async () => {
     try {
-      const exported = await tauriApi.exportSessionHtml();
+      const exported = await tauriApi.exportSessionHtml(undefined, stateRef.current.generation);
       if (!tauriApi.isDesktop() && typeof document !== "undefined") {
         const blob = new Blob([exported.html], { type: "text/html;charset=utf-8" });
         const url = URL.createObjectURL(blob);
@@ -2274,7 +2343,7 @@ export function usePiWorkspace() {
   const compactSession = useCallback(
     async (customInstructions?: string) => {
       try {
-        await tauriApi.compactSession(customInstructions);
+        await tauriApi.compactSession(customInstructions, stateRef.current.generation);
         notify("Compacted session context.");
       } catch (err: unknown) {
         notify(`Failed to compact session: ${formatErrorMessage(err)}`, "error");
@@ -2284,15 +2353,21 @@ export function usePiWorkspace() {
   );
 
   const runBash = useCallback(
-    async (command: string) => {
+    async (command: string, excludeFromContext = false) => {
       const trimmed = command.trim();
       if (!trimmed) return;
-      dispatch({ type: "bash_started", command: trimmed });
+      const generation = stateRef.current.generation;
+      const preview = !tauriApi.isDesktop();
+      if (preview) dispatch({ type: "workspace_event", event: {
+        kind: "bash_started", generation, payload: trimmed,
+      } });
       try {
-        const result = await tauriApi.piBash(trimmed);
-        dispatch({ type: "bash_finished", command: trimmed, result });
+        const response = await tauriApi.piBash(trimmed, excludeFromContext, generation);
+        if (preview && response) dispatch({ type: "workspace_event", event: {
+          kind: "bash_finished", generation, payload: { command: trimmed, response },
+        } });
       } catch (err: unknown) {
-        dispatch({ type: "bash_aborted" });
+        if (preview) dispatch({ type: "workspace_event", event: { kind: "bash_aborted", generation } });
         notify(`Bash execution failed: ${formatErrorMessage(err)}`, "error");
       }
     },
@@ -2301,7 +2376,7 @@ export function usePiWorkspace() {
 
   const abortBash = useCallback(async () => {
     try {
-      await tauriApi.piAbortBash();
+      await tauriApi.piAbortBash(stateRef.current.generation);
     } catch (err: unknown) {
       notify(`Failed to abort bash: ${formatErrorMessage(err)}`, "error");
     } finally {
@@ -2311,7 +2386,7 @@ export function usePiWorkspace() {
 
   const refreshSessionStats = useCallback(async () => {
     try {
-      const stats = await tauriApi.piGetSessionStats();
+      const stats = await tauriApi.piGetSessionStats(stateRef.current.generation);
       dispatch({ type: "set_session_stats", stats });
     } catch (err: unknown) {
       notify(`Failed to load session stats: ${formatErrorMessage(err)}`, "error");
@@ -2355,7 +2430,7 @@ export function usePiWorkspace() {
         enabled,
         () => stateRef.current.autoCompactionEnabled,
         (next) => dispatch({ type: "set_auto_compaction", enabled: next }),
-        (next) => tauriApi.piSetAutoCompaction(next),
+        (next) => tauriApi.piSetAutoCompaction(next, stateRef.current.generation),
         "auto-compaction"
       ),
     [updateOptimisticSetting]
@@ -2368,7 +2443,7 @@ export function usePiWorkspace() {
         enabled,
         () => stateRef.current.autoRetryEnabled,
         (next) => dispatch({ type: "set_auto_retry", enabled: next }),
-        (next) => tauriApi.piSetAutoRetry(next),
+        (next) => tauriApi.piSetAutoRetry(next, stateRef.current.generation),
         "auto-retry"
       ),
     [updateOptimisticSetting]
@@ -2381,7 +2456,7 @@ export function usePiWorkspace() {
         mode,
         () => stateRef.current.steeringMode,
         (next) => dispatch({ type: "set_steering_mode", mode: next }),
-        (next) => tauriApi.piSetSteeringMode(next),
+        (next) => tauriApi.piSetSteeringMode(next, stateRef.current.generation),
         "steering mode"
       ),
     [updateOptimisticSetting]
@@ -2394,7 +2469,7 @@ export function usePiWorkspace() {
         mode,
         () => stateRef.current.followUpMode,
         (next) => dispatch({ type: "set_follow_up_mode", mode: next }),
-        (next) => tauriApi.piSetFollowUpMode(next),
+        (next) => tauriApi.piSetFollowUpMode(next, stateRef.current.generation),
         "follow-up mode"
       ),
     [updateOptimisticSetting]
@@ -2411,7 +2486,7 @@ export function usePiWorkspace() {
       const reqId = ++modelRequestIdRef.current;
       dispatch({ type: "model_selected", model: optimisticModel });
       try {
-        const model = await tauriApi.setModel(provider, modelId);
+        const model = await tauriApi.setModel(provider, modelId, stateRef.current.generation);
         if (reqId === modelRequestIdRef.current) {
           lastConfirmedModelRef.current = model;
           dispatch({ type: "model_selected", model });
@@ -2431,7 +2506,7 @@ export function usePiWorkspace() {
       const reqId = ++thinkingRequestIdRef.current;
       dispatch({ type: "thinking_selected", level });
       try {
-        const next = await tauriApi.setThinkingLevel(level);
+        const next = await tauriApi.setThinkingLevel(level, stateRef.current.generation);
         if (reqId === thinkingRequestIdRef.current) {
           lastConfirmedThinkingRef.current = next;
           dispatch({ type: "thinking_selected", level: next });
@@ -2449,7 +2524,7 @@ export function usePiWorkspace() {
   const cycleModel = useCallback(async () => {
     const reqId = ++modelRequestIdRef.current;
     try {
-      const cycled = await tauriApi.piCycleModel();
+      const cycled = await tauriApi.piCycleModel(stateRef.current.generation);
       if (reqId !== modelRequestIdRef.current) return;
       const current = stateRef.current;
       const resolution = resolveCycledModel(current.models, current.selectedModel, cycled);
@@ -2494,7 +2569,7 @@ export function usePiWorkspace() {
   const cycleThinkingLevel = useCallback(async () => {
     const reqId = ++thinkingRequestIdRef.current;
     try {
-      const cycled = await tauriApi.piCycleThinkingLevel();
+      const cycled = await tauriApi.piCycleThinkingLevel(stateRef.current.generation);
       if (reqId !== thinkingRequestIdRef.current) return;
       const current = stateRef.current;
       const resolution = resolveCycledThinkingLevel(
@@ -2548,16 +2623,11 @@ export function usePiWorkspace() {
           entryId,
           revertCode,
           resolvedUserTurnIndex,
-          fallbackPromptText
+          fallbackPromptText,
+          stateRef.current.generation,
         );
-        const restoredPrompt = result.restoredPrompt ?? fallbackPromptText ?? null;
-        dispatch({
-          type: "turn_reverted",
-          session: result.session,
-          messages: result.messages,
-          restoredPrompt,
-          canRedo: result.canRedo,
-          revertedFiles: result.revertedFiles,
+        if ("session" in result) dispatch({ ...result, type: "turn_reverted",
+          restoredPrompt: result.restoredPrompt ?? fallbackPromptText ?? null,
         });
         if (result.codeRevertNote) {
           pushToast(result.codeRevertNote, "warning");
@@ -2578,8 +2648,8 @@ export function usePiWorkspace() {
 
   const redoRevert = useCallback(async () => changeWorkspace(async () => {
     try {
-      const result = await tauriApi.piRedoRevert();
-      dispatch({ type: "revert_redone" });
+      const result = await tauriApi.piRedoRevert(stateRef.current.generation);
+      if (!tauriApi.isDesktop()) dispatch({ type: "revert_redone" });
       const count = result.restoredFiles.length;
       pushToast(
         count === 1 ? "Restored 1 reverted file." : `Restored ${count} reverted files.`
@@ -2609,7 +2679,7 @@ export function usePiWorkspace() {
 
   const copyLastAssistantText = useCallback(async () => {
     try {
-      const text = await tauriApi.piGetLastAssistantText();
+      const text = await tauriApi.piGetLastAssistantText(stateRef.current.generation);
       if (!text || text.trim().length === 0) {
         pushToast("No assistant response available to copy.", "warning");
         return;
@@ -2653,17 +2723,16 @@ export function usePiWorkspace() {
 
   const steerPrompt = useCallback(async () => {
     if (submittingRef.current || changingWorkspaceRef.current) return;
-    const prevDraft = stateRef.current.draft;
-    const prevAttachments = stateRef.current.attachments;
+    const { draft: prevDraft, attachments: prevAttachments, composerEdit } = stateRef.current;
     const text = prevDraft.trim();
     if (!text) return;
 
     submittingRef.current = true;
     dispatch({ type: "clear_composer" });
     try {
-      await tauriApi.steer(text, prevAttachments);
+      await tauriApi.steer(text, prevAttachments, stateRef.current.generation);
     } catch (err: unknown) {
-      dispatch({ type: "restore_composer", draft: prevDraft, attachments: prevAttachments });
+      dispatch({ type: "restore_composer", composerEdit, draft: prevDraft, attachments: prevAttachments });
       notify(`Failed to send steering instruction: ${formatErrorMessage(err)}`, "error");
     } finally {
       submittingRef.current = false;
@@ -2672,17 +2741,16 @@ export function usePiWorkspace() {
 
   const followUpPrompt = useCallback(async () => {
     if (submittingRef.current || changingWorkspaceRef.current) return;
-    const prevDraft = stateRef.current.draft;
-    const prevAttachments = stateRef.current.attachments;
+    const { draft: prevDraft, attachments: prevAttachments, composerEdit } = stateRef.current;
     const text = prevDraft.trim();
     if (!text) return;
 
     submittingRef.current = true;
     dispatch({ type: "clear_composer" });
     try {
-      await tauriApi.followUp(text, prevAttachments);
+      await tauriApi.followUp(text, prevAttachments, stateRef.current.generation);
     } catch (err: unknown) {
-      dispatch({ type: "restore_composer", draft: prevDraft, attachments: prevAttachments });
+      dispatch({ type: "restore_composer", composerEdit, draft: prevDraft, attachments: prevAttachments });
       notify(`Failed to queue follow-up: ${formatErrorMessage(err)}`, "error");
     } finally {
       submittingRef.current = false;
@@ -2691,7 +2759,7 @@ export function usePiWorkspace() {
 
   const clearQueue = useCallback(async () => {
     try {
-      await tauriApi.clearQueue();
+      await tauriApi.clearQueue(stateRef.current.generation);
     } catch (err: unknown) {
       notify(`Failed to clear queue: ${formatErrorMessage(err)}`, "error");
     }
@@ -2700,7 +2768,7 @@ export function usePiWorkspace() {
   const abortTurn = useCallback(async () => {
     try {
       if (stateRef.current.retryBanner) {
-        const results = await Promise.allSettled([tauriApi.abort(), tauriApi.abortRetry()]);
+        const results = await Promise.allSettled([tauriApi.abort(stateRef.current.generation), tauriApi.abortRetry(stateRef.current.generation)]);
         const rejected = results.find(
           (r): r is PromiseRejectedResult => r.status === "rejected"
         );
@@ -2708,22 +2776,22 @@ export function usePiWorkspace() {
           notify(`Failed to abort turn: ${formatErrorMessage(rejected.reason)}`, "error");
         }
       } else {
-        await tauriApi.abort();
+        await tauriApi.abort(stateRef.current.generation);
       }
     } catch (err: unknown) {
       notify(`Failed to abort turn: ${formatErrorMessage(err)}`, "error");
     } finally {
-      dispatch({ type: "turn_aborted" });
+      if (!tauriApi.isDesktop()) dispatch({ type: "turn_aborted" });
     }
   }, [notify]);
 
   const abortRetry = useCallback(async () => {
     try {
-      await tauriApi.abortRetry();
+      await tauriApi.abortRetry(stateRef.current.generation);
     } catch (err: unknown) {
       notify(`Failed to cancel retry: ${formatErrorMessage(err)}`, "error");
     } finally {
-      dispatch({ type: "turn_aborted" });
+      if (!tauriApi.isDesktop()) dispatch({ type: "turn_aborted" });
     }
   }, [notify]);
 
@@ -2733,15 +2801,14 @@ export function usePiWorkspace() {
       notify("Wait for the current chat operation to finish.", "error");
       return;
     }
-    const prevDraft = stateRef.current.draft;
+    const { draft: prevDraft, attachments, composerEdit } = stateRef.current;
     const text = prevDraft.trim();
-    const attachments = stateRef.current.attachments;
     if (!text && attachments.length === 0) return;
 
     const bashInvocation = parseBashPrefix(text);
     if (bashInvocation) {
       dispatch({ type: "set_draft", draft: "" });
-      await runBash(bashInvocation.command);
+      await runBash(bashInvocation.command, bashInvocation.excludeFromContext);
       return;
     }
 
@@ -2850,11 +2917,12 @@ export function usePiWorkspace() {
       await tauriApi.sendPrompt(text, attachments, {
         projectId: stateRef.current.activeProjectId,
         sessionId: stateRef.current.activeSessionId,
-      });
+      }, stateRef.current.generation);
     } catch (err: unknown) {
       dispatch({
         type: "prompt_failed",
         messageId: optimisticMsg.id,
+        composerEdit,
         draft: prevDraft,
         attachments,
       });
@@ -2888,7 +2956,7 @@ export function usePiWorkspace() {
         await tauriApi.upsertProvider(input);
         const [list, refreshed] = await Promise.all([
           tauriApi.listProviders(),
-          tauriApi.bootstrapPiWorkspace().catch(() => null),
+          tauriApi.isDesktop() ? null : tauriApi.bootstrapPiWorkspace().catch(() => null),
         ]);
         if (reqId === providerRequestIdRef.current) {
           dispatch({
@@ -2915,7 +2983,7 @@ export function usePiWorkspace() {
         await tauriApi.deleteProvider(id);
         const [list, refreshed] = await Promise.all([
           tauriApi.listProviders(),
-          tauriApi.bootstrapPiWorkspace().catch(() => null),
+          tauriApi.isDesktop() ? null : tauriApi.bootstrapPiWorkspace().catch(() => null),
         ]);
         if (reqId === providerRequestIdRef.current) {
           const baseModels = refreshed?.models ?? stateRef.current.models;
@@ -2947,9 +3015,9 @@ export function usePiWorkspace() {
 
   const respondExtensionDialog = useCallback(
     async (dialogId: string, answer: ExtensionUiAnswer) => {
-      dispatch({ type: "shift_extension_dialog", dialogId });
       try {
-        await tauriApi.respondExtensionUi(dialogId, answer);
+        await tauriApi.respondExtensionUi(dialogId, answer, stateRef.current.generation);
+        dispatch({ type: "shift_extension_dialog", dialogId });
       } catch (err: unknown) {
         notify(`Failed to send dialog response: ${formatErrorMessage(err)}`, "error");
       }

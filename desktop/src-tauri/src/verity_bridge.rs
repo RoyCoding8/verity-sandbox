@@ -161,12 +161,6 @@ impl From<PersistedHandoff> for HandoffView {
     }
 }
 
-pub fn load_handoff_view(repo_dir: &Path, task_id: &str) -> Result<HandoffView, String> {
-    let parsed_id = TaskId::parse(task_id).map_err(|e| e.to_string())?;
-    let record = load_handoff(repo_dir, &parsed_id).map_err(|e| e.to_string())?;
-    Ok(HandoffView::from(record))
-}
-
 /// Lists all persisted handoff JSON files under `<repo>/.verity/handoffs/`,
 /// ignoring stale temp files or non-`.json` artifacts.
 pub fn list_persisted_handoffs(repo_dir: &Path) -> Result<Vec<HandoffView>, String> {
@@ -359,15 +353,6 @@ pub async fn list_handoffs(repo_path: String) -> Result<Vec<HandoffView>, String
     tauri::async_runtime::spawn_blocking(move || list_persisted_handoffs(&PathBuf::from(repo_path)))
         .await
         .map_err(|e| format!("blocking task failed: {}", e))?
-}
-
-#[tauri::command]
-pub async fn get_handoff(repo_path: String, task_id: String) -> Result<HandoffView, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        load_handoff_view(&PathBuf::from(repo_path), &task_id)
-    })
-    .await
-    .map_err(|e| format!("blocking task failed: {}", e))?
 }
 
 #[tauri::command]
@@ -596,7 +581,7 @@ mod tests {
     }
 
     #[test]
-    fn lists_and_loads_persisted_handoffs_and_ignores_temp_files() {
+    fn lists_complete_persisted_handoffs_and_ignores_temp_files() {
         let repo = unique_temp_repo("handoffs");
 
         // Empty repo without .verity/handoffs returns empty list.
@@ -629,20 +614,14 @@ mod tests {
         assert_eq!(listed[1].task_id, "task-b");
         assert_eq!(listed[1].spec_digest, digest_b);
 
-        let single = load_handoff_view(&repo, "task-a").unwrap();
-        assert_eq!(single.task_id, "task-a");
-        assert_eq!(single.verifier, "kani");
-        assert!(single.hygiene_clean);
-        assert_eq!(single.verdict.status, "pass");
-        assert_eq!(single.changed_paths, vec!["src/a.rs"]);
+        assert_eq!(listed[0].verifier, "kani");
+        assert!(listed[0].hygiene_clean);
+        assert_eq!(listed[0].verdict.status, "pass");
+        assert_eq!(listed[0].changed_paths, vec!["src/a.rs"]);
         assert_eq!(
-            single.back_translation.as_deref(),
+            listed[0].back_translation.as_deref(),
             Some("Safe addition checked.")
         );
-
-        // Invalid task IDs are rejected at the boundary.
-        assert!(load_handoff_view(&repo, "../escape").is_err());
-
         let _ = fs::remove_dir_all(&repo);
     }
 

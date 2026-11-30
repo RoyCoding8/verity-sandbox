@@ -247,7 +247,7 @@ async function main() {
     const storeMod = await server.ssrLoadModule("/src/state/piStore.ts");
     const slashMod = await server.ssrLoadModule("/src/lib/slashCommands.ts");
 
-    const { parsePiUiEventPayload, tauriApi } = tauriMod;
+    const { parsePiUiEventPayload, parsePiBashResult, tauriApi } = tauriMod;
     const { createInitialPiState, piReducer, resolveCycledModel, resolveCycledThinkingLevel, formatChatTranscriptMarkdown } = storeMod;
     const {
       normalizeSlashName,
@@ -276,7 +276,106 @@ async function main() {
 
     const scenarios = [];
 
+    async function confirmedFixture() {
+      const data = await tauriApi.bootstrapPiWorkspace();
+      return { ...data, messages: [{ id: "confirmed", role: "user", content: "Confirmed chat" }] };
+    }
+
+    function workspace(state, generation, phase, data, streaming = false) {
+      return piReducer(state, { type: "workspace_event", event: {
+        kind: "workspace", generation, payload: { phase, data, streaming },
+      } });
+    }
+
+    scenarios.push(["NoStaleApply drops old bash output and fork candidates", async () => {
+      const data = await confirmedFixture();
+      const old = workspace(createInitialPiState(), "1", "connected", data);
+      const staged = workspace(old, "1", "switching", data);
+      const current = workspace(staged, "2", "connected", {
+        ...data, activeSessionId: "B", messages: [{ id: "b", role: "user", content: "Chat B" }],
+      });
+      const reply = piReducer(current, { type: "workspace_event", event: {
+        kind: "bash_finished", generation: "1", payload: {
+          command: "echo A", response: { output: "A", exitCode: 0, cancelled: false, truncated: false },
+        },
+      } });
+      assert.deepEqual(reply.messages.map(message => message.content), ["Chat B"]);
+      const withStaleFork = piReducer(reply, { type: "workspace_modal", generation: "1", modal: {
+        kind: "fork", candidates: [{ entryId: "old", role: "user", preview: "Chat A", timestamp: "" }],
+      } });
+      assert.deepEqual(withStaleFork.modal, { kind: "none" });
+    }]);
+
+    scenarios.push(["ShownIsConfirmed preserves the chat during staging and resets extension widgets on promotion", async () => {
+      const data = await confirmedFixture();
+      let state = workspace(createInitialPiState(), "3", "connected", data);
+      state = dispatchEvent(state, {
+        type: "extension_ui_effect", method: "setWidget", widget_key: "build", widget_lines: ["Build running"],
+      }, "setWidget");
+      assert.deepEqual(state.extensionWidgetLines, { build: ["Build running"] });
+      state = workspace(state, "3", "switching", data);
+      assert.deepEqual(state.messages.map(message => message.content), ["Confirmed chat"]);
+      state = workspace(state, "4", "connected", {
+        ...data, activeSessionId: "new-chat", messages: [{ id: "new", role: "user", content: "New chat" }],
+      });
+      assert.equal(state.activeSessionId, "new-chat");
+      assert.deepEqual(state.messages.map(message => message.content), ["New chat"]);
+      assert.deepEqual(state.extensionWidgets, []);
+    }]);
+
+    scenarios.push(["FailedSwitchKeepsState closes the attempt dialog and preserves disconnected transcript", async () => {
+      const data = await confirmedFixture();
+      let state = workspace(createInitialPiState(), "4", "connected", data);
+      state = workspace(state, "4", "switching", data);
+      state = piReducer(state, { type: "workspace_event", event: {
+        kind: "pi", generation: "4", payload: {
+          type: "extension_ui_request", id: "2:gate", kind: "confirm", title: "Continue?",
+          options: [], timeout_ms: null,
+        },
+      } });
+      assert.equal(state.extensionDialogs[0].title, "Continue?");
+      for (const phase of ["connected", "disconnected"]) {
+        const failed = workspace(state, "4", phase, data);
+        assert.equal(failed.connectionState, phase);
+        assert.equal(failed.activeSessionId, data.activeSessionId);
+        assert.equal(failed.messages[0].content, "Confirmed chat");
+        assert.deepEqual(failed.extensionDialogs, []);
+      }
+    }]);
+
+    scenarios.push(["extension title is shown for the current workspace", () => {
+      const state = dispatchEvent(createInitialPiState(), {
+        type: "extension_ui_effect", method: "setTitle", title: "Build review",
+      }, "setTitle");
+      assert.equal(state.extensionTitle, "Build review");
+    }]);
+
     // ------------------------------------------------------------
+    scenarios.push(["failed send preserves draft typed while the request was pending", () => {
+      let state = piReducer(createInitialPiState(), { type: "set_draft", draft: "First draft" });
+      const composerEdit = state.composerEdit;
+      state = piReducer(state, { type: "prompt_submitted", message: {
+        id: "pending", role: "user", content: "First draft", timestamp: "",
+      } });
+      state = piReducer(state, { type: "set_draft", draft: "New draft" });
+      state = piReducer(state, {
+        type: "prompt_failed", messageId: "pending", composerEdit, draft: "First draft", attachments: [],
+      });
+      assert.equal(state.draft, "New draft");
+      assert.deepEqual(state.messages, []);
+    }]);
+
+    scenarios.push(["null bash response completes with an empty result", () => {
+      let state = piReducer(createInitialPiState(), { type: "bash_started", command: "echo ok" });
+      state = piReducer(state, { type: "workspace_event", event: {
+        kind: "bash_finished", generation: "0", payload: {
+          command: "echo ok", response: parsePiBashResult(null),
+        },
+      } });
+      assert.equal(state.bashRunning, false);
+      assert.match(state.messages[0].content, /\(no output\)/);
+    }]);
+
     // Scenario 1: OpenRouter streaming with surrogate-pair emojis,
     // thinking_delta + reasoning_delta -> text_delta -> message_end(stop) -> turn_end -> agent_end
     // ------------------------------------------------------------
@@ -381,14 +480,17 @@ async function main() {
       const msg = s.messages.find((m) => m.id === "or-msg-1");
       assert.ok(msg, "S1: assistant message must exist");
       assert.equal(msg.streaming, false, "S1: message.streaming must be false after message_end(stop)");
-      assert.equal(s.isStreaming, false, "S1: isStreaming must be false after message_end(stop)");
+      assert.equal(s.isStreaming, true, "S1: completing a message leaves the run active");
       assert.equal(msg.content, "Hello 🌍✨ — OpenRouter works! 🎉");
       assert.equal(msg.thinking, "Planning 🚀 + math ∑");
 
+      s = dispatchEvent(s, { type: "queue_update", pending_count: 2 }, "S1.queue");
       s = dispatchEvent(s, { type: "turn_end" }, "S1.turn_end");
-      assert.equal(s.isStreaming, false);
+      assert.equal(s.isStreaming, true);
+      assert.equal(s.pendingQueueCount, 2);
       s = dispatchEvent(s, { type: "agent_end" }, "S1.agent_end");
       assert.equal(s.isStreaming, false);
+      assert.equal(s.pendingQueueCount, 0);
     }]);
 
     // ------------------------------------------------------------
@@ -436,7 +538,7 @@ async function main() {
       assert.equal(msg.thinking, "Computed offline.");
       assert.equal(msg.streaming, false);
       assert.equal(msg.stopReason, "end_turn");
-      assert.equal(s.isStreaming, false);
+      assert.equal(s.isStreaming, true);
 
       // Multi-block content arrays join with "\n" matching Rust's extract_message_end_content.
       const multiBlock = parsePiUiEventPayload({
@@ -461,7 +563,7 @@ async function main() {
     // ------------------------------------------------------------
     // Scenario 3: Terminal vs non-terminal stop_reason handling
     // ------------------------------------------------------------
-    scenarios.push(["Terminal stop_reasons settle isStreaming; toolUse keeps streaming", () => {
+    scenarios.push(["IdleMeansSettled keeps the queue through terminal message reasons", () => {
       for (const stopReason of ["stop", "end_turn", "length", "max_tokens", "error", "aborted", "cancelled", "canceled"]) {
         let s = createInitialPiState();
         s = dispatchAction(
@@ -486,8 +588,8 @@ async function main() {
           },
           `S3.${stopReason}.end`
         );
-        assert.equal(s.isStreaming, false, `S3: ${stopReason} must settle isStreaming`);
-        assert.equal(s.pendingQueueCount, 0, `S3: ${stopReason} must clear pendingQueueCount`);
+        assert.equal(s.isStreaming, true, `S3: ${stopReason} must keep the run active`);
+        assert.equal(s.pendingQueueCount, 2, `S3: ${stopReason} must keep pendingQueueCount`);
         assert.equal(s.messages.some((m) => m.streaming), false, `S3: ${stopReason} must clear message.streaming`);
       }
 
@@ -569,8 +671,9 @@ async function main() {
         },
         "S5.end"
       );
-      assert.equal(s.isStreaming, false);
+      assert.equal(s.isStreaming, true);
       s = dispatchEvent(s, { type: "agent_settled", summary: null }, "S5.settled");
+      assert.equal(s.isStreaming, false);
       const errMsg = s.messages.find((m) => m.id === "m-500");
       assert.ok(errMsg, "S5: error assistant message must survive agent_settled");
       assert.equal(errMsg.stopReason, "error");
@@ -656,10 +759,13 @@ async function main() {
         },
         "S7.retry_end_false"
       );
-      assert.equal(s.isStreaming, false);
+      assert.equal(s.isStreaming, true);
       assert.equal(s.retryBanner, null);
-      assert.equal(s.pendingQueueCount, 0);
+      assert.equal(s.pendingQueueCount, 2);
       assert.equal(hasVisibleError(s), true);
+      s = dispatchEvent(s, { type: "agent_settled" }, "S7.settled");
+      assert.equal(s.isStreaming, false);
+      assert.equal(s.pendingQueueCount, 0);
       assert.equal(s.messages.some((m) => m.streaming), false);
     }]);
 
@@ -848,7 +954,7 @@ async function main() {
       s = dispatchEvent(s, { type: "message_update", message_id: "m-c", delta: "Fresh reply!" }, "S10.updateC");
       s = dispatchEvent(s, { type: "message_end", message_id: "m-c", stop_reason: "stop" }, "S10.endC");
       assert.equal(s.messages.find((m) => m.id === "m-c")?.content, "Fresh reply!");
-      assert.equal(s.isStreaming, false);
+      assert.equal(s.isStreaming, true);
     }]);
 
     // Run all deterministic scenarios
@@ -1550,7 +1656,7 @@ async function main() {
           { type: "message_end", message_id: "m-19", role: "assistant", stop_reason: "stop" },
           "S19.end"
         );
-        assert.equal(s.isStreaming, false);
+        assert.equal(s.isStreaming, true);
         assert.equal(s.messages.find((m) => m.id === "m-19")?.streaming, false);
         assert.equal(s.messages.find((m) => m.id === "m-19")?.content, "Hello world\nLine 2");
 
@@ -1650,15 +1756,19 @@ async function main() {
               },
             },
           };
-          assert.equal(await tauriApi.switchSession(session), null);
-          assert.equal(await tauriApi.newSession(session.projectId), null);
-          await tauriApi.renameSession(session, "Renamed chat");
-          await tauriApi.sendPrompt("Check the project", [], target);
+          const expectedGeneration = "17";
+          assert.equal(await tauriApi.switchSession(session, expectedGeneration), null);
+          assert.equal(await tauriApi.newSession(session.projectId, undefined, expectedGeneration), null);
+          await tauriApi.renameSession(session, "Renamed chat", expectedGeneration);
+          await tauriApi.sendPrompt("Check the project", [], target, expectedGeneration);
+          const bash = parseBashPrefix("!!echo review");
+          await tauriApi.piBash(bash.command, bash.excludeFromContext, expectedGeneration);
           assert.deepEqual(calls, [
-            ["pi_switch_session", target],
-            ["pi_new_session", { projectId: target.projectId, parentSession: null }],
-            ["pi_set_session_name", { ...target, name: "Renamed chat" }],
-            ["pi_prompt", { ...target, message: "Check the project", images: [] }],
+            ["pi_switch_session", { ...target, expectedGeneration }],
+            ["pi_new_session", { projectId: target.projectId, parentSession: null, expectedGeneration }],
+            ["pi_set_session_name", { ...target, name: "Renamed chat", expectedGeneration }],
+            ["pi_prompt", { ...target, message: "Check the project", images: [], expectedGeneration }],
+            ["pi_bash", { command: "echo review", excludeFromContext: true, expectedGeneration }],
           ]);
         } finally {
           if (before === undefined) delete globalThis.window;
@@ -1747,6 +1857,7 @@ async function main() {
           {
             type: "prompt_failed",
             messageId: optimisticMsg.id,
+            composerEdit: s.composerEdit,
             draft: "  Retry this prompt  ",
             attachments: [attachment],
           },

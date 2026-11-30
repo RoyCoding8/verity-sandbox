@@ -234,6 +234,7 @@ pub enum PiRpcCommand {
     AbortRetry,
     Bash {
         command: String,
+        exclude_from_context: bool,
     },
     AbortBash,
     SetAutoCompaction {
@@ -379,8 +380,15 @@ impl PiRpcCommand {
                     );
                 }
             }
-            Self::Bash { command } => {
+            Self::Bash {
+                command,
+                exclude_from_context,
+            } => {
                 map.insert("command".to_string(), JsonValue::String(command.clone()));
+                map.insert(
+                    "excludeFromContext".to_string(),
+                    JsonValue::Bool(*exclude_from_context),
+                );
             }
             Self::SetAutoCompaction { enabled } | Self::SetAutoRetry { enabled } => {
                 map.insert("enabled".to_string(), JsonValue::Bool(*enabled));
@@ -2117,9 +2125,14 @@ impl PiSessionSupervisor {
         self.send_expect_response(PiRpcCommand::AbortRetry)
     }
 
-    pub fn bash(&self, command: impl Into<String>) -> Result<PiRpcResponse, PiSessionError> {
+    pub fn bash(
+        &self,
+        command: impl Into<String>,
+        exclude_from_context: bool,
+    ) -> Result<PiRpcResponse, PiSessionError> {
         self.send_expect_response(PiRpcCommand::Bash {
             command: command.into(),
+            exclude_from_context,
         })
     }
 
@@ -3394,6 +3407,7 @@ done
             (
                 PiRpcCommand::Bash {
                     command: "ls -la".to_string(),
+                    exclude_from_context: false,
                 },
                 "bash",
             ),
@@ -3440,6 +3454,7 @@ done
         let bash_json = parse_json(
             &PiRpcCommand::Bash {
                 command: "echo hi".to_string(),
+                exclude_from_context: true,
             }
             .to_jsonl(&req_id),
         )
@@ -3447,6 +3462,12 @@ done
         assert_eq!(
             bash_json.get("command").and_then(JsonValue::as_str),
             Some("echo hi")
+        );
+        assert_eq!(
+            bash_json
+                .get("excludeFromContext")
+                .and_then(JsonValue::as_bool),
+            Some(true)
         );
 
         let compact_json =

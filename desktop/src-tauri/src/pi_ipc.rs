@@ -28,7 +28,7 @@ use std::path::{Path, PathBuf};
 #[cfg(any(test, target_os = "macos", target_os = "linux"))]
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 use tauri::{AppHandle, Emitter, Runtime, State};
 use verity_core::json::{parse_json, JsonValue};
 
@@ -109,17 +109,6 @@ pub struct SlashOrSkillCommand {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct PiCommandInfo {
-    pub name: String,
-    pub description: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub source: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub location: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct PiToolCallState {
     pub id: String,
     pub name: String,
@@ -176,15 +165,6 @@ pub struct SessionWithMessages {
 pub struct ExportHtmlResult {
     pub path: String,
     pub html: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TurnCheckpointView {
-    pub entry_id: String,
-    pub prompt_preview: String,
-    pub has_code_snapshot: bool,
-    pub created_at: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -533,6 +513,14 @@ fn parse_tool_calls(val: &JsonValue) -> Option<Vec<PiToolCallState>> {
     }
 }
 
+fn has_transcript(value: &JsonValue) -> bool {
+    value.as_array().is_some()
+        || value
+            .get("messages")
+            .and_then(JsonValue::as_array)
+            .is_some()
+}
+
 pub fn parse_chat_messages(val: &JsonValue) -> Vec<PiChatMessage> {
     let items = match val {
         JsonValue::Array(arr) => arr,
@@ -877,18 +865,6 @@ pub fn parse_commands_list(val: &JsonValue) -> Vec<SlashOrSkillCommand> {
         .collect()
 }
 
-pub fn parse_command_info_list(val: &JsonValue) -> Vec<PiCommandInfo> {
-    parse_commands_list(val)
-        .into_iter()
-        .map(|cmd| PiCommandInfo {
-            name: cmd.name,
-            description: cmd.description,
-            source: cmd.source,
-            location: cmd.location,
-        })
-        .collect()
-}
-
 fn rpc_response_to_serde_value(resp: &PiRpcResponse) -> serde_json::Value {
     resp.data_json
         .as_deref()
@@ -1152,7 +1128,135 @@ fn require_non_empty(field: &str, value: &str) -> Result<String, String> {
 // Managed Tauri Application State
 // ============================================================
 
+type WorkspaceEmitter = Arc<dyn Fn(serde_json::Value) + Send + Sync>;
+
+#[derive(Default)]
+struct WorkspaceStream {
+    emit: Option<WorkspaceEmitter>,
+    generation: u64,
+    next_source: u64,
+    next_attempt: u64,
+    next_dialog: u64,
+    phase: WorkspacePhase,
+    confirmed: Option<PiBootstrapData>,
+    active_source: Option<u64>,
+    children: HashMap<u64, Weak<PiSessionSupervisor>>,
+    staged_effects: Vec<(u64, PiUiEvent)>,
+    dialogs: HashMap<String, WorkspaceDialog>,
+    streaming: bool,
+}
+
+#[derive(Default)]
+enum WorkspacePhase {
+    Connected,
+    Switching {
+        attempt: u64,
+        after_source: u64,
+    },
+    #[default]
+    Disconnected,
+}
+
+struct WorkspaceDialog {
+    source: u64,
+    id: String,
+    attempt: Option<u64>,
+}
+
+impl WorkspaceStream {
+    fn send(&self, kind: &str, payload: impl Serialize) {
+        if let Some(emit) = &self.emit {
+            emit(serde_json::json!({
+                "kind": kind,
+                "generation": self.generation.to_string(),
+                "attempt": match self.phase {
+                    WorkspacePhase::Switching { attempt, .. } => Some(attempt),
+                    _ => None,
+                },
+                "payload": payload,
+            }));
+        }
+    }
+
+    fn publish(&self) {
+        let (phase, attempt) = match self.phase {
+            WorkspacePhase::Connected => ("connected", None),
+            WorkspacePhase::Switching { attempt, .. } => ("switching", Some(attempt)),
+            WorkspacePhase::Disconnected => ("disconnected", None),
+        };
+        self.send(
+            "workspace",
+            serde_json::json!({
+                "phase": phase,
+                "attempt": attempt,
+                "data": self.confirmed,
+                "streaming": self.streaming,
+            }),
+        );
+    }
+
+    fn begin(&mut self) {
+        self.next_attempt += 1;
+        self.phase = WorkspacePhase::Switching {
+            attempt: self.next_attempt,
+            after_source: self.next_source,
+        };
+        self.publish();
+    }
+
+    fn check(&self, expected: u64) -> Result<(), String> {
+        if self.generation != expected {
+            return Err("StaleGeneration".to_string());
+        }
+        Ok(())
+    }
+
+    fn forward(&mut self, source: u64, mut event: PiUiEvent) {
+        let active = self.active_source == Some(source);
+        let attempt = match self.phase {
+            WorkspacePhase::Switching {
+                attempt,
+                after_source,
+            } if active || source > after_source => Some(attempt),
+            _ if !active => return,
+            _ => None,
+        };
+        if let PiUiEvent::ExtensionUiRequest { id, .. } = &mut event {
+            self.next_dialog += 1;
+            let route = format!("{source}:{}:{id}", self.next_dialog);
+            self.dialogs.insert(
+                route.clone(),
+                WorkspaceDialog {
+                    source,
+                    id: std::mem::replace(id, route),
+                    attempt,
+                },
+            );
+        } else if attempt.is_some() {
+            if !active && matches!(event, PiUiEvent::ExtensionUiEffect { .. }) {
+                self.staged_effects.push((source, event));
+            }
+            return;
+        }
+
+        match event {
+            PiUiEvent::AgentStart { .. } | PiUiEvent::TurnStart { .. } => self.streaming = true,
+            PiUiEvent::AgentSettled { .. } => self.streaming = false,
+            PiUiEvent::ProcessExited { .. } => {
+                self.streaming = false;
+                self.active_source = None;
+                self.phase = WorkspacePhase::Disconnected;
+                self.publish();
+            }
+            _ => {}
+        }
+        self.send("pi", event);
+    }
+}
+
 struct PiAppStateInner {
+    stream: Mutex<WorkspaceStream>,
+    request_gate: RwLock<()>,
     supervisor: Mutex<Option<Arc<PiSessionSupervisor>>>,
     supervisor_transition: Mutex<()>,
     default_cwd: PathBuf,
@@ -1262,6 +1366,8 @@ impl PiAppState {
         let registry = load_or_init_projects(&projects_store_path, &default_cwd);
         Self {
             inner: Arc::new(PiAppStateInner {
+                stream: Mutex::new(WorkspaceStream::default()),
+                request_gate: RwLock::new(()),
                 supervisor: Mutex::new(None),
                 supervisor_transition: Mutex::new(()),
                 default_cwd,
@@ -1296,6 +1402,8 @@ impl PiAppState {
             inner: Arc::new(PiAppStateInner {
                 supervisor: Mutex::new(None),
                 supervisor_transition: Mutex::new(()),
+                stream: Mutex::new(WorkspaceStream::default()),
+                request_gate: RwLock::new(()),
                 default_cwd: project_path,
                 projects_store_path,
                 session_meta_path,
@@ -1335,18 +1443,6 @@ impl PiAppState {
             .cloned()
             .unwrap_or_else(|| guard.projects[0].clone());
         (guard.projects.clone(), active)
-    }
-
-    /// Lazily spawns (or reuses an existing live) `PiSessionSupervisor` wired to `app.emit("pi:event", ...)`.
-    pub fn ensure_supervisor<R: Runtime>(
-        &self,
-        app: &AppHandle<R>,
-    ) -> Result<Arc<PiSessionSupervisor>, String> {
-        let app_handle = app.clone();
-        let sink: EventSink = Arc::new(move |event| {
-            let _ = app_handle.emit(PI_EVENT_NAME, event);
-        });
-        self.ensure_supervisor_with_sink(sink)
     }
 
     /// Notifies the running Pi supervisor that `providers.json` changed so Pi
@@ -1409,8 +1505,13 @@ impl PiAppState {
             .lock()
             .expect("supervisor lock poisoned")
             .clone();
+        let may_replace = {
+            let stream = self.inner.stream.lock().expect("workspace stream poisoned");
+            stream.emit.is_none() || matches!(stream.phase, WorkspacePhase::Switching { .. })
+        };
         if let Some(existing) = existing {
-            let should_recycle = self.inner.provider_reload_pending.load(Ordering::Acquire)
+            let should_recycle = may_replace
+                && self.inner.provider_reload_pending.load(Ordering::Acquire)
                 && existing.activity().is_idle();
             if existing.shutdown_status() == ShutdownState::Running
                 && existing.is_alive()
@@ -1418,9 +1519,15 @@ impl PiAppState {
             {
                 return Ok(existing);
             }
+            if !may_replace {
+                return Err("Pi is disconnected. Reconnect before retrying.".to_string());
+            }
             PiAppStateInner::stop_supervisor(&self.inner.supervisor)?;
         }
 
+        if !may_replace {
+            return Err("Pi is disconnected. Reconnect before retrying.".to_string());
+        }
         let registry = self.inner.registry.lock().expect("registry lock poisoned");
         let project_path = registry
             .active_project()
@@ -1487,9 +1594,42 @@ impl PiAppState {
         let reload_hook: ReloadHook = Arc::new(move || {
             pending_flag.store(true, Ordering::Release);
         });
-        let spawned = PiSessionSupervisor::spawn(config, event_sink, reload_hook)
-            .map_err(|e| e.to_string())?;
-        Ok(Arc::new(spawned))
+        let source = {
+            let mut stream = self.inner.stream.lock().expect("workspace stream poisoned");
+            if stream.emit.is_some() {
+                stream.next_source += 1;
+                Some(stream.next_source)
+            } else {
+                None
+            }
+        };
+        let sink = if let Some(source) = source {
+            let inner = Arc::downgrade(&self.inner);
+            let routed: EventSink = Arc::new(move |event| {
+                if let Some(inner) = inner.upgrade() {
+                    inner
+                        .stream
+                        .lock()
+                        .expect("workspace stream poisoned")
+                        .forward(source, event);
+                }
+            });
+            routed
+        } else {
+            event_sink
+        };
+        let spawned = Arc::new(
+            PiSessionSupervisor::spawn(config, sink, reload_hook).map_err(|e| e.to_string())?,
+        );
+        if let Some(source) = source {
+            self.inner
+                .stream
+                .lock()
+                .expect("workspace stream poisoned")
+                .children
+                .insert(source, Arc::downgrade(&spawned));
+        }
+        Ok(spawned)
     }
 
     fn lock_workspace(&self) -> std::sync::MutexGuard<'_, ()> {
@@ -1745,11 +1885,11 @@ impl PiAppState {
         self.replay_pending_preferences(&sup);
 
         let state_val = sup.get_state().ok().and_then(|r| parse_data_json(&r));
-        let messages = sup
-            .get_messages()
-            .ok()
-            .and_then(|r| parse_data_json(&r))
-            .map(|v| parse_chat_messages(&v))
+        let transcript = sup.get_messages().ok().and_then(|r| parse_data_json(&r));
+        let messages = transcript
+            .as_ref()
+            .filter(|value| has_transcript(value))
+            .map(parse_chat_messages)
             .unwrap_or_default();
 
         let rpc_models = sup
@@ -1823,12 +1963,25 @@ impl PiAppState {
             });
         session.archived = archived_ids.contains(&session.id);
 
-        let active_session_id = session.id.clone();
-        *self
-            .inner
-            .active_session_id
-            .lock()
-            .expect("active_session_id lock poisoned") = Some(active_session_id.clone());
+        let protocol = self.stream().emit.is_some();
+        let confirmed = !protocol
+            || (state_val
+                .as_ref()
+                .and_then(|value| opt_str(value, &["sessionId", "id", "session_id"]))
+                .is_some_and(|id| !id.is_empty())
+                && transcript.as_ref().is_some_and(has_transcript));
+        let active_session_id = if confirmed {
+            session.id.clone()
+        } else {
+            String::new()
+        };
+        if confirmed {
+            *self
+                .inner
+                .active_session_id
+                .lock()
+                .expect("active_session_id lock poisoned") = Some(active_session_id.clone());
+        }
         let sessions = merge_live_and_disk_sessions(disk_sessions, Some(session));
         PiBootstrapData {
             active_project_id: project.id.clone(),
@@ -1850,14 +2003,26 @@ impl PiAppState {
         &self,
         update: impl FnOnce(&mut ProjectRegistry) -> Result<bool, String>,
     ) -> Result<(), String> {
-        let _transition = self.inner.lock_supervisors()?;
         let mut next = self
             .inner
             .registry
             .lock()
             .expect("registry lock poisoned")
             .clone();
-        if update(&mut next)? {
+        let replacing = update(&mut next)?;
+        if replacing && self.stream().emit.is_some() {
+            let project = next
+                .active_project()
+                .cloned()
+                .unwrap_or_else(|| project_from_path(&self.inner.default_cwd));
+            let (candidate, committed) = self.staged_supervisor(&project, Arc::new(|_| {}))?;
+            let result = self
+                .confirmed_session(&candidate, &project.id)
+                .and_then(|_| self.promote_staged(&candidate, &committed, Some(next)));
+            return self.finish_staged(&candidate, result);
+        }
+        let _transition = self.inner.lock_supervisors()?;
+        if replacing {
             PiAppStateInner::stop_supervisor(&self.inner.supervisor)?;
         }
         next.save_atomic(&self.inner.projects_store_path)?;
@@ -2043,6 +2208,7 @@ impl PiAppState {
         let mut session = self.active_session_summary(sup, project_id)?;
         let response = sup.get_messages().map_err(|e| e.to_string())?;
         let messages = parse_data_json(&response)
+            .filter(has_transcript)
             .map(|data| parse_chat_messages(&data))
             .ok_or("Pi did not return its active transcript.")?;
         session.message_count = messages.len();
@@ -2113,6 +2279,79 @@ impl PiAppState {
         result
     }
 
+    fn promote_staged(
+        &self,
+        candidate: &Arc<PiSessionSupervisor>,
+        committed: &AtomicBool,
+        updated: Option<ProjectRegistry>,
+    ) -> Result<(), String> {
+        let _transition = self.inner.lock_supervisors()?;
+        if candidate.shutdown_status() != ShutdownState::Running
+            || !candidate.is_alive()
+            || !self
+                .inner
+                .pending_supervisor
+                .lock()
+                .expect("pending supervisor lock poisoned")
+                .as_ref()
+                .is_some_and(|pending| Arc::ptr_eq(pending, candidate))
+        {
+            return Err(
+                "Pi session preparation was interrupted. Retry the session change.".to_string(),
+            );
+        }
+        PiAppStateInner::stop_supervisor(&self.inner.supervisor)?;
+        if let Some(updated) = updated {
+            updated.save_atomic(&self.inner.projects_store_path)?;
+            *self.inner.registry.lock().expect("registry lock poisoned") = updated;
+        }
+        *self
+            .inner
+            .supervisor
+            .lock()
+            .expect("supervisor lock poisoned") = Some(Arc::clone(candidate));
+        self.inner
+            .pending_supervisor
+            .lock()
+            .expect("pending supervisor lock poisoned")
+            .take();
+        committed.store(true, Ordering::Release);
+        drop(_transition);
+        self.replay_pending_preferences(candidate);
+        Ok(())
+    }
+
+    fn stage_active_mutation<T>(
+        &self,
+        active: &PiSessionSupervisor,
+        project: &PiProject,
+        parent: &PiSessionSummary,
+        sink: EventSink,
+        operation: impl FnOnce(&PiSessionSupervisor) -> Result<T, String>,
+    ) -> Result<T, String> {
+        if self.stream().emit.is_none() {
+            return operation(active);
+        }
+        if parent.path.trim().is_empty() {
+            return Err("Pi did not return the session file needed to branch this chat.".into());
+        }
+        let (candidate, committed) = self.staged_supervisor(project, sink)?;
+        let result = (|| {
+            let response = candidate
+                .switch_session(&parent.path)
+                .map_err(|error| error.to_string())?;
+            if activation_cancelled(&response)
+                || self.active_session_summary(&candidate, &project.id)?.id != parent.id
+            {
+                return Err("Pi did not open the active chat for the replacement.".into());
+            }
+            let result = operation(&candidate)?;
+            self.promote_staged(&candidate, &committed, None)?;
+            Ok(result)
+        })();
+        self.finish_staged(&candidate, result)
+    }
+
     fn select_workspace_session(
         &self,
         event_sink: EventSink,
@@ -2129,9 +2368,11 @@ impl PiAppState {
                 .ok_or("Unknown project.")?,
             None => &current_project,
         };
-        let cross_project = current_project.id != target.id;
+        let stage = current_project.id != target.id
+            || expected_session_id.is_some()
+            || self.stream().emit.is_some();
         self.require_idle_supervisor()?;
-        let (candidate, staged) = if cross_project {
+        let (candidate, staged) = if stage {
             let (candidate, committed) = self.staged_supervisor(target, event_sink)?;
             (candidate, Some(committed))
         } else {
@@ -2147,47 +2388,19 @@ impl PiAppState {
                 return Err("Pi did not open the selected chat.".to_string());
             }
             if let Some(committed) = staged.as_ref() {
-                let _transition = self.inner.lock_supervisors()?;
-                if candidate.shutdown_status() != ShutdownState::Running
-                    || !self
+                let updated = if current_project.id != target.id {
+                    let mut registry = self
                         .inner
-                        .pending_supervisor
+                        .registry
                         .lock()
-                        .expect("pending supervisor lock poisoned")
-                        .as_ref()
-                        .is_some_and(|pending| Arc::ptr_eq(pending, &candidate))
-                {
-                    return Err(
-                        "Pi session preparation was interrupted. Retry the session change."
-                            .to_string(),
-                    );
-                }
-                let mut updated = self
-                    .inner
-                    .registry
-                    .lock()
-                    .expect("registry lock poisoned")
-                    .clone();
-                updated.set_active_project(Path::new(&target.path))?;
-                PiAppStateInner::stop_supervisor(&self.inner.supervisor)?;
-                updated.save_atomic(&self.inner.projects_store_path)?;
-                let mut registry = self.inner.registry.lock().expect("registry lock poisoned");
-                let mut supervisor = self
-                    .inner
-                    .supervisor
-                    .lock()
-                    .expect("supervisor lock poisoned");
-                *registry = updated;
-                *supervisor = Some(Arc::clone(&candidate));
-                self.inner
-                    .pending_supervisor
-                    .lock()
-                    .expect("pending supervisor lock poisoned")
-                    .take();
-                committed.store(true, Ordering::Release);
-                drop(supervisor);
-                drop(registry);
-                self.replay_pending_preferences(&candidate);
+                        .expect("registry lock poisoned")
+                        .clone();
+                    registry.set_active_project(Path::new(&target.path))?;
+                    Some(registry)
+                } else {
+                    None
+                };
+                self.promote_staged(&candidate, committed, updated)?;
             }
             *self
                 .inner
@@ -2320,32 +2533,33 @@ impl PiAppState {
     fn branch_session_with_sink(
         &self,
         event_sink: EventSink,
-        fallback_id: &str,
-        fallback_name: &str,
         op: impl FnOnce(&PiSessionSupervisor) -> Result<PiRpcResponse, PiSessionError>,
     ) -> Result<SessionWithMessages, String> {
         let _workspace = self.lock_workspace();
-        let sup = self.ensure_supervisor_with_sink(event_sink)?;
-        let resp = op(&sup).map_err(|e| e.to_string())?;
-        if activation_cancelled(&resp) {
-            return Err("Pi cancelled the chat operation.".to_string());
-        }
-        let result = self.parse_session_with_messages(&sup, &resp, fallback_id, fallback_name)?;
-        let mut active_guard = self
+        self.require_idle_supervisor()?;
+        let sup = self.ensure_supervisor_with_sink(Arc::clone(&event_sink))?;
+        let project = self.snapshot_projects().1;
+        let parent = self.active_session_summary(&sup, &project.id)?;
+        self.require_confirmed_parent(&parent)?;
+        let result =
+            self.stage_active_mutation(&sup, &project, &parent, event_sink, |candidate| {
+                let resp = op(candidate).map_err(|e| e.to_string())?;
+                if activation_cancelled(&resp) {
+                    return Err("Pi cancelled the chat operation.".to_string());
+                }
+                self.confirm_replacement(candidate, &resp, &parent)
+            })?;
+        *self
             .inner
             .active_session_id
             .lock()
-            .expect("active_session_id lock poisoned");
-        let prev_session_id = active_guard.replace(result.session.id.clone());
-        drop(active_guard);
-        if let Some(parent_id) = result
+            .expect("active_session_id lock poisoned") = Some(result.session.id.clone());
+        let parent_id = result
             .session
             .parent_session_id
             .as_deref()
-            .or(prev_session_id.as_deref())
-        {
-            self.record_session_parent(&result.session.id, parent_id);
-        }
+            .unwrap_or(&parent.id);
+        self.record_session_parent(&result.session.id, parent_id);
         Ok(result)
     }
 
@@ -2355,9 +2569,7 @@ impl PiAppState {
         entry_id: String,
     ) -> Result<SessionWithMessages, String> {
         let entry_id = require_non_empty("entryId", &entry_id)?;
-        self.branch_session_with_sink(event_sink, "session-fork", "Forked session", |sup| {
-            sup.fork(&entry_id)
-        })
+        self.branch_session_with_sink(event_sink, |sup| sup.fork(&entry_id))
     }
 
     pub fn clone_with_sink(
@@ -2365,9 +2577,7 @@ impl PiAppState {
         event_sink: EventSink,
         entry_id: Option<String>,
     ) -> Result<SessionWithMessages, String> {
-        self.branch_session_with_sink(event_sink, "session-clone", "Cloned session", |sup| {
-            sup.clone_session(entry_id)
-        })
+        self.branch_session_with_sink(event_sink, |sup| sup.clone_session(entry_id))
     }
 
     pub fn export_html_with_sink(
@@ -2509,36 +2719,6 @@ impl PiAppState {
         Ok(())
     }
 
-    pub fn list_checkpoints(&self) -> Result<Vec<TurnCheckpointView>, String> {
-        let project_dir = self.project_path();
-        let store = load_checkpoint_store(&project_dir)?;
-        let active_session = self
-            .inner
-            .active_session_id
-            .lock()
-            .expect("active_session_id lock poisoned")
-            .clone();
-        let lineage = self.session_lineage(&project_dir, active_session.as_deref());
-        if lineage.is_empty() {
-            return Ok(Vec::new());
-        }
-        let lineage_set: HashSet<&str> = lineage.iter().map(String::as_str).collect();
-
-        let filtered: Vec<TurnCheckpointView> = store
-            .checkpoints
-            .iter()
-            .filter(|cp| lineage_set.contains(cp.session_id.trim()))
-            .map(|cp| TurnCheckpointView {
-                entry_id: cp.entry_id.clone(),
-                prompt_preview: cp.prompt_preview.clone(),
-                has_code_snapshot: cp.tree_oid.len() == 40,
-                created_at: cp.created_at.clone(),
-            })
-            .collect();
-
-        Ok(filtered)
-    }
-
     pub fn revert_turn_with_sink(
         &self,
         event_sink: EventSink,
@@ -2556,18 +2736,9 @@ impl PiAppState {
             .transpose()?;
         let sup = self.ensure_supervisor_with_sink(Arc::clone(&event_sink))?;
 
-        let session_id = self
-            .inner
-            .active_session_id
-            .lock()
-            .expect("active_session_id lock poisoned")
-            .clone()
-            .or_else(|| {
-                sup.get_state()
-                    .ok()
-                    .and_then(|r| parse_data_json(&r))
-                    .and_then(|v| opt_str(&v, &["id", "sessionId", "session_id"]))
-            });
+        let project = self.snapshot_projects().1;
+        let parent = self.active_session_summary(&sup, &project.id)?;
+        self.require_confirmed_parent(&parent)?;
 
         let fork_candidates = checkpoint_candidates(&sup).unwrap_or_default();
 
@@ -2632,7 +2803,7 @@ impl PiAppState {
             },
         ) = (checkpoint_store, &plan)
         {
-            let lineage = self.session_lineage(&project_dir, session_id.as_deref());
+            let lineage = self.session_lineage(&project_dir, Some(&parent.id));
             let preview = target_preview
                 .as_deref()
                 .or(prompt_text.as_deref())
@@ -2650,64 +2821,56 @@ impl PiAppState {
                 if activation_cancelled(&resp) {
                     return Err("Revert was cancelled.".to_string());
                 }
-                let data = parse_data_json(&resp);
-                let session =
-                    self.resolve_session_summary(sup, data.as_ref(), "session-new", "New session");
-                Ok(SessionWithMessages {
-                    session,
-                    messages: Vec::new(),
-                })
+                self.confirm_replacement(sup, &resp, &parent)
             };
 
-        let chat_result: Result<(SessionWithMessages, Option<String>, bool), String> = match plan {
-            RevertTargetPlan::Fork {
-                target_idx,
-                target_entry_id,
-                target_preview,
-            } => match sup.fork(&target_entry_id) {
-                Ok(resp) => {
-                    let fork_data = parse_data_json(&resp);
-                    if fork_data.as_ref().and_then(|v| opt_bool(v, &["cancelled"])) == Some(true) {
-                        Err("Revert was cancelled.".to_string())
-                    } else {
-                        let fork_text = fork_data
-                            .as_ref()
-                            .and_then(|v| opt_str(v, &["text"]))
-                            .filter(|s| !s.trim().is_empty());
-                        let prompt = fork_text.or(target_preview).or_else(|| {
+        let chat_result =
+            self.stage_active_mutation(&sup, &project, &parent, event_sink, |sup| match plan {
+                RevertTargetPlan::Fork {
+                    target_idx,
+                    target_entry_id,
+                    target_preview,
+                } => match sup.fork(&target_entry_id) {
+                    Ok(resp) => {
+                        let fork_data = parse_data_json(&resp);
+                        if fork_data.as_ref().and_then(|v| opt_bool(v, &["cancelled"]))
+                            == Some(true)
+                        {
+                            Err("Revert was cancelled.".to_string())
+                        } else {
+                            let fork_text = fork_data
+                                .as_ref()
+                                .and_then(|v| opt_str(v, &["text"]))
+                                .filter(|s| !s.trim().is_empty());
+                            let prompt = fork_text.or(target_preview).or_else(|| {
+                                prompt_text
+                                    .as_deref()
+                                    .filter(|s| !s.trim().is_empty())
+                                    .map(ToString::to_string)
+                            });
+                            self.confirm_replacement(sup, &resp, &parent)
+                                .map(|swm| (swm, prompt, true))
+                        }
+                    }
+                    Err(_) if target_idx == 0 => {
+                        let prompt = target_preview.or_else(|| {
                             prompt_text
                                 .as_deref()
                                 .filter(|s| !s.trim().is_empty())
                                 .map(ToString::to_string)
                         });
-                        self.parse_session_with_messages(
-                            &sup,
-                            &resp,
-                            "session-revert",
-                            "Reverted session",
-                        )
-                        .map(|swm| (swm, prompt, true))
+                        fallback_new_session(sup).map(|swm| (swm, prompt, false))
                     }
+                    Err(err) => Err(err.to_string()),
+                },
+                RevertTargetPlan::FallbackNewSession => {
+                    let prompt = prompt_text
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .map(ToString::to_string);
+                    fallback_new_session(sup).map(|swm| (swm, prompt, false))
                 }
-                Err(_) if target_idx == 0 => {
-                    let prompt = target_preview.or_else(|| {
-                        prompt_text
-                            .as_deref()
-                            .filter(|s| !s.trim().is_empty())
-                            .map(ToString::to_string)
-                    });
-                    fallback_new_session(&sup).map(|swm| (swm, prompt, false))
-                }
-                Err(err) => Err(err.to_string()),
-            },
-            RevertTargetPlan::FallbackNewSession => {
-                let prompt = prompt_text
-                    .as_deref()
-                    .filter(|s| !s.trim().is_empty())
-                    .map(ToString::to_string);
-                fallback_new_session(&sup).map(|swm| (swm, prompt, false))
-            }
-        };
+            });
 
         let (SessionWithMessages { session, messages }, restored_prompt, forked_from_parent) =
             match chat_result {
@@ -2730,13 +2893,8 @@ impl PiAppState {
             };
 
         if forked_from_parent {
-            if let Some(parent_id) = session
-                .parent_session_id
-                .as_deref()
-                .or(session_id.as_deref())
-            {
-                self.record_session_parent(&session.id, parent_id);
-            }
+            let parent_id = session.parent_session_id.as_deref().unwrap_or(&parent.id);
+            self.record_session_parent(&session.id, parent_id);
         }
 
         *self
@@ -2785,13 +2943,12 @@ impl PiAppState {
         let _workspace = self.lock_workspace();
         self.require_idle_supervisor()?;
         let project_dir = self.project_path();
-        let session_id = self
-            .inner
-            .active_session_id
-            .lock()
-            .expect("active_session_id lock poisoned")
-            .clone();
-        let restored_files = redo_last_revert(&project_dir, session_id.as_deref())?;
+        let sup = self
+            .live_supervisor()
+            .ok_or("Reconnect Pi before redoing a revert.")?;
+        let session = self.active_session_summary(&sup, &project_from_path(&project_dir).id)?;
+        self.require_confirmed_parent(&session)?;
+        let restored_files = redo_last_revert(&project_dir, Some(&session.id))?;
         Ok(RedoRevertResult { restored_files })
     }
 
@@ -2912,10 +3069,13 @@ impl PiAppState {
         &self,
         event_sink: EventSink,
         command: String,
+        exclude_from_context: bool,
     ) -> Result<serde_json::Value, String> {
         let command = require_non_empty("command", &command)?;
         let sup = self.ensure_supervisor_with_sink(event_sink)?;
-        let resp = sup.bash(command).map_err(|e| e.to_string())?;
+        let resp = sup
+            .bash(command, exclude_from_context)
+            .map_err(|e| e.to_string())?;
         Ok(rpc_response_to_serde_value(&resp))
     }
 
@@ -3161,77 +3321,42 @@ impl PiAppState {
         }))
     }
 
-    pub fn get_commands_with_sink(
-        &self,
-        event_sink: EventSink,
-    ) -> Result<Vec<PiCommandInfo>, String> {
-        let sup = self.ensure_supervisor_with_sink(event_sink)?;
-        let resp = sup.get_commands().map_err(|e| e.to_string())?;
-        Ok(parse_data_json(&resp)
-            .map(|v| parse_command_info_list(&v))
-            .unwrap_or_default())
-    }
-
-    fn resolve_session_summary(
-        &self,
-        sup: &PiSessionSupervisor,
-        data: Option<&JsonValue>,
-        fallback_id: &str,
-        fallback_name: &str,
-    ) -> PiSessionSummary {
-        let project_id = project_from_path(&self.project_path()).id;
-        let has_session_id = data.is_some_and(|v| {
-            let obj = v.get("session").unwrap_or(v);
-            opt_str(obj, &["id", "sessionId", "session_id"]).is_some()
-        });
-        if has_session_id {
-            parse_session_summary(data.unwrap(), &project_id, fallback_id, fallback_name)
-        } else {
-            sup.get_state()
-                .ok()
-                .and_then(|state_resp| parse_data_json(&state_resp))
-                .map(|v| parse_session_summary(&v, &project_id, fallback_id, fallback_name))
-                .unwrap_or_else(|| PiSessionSummary {
-                    id: fallback_id.to_string(),
-                    project_id,
-                    name: fallback_name.to_string(),
-                    path: String::new(),
-                    updated_at: "Just now".to_string(),
-                    message_count: 0,
-                    parent_session_id: None,
-                    archived: false,
-                })
+    fn require_confirmed_parent(&self, session: &PiSessionSummary) -> Result<(), String> {
+        let stream = self.stream();
+        if stream.confirmed.as_ref().is_some_and(|data| {
+            data.active_project_id != session.project_id || data.active_session_id != session.id
+        }) {
+            return Err("Pi changed sessions. Reconnect before retrying.".to_string());
         }
+        Ok(())
     }
 
-    fn parse_session_with_messages(
+    fn confirm_replacement(
         &self,
         sup: &PiSessionSupervisor,
-        resp: &PiRpcResponse,
-        fallback_id: &str,
-        fallback_name: &str,
+        response: &PiRpcResponse,
+        parent: &PiSessionSummary,
     ) -> Result<SessionWithMessages, String> {
-        let data = parse_data_json(resp);
-        let mut session =
-            self.resolve_session_summary(sup, data.as_ref(), fallback_id, fallback_name);
-
-        let has_messages = data
-            .as_ref()
-            .is_some_and(|v| v.get("messages").and_then(JsonValue::as_array).is_some());
-        let messages = if has_messages {
-            data.as_ref().map(parse_chat_messages).unwrap_or_default()
-        } else if let Ok(msgs_resp) = sup.get_messages() {
-            parse_data_json(&msgs_resp)
-                .map(|v| parse_chat_messages(&v))
-                .unwrap_or_default()
+        let data = parse_data_json(response);
+        let replacement = if let Some(data) = data.as_ref().filter(|data| has_transcript(data)) {
+            let mut session =
+                parse_session_summary(data, &parent.project_id, "", "Current session");
+            if session.id.is_empty() {
+                self.confirmed_session(sup, &parent.project_id)?
+            } else {
+                let messages = parse_chat_messages(data);
+                session.message_count = messages.len();
+                SessionWithMessages { session, messages }
+            }
         } else {
-            Vec::new()
+            self.confirmed_session(sup, &parent.project_id)?
         };
-
-        if session.message_count == 0 {
-            session.message_count = messages.len();
+        if replacement.session.id == parent.id
+            || replacement.session.project_id != parent.project_id
+        {
+            return Err("Pi did not confirm a replacement for the active chat.".into());
         }
-        Ok(SessionWithMessages { session, messages })
+        Ok(replacement)
     }
 }
 
@@ -3247,7 +3372,191 @@ fn is_synthetic_local_entry_id(id: &str) -> bool {
     trimmed.starts_with("local-") || trimmed.starts_with("stream-") || trimmed.starts_with("msg-")
 }
 
-fn tauri_event_sink<R: Runtime>(app: &AppHandle<R>) -> EventSink {
+impl PiAppState {
+    fn stream(&self) -> std::sync::MutexGuard<'_, WorkspaceStream> {
+        self.inner.stream.lock().expect("workspace stream poisoned")
+    }
+
+    fn live_supervisor(&self) -> Option<Arc<PiSessionSupervisor>> {
+        self.inner
+            .supervisor
+            .lock()
+            .expect("supervisor lock poisoned")
+            .clone()
+            .filter(|sup| sup.shutdown_status() == ShutdownState::Running && sup.is_alive())
+    }
+
+    fn workspace_request<T>(
+        &self,
+        expected: u64,
+        operation: impl FnOnce(EventSink) -> Result<T, String>,
+    ) -> Result<T, String> {
+        self.stream().check(expected)?;
+        let _request = self
+            .inner
+            .request_gate
+            .try_read()
+            .map_err(|_| "Pi is switching workspaces.".to_string())?;
+        {
+            let stream = self.stream();
+            stream.check(expected)?;
+            if !matches!(stream.phase, WorkspacePhase::Connected) {
+                return Err("Reconnect Pi before retrying.".into());
+            }
+        }
+        let state = self.clone();
+        operation(Arc::new(move |event| {
+            let mut stream = state.stream();
+            if let Some(source) = stream.active_source {
+                stream.forward(source, event);
+            }
+        }))
+    }
+
+    fn workspace_switch<T>(
+        &self,
+        expected: u64,
+        operation: impl FnOnce(EventSink) -> Result<T, String>,
+        snapshot: impl FnOnce(&T) -> Option<Option<PiBootstrapData>>,
+    ) -> Result<T, String> {
+        self.workspace_switch_publish(expected, operation, snapshot, |_, _| {})
+    }
+
+    fn workspace_switch_publish<T>(
+        &self,
+        expected: u64,
+        operation: impl FnOnce(EventSink) -> Result<T, String>,
+        snapshot: impl FnOnce(&T) -> Option<Option<PiBootstrapData>>,
+        publish: impl FnOnce(&WorkspaceStream, &T),
+    ) -> Result<T, String> {
+        self.stream().check(expected)?;
+        let _request = self
+            .inner
+            .request_gate
+            .try_write()
+            .map_err(|_| "Wait for the current Pi request to finish.".to_string())?;
+        {
+            let mut stream = self.stream();
+            stream.check(expected)?;
+            if stream.streaming {
+                return Err("Wait for Pi to settle before switching workspaces.".to_string());
+            }
+            stream.begin();
+        }
+        let sink: EventSink = Arc::new(|_| {});
+        let result = operation(Arc::clone(&sink));
+        let next = result
+            .as_ref()
+            .ok()
+            .and_then(snapshot)
+            .map(|data| data.unwrap_or_else(|| self.bootstrap_with_sink(sink)));
+        let active = self.live_supervisor();
+        let cancellations = {
+            let mut stream = self.stream();
+            let source = active.as_ref().and_then(|active| {
+                stream.children.iter().find_map(|(source, child)| {
+                    child
+                        .upgrade()
+                        .filter(|c| Arc::ptr_eq(c, active))
+                        .map(|_| *source)
+                })
+            });
+            let mut dialogs = std::mem::take(&mut stream.dialogs);
+            let cancellations = dialogs
+                .drain()
+                .filter_map(|(_, dialog)| {
+                    debug_assert!(
+                        dialog.attempt.is_none() || dialog.attempt == Some(stream.next_attempt)
+                    );
+                    stream
+                        .children
+                        .get(&dialog.source)?
+                        .upgrade()
+                        .map(|sup| (sup, dialog.id))
+                })
+                .collect::<Vec<_>>();
+            let effects = std::mem::take(&mut stream.staged_effects);
+            if let Some(data) = next
+                .as_ref()
+                .filter(|data| !data.active_session_id.is_empty() && source.is_some())
+            {
+                stream.generation += 1;
+                stream.active_source = source;
+                stream.confirmed = Some(data.clone());
+                stream.streaming = active.is_some_and(|sup| !sup.activity().is_idle());
+                stream.phase = WorkspacePhase::Connected;
+                stream.publish();
+                if let Ok(output) = &result {
+                    publish(&stream, output);
+                }
+                for (source, event) in effects {
+                    stream.forward(source, event);
+                }
+            } else {
+                stream.phase =
+                    if next.is_none() && source.is_some() && stream.active_source == source {
+                        WorkspacePhase::Connected
+                    } else {
+                        stream.active_source = None;
+                        if stream.confirmed.is_none() {
+                            stream.confirmed = next.map(|mut data| {
+                                data.active_session_id.clear();
+                                data.messages.clear();
+                                data
+                            });
+                        }
+                        WorkspacePhase::Disconnected
+                    };
+                stream.publish();
+            }
+            let active_source = stream.active_source;
+            stream.children.retain(|id, _| Some(*id) == active_source);
+            cancellations
+        };
+        for (sup, id) in cancellations {
+            if let Ok(id) = DialogId::parse(id) {
+                let _ = sup.extension_ui_response(&id, ExtensionUiAnswer::Cancelled);
+            }
+        }
+        result
+    }
+
+    fn answer_workspace_dialog(
+        &self,
+        expected: u64,
+        dialog_id: String,
+        answer: ExtensionUiAnswer,
+    ) -> Result<(), String> {
+        let (supervisor, id) = {
+            let _transition = self
+                .inner
+                .supervisor_transition
+                .lock()
+                .expect("supervisor transition poisoned");
+            let mut stream = self.stream();
+            stream.check(expected)?;
+            let dialog = stream
+                .dialogs
+                .remove(&dialog_id)
+                .ok_or("Dialog is closed.")?;
+            let supervisor = stream
+                .children
+                .get(&dialog.source)
+                .and_then(Weak::upgrade)
+                .ok_or("The Pi child that opened this dialog has exited.")?;
+            (
+                supervisor,
+                DialogId::parse(dialog.id).map_err(|error| error.to_string())?,
+            )
+        };
+        supervisor
+            .extension_ui_response(&id, answer)
+            .map_err(|error| error.to_string())?;
+        Ok(())
+    }
+}
+
+fn tauri_workspace_emitter<R: Runtime>(app: &AppHandle<R>) -> WorkspaceEmitter {
     let app_handle = app.clone();
     Arc::new(move |event| {
         let _ = app_handle.emit(PI_EVENT_NAME, event);
@@ -3275,26 +3584,62 @@ macro_rules! pi_sink_commands {
         $(
             #[tauri::command]
             pub async fn $cmd(
-                app: AppHandle,
                 state: State<'_, PiAppState>,
+                expected_generation: String,
                 $($arg: $arg_ty),*
             ) -> Result<$ret, String> {
                 let app_state = state.inner().clone();
-                let sink = tauri_event_sink(&app);
-                run_blocking(move || app_state.$method(sink $(, $arg)*)).await
+                let expected = parse_generation(&expected_generation)?;
+                run_blocking(move || {
+                    app_state.workspace_request(expected, |sink| app_state.$method(sink $(, $arg)*))
+                }).await
             }
         )*
     };
 }
 
+fn parse_generation(value: &str) -> Result<u64, String> {
+    value
+        .parse()
+        .map_err(|_| "Invalid workspace generation.".to_string())
+}
+
+macro_rules! pi_switch_commands {
+    ($(
+        $cmd:ident ( $($arg:ident : $arg_ty:ty),* ) => $method:ident, $snapshot:expr;
+    )*) => {$(
+        #[tauri::command]
+        pub async fn $cmd(
+            state: State<'_, PiAppState>,
+            expected_generation: String,
+            $($arg: $arg_ty),*
+        ) -> Result<(), String> {
+            let app_state = state.inner().clone();
+            let expected = parse_generation(&expected_generation)?;
+            run_blocking(move || {
+                app_state.workspace_switch(expected,
+                    |sink| app_state.$method(sink $(, $arg)*), $snapshot).map(|_| ())
+            }).await
+        }
+    )*};
+}
+
+pi_switch_commands! {
+    pi_set_session_name(project_id: String, session_id: String, name: String) => set_session_name_with_sink, |_| Some(None);
+    pi_switch_session(project_id: String, session_id: String) => switch_session_with_sink, |result: &Option<_>| result.as_ref().map(|_| None);
+    pi_new_session(project_id: Option<String>, parent_session: Option<String>) => new_session_with_sink, |result: &Option<_>| result.as_ref().map(|_| None);
+    pi_fork(entry_id: String) => fork_with_sink, |_| Some(None);
+    pi_clone(entry_id: Option<String>) => clone_with_sink, |_| Some(None);
+    pi_add_project(path: String) => add_project_with_sink, |data: &PiBootstrapData| Some(Some(data.clone()));
+    pi_remove_project(path: String) => remove_project_with_sink, |data: &PiBootstrapData| Some(Some(data.clone()));
+    pi_switch_project(path: String) => switch_project_with_sink, |data: &PiBootstrapData| Some(Some(data.clone()));
+    pi_archive_session(session_id: String, archived: bool) => archive_session_with_sink, |data: &PiBootstrapData| Some(Some(data.clone()));
+    pi_delete_session(session_id: String) => delete_session_with_sink, |data: &PiBootstrapData| Some(Some(data.clone()));
+}
+
 pi_sink_commands! {
-    pi_switch_session(project_id: String, session_id: String) -> Option<SessionWithMessages> => switch_session_with_sink;
-    pi_new_session(project_id: Option<String>, parent_session: Option<String>) -> Option<SessionWithMessages> => new_session_with_sink;
-    pi_set_session_name(project_id: String, session_id: String, name: String) -> PiSessionSummary => set_session_name_with_sink;
     pi_get_tree() -> Vec<HistoryTreeNode> => get_tree_with_sink;
     pi_get_fork_messages() -> Vec<ForkCandidate> => get_fork_messages_with_sink;
-    pi_fork(entry_id: String) -> SessionWithMessages => fork_with_sink;
-    pi_clone(entry_id: Option<String>) -> SessionWithMessages => clone_with_sink;
     pi_export_html(output_path: Option<String>) -> ExportHtmlResult => export_html_with_sink;
     pi_set_model(provider: String, model_id: String) -> ModelOption => set_model_with_sink;
     pi_set_thinking_level(level: ThinkingLevel) -> ThinkingLevel => set_thinking_level_with_sink;
@@ -3305,11 +3650,6 @@ pi_sink_commands! {
     pi_clear_queue() -> () => clear_queue_with_sink;
     pi_abort() -> () => abort_with_sink;
     pi_abort_retry() -> () => abort_retry_with_sink;
-    pi_extension_ui_response(dialog_id: String, answer: ExtensionUiAnswer) -> () => extension_ui_response_with_sink;
-    pi_add_project(path: String) -> PiBootstrapData => add_project_with_sink;
-    pi_remove_project(path: String) -> PiBootstrapData => remove_project_with_sink;
-    pi_switch_project(path: String) -> PiBootstrapData => switch_project_with_sink;
-    pi_bash(command: String) -> serde_json::Value => bash_with_sink;
     pi_abort_bash() -> () => abort_bash_with_sink;
     pi_get_session_stats() -> serde_json::Value => get_session_stats_with_sink;
     pi_get_last_assistant_text() -> Option<String> => get_last_assistant_text_with_sink;
@@ -3319,22 +3659,75 @@ pi_sink_commands! {
     pi_set_follow_up_mode(mode: String) -> () => set_follow_up_mode_with_sink;
     pi_cycle_model() -> serde_json::Value => cycle_model_with_sink;
     pi_cycle_thinking_level() -> serde_json::Value => cycle_thinking_level_with_sink;
-    pi_get_commands() -> Vec<PiCommandInfo> => get_commands_with_sink;
-    pi_revert_turn(entry_id: String, revert_code: bool, user_turn_index: Option<usize>, prompt_text: Option<String>) -> RevertTurnResult => revert_turn_with_sink;
-    pi_archive_session(session_id: String, archived: bool) -> PiBootstrapData => archive_session_with_sink;
-    pi_delete_session(session_id: String) -> PiBootstrapData => delete_session_with_sink;
 }
 
 #[tauri::command]
 pub async fn pi_bootstrap(
     app: AppHandle,
     state: State<'_, PiAppState>,
-) -> Result<PiBootstrapData, String> {
+    expected_generation: String,
+) -> Result<(), String> {
     let app_state = state.inner().clone();
-    let sink = tauri_event_sink(&app);
+    let expected = parse_generation(&expected_generation)?;
     run_blocking(move || {
-        let _workspace = app_state.lock_workspace();
-        Ok(app_state.bootstrap_with_sink(sink))
+        {
+            let mut stream = app_state.stream();
+            stream.emit = Some(tauri_workspace_emitter(&app));
+            if expected == 0 && stream.generation != 0 {
+                stream.publish();
+                return Ok(());
+            }
+        }
+        app_state.workspace_switch(
+            expected,
+            |sink| {
+                let _workspace = app_state.lock_workspace();
+                Ok(app_state.bootstrap_with_sink(sink))
+            },
+            |data| Some(Some(data.clone())),
+        )?;
+        Ok(())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn pi_extension_ui_response(
+    state: State<'_, PiAppState>,
+    expected_generation: String,
+    dialog_id: String,
+    answer: ExtensionUiAnswer,
+) -> Result<(), String> {
+    let app_state = state.inner().clone();
+    let expected = parse_generation(&expected_generation)?;
+    run_blocking(move || app_state.answer_workspace_dialog(expected, dialog_id, answer)).await
+}
+
+#[tauri::command]
+pub async fn pi_bash(
+    state: State<'_, PiAppState>,
+    expected_generation: String,
+    command: String,
+    exclude_from_context: bool,
+) -> Result<(), String> {
+    let app_state = state.inner().clone();
+    let expected = parse_generation(&expected_generation)?;
+    run_blocking(move || {
+        app_state.workspace_request(expected, |sink| {
+            app_state.stream().send("bash_started", &command);
+            let result = app_state.bash_with_sink(sink, command.clone(), exclude_from_context);
+            let stream = app_state.stream();
+            match &result {
+                Ok(response) => stream.send(
+                    "bash_finished",
+                    serde_json::json!({
+                        "command": command, "response": response,
+                    }),
+                ),
+                Err(_) => stream.send("bash_aborted", ()),
+            }
+            result.map(|_| ())
+        })
     })
     .await
 }
@@ -3358,20 +3751,59 @@ pub async fn pi_pick_project_folder(app: AppHandle) -> Result<Option<String>, St
 }
 
 #[tauri::command]
-pub async fn pi_list_checkpoints(
+pub async fn pi_revert_turn(
     state: State<'_, PiAppState>,
-) -> Result<Vec<TurnCheckpointView>, String> {
+    expected_generation: String,
+    entry_id: String,
+    revert_code: bool,
+    user_turn_index: Option<usize>,
+    prompt_text: Option<String>,
+) -> Result<serde_json::Value, String> {
     let app_state = state.inner().clone();
-    run_blocking(move || app_state.list_checkpoints()).await
+    let expected = parse_generation(&expected_generation)?;
+    run_blocking(move || {
+        app_state
+            .workspace_switch_publish(
+                expected,
+                |sink| {
+                    app_state.revert_turn_with_sink(
+                        sink,
+                        entry_id,
+                        revert_code,
+                        user_turn_index,
+                        prompt_text,
+                    )
+                },
+                |_| Some(None),
+                |stream, result| stream.send("turn_reverted", result),
+            )
+            .map(|result| {
+                serde_json::json!({
+                    "codeReverted": result.code_reverted,
+                    "revertedFiles": result.reverted_files,
+                    "codeRevertNote": result.code_revert_note,
+                })
+            })
+    })
+    .await
 }
 
 #[tauri::command]
 pub async fn pi_redo_revert(
-    _app: AppHandle,
     state: State<'_, PiAppState>,
+    expected_generation: String,
 ) -> Result<RedoRevertResult, String> {
     let app_state = state.inner().clone();
-    run_blocking(move || app_state.redo_revert_with_sink()).await
+    let expected = parse_generation(&expected_generation)?;
+    run_blocking(move || {
+        app_state.workspace_switch_publish(
+            expected,
+            |_| app_state.redo_revert_with_sink(),
+            |_| Some(None),
+            |stream, _| stream.send("revert_redone", ()),
+        )
+    })
+    .await
 }
 
 #[cfg(test)]
@@ -3884,6 +4316,335 @@ lines.on("line", (line) => {
             state.shutdown();
             print_restore_trace(scenario, &trace);
         }
+    }
+
+    #[test]
+    fn failed_same_project_switch_preserves_the_original_pi_child() {
+        let root = unique_temp_dir("same-project-switch");
+        let history = root.join(".pi").join("sessions");
+        fs::create_dir_all(&history).unwrap();
+        fs::write(
+            history.join("saved.jsonl"),
+            serde_json::json!({
+                "type": "session", "id": "saved", "cwd": &root,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let script = r#"
+const lines = require("node:readline").createInterface({ input: process.stdin });
+let active = "original";
+lines.on("line", (line) => {
+  const req = JSON.parse(line);
+  let data;
+  if (req.type === "switch_session") active = "unexpected";
+  if (req.type === "get_state") data = { sessionId: active };
+  if (req.type === "get_messages") data = { messages: [{ role: "user", content: active }] };
+  console.log(JSON.stringify({ type: "response", id: req.id, command: req.type, success: true, data }));
+});
+"#;
+        let mut config = PiSessionConfig::default_pi(root.clone());
+        config.program = "node".to_string();
+        config.args = vec!["-e".to_string(), script.to_string()];
+        let state = PiAppState::with_config(root.clone(), root.join("providers.json"), config);
+        let sink: EventSink = Arc::new(|_| {});
+        let previous = state.bootstrap_with_sink(Arc::clone(&sink));
+        let result = state.switch_session_with_sink(
+            Arc::clone(&sink),
+            previous.active_project_id,
+            "saved".into(),
+        );
+        assert_eq!(result.unwrap_err(), "Pi did not open the selected chat.");
+        let active = state.bootstrap_with_sink(sink);
+        assert_eq!(active.active_session_id, "original");
+        assert_eq!(active.messages[0].content, "original");
+        assert!(state.shutdown());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn fork_clone_and_revert_reject_unconfirmed_replacement_and_missing_transcript() {
+        let root = unique_temp_dir("unconfirmed-replacement");
+        let script = r#"
+const lines = require("node:readline").createInterface({ input: process.stdin });
+let branch;
+lines.on("line", (line) => {
+  const req = JSON.parse(line);
+  let data;
+  if (req.type === "fork" || req.type === "clone") {
+    branch = req.type;
+    if (branch === "fork") data = { id: "unconfirmed" };
+  }
+  if (req.type === "get_state" && branch !== "fork") data = { sessionId: branch ?? "original" };
+  if (req.type === "get_messages") data = branch ? {} : { messages: [] };
+  if (req.type === "get_fork_messages") data = { messages: [{ entryId: "first", role: "user", text: "Original" }] };
+  console.log(JSON.stringify({ type: "response", id: req.id, command: req.type, success: true, data }));
+});
+"#;
+        let mut config = PiSessionConfig::default_pi(root.clone());
+        config.program = "node".to_string();
+        config.args = vec!["-e".to_string(), script.to_string()];
+        let state = PiAppState::with_config(root.clone(), root.join("providers.json"), config);
+        let sink: EventSink = Arc::new(|_| {});
+        assert_eq!(
+            state
+                .fork_with_sink(Arc::clone(&sink), "first".into())
+                .unwrap_err(),
+            "Pi did not return its active session."
+        );
+        assert!(state.shutdown());
+        assert_eq!(
+            state.clone_with_sink(Arc::clone(&sink), None).unwrap_err(),
+            "Pi did not return its active transcript."
+        );
+        assert!(state.shutdown());
+        assert_eq!(
+            state
+                .revert_turn_with_sink(sink, "first".into(), false, None, None)
+                .unwrap_err(),
+            "Pi did not return its active session."
+        );
+        assert!(state.shutdown());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn restarted_pi_cannot_revert_or_redo_using_the_previous_session_identity() {
+        use crate::snapshots::tests::TestEnv;
+
+        let env = TestEnv::new("restarted-restore-owner", true);
+        env.write("a.txt", "Before\n");
+        let before = env.capture();
+        env.write("a.txt", "Checkpoint\n");
+        let target = env.capture();
+        save_last_redo(
+            &env.project,
+            before,
+            vec!["a.txt".into()],
+            target,
+            "previous",
+        )
+        .unwrap();
+        fs::write(env.root.join("pi-session"), "previous").unwrap();
+
+        let script = r#"
+const fs = require("node:fs");
+const lines = require("node:readline").createInterface({ input: process.stdin });
+const sessionId = fs.readFileSync("../pi-session", "utf8");
+lines.on("line", line => {
+  const req = JSON.parse(line);
+  let data;
+  if (req.type === "get_state") data = { sessionId };
+  if (req.type === "get_messages") data = { messages: [] };
+  if (req.type === "fork" || req.type === "new_session") fs.writeFileSync("../unexpected", req.type);
+  console.log(JSON.stringify({ type: "response", id: req.id, command: req.type, success: true, data }));
+});
+"#;
+        let mut config = PiSessionConfig::default_pi(env.project.clone());
+        config.program = "node".into();
+        config.args = vec!["-e".into(), script.into()];
+        let state =
+            PiAppState::with_config(env.project.clone(), env.root.join("providers.json"), config);
+        let sink: EventSink = Arc::new(|_| {});
+        let confirmed = state.bootstrap_with_sink(Arc::clone(&sink));
+        assert_eq!(confirmed.active_session_id, "previous");
+        state.stream().confirmed = Some(confirmed);
+        assert!(state.shutdown());
+        fs::write(env.root.join("pi-session"), "replacement").unwrap();
+        state
+            .ensure_supervisor_with_sink(Arc::clone(&sink))
+            .unwrap();
+
+        let redo = state.redo_revert_with_sink().unwrap_err();
+        assert!(redo.contains("Pi changed sessions"), "{redo}");
+        assert_eq!(
+            fs::read_to_string(env.project.join("a.txt")).unwrap(),
+            "Checkpoint\n"
+        );
+        let revert = state
+            .revert_turn_with_sink(sink, "turn".into(), true, None, None)
+            .unwrap_err();
+        assert!(revert.contains("Pi changed sessions"), "{revert}");
+        assert!(!env.root.join("unexpected").exists());
+        assert_eq!(
+            fs::read_to_string(env.project.join("a.txt")).unwrap(),
+            "Checkpoint\n"
+        );
+        assert!(load_checkpoint_store(&env.project)
+            .unwrap()
+            .last_redo
+            .is_some());
+        assert!(state.shutdown());
+    }
+
+    #[test]
+    fn workspace_stream_routes_early_dialog_and_fences_bash_after_promotion() {
+        let root = unique_temp_dir("workspace-stream");
+        let alpha = root.join("alpha");
+        let beta = root.join("beta");
+        fs::create_dir(&alpha).unwrap();
+        fs::create_dir(&beta).unwrap();
+        let script = r#"
+const fs = require("node:fs");
+const { basename } = require("node:path");
+const lines = require("node:readline").createInterface({ input: process.stdin });
+const project = basename(process.cwd());
+let active = project;
+let pending;
+let transcripts = 0;
+const transcript = () => ({ messages: [{ role: "user", content: active }] });
+const confirm = (id, title) => console.log(JSON.stringify({ type: "extension_ui_request", id, method: "confirm", title }));
+function reply(input, data) {
+  console.log(JSON.stringify({ type: "response", id: input.id, command: input.type, success: true, data }));
+}
+lines.on("line", (line) => {
+  const input = JSON.parse(line);
+  switch (input.type) {
+    case "get_state": return reply(input, { sessionId: active });
+    case "get_messages":
+      if (active.endsWith("-new") && ++transcripts === 2) {
+        pending = input;
+        return confirm("promoted", "Finish " + project + "?");
+      }
+      return reply(input, transcript());
+    case "new_session":
+      if (input.parentSession === "cancel") return reply(input, { cancelled: true });
+      pending = input;
+      return confirm("approval", "Open " + project + "?");
+    case "extension_ui_response":
+      if (input.id === "promoted") {
+        fs.writeFileSync("promoted.json", line);
+        confirm("expires", "Close at promotion");
+        return reply(pending, transcript());
+      }
+      if (input.id === "expires") return fs.writeFileSync("cancelled.json", line);
+      fs.writeFileSync("answer.json", line);
+      active = project + "-new";
+      reply(pending, {});
+      return console.log(JSON.stringify({ type: "extension_ui_request", id: "after",
+        method: "setTitle", title: "Ready " + project }));
+    case "bash":
+      fs.appendFileSync("bash.txt", input.command + ":" + input.excludeFromContext + "\n");
+      return reply(input, { output: project, exitCode: 0 });
+    default: return reply(input);
+  }
+});
+"#;
+        let mut config = PiSessionConfig::default_pi(alpha.clone());
+        config.program = "node".to_string();
+        config.args = vec!["-e".to_string(), script.to_string()];
+        let state = PiAppState::with_config(alpha.clone(), root.join("providers.json"), config);
+        state
+            .update_projects(|registry| {
+                registry.add_project(&beta)?;
+                registry.set_active_project(&alpha)?;
+                Ok(false)
+            })
+            .unwrap();
+        let beta_id = project_from_path(&beta).id;
+        let (tx, rx) = mpsc::channel();
+        state.stream().emit = Some(Arc::new(move |event| {
+            let _ = tx.send(event);
+        }));
+        state
+            .workspace_switch(
+                0,
+                |sink| Ok(state.bootstrap_with_sink(sink)),
+                |data| Some(Some(data.clone())),
+            )
+            .unwrap();
+        let take = || rx.recv_timeout(Duration::from_secs(8)).unwrap();
+        assert_eq!(take()["payload"]["phase"], "switching");
+        let connected = take();
+        assert_eq!(connected["generation"], "1");
+        assert_eq!(connected["payload"]["data"]["activeSessionId"], "alpha");
+
+        let cancelled = state
+            .workspace_switch(
+                1,
+                |sink| {
+                    state.new_session_with_sink(sink, Some(beta_id.clone()), Some("cancel".into()))
+                },
+                |result| result.as_ref().map(|_| None),
+            )
+            .unwrap();
+        assert!(cancelled.is_none());
+        assert_eq!(take()["payload"]["phase"], "switching");
+        let recovered = take();
+        assert_eq!(recovered["generation"], "1");
+        assert_eq!(recovered["payload"]["data"]["activeSessionId"], "alpha");
+
+        let worker_state = state.clone();
+        let switching = std::thread::spawn(move || {
+            worker_state.workspace_switch(
+                1,
+                |sink| worker_state.new_session_with_sink(sink, Some(beta_id), None),
+                |result| result.as_ref().map(|_| None),
+            )
+        });
+        assert_eq!(take()["payload"]["phase"], "switching");
+        let early = take();
+        assert_eq!(early["generation"], "1");
+        assert_eq!(early["payload"]["title"], "Open beta?");
+        let dialog = early["payload"]["id"].as_str().unwrap().to_string();
+        state
+            .answer_workspace_dialog(1, dialog.clone(), ExtensionUiAnswer::Confirmed(true))
+            .unwrap();
+        let promoted = take();
+        assert_eq!(promoted["generation"], "1");
+        assert_eq!(promoted["attempt"], early["attempt"]);
+        assert_eq!(promoted["payload"]["title"], "Finish beta?");
+        let promoted_id = promoted["payload"]["id"].as_str().unwrap().to_string();
+        state
+            .answer_workspace_dialog(1, promoted_id, ExtensionUiAnswer::Confirmed(true))
+            .unwrap();
+        let expires = take();
+        assert_eq!(expires["payload"]["title"], "Close at promotion");
+        let next = take();
+        assert_eq!(next["generation"], "2");
+        assert_eq!(next["payload"]["data"]["activeSessionId"], "beta-new");
+        let effect = take();
+        assert_eq!(effect["generation"], "2");
+        assert_eq!(effect["payload"]["title"], "Ready beta");
+        switching.join().unwrap().unwrap();
+        assert!(state
+            .answer_workspace_dialog(2, dialog, ExtensionUiAnswer::Cancelled)
+            .is_err());
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(
+                &fs::read_to_string(beta.join("answer.json")).unwrap()
+            )
+            .unwrap()["confirmed"],
+            true
+        );
+        assert!(!alpha.join("answer.json").exists());
+
+        assert_eq!(
+            state
+                .workspace_request(1, |sink| state.bash_with_sink(sink, "stale".into(), false))
+                .unwrap_err(),
+            "StaleGeneration"
+        );
+        assert_eq!(
+            state
+                .workspace_request(2, |sink| state.bash_with_sink(sink, "current".into(), true))
+                .unwrap()["output"],
+            "beta"
+        );
+        assert_eq!(
+            fs::read_to_string(beta.join("bash.txt")).unwrap(),
+            "current:true\n"
+        );
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(
+                &fs::read_to_string(beta.join("cancelled.json")).unwrap()
+            )
+            .unwrap()["cancelled"],
+            true
+        );
+        assert!(beta.join("promoted.json").is_file());
+        assert!(state.shutdown());
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
@@ -5293,15 +6054,6 @@ done
         );
         assert_eq!(cmds[2].source.as_deref(), Some("extension"));
         assert_eq!(cmds[2].location, None);
-
-        let infos = parse_command_info_list(&cmds_val);
-        assert_eq!(infos.len(), 3);
-        assert_eq!(infos[0].name, "review");
-        assert_eq!(infos[0].source.as_deref(), Some("skill"));
-        assert_eq!(
-            infos[0].location.as_deref(),
-            Some("/home/user/.pi/skills/review/SKILL.md")
-        );
     }
 
     #[test]
@@ -5435,7 +6187,7 @@ done
         let sink: EventSink = Arc::new(|_| {});
 
         let bash_res = state
-            .bash_with_sink(Arc::clone(&sink), "echo hello".to_string())
+            .bash_with_sink(Arc::clone(&sink), "echo hello".to_string(), false)
             .unwrap();
         assert_eq!(bash_res["output"], "hello");
         assert_eq!(bash_res["exitCode"], 0);
@@ -5476,7 +6228,7 @@ done
             .unwrap();
         assert_eq!(cycled_thinking["level"], "high");
 
-        let cmds = state.get_commands_with_sink(Arc::clone(&sink)).unwrap();
+        let cmds = state.bootstrap_with_sink(Arc::clone(&sink)).commands;
         assert_eq!(cmds.len(), 1);
         assert_eq!(cmds[0].source.as_deref(), Some("skill"));
         assert_eq!(cmds[0].location.as_deref(), Some("/skills/review.md"));
@@ -5590,12 +6342,13 @@ done
         let script = r#"
 PROMPTED=0
 FRESH=0
+SESSION=sess-rev
 while IFS= read -r line; do
   id=$(printf '%s\n' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
   typ=$(printf '%s\n' "$line" | sed -n 's/.*"type":"\([^"]*\)".*/\1/p')
   case "$typ" in
     get_state)
-      printf '{"type":"response","id":"%s","command":"get_state","success":true,"data":{"id":"sess-rev","name":"Rev Session"}}\n' "$id"
+      printf '{"type":"response","id":"%s","command":"get_state","success":true,"data":{"id":"%s","name":"Rev Session"}}\n' "$id" "$SESSION"
       ;;
     get_tree)
       printf '{"type":"response","id":"%s","command":"get_tree","success":true,"data":{"nodes":[{"id":"u-1","parentId":null,"role":"user","preview":"Refactor main","timestamp":"t1","depth":0,"isActiveBranch":true},{"id":"a-1","parentId":"u-1","role":"assistant","preview":"Done","timestamp":"t2","depth":1,"isActiveBranch":true},{"id":"u-2","parentId":"a-1","role":"user","preview":"Unrecorded turn","timestamp":"t3","depth":2,"isActiveBranch":true}]}}\n' "$id"
@@ -5611,13 +6364,18 @@ while IFS= read -r line; do
       printf '{"type":"response","id":"%s","command":"get_fork_messages","success":true,"data":{"messages":[%s]}}\n' "$id" "$turns"
       ;;
     get_messages)
-      printf '{"type":"response","id":"%s","command":"get_messages","success":true,"data":{"messages":[{"id":"u-1","role":"user","content":"Refactor main","timestamp":"t1"},{"id":"u-2","role":"user","content":"Unrecorded turn","timestamp":"t3"}]}}\n' "$id"
+      if [ "$FRESH" = 1 ]; then
+        printf '{"type":"response","id":"%s","command":"get_messages","success":true,"data":{"messages":[]}}\n' "$id"
+      else
+        printf '{"type":"response","id":"%s","command":"get_messages","success":true,"data":{"messages":[{"id":"u-1","role":"user","content":"Refactor main","timestamp":"t1"},{"id":"u-2","role":"user","content":"Unrecorded turn","timestamp":"t3"}]}}\n' "$id"
+      fi
       ;;
     fork)
       eid=$(printf '%s\n' "$line" | sed -n 's/.*"entryId":"\([^"]*\)".*/\1/p')
       if [ "$eid" = "u-1" ] && [ "$FRESH" = 0 ]; then
         printf '{"type":"response","id":"%s","command":"fork","success":false,"error":"cannot fork first turn"}\n' "$id"
       else
+        SESSION=sess-forked
         printf '{"type":"response","id":"%s","command":"fork","success":true,"data":{"id":"sess-forked","name":"Forked","messages":[{"id":"u-1","role":"user","content":"Refactor main","timestamp":"t1"}]}}\n' "$id"
       fi
       ;;
@@ -5628,6 +6386,7 @@ while IFS= read -r line; do
       ;;
     new_session)
       FRESH=1
+      SESSION=sess-fresh
       printf '{"type":"response","id":"%s","command":"new_session","success":true,"data":{"id":"sess-fresh","name":"New session"}}\n' "$id"
       ;;
     *)
@@ -5662,9 +6421,9 @@ done
         settled_rx
             .recv_timeout(Duration::from_secs(3))
             .expect("agent should settle after prompt");
-        let cps = state.list_checkpoints().unwrap();
+        let cps = load_checkpoint_store(&project_dir).unwrap().checkpoints;
         assert_eq!(cps.len(), 1);
-        assert!(cps[0].has_code_snapshot);
+        assert_eq!(cps[0].tree_oid.len(), 40);
         assert_eq!(cps[0].entry_id, "u-1");
         assert_eq!(cps[0].prompt_preview, "Refactor main");
 
@@ -6123,7 +6882,7 @@ done
         let boot = state.bootstrap_with_sink(Arc::clone(&sink));
         assert_eq!(boot.active_session_id, "sess-root");
 
-        // Record foreign + default-session checkpoints; list_checkpoints must never leak them.
+        // Foreign and default-session checkpoints share the first turn ID.
         crate::snapshots::record_turn_checkpoint(
             &project_dir,
             "sess-foreign".into(),
@@ -6142,7 +6901,6 @@ done
             "2222222222222222222222222222222222222222".into(),
         )
         .unwrap();
-        assert!(state.list_checkpoints().unwrap().is_empty());
 
         // Failed prompt must NOT persist an orphan checkpoint.
         assert!(state
@@ -6154,7 +6912,10 @@ done
                 "sess-root".to_string(),
             )
             .is_err());
-        assert!(state.list_checkpoints().unwrap().is_empty());
+        let checkpoints = load_checkpoint_store(&project_dir).unwrap().checkpoints;
+        assert_eq!(checkpoints.len(), 2);
+        assert_eq!(checkpoints[0].session_id, "sess-foreign");
+        assert_eq!(checkpoints[1].session_id, "default-session");
 
         // Turn 1 (captures v0 synchronously before prompt returns).
         state
@@ -6168,7 +6929,10 @@ done
             .unwrap();
         settled_rx.recv_timeout(Duration::from_secs(3)).unwrap();
         // Immediately visible without any polling sleep!
-        assert_eq!(state.list_checkpoints().unwrap().len(), 1);
+        let checkpoints = load_checkpoint_store(&project_dir).unwrap().checkpoints;
+        assert_eq!(checkpoints.len(), 3);
+        assert_eq!(checkpoints[2].session_id, "sess-root");
+        assert_eq!(checkpoints[2].entry_id, "u-1");
 
         // Turn 2 (captures v1 synchronously).
         fs::write(&code_file, "v1\n").unwrap();
@@ -6182,7 +6946,10 @@ done
             )
             .unwrap();
         settled_rx.recv_timeout(Duration::from_secs(3)).unwrap();
-        assert_eq!(state.list_checkpoints().unwrap().len(), 2);
+        let checkpoints = load_checkpoint_store(&project_dir).unwrap().checkpoints;
+        assert_eq!(checkpoints.len(), 4);
+        assert_eq!(checkpoints[3].session_id, "sess-root");
+        assert_eq!(checkpoints[3].entry_id, "u-2");
 
         // Edit to v2, then revert to Turn two -> forks into sess-fork-1 and restores v1.
         fs::write(&code_file, "v2\n").unwrap();
@@ -6220,9 +6987,6 @@ done
         assert!(rev_t2.code_reverted);
         assert_eq!(rev_t2.session.id, "sess-fork-1");
         assert_eq!(fs::read_to_string(&code_file).unwrap(), "v1\n");
-
-        // list_checkpoints on sess-fork-1 sees parent lineage checkpoints (2) and still excludes foreign/default.
-        assert_eq!(state.list_checkpoints().unwrap().len(), 2);
 
         // Add secret.env to .gitignore and edit it -> preflight collision must fail BEFORE forking Pi!
         fs::write(project_dir.join(".gitignore"), "secret.env\n").unwrap();

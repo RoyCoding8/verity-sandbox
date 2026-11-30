@@ -11,7 +11,6 @@ import {
   type PiBashResult,
   type PiBootstrapData,
   type PiChatMessage,
-  type PiCommandInfo,
   type PiCycleModelPayload,
   type PiCycleThinkingPayload,
   type PiProject,
@@ -25,7 +24,6 @@ import {
   type SessionWithMessages,
   type SlashOrSkillCommand,
   type ThinkingLevel,
-  type TurnCheckpointView,
 } from "./tauri";
 
 // ============================================================
@@ -751,18 +749,6 @@ export class BrowserPreviewRuntime {
     return { level: next };
   }
 
-  listCheckpoints(): TurnCheckpointView[] {
-    const msgs = this.messagesBySession.get(this.activeSessionId) ?? [];
-    return msgs
-      .filter((m) => m.role === "user")
-      .map((m) => ({
-        entryId: m.id,
-        promptPreview: m.content.replace(/\s+/g, " ").slice(0, 120),
-        hasCodeSnapshot: true,
-        createdAt: m.timestamp,
-      }));
-  }
-
   revertTurn(
     entryId: string,
     revertCode: boolean,
@@ -834,10 +820,6 @@ export class BrowserPreviewRuntime {
     const restoredFiles = [...this.lastRevertedFiles];
     this.lastRevertedFiles = [];
     return { restoredFiles };
-  }
-
-  getCommands(): PiCommandInfo[] {
-    return [...this.commands];
   }
 
   respondExtensionUi(dialogId: string, answer: ExtensionUiAnswer): void {
