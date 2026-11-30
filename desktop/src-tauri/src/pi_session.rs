@@ -3017,7 +3017,13 @@ done
             .iter()
             .any(|event| matches!(event, PiUiEvent::AgentSettled { .. })));
         assert!(matches!(
-            sup.child.lock().unwrap().as_mut().unwrap().try_wait(),
+            sup.child
+                .lock()
+                .unwrap()
+                .as_mut()
+                .unwrap()
+                .child()
+                .try_wait(),
             Ok(None)
         ));
         std::fs::remove_file(directory.join("active")).unwrap();

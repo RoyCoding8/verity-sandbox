@@ -100,7 +100,15 @@ impl ProcessTree {
             let pid = self.child.id() as i32;
             if unsafe { kill(-pid, 9) } != 0 {
                 let error = io::Error::last_os_error();
-                if error.raw_os_error() != Some(3) {
+                const ESRCH: i32 = 3;
+                #[cfg(target_os = "macos")]
+                const EPERM: i32 = 1;
+                let already_exited = error.raw_os_error() == Some(ESRCH);
+                // XNU reports EPERM if an existing group contains only zombies.
+                #[cfg(target_os = "macos")]
+                let already_exited = already_exited
+                    || error.raw_os_error() == Some(EPERM) && self.child.try_wait()?.is_some();
+                if !already_exited {
                     return Err(error);
                 }
             }
