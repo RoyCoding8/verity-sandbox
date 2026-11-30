@@ -35,7 +35,7 @@ jobs:
         working-directory: formal/tla/approval
         run: |
           java -XX:+UseParallelGC -jar "$RUNNER_TEMP/tla2tools.jar" \
-            -metadir "$RUNNER_TEMP/tlc-approval-inductive" -workers 1 -config Inductive.cfg Approval.tla
+            -metadir "$RUNNER_TEMP/tlc-approval-inductive" -workers 1 -config Inductive.cfg ApprovalInduction.tla
           bash ../check-witnesses.sh "$RUNNER_TEMP/tla2tools.jar" Approval RepeatTask NotRepeatObserved
 
       - name: Select extended approval checks
@@ -107,7 +107,7 @@ jobs:
         working-directory: formal/tla/restore
         run: |
           java -XX:+UseParallelGC -jar "$RUNNER_TEMP/tla2tools.jar" \
-            -metadir "$RUNNER_TEMP/tlc-restore-inductive" -workers 1 -config Inductive.cfg Restore.tla
+            -metadir "$RUNNER_TEMP/tlc-restore-inductive" -workers 1 -config Inductive.cfg RestoreInduction.tla
           bash ../check-witnesses.sh "$RUNNER_TEMP/tla2tools.jar" Restore Restore NotOldRedoRetained NotOldRedoReplaced NotOldRedoAfterCompensation NotOldRedoAfterRestart NotAncestorRefused NotDescendantRefused
 
       - name: Select extended restore checks
@@ -165,10 +165,10 @@ jobs:
       - name: Check session reachability, inductiveness, and coverage
         working-directory: formal/tla/session
         run: |
-          for config in Session Inductive; do
-            java -XX:+UseParallelGC -jar "$RUNNER_TEMP/tla2tools.jar" \
-              -metadir "$RUNNER_TEMP/tlc-session-$config" -workers 1 -config "$config.cfg" Session.tla
-          done
+          java -XX:+UseParallelGC -jar "$RUNNER_TEMP/tla2tools.jar" \
+            -metadir "$RUNNER_TEMP/tlc-session" -workers 1 -config Session.cfg Session.tla
+          java -XX:+UseParallelGC -jar "$RUNNER_TEMP/tla2tools.jar" \
+            -metadir "$RUNNER_TEMP/tlc-session-inductive" -workers 1 -config Inductive.cfg SessionInduction.tla
           bash ../check-witnesses.sh "$RUNNER_TEMP/tla2tools.jar" Session Session \
             LiteralShownIsConfirmed NotDropOldEvent NotDropOldReply NotDropFutureEvent \
             NotFailedSwitch NotTurnEndedBusy NotDialogAnswered NotDialogCancelled \
@@ -300,4 +300,3 @@ jobs:
           export PATH="$lean_bin:$PATH"
           cargo test --locked -p verity-runtime --test delegation_formal_live \
             live_formal_lean_checks_candidate_and_rejects_invalid_controls -- --exact --ignored --nocapture
-
