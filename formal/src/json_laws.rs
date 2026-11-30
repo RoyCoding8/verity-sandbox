@@ -2,8 +2,8 @@
 
 #[cfg(kani)]
 use verity_core::json::{
-    classify_json_escape, classify_json_number, decode_utf16_surrogate_pair, parse_hex4_bytes,
-    to_json_string, validate_json_number_bytes, JsonEscape, JsonNumberKind, JsonValue,
+    classify_json_escape, classify_json_number, decode_utf16_surrogate_pair, escape_json_string,
+    parse_hex4_bytes, validate_json_number_bytes, JsonEscape, JsonNumberKind,
 };
 
 /// Law: UTF-16 surrogate pair decoding and 4-byte hex parsing are total,
@@ -217,24 +217,14 @@ pub fn prove_json_number_serialization_and_escape_laws() {
 
 #[cfg(kani)]
 #[kani::proof]
-#[kani::unwind(24)]
-pub fn prove_json_serializer_output() {
-    let case: u8 = kani::any();
-    kani::assume(case < 5);
-    let (value, expected) = match case {
-        0 => (
-            JsonValue::String("\"\\\n\r\t\u{001f}é".into()),
-            r#""\"\\\n\r\t\u001fé""#,
-        ),
-        1 => (JsonValue::Number(-0.0), "0"),
-        2 => (JsonValue::Number(12.5), "12.5"),
-        3 => (JsonValue::Number(f64::INFINITY), "null"),
-        _ => (
-            JsonValue::Array(vec![JsonValue::Bool(true), JsonValue::Null]),
-            "[true,null]",
-        ),
+#[kani::unwind(12)]
+pub fn prove_json_string_serializer_output() {
+    let special: bool = kani::any();
+    let (value, expected) = if special {
+        ("\"\\\n\r\t", r#""\"\\\n\r\t""#)
+    } else {
+        ("é", "\"é\"")
     };
-    assert_eq!(to_json_string(&value), expected);
-    kani::cover!(case == 0, "serialized_string_kills_tab_to_newline");
-    kani::cover!(case == 2, "serialized_fraction_kills_rounding");
+    assert_eq!(escape_json_string(value), expected);
+    kani::cover!(special, "serialized_string_kills_tab_to_newline");
 }

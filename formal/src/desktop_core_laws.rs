@@ -29,10 +29,18 @@ fn any_path_array<const N: usize>() -> [u8; N] {
     buf
 }
 
-fn path_components(path: &[u8]) -> Vec<&[u8]> {
-    path.split(|byte| matches!(byte, b'/' | b'\\'))
-        .filter(|component| !component.is_empty())
-        .collect()
+fn path_components(path: &[u8; 3]) -> ([u32; 3], usize) {
+    let mut keys = [0; 3];
+    let mut count = 0;
+    for component in path.split(|byte| matches!(byte, b'/' | b'\\')) {
+        if !component.is_empty() {
+            keys[count] = component
+                .iter()
+                .fold(0, |key, &byte| (key << 8) | u32::from(byte));
+            count += 1;
+        }
+    }
+    (keys, count)
 }
 
 /// Compare restore overlap with nonempty component-prefix semantics.
@@ -52,14 +60,18 @@ pub fn prove_restore_policy_laws() {
 
     let buf_a = any_path_array::<3>();
     let buf_b = any_path_array::<3>();
-    let a = path_components(&buf_a);
-    let b = path_components(&buf_b);
-    let overlap = !a.is_empty() && !b.is_empty() && (a.starts_with(&b) || b.starts_with(&a));
+    let (a, a_len) = path_components(&buf_a);
+    let (b, b_len) = path_components(&buf_b);
+    let common = a_len.min(b_len);
+    let overlap = common > 0 && (0..common).all(|index| a[index] == b[index]);
     assert_eq!(paths_overlap_bytes(&buf_a, &buf_b), overlap);
-    kani::cover!(overlap && a != b, "strict_prefix_kills_equality_only");
-    kani::cover!(overlap && a == b, "equal_paths_overlap");
-    kani::cover!(!overlap && !a.is_empty() && !b.is_empty(), "disjoint_paths");
-    kani::cover!(!overlap && a.is_empty(), "empty_path");
+    kani::cover!(
+        overlap && a_len != b_len,
+        "strict_prefix_kills_equality_only"
+    );
+    kani::cover!(overlap && a_len == b_len, "equal_paths_overlap");
+    kani::cover!(!overlap && common > 0, "disjoint_paths");
+    kani::cover!(a_len == 0, "empty_path");
 }
 
 fn any_dialog_kind() -> DialogKindCore {
