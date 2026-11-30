@@ -392,7 +392,8 @@ async function main() {
     }]);
 
     // ------------------------------------------------------------
-    // Scenario 2: Non-streaming message_end-only hydration via raw_json
+    // Scenario 2: Non-streaming message_end-only hydration (canonical Rust PiUiEvent)
+    // and multi-block content join alignment ("\n") with pi_session.rs
     // ------------------------------------------------------------
     scenarios.push(["Non-streaming message_end-only hydration", () => {
       let s = createInitialPiState();
@@ -416,7 +417,19 @@ async function main() {
           ],
         },
       });
-      s = dispatchEvent(s, { type: "message_end", raw_json: rawJson }, "S2.message_end");
+      s = dispatchEvent(
+        s,
+        {
+          type: "message_end",
+          message_id: "hydrated-1",
+          role: "assistant",
+          stop_reason: "end_turn",
+          text: "Hydrated answer 🧠",
+          thinking: "Computed offline.",
+          raw_json: rawJson,
+        },
+        "S2.message_end"
+      );
       const msg = s.messages.find((m) => m.id === "hydrated-1");
       assert.ok(msg, "S2: hydrated message must be created");
       assert.equal(msg.content, "Hydrated answer 🧠");
@@ -424,6 +437,25 @@ async function main() {
       assert.equal(msg.streaming, false);
       assert.equal(msg.stopReason, "end_turn");
       assert.equal(s.isStreaming, false);
+
+      // Multi-block content arrays join with "\n" matching Rust's extract_message_end_content.
+      const multiBlock = parsePiUiEventPayload({
+        type: "message_end",
+        message: {
+          id: "hydrated-multi",
+          role: "assistant",
+          stopReason: "stop",
+          content: [
+            { type: "thinking", thinking: "First thought" },
+            { type: "thinking", thinking: "Second thought" },
+            { type: "text", text: "Line one" },
+            { type: "text", text: "Line two" },
+          ],
+        },
+      });
+      assert.ok(multiBlock && multiBlock.type === "message_end");
+      assert.equal(multiBlock.thinking, "First thought\nSecond thought");
+      assert.equal(multiBlock.text, "Line one\nLine two");
     }]);
 
     // ------------------------------------------------------------
@@ -1805,22 +1837,30 @@ async function main() {
         };
       } else if (er < 0.28) {
         const nestedKind = pick(rand, ["thinking_start", "thinking_delta", "thinking_end", "toolcall_delta", "input_json_delta"]);
-        raw = {
-          type: "message_update",
-          message_id: pick(rand, msgIdPool),
-          delta: null,
-          raw_json: JSON.stringify({
+        const msgId = pick(rand, msgIdPool);
+        if (nestedKind === "thinking_start") {
+          raw = { type: "message_update", message_id: msgId, delta: null, thinking_phase: "start" };
+        } else if (nestedKind === "thinking_end") {
+          raw = {
             type: "message_update",
-            assistantMessageEvent:
-              nestedKind === "thinking_start"
-                ? { type: "thinking_start" }
-                : nestedKind === "thinking_end"
-                  ? { type: "thinking_end", content: "thought summary" }
-                  : nestedKind === "thinking_delta"
-                    ? { type: "thinking_delta", delta: "hmm " }
-                    : { type: nestedKind, delta: '{"arg":"val"}' },
-          }),
-        };
+            message_id: msgId,
+            delta: null,
+            thinking_phase: "end",
+            thinking_content: "thought summary",
+          };
+        } else if (nestedKind === "thinking_delta") {
+          raw = { type: "message_update", message_id: msgId, delta: null, thinking_delta: "hmm " };
+        } else {
+          raw = {
+            type: "message_update",
+            message_id: msgId,
+            delta: null,
+            raw_json: JSON.stringify({
+              type: "message_update",
+              assistantMessageEvent: { type: nestedKind, delta: '{"arg":"val"}' },
+            }),
+          };
+        }
       } else if (er < 0.44) {
         const sr = pick(rand, stopReasons);
         raw = {

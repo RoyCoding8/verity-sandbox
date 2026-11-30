@@ -51,21 +51,10 @@ pub struct PiRpcConfig {
 }
 
 impl PiRpcConfig {
-    pub fn default_pi(cwd: PathBuf, read_only: bool) -> Self {
-        let mut args = vec![
-            "--mode".to_string(),
-            "rpc".to_string(),
-            "--no-session".to_string(),
-        ];
-        if read_only {
-            args.push("--no-extensions".to_string());
-            args.push("--no-prompt-templates".to_string());
-            args.push("--tools".to_string());
-            args.push("read,grep,find,ls".to_string());
-        }
+    pub fn default_pi(cwd: PathBuf) -> Self {
         Self {
             program: resolve_pi_program("pi"),
-            args,
+            args: Vec::new(),
             cwd,
             timeout: Duration::from_secs(300),
             max_tool_calls: 64,

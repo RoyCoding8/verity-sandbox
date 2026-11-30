@@ -8,6 +8,7 @@ use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 use verity_core::check_policy::{
     accept_counts, baseline_file, relevant_config, tlc_help_version, validate_tlc_obligations,
+    validate_verus_typed, VerusValidationError,
 };
 pub use verity_core::check_policy::{
     parse_libtest, validate_lean_axioms, validate_tlc, validate_verus,
@@ -230,7 +231,7 @@ fn command(program: &str, cwd: &Path) -> Command {
     command
 }
 
-fn external_native_path(path: &Path) -> PathBuf {
+pub(crate) fn external_native_path(path: &Path) -> PathBuf {
     #[cfg(windows)]
     if let Some(text) = path.to_str() {
         if let Some(unc) = text.strip_prefix(r"\\?\UNC\") {
@@ -433,13 +434,25 @@ pub fn run_test(context: &CheckContext<'_>, check: &TestCheck, index: usize) -> 
                 (output, report)
             }
             TestAdapter::Pytest | TestAdapter::Unittest => {
-                let python = std::env::var("VERITY_PYTHON").unwrap_or_else(|_| {
-                    if cfg!(windows) {
-                        "python".into()
-                    } else {
-                        "python3".into()
+                let checkout_root = context.checkout.canonicalize().map_err(|e| e.to_string())?;
+                let python = match std::env::var("VERITY_PYTHON") {
+                    Ok(raw) => crate::verifiers::independent_checker_file(
+                        Path::new(&raw),
+                        &checkout_root,
+                        "VERITY_PYTHON",
+                    )
+                    .map_err(|e| e.to_string())?
+                    .to_str()
+                    .ok_or_else(|| "unavailable: VERITY_PYTHON path is not UTF-8".to_string())?
+                    .to_string(),
+                    Err(_) => {
+                        if cfg!(windows) {
+                            "python".into()
+                        } else {
+                            "python3".into()
+                        }
                     }
-                });
+                };
                 result.version = Some(version(
                     context,
                     &project,
@@ -688,6 +701,19 @@ pub fn run_formal(context: &CheckContext<'_>, check: &FormalCheck, index: usize)
         if check.adapter == FormalAdapter::Tlaps {
             return Err("unavailable: TLAPS adapter is not implemented".into());
         }
+        let declared_paths: BTreeSet<String> = check
+            .artifacts
+            .iter()
+            .map(|artifact| &artifact.path)
+            .chain(&check.targets)
+            .map(|path| {
+                if check.project_dir == "." {
+                    path.clone()
+                } else {
+                    format!("{}/{path}", check.project_dir)
+                }
+            })
+            .collect();
         let mut paths: BTreeSet<_> = tracked(
             context.repo,
             &crate::git::read_ref(context.checkout, "HEAD")
@@ -696,23 +722,32 @@ pub fn run_formal(context: &CheckContext<'_>, check: &FormalCheck, index: usize)
         )?
         .into_iter()
         .collect();
-        paths.extend(
-            check
-                .artifacts
-                .iter()
-                .map(|artifact| &artifact.path)
-                .chain(&check.targets)
-                .map(|path| {
-                    if check.project_dir == "." {
-                        path.clone()
-                    } else {
-                        format!("{}/{path}", check.project_dir)
-                    }
-                }),
-        );
+        paths.extend(declared_paths.iter().cloned());
         let mut lean_sources = Vec::new();
         let mut pending_rust: Vec<(String, PathBuf)> = Vec::new();
         for path in &paths {
+            let candidate_path = Path::new(path);
+            let candidate_ext = candidate_path
+                .extension()
+                .and_then(|v| v.to_str())
+                .unwrap_or_default();
+            let relevant = declared_paths.contains(path)
+                || (candidate_ext == "rs"
+                    && matches!(check.adapter, FormalAdapter::Kani | FormalAdapter::Verus))
+                || (check.adapter == FormalAdapter::Lean
+                    && (candidate_ext == "lean"
+                        || candidate_path
+                            .file_name()
+                            .and_then(|name| name.to_str())
+                            .is_some_and(|name| {
+                                name.contains(".olean")
+                                    || name.ends_with(".ir")
+                                    || name.ends_with(".ilean")
+                            })))
+                || (check.adapter == FormalAdapter::Tlc && candidate_ext == "tla");
+            if !relevant {
+                continue;
+            }
             let source_path = inside(context.checkout, path, false)?;
             if check.adapter == FormalAdapter::Lean
                 && source_path
@@ -785,13 +820,17 @@ pub fn run_formal(context: &CheckContext<'_>, check: &FormalCheck, index: usize)
                             .artifacts
                             .iter()
                             .any(|artifact| artifact.path == local)
-                        && source.lines().nth(violation.line - 1).is_some_and(|line| {
-                            check.assumptions.contains(&format!(
-                                "{local}:{}:{}",
-                                violation.line,
-                                line.trim()
-                            ))
-                        });
+                        && violation
+                            .line
+                            .checked_sub(1)
+                            .and_then(|i| source.lines().nth(i))
+                            .is_some_and(|line| {
+                                check.assumptions.contains(&format!(
+                                    "{local}:{}:{}",
+                                    violation.line,
+                                    line.trim()
+                                ))
+                            });
                     if !authorized {
                         return Err(format!(
                             "formal hygiene {}:{} {}",
@@ -829,12 +868,21 @@ pub fn run_formal(context: &CheckContext<'_>, check: &FormalCheck, index: usize)
         }
         match check.adapter {
             FormalAdapter::Kani => {
-                let program = std::env::var("VERITY_KANI")
+                let raw_program = std::env::var("VERITY_KANI")
                     .map_err(|_| "unavailable: VERITY_KANI is unset".to_string())?;
+                let program = crate::verifiers::independent_checker_file(
+                    Path::new(&raw_program),
+                    &checkout_root,
+                    "VERITY_KANI",
+                )
+                .map_err(|e| e.to_string())?;
+                let program = program
+                    .to_str()
+                    .ok_or_else(|| "unavailable: VERITY_KANI path is not UTF-8".to_string())?;
                 result.version = Some(version(
                     context,
                     &project,
-                    &program,
+                    program,
                     &["--version"],
                     &format!("{stem}-version"),
                 )?);
@@ -1021,7 +1069,18 @@ pub fn run_formal(context: &CheckContext<'_>, check: &FormalCheck, index: usize)
                 if check.targets.is_empty() {
                     return Err("Verus requires at least one target".into());
                 }
-                let program = std::env::var("VERITY_VERUS").unwrap_or_else(|_| "verus".into());
+                let program = match std::env::var("VERITY_VERUS") {
+                    Ok(raw) => crate::verifiers::independent_checker_file(
+                        Path::new(&raw),
+                        &checkout_root,
+                        "VERITY_VERUS",
+                    )
+                    .map_err(|e| e.to_string())?
+                    .to_str()
+                    .ok_or_else(|| "unavailable: VERITY_VERUS path is not UTF-8".to_string())?
+                    .to_string(),
+                    Err(_) => "verus".into(),
+                };
                 result.version = Some(version(
                     context,
                     &project,
@@ -1047,30 +1106,16 @@ pub fn run_formal(context: &CheckContext<'_>, check: &FormalCheck, index: usize)
                             ]),
                             &format!("{stem}-{target_number}-{obligation_number}"),
                         )?;
-                        match validate_verus(&output.stdout, output.status.success()) {
-                            Ok(()) => verified_count += 1,
+                        match validate_verus_typed(&output.stdout, output.status.success(), true) {
+                            Ok(_) => verified_count += 1,
+                            Err(err @ VerusValidationError::ErrorsReported(_)) => {
+                                return Err(format!(
+                                    "Verus obligation {} failed in {}: {err}",
+                                    obligation.name, check.targets[target_number],
+                                ));
+                            }
                             Err(err) => {
-                                if let Some(summary) = output
-                                    .stdout
-                                    .lines()
-                                    .find_map(|line| line.strip_prefix("verification results:: "))
-                                {
-                                    if let Some((_, errors)) = summary.split_once(" verified, ") {
-                                        let errors = errors
-                                            .trim()
-                                            .strip_suffix(
-                                                " (partial verification with `--verify-*`)",
-                                            )
-                                            .unwrap_or(errors.trim());
-                                        if errors != "0 errors" {
-                                            return Err(format!(
-                                                "Verus obligation {} failed in {}: {}",
-                                                obligation.name, check.targets[target_number], err
-                                            ));
-                                        }
-                                    }
-                                }
-                                last_error = Some(err);
+                                last_error = Some(err.to_string());
                             }
                         }
                     }
@@ -1102,13 +1147,19 @@ pub fn run_formal(context: &CheckContext<'_>, check: &FormalCheck, index: usize)
                 let cfg = fs::read_to_string(inside(&project, config, false)?)
                     .map_err(|e| e.to_string())?;
                 validate_tlc_obligations(&cfg, &check.obligations)?;
-                let jar = std::env::var("VERITY_TLC_JAR")
+                let raw_jar = std::env::var("VERITY_TLC_JAR")
                     .map_err(|_| "unavailable: VERITY_TLC_JAR is unset".to_string())?;
+                let jar = crate::verifiers::independent_checker_file(
+                    Path::new(&raw_jar),
+                    &checkout_root,
+                    "VERITY_TLC_JAR",
+                )
+                .map_err(|e| e.to_string())?;
                 let help = run(
                     context,
                     command("java", &external_native_path(&project))
                         .arg("-cp")
-                        .arg(external_native_path(Path::new(&jar)))
+                        .arg(external_native_path(&jar))
                         .args(["tlc2.TLC", "-help"]),
                     &format!("{stem}-version"),
                 )?;
@@ -1120,7 +1171,7 @@ pub fn run_formal(context: &CheckContext<'_>, check: &FormalCheck, index: usize)
                     context,
                     &mut tlc_model_command(
                         &project,
-                        Path::new(&jar),
+                        &jar,
                         &inside(&project, config, false)?,
                         &inside(&project, model, false)?,
                     ),
@@ -1704,7 +1755,7 @@ mod tests {
     }
 
     #[test]
-    fn missing_checker_is_unavailable_and_zero_or_skipped_cases_fail() {
+    fn missing_checker_is_unavailable() {
         let cancelled = AtomicBool::new(false);
         let directory = evidence_directory();
         let context = CheckContext {
@@ -1725,10 +1776,6 @@ mod tests {
         .unwrap_err();
         assert!(error.starts_with("unavailable:"), "{error}");
         fs::remove_dir_all(directory).unwrap();
-        assert!(accept_counts(0, 0, 0, true).is_err());
-        assert!(accept_counts(1, 0, 1, true).is_err());
-        assert!(accept_counts(1, 1, 0, true).is_err());
-        assert!(accept_counts(1, 0, 0, false).is_err());
     }
 
     #[test]

@@ -759,14 +759,13 @@ pub fn parse_pi_ui_event(val: &JsonValue, raw_json: &str) -> Option<PiUiEvent> {
             raw_json,
         }),
         "extension_ui_request" => {
-            if let Ok(parsed) = parse_extension_ui_request(val, Instant::now()) {
-                let timeout_ms = opt_u64(val, &["timeout_ms", "timeoutMs", "timeout"]);
+            if let Ok(parsed) = parse_extension_ui_request(val) {
                 return Some(PiUiEvent::ExtensionUiRequest {
                     id: parsed.id.as_str().to_string(),
                     kind: parsed.kind,
                     title: parsed.title,
                     options: parsed.options,
-                    timeout_ms,
+                    timeout_ms: parsed.timeout_ms,
                     raw_json,
                 });
             }
@@ -1424,7 +1423,7 @@ impl PiSessionSupervisor {
                                 }
                             }
                             PiUiEvent::ExtensionUiRequest { .. } => {
-                                if let Ok(dlg) = parse_extension_ui_request(&val, Instant::now()) {
+                                if let Ok(dlg) = parse_extension_ui_request(&val) {
                                     let mut tracker =
                                         r_ext_ui.lock().expect("extension_ui lock poisoned");
                                     let _ = tracker.register(dlg);
@@ -1605,59 +1604,45 @@ impl PiSessionSupervisor {
             if act.is_idle() {
                 return;
             }
-            match cmd {
-                PiRpcCommand::Prompt { .. } => {
-                    if let SessionActivity::Streaming {
+            if let PiRpcCommand::ClearQueue = cmd {
+                if let (
+                    SessionActivity::Streaming {
                         reload_deferred, ..
-                    } = *act
-                    {
-                        *act = SessionActivity::Idle;
-                        trigger_reload = reload_deferred;
-                    }
+                    },
+                    SessionActivity::Streaming {
+                        pending_queue: prev_queue,
+                        reload_deferred: prev_reload,
+                    },
+                ) = (*act, previous)
+                {
+                    *act = SessionActivity::Streaming {
+                        pending_queue: prev_queue,
+                        reload_deferred: reload_deferred || prev_reload,
+                    };
                 }
-                PiRpcCommand::Steer { .. } | PiRpcCommand::FollowUp { .. } => {
-                    if let SessionActivity::Streaming {
-                        pending_queue,
-                        reload_deferred,
-                    } = *act
-                    {
-                        *act = SessionActivity::Streaming {
-                            pending_queue: pending_queue.saturating_sub(1),
-                            reload_deferred,
-                        };
+            } else if let Some(session_cmd) = match cmd {
+                PiRpcCommand::Prompt { .. } => Some(SessionCommand::SendPrompt),
+                PiRpcCommand::Steer { .. } => Some(SessionCommand::Steer),
+                PiRpcCommand::FollowUp { .. } => Some(SessionCommand::FollowUp),
+                PiRpcCommand::Compact { .. } => Some(SessionCommand::Compact),
+                PiRpcCommand::SwitchSession { .. } => Some(SessionCommand::SwitchSession),
+                PiRpcCommand::NewSession { .. } => Some(SessionCommand::NewSession),
+                PiRpcCommand::Fork { .. } => Some(SessionCommand::Fork),
+                PiRpcCommand::Clone { .. } => Some(SessionCommand::CloneSession),
+                _ => None,
+            } {
+                let had_deferred_reload = matches!(
+                    *act,
+                    SessionActivity::Streaming {
+                        reload_deferred: true,
+                        ..
                     }
+                );
+                let next = verity_core::rollback_session_command(*act, session_cmd);
+                if next.is_idle() && had_deferred_reload {
+                    trigger_reload = true;
                 }
-                PiRpcCommand::ClearQueue => {
-                    if let (
-                        SessionActivity::Streaming {
-                            reload_deferred, ..
-                        },
-                        SessionActivity::Streaming {
-                            pending_queue: prev_queue,
-                            reload_deferred: prev_reload,
-                        },
-                    ) = (*act, previous)
-                    {
-                        *act = SessionActivity::Streaming {
-                            pending_queue: prev_queue,
-                            reload_deferred: reload_deferred || prev_reload,
-                        };
-                    }
-                }
-                PiRpcCommand::Compact { .. } => {
-                    if let Ok(tr) = transition_session(*act, SessionCommand::FinishCompacting) {
-                        *act = tr.activity;
-                    }
-                }
-                PiRpcCommand::SwitchSession { .. }
-                | PiRpcCommand::NewSession { .. }
-                | PiRpcCommand::Fork { .. }
-                | PiRpcCommand::Clone { .. } => {
-                    if let Ok(tr) = transition_session(*act, SessionCommand::FinishSwitch) {
-                        *act = tr.activity;
-                    }
-                }
-                _ => {}
+                *act = next;
             }
         }
         if trigger_reload {
@@ -2105,9 +2090,13 @@ impl PiSessionSupervisor {
                 .extension_ui
                 .lock()
                 .expect("extension_ui lock poisoned");
-            tracker.resolve(dialog_id, answer)?
+            tracker.validate_resolve(dialog_id, answer)?
         };
         self.send_command(PiRpcCommand::ExtensionUiResponse(resp.clone()))?;
+        self.extension_ui
+            .lock()
+            .expect("extension_ui lock poisoned")
+            .remove(dialog_id);
         Ok(resp)
     }
 
@@ -2267,7 +2256,6 @@ impl Drop for PiSessionSupervisor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::attachments::{validate_image_bytes, ImageMimeType};
     use std::sync::atomic::AtomicUsize;
 
     fn mock_sh_config(script: &str) -> PiSessionConfig {
@@ -2283,7 +2271,12 @@ mod tests {
 
     #[test]
     fn serializes_all_24_commands_with_exact_wire_types() {
-        let img = validate_image_bytes("a.png", ImageMimeType::Png, b"abc").unwrap();
+        let img = PendingAttachment {
+            filename: "a.png".to_string(),
+            mime_type: "image/png".to_string(),
+            base64_data: "YWJj".to_string(),
+            size_bytes: 3,
+        };
         let ext_resp = ExtensionUiResponse {
             id: DialogId::parse("dlg-1").unwrap(),
             answer: ExtensionUiAnswer::Confirmed(true),
@@ -3520,5 +3513,96 @@ done
                 raw_json: reasoning_content_raw.to_string(),
             }
         );
+    }
+
+    #[test]
+    fn extension_ui_request_reuses_validated_timeout_and_rejects_huge_values() {
+        let raw = r#"{"type":"extension_ui_request","id":"dlg-huge","method":"confirm","title":"Huge","timeout":1e20}"#;
+        let ev = parse_pi_ui_event(&parse_json(raw).unwrap(), raw).unwrap();
+        assert_eq!(
+            ev,
+            PiUiEvent::ExtensionUiRequest {
+                id: "dlg-huge".to_string(),
+                kind: DialogKind::Confirm,
+                title: Some("Huge".to_string()),
+                options: Vec::new(),
+                timeout_ms: None,
+                raw_json: raw.to_string(),
+            }
+        );
+
+        let valid_raw = r#"{"type":"extension_ui_request","id":"dlg-ok","method":"confirm","title":"Ok","timeoutMs":2500}"#;
+        let valid_ev = parse_pi_ui_event(&parse_json(valid_raw).unwrap(), valid_raw).unwrap();
+        assert_eq!(
+            valid_ev,
+            PiUiEvent::ExtensionUiRequest {
+                id: "dlg-ok".to_string(),
+                kind: DialogKind::Confirm,
+                title: Some("Ok".to_string()),
+                options: Vec::new(),
+                timeout_ms: Some(2500),
+                raw_json: valid_raw.to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn extension_ui_response_preserves_dialog_on_stdin_write_failure() {
+        let script = r#"
+printf '{"type":"extension_ui_request","id":"dlg-keep","method":"confirm","title":"Keep?"}
+'
+sleep 0.2
+"#;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let sup = PiSessionSupervisor::spawn(
+            mock_sh_config(script),
+            Arc::new(move |ev| {
+                let _ = tx.send(ev);
+            }),
+            Arc::new(|| {}),
+        )
+        .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut saw_dialog = false;
+        while Instant::now() < deadline {
+            if let Ok(PiUiEvent::ExtensionUiRequest { id, .. }) =
+                rx.recv_timeout(Duration::from_millis(50))
+            {
+                if id == "dlg-keep" {
+                    saw_dialog = true;
+                    break;
+                }
+            }
+        }
+        assert!(saw_dialog, "expected extension_ui_request dlg-keep");
+
+        // Close stdin without resetting the tracker to simulate a broken-pipe write failure.
+        {
+            let mut stdin = sup.stdin.lock().expect("stdin lock poisoned");
+            *stdin = None;
+        }
+        let dlg_id = DialogId::parse("dlg-keep").unwrap();
+        let err = sup
+            .extension_ui_response(&dlg_id, ExtensionUiAnswer::Confirmed(true))
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                PiSessionError::AlreadyShutdown
+                    | PiSessionError::ProcessExited { .. }
+                    | PiSessionError::Io(_)
+            ),
+            "{err:?}"
+        );
+        assert!(
+            sup.extension_ui
+                .lock()
+                .expect("extension_ui lock poisoned")
+                .get(&dlg_id)
+                .is_some(),
+            "dialog must remain tracked when stdin write fails"
+        );
+        sup.shutdown();
     }
 }

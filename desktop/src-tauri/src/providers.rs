@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
 use verity_core::json::{parse_json, to_json_string, JsonValue};
+pub use verity_core::provider::provider_env_key_name;
 use verity_core::provider::{validate_external_sign_in_url, validate_provider_url};
 
 static STORE_WRITE_LOCK: Mutex<()> = Mutex::new(());
@@ -229,31 +230,7 @@ pub fn parse_provider_api(raw: &str) -> Result<ProviderApi, String> {
 }
 
 pub fn validate_provider_id(raw: &str) -> Result<String, String> {
-    if raw.is_empty() || raw.len() > 64 {
-        return Err("provider id must be 1..=64 ASCII characters".to_string());
-    }
-    if !raw
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-    {
-        return Err("provider id may only contain ASCII letters, digits, '-' or '_'".to_string());
-    }
-    Ok(raw.to_string())
-}
-
-#[allow(dead_code)]
-pub fn provider_env_key_name(id: &str) -> String {
-    let suffix: String = id
-        .bytes()
-        .map(|b| {
-            if b.is_ascii_alphanumeric() {
-                (b as char).to_ascii_uppercase()
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    format!("VERITY_DESKTOP_KEY_{}", suffix)
+    verity_core::provider::validate_provider_id(raw).map_err(|e| e.to_string())
 }
 
 pub fn resolve_verity_dir_from_env(

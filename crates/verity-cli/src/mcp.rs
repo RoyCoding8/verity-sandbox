@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use verity_core::json::{escape_json_string, parse_json, to_json_string, JsonValue};
-use verity_core::mcp::{parse_mcp_envelope, validate_jsonrpc_id};
+use verity_core::mcp::{parse_mcp_envelope, validate_jsonrpc_id, McpEnvelope};
 use verity_core::TaskId;
 use verity_runtime::orchestrator::{approve_and_merge, handoff_to_json, load_handoff, MergeResult};
 
@@ -146,13 +146,11 @@ fn exec_merge_approved(args: &JsonValue) -> Result<(String, bool), String> {
     }
 }
 
-/// Handles a single parsed MCP JSON-RPC 2.0 request. Returns `None` for
-/// notifications that require no response.
-pub fn handle_mcp_request(req: &JsonValue, cancelled: Option<Arc<AtomicBool>>) -> Option<String> {
-    let envelope = match parse_mcp_envelope(req) {
-        Ok(env) => env,
-        Err(err) => return Some(jsonrpc_error("null", err.code, err.message)),
-    };
+fn handle_mcp_envelope(
+    req: &JsonValue,
+    envelope: McpEnvelope<'_>,
+    cancelled: Option<Arc<AtomicBool>>,
+) -> Option<String> {
     let id_str = envelope.id?;
 
     match envelope.method {
@@ -221,6 +219,17 @@ pub fn handle_mcp_request(req: &JsonValue, cancelled: Option<Arc<AtomicBool>>) -
         "notifications/initialized" => None,
         _ => Some(jsonrpc_error(&id_str, -32601, "method not found")),
     }
+}
+
+/// Handles a single parsed MCP JSON-RPC 2.0 request. Returns `None` for
+/// notifications that require no response.
+#[allow(dead_code)]
+pub fn handle_mcp_request(req: &JsonValue, cancelled: Option<Arc<AtomicBool>>) -> Option<String> {
+    let envelope = match parse_mcp_envelope(req) {
+        Ok(env) => env,
+        Err(err) => return Some(jsonrpc_error("null", err.code, err.message)),
+    };
+    handle_mcp_envelope(req, envelope, cancelled)
 }
 
 fn prune_finished_delegates(delegates: &mut Vec<JoinHandle<()>>) {
@@ -325,7 +334,13 @@ pub fn run_mcp_stdio() -> io::Result<()> {
                 let output = stdout.clone();
                 let tasks = active.clone();
                 delegates.push(std::thread::spawn(move || {
-                    if let Some(response) = handle_mcp_request(&req, Some(token)) {
+                    let delegate_envelope = McpEnvelope {
+                        method: "tools/call",
+                        id: Some(id.clone()),
+                    };
+                    if let Some(response) =
+                        handle_mcp_envelope(&req, delegate_envelope, Some(token))
+                    {
                         if let Ok(mut stdout) = output.lock() {
                             let _ = stdout
                                 .write_all(response.as_bytes())
@@ -340,7 +355,7 @@ pub fn run_mcp_stdio() -> io::Result<()> {
             }
         }
 
-        if let Some(response) = handle_mcp_request(&req, None) {
+        if let Some(response) = handle_mcp_envelope(&req, envelope, None) {
             write(&response)?;
         }
     }

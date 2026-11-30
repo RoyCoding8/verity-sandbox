@@ -1,14 +1,14 @@
-use crate::attachments::PendingAttachment;
+use crate::attachments::{validate_pending_attachments, PendingAttachment};
 use crate::extension_ui::{DialogId, ExtensionUiAnswer, ExtensionUiError};
 use crate::pi_session::{
     EventSink, PiRpcResponse, PiSessionConfig, PiSessionError, PiSessionSupervisor, PiUiEvent,
     ReloadDisposition, ReloadHook, ShutdownState,
 };
 use crate::projects::{
-    default_projects_store_path, default_session_meta_path, delete_session_file,
-    load_archived_session_ids_from, load_or_init_projects, merge_live_and_disk_sessions,
-    project_from_path, scan_project_sessions_with_archived, set_session_archived_at,
-    ProjectRegistry,
+    default_pi_sessions_root, default_projects_store_path, default_session_meta_path,
+    delete_session_file_with_root, load_archived_session_ids_from, load_or_init_projects,
+    merge_live_and_disk_sessions, project_from_path, scan_project_sessions_with_archived,
+    set_session_archived_at, ProjectRegistry,
 };
 pub use crate::projects::{PiProject, PiSessionSummary};
 use crate::providers::{
@@ -333,52 +333,10 @@ pub fn build_default_pi_config(
     }
 }
 
-fn is_loopback_host(host: &str) -> bool {
-    if host.eq_ignore_ascii_case("localhost") {
-        return true;
-    }
-    let unbracketed = host
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .unwrap_or(host);
-    unbracketed
-        .parse::<std::net::IpAddr>()
-        .is_ok_and(|ip| ip.is_loopback())
-}
-
 /// Validates an external URL at the boundary, allowing `https://` or loopback `http://`
 /// with a non-empty host, no embedded credentials, and no whitespace or control characters.
 pub fn validate_external_open_url(raw: &str) -> Result<String, String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err("external URL must not be empty".to_string());
-    }
-    if trimmed
-        .bytes()
-        .any(|b| b < 0x20 || b == 0x7f || b.is_ascii_whitespace())
-    {
-        return Err("external URL must not contain whitespace or control characters".to_string());
-    }
-    if let Some((_, rest)) = trimmed.split_once("://") {
-        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-        if authority.contains('@') {
-            return Err("external URL must not contain embedded credentials".to_string());
-        }
-    }
-    let parsed = tauri::Url::parse(trimmed).map_err(|e| format!("invalid external URL: {e}"))?;
-    if !matches!(parsed.scheme(), "http" | "https") {
-        return Err("external URL must use http:// or https://".to_string());
-    }
-    if !parsed.username().is_empty() || parsed.password().is_some() {
-        return Err("external URL must not contain embedded credentials".to_string());
-    }
-    let Some(host) = parsed.host_str().filter(|h| !h.is_empty()) else {
-        return Err("external URL must include a non-empty host".to_string());
-    };
-    if parsed.scheme() == "http" && !is_loopback_host(host) {
-        return Err("cleartext http:// URLs are only allowed for loopback hosts".to_string());
-    }
-    Ok(parsed.to_string())
+    verity_core::provider::validate_external_open_url(raw).map_err(|e| e.to_string())
 }
 
 #[cfg(windows)]
@@ -2044,7 +2002,15 @@ impl PiAppState {
         }
 
         if !target_path.trim().is_empty() {
-            delete_session_file(&target_path)?;
+            let registry = ProjectRegistry {
+                projects,
+                active_project_path: Some(active_project.path.clone()),
+            };
+            delete_session_file_with_root(
+                &target_path,
+                default_pi_sessions_root().as_deref(),
+                Some(&registry),
+            )?;
         }
         set_session_archived_at(&self.inner.session_meta_path, &session_id, false)?;
 
@@ -2506,6 +2472,7 @@ impl PiAppState {
         project_id: String,
         session_id: String,
     ) -> Result<(), String> {
+        validate_pending_attachments(&images)?;
         let _workspace = self.lock_workspace();
         let (_, current_project) = self.snapshot_projects();
         let sup = self.ensure_supervisor_with_sink(event_sink)?;
@@ -2844,6 +2811,7 @@ impl PiAppState {
         message: String,
         images: Vec<PendingAttachment>,
     ) -> Result<(), String> {
+        validate_pending_attachments(&images)?;
         let _workspace = self.lock_workspace();
         let sup = self.ensure_supervisor_with_sink(event_sink)?;
         sup.steer(message, images).map_err(|e| e.to_string())?;
@@ -2856,6 +2824,7 @@ impl PiAppState {
         message: String,
         images: Vec<PendingAttachment>,
     ) -> Result<(), String> {
+        validate_pending_attachments(&images)?;
         let _workspace = self.lock_workspace();
         let sup = self.ensure_supervisor_with_sink(event_sink)?;
         sup.follow_up(message, images).map_err(|e| e.to_string())?;
@@ -3407,7 +3376,6 @@ pub async fn pi_redo_revert(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::attachments::{validate_image_bytes, ImageMimeType};
     use crate::providers::ProviderProfileInput;
     use std::sync::mpsc;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -4841,7 +4809,12 @@ done
             .unwrap();
 
         // 12. pi_prompt (triggers live message_start + extension_ui_request)
-        let img = validate_image_bytes("shot.png", ImageMimeType::Png, b"pngdata").unwrap();
+        let img = PendingAttachment {
+            filename: "shot.png".to_string(),
+            mime_type: "image/png".to_string(),
+            base64_data: "cG5nZGF0YQ==".to_string(),
+            size_bytes: 7,
+        };
         state
             .prompt_with_sink(
                 Arc::clone(&sink),
@@ -6373,6 +6346,133 @@ done
 
         let err = state.redo_revert_with_sink().unwrap_err();
         assert!(err.contains("Wait for Pi to finish"), "{err}");
+
+        state.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ipc_boundary_rejects_invalid_pending_attachments_on_prompt_steer_and_follow_up() {
+        let dir = unique_temp_dir("attach-boundary");
+        let store_path = dir.join("providers.json");
+        let state = PiAppState::with_config(
+            dir.clone(),
+            store_path,
+            PiSessionConfig::default_pi(dir.clone()),
+        );
+        let sink: EventSink = Arc::new(|_| {});
+
+        let invalid_cases = vec![
+            PendingAttachment {
+                filename: "evil.svg".to_string(),
+                mime_type: "image/svg+xml".to_string(),
+                base64_data: "AAAA".to_string(),
+                size_bytes: 3,
+            },
+            PendingAttachment {
+                filename: "huge.png".to_string(),
+                mime_type: "image/png".to_string(),
+                base64_data: "AAAA".to_string(),
+                size_bytes: crate::attachments::MAX_IMAGE_BYTES + 1,
+            },
+            PendingAttachment {
+                filename: "   ".to_string(),
+                mime_type: "image/png".to_string(),
+                base64_data: "AAAA".to_string(),
+                size_bytes: 3,
+            },
+            PendingAttachment {
+                filename: "badlen.png".to_string(),
+                mime_type: "image/png".to_string(),
+                base64_data: "AAA".to_string(),
+                size_bytes: 2,
+            },
+        ];
+
+        for bad in invalid_cases {
+            let err_p = state
+                .prompt_with_sink(
+                    Arc::clone(&sink),
+                    "hi".to_string(),
+                    vec![bad.clone()],
+                    "proj".to_string(),
+                    "sess".to_string(),
+                )
+                .unwrap_err();
+            assert!(err_p.contains("invalid image attachment"), "{err_p}");
+
+            let err_s = state
+                .steer_with_sink(Arc::clone(&sink), "hi".to_string(), vec![bad.clone()])
+                .unwrap_err();
+            assert!(err_s.contains("invalid image attachment"), "{err_s}");
+
+            let err_f = state
+                .follow_up_with_sink(Arc::clone(&sink), "hi".to_string(), vec![bad])
+                .unwrap_err();
+            assert!(err_f.contains("invalid image attachment"), "{err_f}");
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn delete_session_refuses_unregistered_project_local_session_file() {
+        let dir = unique_temp_dir("del-unreg");
+        let registered_proj = dir.join("registered");
+        let unregistered_proj = dir.join("unregistered");
+        let unreg_sessions = unregistered_proj.join(".pi").join("sessions");
+        fs::create_dir_all(&registered_proj).unwrap();
+        fs::create_dir_all(&unreg_sessions).unwrap();
+        let victim_file = unreg_sessions.join("victim.jsonl");
+        fs::write(&victim_file, "{}\n").unwrap();
+
+        let store_path = dir.join("providers.json");
+        let victim_escaped = victim_file.to_string_lossy().replace('\\', "\\\\");
+        let script = format!(
+            r#"
+cur_id="victim-sess"
+cur_file="{victim}"
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+  typ=$(printf '%s' "$line" | sed -n 's/.*"type":"\([^"]*\)".*/\1/p')
+  case "$typ" in
+    get_state)
+      printf '{{"type":"response","id":"%s","command":"get_state","success":true,"data":{{"sessionId":"%s","sessionFile":"%s","sessionName":"Test"}}}}
+' "$id" "$cur_id" "$cur_file"
+      ;;
+    new_session)
+      cur_id="fresh-sess"
+      cur_file=""
+      printf '{{"type":"response","id":"%s","command":"new_session","success":true,"data":{{"cancelled":false}}}}
+' "$id"
+      ;;
+    *)
+      printf '{{"type":"response","id":"%s","command":"%s","success":true,"data":{{}}}}
+' "$id" "$typ"
+      ;;
+  esac
+done
+"#,
+            victim = victim_escaped
+        );
+
+        let state = PiAppState::with_config(
+            registered_proj.clone(),
+            store_path,
+            mock_sh_config(registered_proj.clone(), &script),
+        );
+        let sink: EventSink = Arc::new(|_| {});
+        let err = state
+            .delete_session_with_sink(sink, "victim-sess".to_string())
+            .unwrap_err();
+        assert!(
+            err.contains("refusing to delete file outside Pi sessions directory"),
+            "{err}"
+        );
+        assert!(
+            victim_file.exists(),
+            "unregistered project session file must not be deleted"
+        );
 
         state.shutdown();
         let _ = fs::remove_dir_all(&dir);

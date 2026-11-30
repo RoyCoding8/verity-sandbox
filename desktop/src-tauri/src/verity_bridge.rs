@@ -179,7 +179,9 @@ pub fn list_persisted_handoffs(repo_dir: &Path) -> Result<Vec<HandoffView>, Stri
 
     let mut handoffs = Vec::new();
     for entry in entries {
-        let entry = entry.map_err(|e| e.to_string())?;
+        let Ok(entry) = entry else {
+            continue;
+        };
         let path = entry.path();
         if !path.is_file() {
             continue;
@@ -190,8 +192,12 @@ pub fn list_persisted_handoffs(repo_dir: &Path) -> Result<Vec<HandoffView>, Stri
         let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
             continue;
         };
-        let task_id = TaskId::parse(stem).map_err(|e| e.to_string())?;
-        let record = load_handoff(repo_dir, &task_id).map_err(|e| e.to_string())?;
+        let Ok(task_id) = TaskId::parse(stem) else {
+            continue;
+        };
+        let Ok(record) = load_handoff(repo_dir, &task_id) else {
+            continue;
+        };
         handoffs.push(HandoffView::from(record));
     }
 
@@ -636,6 +642,27 @@ mod tests {
 
         // Invalid task IDs are rejected at the boundary.
         assert!(load_handoff_view(&repo, "../escape").is_err());
+
+        let _ = fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn list_persisted_handoffs_skips_corrupt_json_and_invalid_task_id_files() {
+        let repo = unique_temp_repo("corrupt-handoff");
+        let digest_ok = write_sample_handoff(
+            &repo,
+            "task-good",
+            "src/good.rs",
+            "pub fn good() -> u32 { 1 }\nassert!(true);\n",
+        );
+        let handoffs_dir = repo.join(".verity").join("handoffs");
+        fs::write(handoffs_dir.join("task-corrupt.json"), "{not valid json").unwrap();
+        fs::write(handoffs_dir.join("bad name!.json"), "{}").unwrap();
+
+        let listed = list_persisted_handoffs(&repo).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].task_id, "task-good");
+        assert_eq!(listed[0].spec_digest, digest_ok);
 
         let _ = fs::remove_dir_all(&repo);
     }

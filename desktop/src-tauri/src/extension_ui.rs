@@ -1,9 +1,10 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 use verity_core::extension_ui_core::{
-    parse_timeout_ms_f64, validate_dialog_answer_kind, DialogAnswerKind, DialogKindCore,
+    compute_deadline_ms, is_expired, parse_timeout_ms_f64, validate_dialog_answer_kind,
+    DialogAnswerKind, DialogKindCore,
 };
 use verity_core::json::{to_json_string, JsonValue};
 
@@ -74,7 +75,7 @@ pub struct PendingDialog {
     pub kind: DialogKind,
     pub title: Option<String>,
     pub options: Vec<String>,
-    pub deadline: Option<Instant>,
+    pub timeout_ms: Option<u64>,
 }
 
 /// User or timeout answer for an Extension UI dialog.
@@ -169,10 +170,7 @@ impl fmt::Display for ExtensionUiError {
 impl std::error::Error for ExtensionUiError {}
 
 /// Parses an incoming Pi `extension_ui_request` JSON object at the RPC boundary.
-pub fn parse_extension_ui_request(
-    val: &JsonValue,
-    now: Instant,
-) -> Result<PendingDialog, ExtensionUiError> {
+pub fn parse_extension_ui_request(val: &JsonValue) -> Result<PendingDialog, ExtensionUiError> {
     let raw_id = val
         .get("id")
         .and_then(JsonValue::as_str)
@@ -224,14 +222,12 @@ pub fn parse_extension_ui_request(
             _ => None,
         });
 
-    let deadline = timeout_ms.and_then(|ms| now.checked_add(Duration::from_millis(ms)));
-
     Ok(PendingDialog {
         id,
         kind,
         title,
         options,
-        deadline,
+        timeout_ms,
     })
 }
 
@@ -335,11 +331,18 @@ pub fn parse_extension_ui_effect(val: &JsonValue) -> Option<ExtensionUiEffectPay
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TrackedDialog {
+    dialog: PendingDialog,
+    deadline_ms: Option<u64>,
+}
+
 /// Tracks open Pi Extension UI dialogs (`select`/`confirm`/`input`/`editor`) with optional
 /// timeout deadlines and produces validated `extension_ui_response` payloads.
 #[derive(Debug, Default)]
 pub struct ExtensionUiTracker {
-    open: BTreeMap<DialogId, PendingDialog>,
+    epoch: Option<Instant>,
+    open: BTreeMap<DialogId, TrackedDialog>,
 }
 
 impl ExtensionUiTracker {
@@ -347,12 +350,23 @@ impl ExtensionUiTracker {
         Self::default()
     }
 
+    fn now_ms(&mut self, now: Instant) -> u64 {
+        let epoch = *self.epoch.get_or_insert(now);
+        now.saturating_duration_since(epoch)
+            .as_millis()
+            .min(u64::MAX as u128) as u64
+    }
+
     pub fn open_count(&self) -> usize {
         self.open.len()
     }
 
     pub fn get(&self, id: &DialogId) -> Option<&PendingDialog> {
-        self.open.get(id)
+        self.open.get(id).map(|entry| &entry.dialog)
+    }
+
+    pub fn remove(&mut self, id: &DialogId) -> Option<PendingDialog> {
+        self.open.remove(id).map(|entry| entry.dialog)
     }
 
     /// Registers a new open dialog using `Instant::now()`.
@@ -370,8 +384,53 @@ impl ExtensionUiTracker {
         if self.open.contains_key(&dialog.id) {
             return Err(ExtensionUiError::DuplicateDialog(dialog.id));
         }
-        self.open.insert(dialog.id.clone(), dialog);
+        let now_ms = self.now_ms(now);
+        let deadline_ms = dialog
+            .timeout_ms
+            .and_then(|ms| compute_deadline_ms(now_ms, ms));
+        self.open.insert(
+            dialog.id.clone(),
+            TrackedDialog {
+                dialog,
+                deadline_ms,
+            },
+        );
         Ok(())
+    }
+
+    /// Validates an answer against the tracked dialog without removing it from the tracker,
+    /// so callers can perform fallible I/O before calling [`Self::remove`].
+    pub fn validate_resolve(
+        &mut self,
+        id: &DialogId,
+        answer: ExtensionUiAnswer,
+    ) -> Result<ExtensionUiResponse, ExtensionUiError> {
+        self.validate_resolve_at(id, answer, Instant::now())
+    }
+
+    /// Validates an answer against an open dialog at an explicit timestamp without removing it.
+    pub fn validate_resolve_at(
+        &mut self,
+        id: &DialogId,
+        answer: ExtensionUiAnswer,
+        now: Instant,
+    ) -> Result<ExtensionUiResponse, ExtensionUiError> {
+        let now_ms = self.now_ms(now);
+        let entry = self
+            .open
+            .get(id)
+            .ok_or_else(|| ExtensionUiError::UnknownDialog(id.clone()))?;
+
+        if is_expired(now_ms, entry.deadline_ms) {
+            self.open.remove(id);
+            return Err(ExtensionUiError::Expired(id.clone()));
+        }
+
+        validate_answer(&entry.dialog, &answer)?;
+        Ok(ExtensionUiResponse {
+            id: entry.dialog.id.clone(),
+            answer,
+        })
     }
 
     /// Validates an answer against the tracked dialog, removes it, and returns the response payload.
@@ -390,26 +449,9 @@ impl ExtensionUiTracker {
         answer: ExtensionUiAnswer,
         now: Instant,
     ) -> Result<ExtensionUiResponse, ExtensionUiError> {
-        let dialog = self
-            .open
-            .get(id)
-            .ok_or_else(|| ExtensionUiError::UnknownDialog(id.clone()))?;
-
-        if dialog.deadline.is_some_and(|d| now >= d) {
-            self.open.remove(id);
-            return Err(ExtensionUiError::Expired(id.clone()));
-        }
-
-        validate_answer(dialog, &answer)?;
-        let removed = self
-            .open
-            .remove(id)
-            .expect("dialog was verified present above");
-
-        Ok(ExtensionUiResponse {
-            id: removed.id,
-            answer,
-        })
+        let resp = self.validate_resolve_at(id, answer, now)?;
+        self.open.remove(id);
+        Ok(resp)
     }
 
     /// Purges all expired dialogs using `Instant::now()`, returning cancellation responses.
@@ -420,11 +462,12 @@ impl ExtensionUiTracker {
 
     /// Purges all dialogs whose deadline has elapsed at `now`, returning cancellation responses.
     pub fn purge_expired_at(&mut self, now: Instant) -> Vec<ExtensionUiResponse> {
+        let now_ms = self.now_ms(now);
         let expired_ids: Vec<DialogId> = self
             .open
             .iter()
-            .filter_map(|(id, dlg)| {
-                if dlg.deadline.is_some_and(|d| now >= d) {
+            .filter_map(|(id, entry)| {
+                if is_expired(now_ms, entry.deadline_ms) {
                     Some(id.clone())
                 } else {
                     None
@@ -435,8 +478,8 @@ impl ExtensionUiTracker {
         expired_ids
             .into_iter()
             .filter_map(|id| {
-                self.open.remove(&id).map(|dlg| ExtensionUiResponse {
-                    id: dlg.id,
+                self.open.remove(&id).map(|entry| ExtensionUiResponse {
+                    id: entry.dialog.id,
                     answer: ExtensionUiAnswer::Cancelled,
                 })
             })
@@ -480,6 +523,7 @@ fn validate_answer(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
     use verity_core::json::parse_json;
 
     #[test]
@@ -495,7 +539,7 @@ mod tests {
                     kind: DialogKind::Confirm,
                     title: Some("Proceed?".to_string()),
                     options: Vec::new(),
-                    deadline: None,
+                    timeout_ms: None,
                 },
                 now,
             )
@@ -542,7 +586,7 @@ mod tests {
                     kind: DialogKind::Select,
                     title: Some("Pick one".to_string()),
                     options: vec!["alpha".to_string(), "beta".to_string()],
-                    deadline: None,
+                    timeout_ms: None,
                 },
                 now,
             )
@@ -578,7 +622,7 @@ mod tests {
                     kind: DialogKind::Input,
                     title: None,
                     options: Vec::new(),
-                    deadline: None,
+                    timeout_ms: None,
                 },
                 now,
             )
@@ -590,7 +634,7 @@ mod tests {
                     kind: DialogKind::Editor,
                     title: None,
                     options: Vec::new(),
-                    deadline: None,
+                    timeout_ms: None,
                 },
                 now,
             )
@@ -633,7 +677,7 @@ mod tests {
                     kind: DialogKind::Input,
                     title: Some("Timed".to_string()),
                     options: Vec::new(),
-                    deadline: Some(t0 + Duration::from_secs(5)),
+                    timeout_ms: Some(5_000),
                 },
                 t0,
             )
@@ -663,29 +707,27 @@ mod tests {
 
     #[test]
     fn parses_extension_ui_request_json() {
-        let now = Instant::now();
         let raw = parse_json(
             r#"{"type":"extension_ui_request","id":"req-ui-1","method":"select","title":"Choose","options":["a","b"],"timeoutMs":1500}"#,
         )
         .unwrap();
-        let dialog = parse_extension_ui_request(&raw, now).unwrap();
+        let dialog = parse_extension_ui_request(&raw).unwrap();
         assert_eq!(dialog.id.as_str(), "req-ui-1");
         assert_eq!(dialog.kind, DialogKind::Select);
         assert_eq!(dialog.title.as_deref(), Some("Choose"));
         assert_eq!(dialog.options, vec!["a".to_string(), "b".to_string()]);
-        assert!(dialog.deadline.is_some());
+        assert_eq!(dialog.timeout_ms, Some(1500));
     }
 
     #[test]
     fn huge_timeout_does_not_panic_and_clears_deadline() {
-        let now = Instant::now();
         let raw = parse_json(
             r#"{"type":"extension_ui_request","id":"req-huge","method":"confirm","title":"Huge","timeout":1e20}"#,
         )
         .unwrap();
-        let dialog = parse_extension_ui_request(&raw, now).unwrap();
+        let dialog = parse_extension_ui_request(&raw).unwrap();
         assert_eq!(dialog.id.as_str(), "req-huge");
-        assert_eq!(dialog.deadline, None);
+        assert_eq!(dialog.timeout_ms, None);
     }
 
     #[test]

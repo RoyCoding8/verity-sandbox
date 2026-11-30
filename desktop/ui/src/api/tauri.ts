@@ -236,6 +236,9 @@ export type PiUiEvent =
     }
   | {
       readonly type: "bash_execution_update";
+      readonly command?: string | null;
+      readonly output?: string | null;
+      readonly is_error?: boolean;
       readonly chunk: string | null;
       readonly done: boolean;
       readonly exit_code: number | null;
@@ -638,35 +641,22 @@ function extractPartialToolOutput(raw: Record<string, unknown>): string | null {
   if (direct !== null) return unwrapToolOutputString(direct);
 
   const partialResult = raw["partialResult"] ?? raw["partial_result"] ?? raw["result"];
-  const unwrappedPartial = unwrapToolOutputValue(partialResult);
-  if (unwrappedPartial !== null) return unwrappedPartial;
-
-  const rawJson = parseRawJsonRecord(raw);
-  if (rawJson) {
-    const nested =
-      readString(rawJson, "partial_output") ??
-      readString(rawJson, "partialOutput") ??
-      readString(rawJson, "output") ??
-      readString(rawJson, "delta") ??
-      readString(rawJson, "result");
-    if (nested !== null) return unwrapToolOutputString(nested);
-    const nestedPartial =
-      rawJson["partialResult"] ?? rawJson["partial_result"] ?? rawJson["result"];
-    const unwrappedNested = unwrapToolOutputValue(nestedPartial);
-    if (unwrappedNested !== null) return unwrappedNested;
-  }
-  return null;
+  return unwrapToolOutputValue(partialResult);
 }
 
-function parseRawJsonRecord(obj: Record<string, unknown>): Record<string, unknown> | null {
-  const rawJson = readString(obj, "raw_json");
-  if (!rawJson) return null;
-  try {
-    const parsed: unknown = JSON.parse(rawJson);
-    return isRecord(parsed) ? parsed : null;
-  } catch {
-    return null;
-  }
+function readMessageId(
+  raw: Record<string, unknown>,
+  directMsg: Record<string, unknown> | null
+): string | null {
+  return (
+    readString(raw, "message_id") ??
+    readString(raw, "messageId") ??
+    (directMsg
+      ? readString(directMsg, "id") ??
+        readString(directMsg, "messageId") ??
+        readString(directMsg, "message_id")
+      : null)
+  );
 }
 
 function extractMessageContentParts(
@@ -706,9 +696,9 @@ function extractMessageContentParts(
     }
   }
   const combinedThinking =
-    thinkingParts.length > 0 ? thinkingParts.join("") : fallbackThinking;
+    thinkingParts.length > 0 ? thinkingParts.join("\n") : fallbackThinking;
   return {
-    text: textParts.length > 0 ? textParts.join("") : null,
+    text: textParts.length > 0 ? textParts.join("\n") : null,
     thinking: combinedThinking || null,
   };
 }
@@ -731,50 +721,16 @@ export function parsePiUiEventPayload(raw: unknown): PiUiEvent | null {
       return { type: "agent_settled", summary: readString(raw, "summary") };
     case "message_start": {
       const directMsg = isRecord(raw["message"]) ? raw["message"] : null;
-      let messageId =
-        readString(raw, "message_id") ??
-        readString(raw, "messageId") ??
-        (directMsg
-          ? readString(directMsg, "id") ??
-            readString(directMsg, "messageId") ??
-            readString(directMsg, "message_id")
-          : null);
-      let role =
-        readString(raw, "role") ??
-        (directMsg ? readString(directMsg, "role") : null);
-      if (!messageId || !role) {
-        const rawJson = parseRawJsonRecord(raw);
-        const nestedMsg = rawJson && isRecord(rawJson["message"]) ? rawJson["message"] : null;
-        if (!messageId) {
-          messageId =
-            (nestedMsg
-              ? readString(nestedMsg, "id") ??
-                readString(nestedMsg, "messageId") ??
-                readString(nestedMsg, "message_id")
-              : null) ??
-            (rawJson
-              ? readString(rawJson, "messageId") ?? readString(rawJson, "message_id")
-              : null);
-        }
-        if (!role) {
-          role =
-            (nestedMsg ? readString(nestedMsg, "role") : null) ??
-            (rawJson ? readString(rawJson, "role") : null);
-        }
-      }
-      return { type, message_id: messageId, role };
+      return {
+        type,
+        message_id: readMessageId(raw, directMsg),
+        role: readString(raw, "role") ?? (directMsg ? readString(directMsg, "role") : null),
+      };
     }
     case "message_update":
     case "content_block_delta": {
       const directMsg = isRecord(raw["message"]) ? raw["message"] : null;
-      let messageId =
-        readString(raw, "message_id") ??
-        readString(raw, "messageId") ??
-        (directMsg
-          ? readString(directMsg, "id") ??
-            readString(directMsg, "messageId") ??
-            readString(directMsg, "message_id")
-          : null);
+      const messageId = readMessageId(raw, directMsg);
       let delta = readNonEmptyRawString(raw, "delta");
       let thinkingDelta =
         readNonEmptyRawString(raw, "thinking_delta") ??
@@ -789,46 +745,12 @@ export function parsePiUiEventPayload(raw: unknown): PiUiEvent | null {
         readNonEmptyRawString(raw, "thinkingContent");
       let thinkingPhase: ThinkingPhase | null = readThinkingPhase(raw);
 
-      // Handle Anthropic-style nested `delta: { type: "text_delta", text }` / `{ type: "thinking_delta", thinking }`
-      if (!delta && !thinkingDelta && !thinkingContent && !thinkingPhase && isRecord(raw["delta"])) {
-        const extracted = extractDeltaFromNestedEvent(raw["delta"]);
-        delta = extracted.delta;
-        thinkingDelta = extracted.thinkingDelta;
-        content = extracted.content;
-        thinkingContent = extracted.thinkingContent;
-        thinkingPhase = extracted.thinkingPhase;
-      }
-
-      if (!delta && !thinkingDelta && !content && !thinkingContent && !thinkingPhase) {
-        const directNestedEvent =
+      if (!delta && !thinkingDelta && !thinkingContent && !thinkingPhase) {
+        const nestedEvent =
+          (isRecord(raw["delta"]) ? raw["delta"] : null) ??
           (isRecord(raw["assistantMessageEvent"]) ? raw["assistantMessageEvent"] : null) ??
           (isRecord(raw["assistant_message_event"]) ? raw["assistant_message_event"] : null) ??
           (isRecord(raw["content_block_delta"]) ? raw["content_block_delta"] : null);
-        const rawJson = directNestedEvent ? null : parseRawJsonRecord(raw);
-        if (!messageId && rawJson) {
-          const nestedMsg = isRecord(rawJson["message"]) ? rawJson["message"] : null;
-          messageId =
-            (nestedMsg
-              ? readString(nestedMsg, "id") ??
-                readString(nestedMsg, "messageId") ??
-                readString(nestedMsg, "message_id")
-              : null) ??
-            readString(rawJson, "messageId") ??
-            readString(rawJson, "message_id");
-        }
-        const nestedEvent =
-          directNestedEvent ??
-          (rawJson && isRecord(rawJson["assistantMessageEvent"])
-            ? rawJson["assistantMessageEvent"]
-            : null) ??
-          (rawJson && isRecord(rawJson["assistant_message_event"])
-            ? rawJson["assistant_message_event"]
-            : null) ??
-          (rawJson && isRecord(rawJson["content_block_delta"])
-            ? rawJson["content_block_delta"]
-            : null) ??
-          (rawJson && isRecord(rawJson["delta"]) ? rawJson["delta"] : null);
-
         if (nestedEvent) {
           const extracted = extractDeltaFromNestedEvent(nestedEvent);
           delta = extracted.delta;
@@ -836,33 +758,6 @@ export function parsePiUiEventPayload(raw: unknown): PiUiEvent | null {
           content = extracted.content;
           thinkingContent = extracted.thinkingContent;
           thinkingPhase = extracted.thinkingPhase;
-        } else if (rawJson) {
-          const rawJsonType = readString(rawJson, "type");
-          if (
-            rawJsonType === null ||
-            rawJsonType === "message_update" ||
-            rawJsonType === "content_block_delta"
-          ) {
-            delta = readNonEmptyRawString(rawJson, "delta");
-            thinkingDelta =
-              readNonEmptyRawString(rawJson, "thinking_delta") ??
-              readNonEmptyRawString(rawJson, "thinkingDelta") ??
-              readNonEmptyRawString(rawJson, "reasoning_delta") ??
-              readNonEmptyRawString(rawJson, "reasoningDelta") ??
-              readNonEmptyRawString(rawJson, "reasoning") ??
-              readNonEmptyRawString(rawJson, "reasoning_content");
-            thinkingContent =
-              readNonEmptyRawString(rawJson, "thinking_content") ??
-              readNonEmptyRawString(rawJson, "thinkingContent");
-            thinkingPhase = readThinkingPhase(rawJson);
-          } else {
-            const extracted = extractDeltaFromNestedEvent(rawJson);
-            delta = extracted.delta;
-            thinkingDelta = extracted.thinkingDelta;
-            content = extracted.content;
-            thinkingContent = extracted.thinkingContent;
-            thinkingPhase = extracted.thinkingPhase;
-          }
         }
       }
       return {
@@ -878,93 +773,26 @@ export function parsePiUiEventPayload(raw: unknown): PiUiEvent | null {
     case "message_end": {
       const directMsg = isRecord(raw["message"]) ? raw["message"] : null;
       const directExtracted = extractMessageContentParts(directMsg);
-      let messageId =
-        readString(raw, "message_id") ??
-        readString(raw, "messageId") ??
-        (directMsg
-          ? readString(directMsg, "id") ??
-            readString(directMsg, "messageId") ??
-            readString(directMsg, "message_id")
-          : null);
-      let stopReason =
-        readString(raw, "stop_reason") ??
-        readString(raw, "stopReason") ??
-        (directMsg
-          ? readString(directMsg, "stopReason") ?? readString(directMsg, "stop_reason")
-          : null);
-      let role =
-        readString(raw, "role") ??
-        (directMsg ? readString(directMsg, "role") : null);
-      let text = readString(raw, "text") ?? directExtracted.text;
-      let thinking = readString(raw, "thinking") ?? directExtracted.thinking;
-      let errorMessage =
-        readString(raw, "error_message") ??
-        readString(raw, "errorMessage") ??
-        (directMsg
-          ? readString(directMsg, "errorMessage") ??
-            readString(directMsg, "error_message") ??
-            readString(directMsg, "error")
-          : null);
-      if (
-        messageId === null ||
-        text === null ||
-        thinking === null ||
-        role === null ||
-        errorMessage === null ||
-        stopReason === null
-      ) {
-        const rawJson = parseRawJsonRecord(raw);
-        const nestedMsg = rawJson && isRecord(rawJson["message"]) ? rawJson["message"] : null;
-        const extracted = extractMessageContentParts(nestedMsg);
-        if (messageId === null) {
-          messageId =
-            (nestedMsg
-              ? readString(nestedMsg, "id") ??
-                readString(nestedMsg, "messageId") ??
-                readString(nestedMsg, "message_id")
-              : null) ??
-            (rawJson
-              ? readString(rawJson, "messageId") ?? readString(rawJson, "message_id")
-              : null);
-        }
-        if (text === null) text = extracted.text;
-        if (thinking === null) thinking = extracted.thinking;
-        if (role === null) {
-          role =
-            (nestedMsg ? readString(nestedMsg, "role") : null) ??
-            (rawJson ? readString(rawJson, "role") : null);
-        }
-        if (errorMessage === null) {
-          errorMessage =
-            (nestedMsg
-              ? readString(nestedMsg, "errorMessage") ??
-                readString(nestedMsg, "error_message") ??
-                readString(nestedMsg, "error")
-              : null) ??
-            (rawJson
-              ? readString(rawJson, "errorMessage") ??
-                readString(rawJson, "error_message") ??
-                readString(rawJson, "error")
-              : null);
-        }
-        if (stopReason === null) {
-          stopReason =
-            (nestedMsg
-              ? readString(nestedMsg, "stopReason") ?? readString(nestedMsg, "stop_reason")
-              : null) ??
-            (rawJson
-              ? readString(rawJson, "stopReason") ?? readString(rawJson, "stop_reason")
-              : null);
-        }
-      }
       return {
         type,
-        message_id: messageId,
-        stop_reason: stopReason,
-        role,
-        text,
-        thinking,
-        error_message: errorMessage,
+        message_id: readMessageId(raw, directMsg),
+        stop_reason:
+          readString(raw, "stop_reason") ??
+          readString(raw, "stopReason") ??
+          (directMsg
+            ? readString(directMsg, "stopReason") ?? readString(directMsg, "stop_reason")
+            : null),
+        role: readString(raw, "role") ?? (directMsg ? readString(directMsg, "role") : null),
+        text: readString(raw, "text") ?? directExtracted.text,
+        thinking: readString(raw, "thinking") ?? directExtracted.thinking,
+        error_message:
+          readString(raw, "error_message") ??
+          readString(raw, "errorMessage") ??
+          (directMsg
+            ? readString(directMsg, "errorMessage") ??
+              readString(directMsg, "error_message") ??
+              readString(directMsg, "error")
+            : null),
       };
     }
     case "tool_execution_start":
@@ -1016,53 +844,30 @@ export function parsePiUiEventPayload(raw: unknown): PiUiEvent | null {
           readNumber(raw, "pendingCount") ??
           readNumber(raw, "count"),
       };
-    case "auto_retry_start": {
-      let errorMessage =
-        readString(raw, "error_message") ??
-        readString(raw, "errorMessage") ??
-        readString(raw, "error") ??
-        readString(raw, "reason");
-      if (errorMessage === null) {
-        const rawJson = parseRawJsonRecord(raw);
-        errorMessage = rawJson
-          ? readString(rawJson, "errorMessage") ??
-            readString(rawJson, "error_message") ??
-            readString(rawJson, "error") ??
-            readString(rawJson, "reason")
-          : null;
-      }
+    case "auto_retry_start":
       return {
         type,
         attempt: readNumber(raw, "attempt"),
         max_attempts: readNumber(raw, "max_attempts") ?? readNumber(raw, "maxAttempts"),
         delay_ms: readNumber(raw, "delay_ms") ?? readNumber(raw, "delayMs"),
-        error_message: errorMessage,
+        error_message:
+          readString(raw, "error_message") ??
+          readString(raw, "errorMessage") ??
+          readString(raw, "error") ??
+          readString(raw, "reason"),
       };
-    }
-    case "auto_retry_end": {
-      let finalError =
-        readString(raw, "final_error") ??
-        readString(raw, "finalError") ??
-        readString(raw, "errorMessage") ??
-        readString(raw, "error_message") ??
-        readString(raw, "error");
-      if (finalError === null) {
-        const rawJson = parseRawJsonRecord(raw);
-        finalError = rawJson
-          ? readString(rawJson, "finalError") ??
-            readString(rawJson, "final_error") ??
-            readString(rawJson, "errorMessage") ??
-            readString(rawJson, "error_message") ??
-            readString(rawJson, "error")
-          : null;
-      }
+    case "auto_retry_end":
       return {
         type,
         attempt: readNumber(raw, "attempt"),
         success: readBool(raw, "success"),
-        final_error: finalError,
+        final_error:
+          readString(raw, "final_error") ??
+          readString(raw, "finalError") ??
+          readString(raw, "errorMessage") ??
+          readString(raw, "error_message") ??
+          readString(raw, "error"),
       };
-    }
     case "error":
     case "extension_error": {
       const message =
@@ -1134,16 +939,21 @@ export function parsePiUiEventPayload(raw: unknown): PiUiEvent | null {
           readString(raw, "error_message") ?? readString(raw, "errorMessage"),
         summary: readString(raw, "result") ?? readString(raw, "summary"),
       };
-    case "bash_execution_update":
+    case "bash_execution_update": {
+      const output =
+        readString(raw, "output") ??
+        readString(raw, "chunk") ??
+        readString(raw, "delta");
       return {
         type,
-        chunk:
-          readString(raw, "chunk") ??
-          readString(raw, "output") ??
-          readString(raw, "delta"),
+        command: readString(raw, "command"),
+        output,
+        is_error: readBool(raw, "is_error") ?? readBool(raw, "isError") ?? false,
+        chunk: output,
         done: readBool(raw, "done") ?? false,
         exit_code: readNumber(raw, "exit_code") ?? readNumber(raw, "exitCode"),
       };
+    }
     case "session_info_changed":
       return {
         type,
@@ -1258,10 +1068,11 @@ export const tauriApi = {
     if (!isTauriRuntime()) {
       return previewRuntime.bootstrap();
     }
-    const [providers, state] = await Promise.all([
-      invoke<PublicProviderProfile[]>("list_providers"),
-      invoke<PiBootstrapData>("pi_bootstrap"),
-    ]);
+    const state = await invoke<PiBootstrapData>("pi_bootstrap");
+    if (Array.isArray(state.providers)) {
+      return state;
+    }
+    const providers = await invoke<PublicProviderProfile[]>("list_providers");
     return { ...state, providers };
   },
 

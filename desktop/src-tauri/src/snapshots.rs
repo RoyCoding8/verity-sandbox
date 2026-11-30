@@ -4,16 +4,17 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::ErrorKind;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 use verity_core::restore_policy::{
-    collect_ancestors as collect_ancestor_strings, is_legacy_checkpoint, paths_overlap,
-    resolved_session_id,
+    classify_restore_entry, collect_ancestors as collect_ancestor_strings, is_legacy_checkpoint,
+    paths_overlap, resolved_session_id, select_checkpoint_index, CheckpointCandidate,
+    CheckpointMatch, RestoreDiffStatus, RestoreEntryAction,
 };
-use verity_core::types::sha256_bytes;
+use verity_core::types::{sha256_bytes, CommitOid, RelPath, TypeError};
 
 static SNAPSHOT_GIT_LOCK: Mutex<()> = Mutex::new(());
 static CHECKPOINT_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -90,46 +91,17 @@ pub fn checkpoints_path_for_project(project_dir: &Path) -> PathBuf {
 }
 
 fn validate_tree_oid(oid: &str) -> Result<String, String> {
-    let t = oid.trim();
-    if t.len() != 40 || !t.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(format!("invalid git tree OID: '{t}'"));
-    }
-    Ok(t.to_ascii_lowercase())
-}
-
-fn is_dot_git(seg: &std::ffi::OsStr) -> bool {
-    if cfg!(windows) {
-        seg.to_string_lossy().eq_ignore_ascii_case(".git")
-    } else {
-        seg == ".git"
-    }
+    let trimmed = oid.trim();
+    let lowered = trimmed.to_ascii_lowercase();
+    CommitOid::parse(&lowered)
+        .map(|parsed| parsed.as_str().to_string())
+        .map_err(|_| format!("invalid git tree OID: '{trimmed}'"))
 }
 
 fn validate_rel_path(rel_path: &str) -> Result<PathBuf, String> {
-    if rel_path.is_empty() || rel_path.contains('\0') {
-        return Err("invalid empty or NUL relative path in snapshot".into());
-    }
-    let p = Path::new(rel_path);
-    if p.is_absolute() {
-        return Err(format!("refusing absolute path in snapshot: {rel_path}"));
-    }
-    for comp in p.components() {
-        match comp {
-            Component::ParentDir
-            | Component::RootDir
-            | Component::Prefix(_)
-            | Component::CurDir => {
-                return Err(format!(
-                    "refusing unsafe path traversal in snapshot: {rel_path}"
-                ));
-            }
-            Component::Normal(seg) if is_dot_git(seg) => {
-                return Err(format!("refusing .git path in snapshot: {rel_path}"));
-            }
-            _ => {}
-        }
-    }
-    Ok(p.to_path_buf())
+    let parsed = RelPath::parse(rel_path)
+        .map_err(|e| format!("refusing unsafe path in snapshot '{rel_path}': {e}"))?;
+    Ok(PathBuf::from(parsed.as_str()))
 }
 
 fn fs_key(rel_path: &str) -> String {
@@ -401,7 +373,7 @@ fn check_dir_all_descendants_removable(
         } else {
             format!("{dir_rel}/{name}")
         };
-        if is_dot_git(&os_name) {
+        if matches!(RelPath::parse(name), Err(TypeError::DotGitSegment)) {
             return Err(format!(
                 "preflight collision: refusing to disturb .git entry at '{child_rel}'"
             ));
@@ -559,18 +531,37 @@ pub fn revert_to_snapshot(
     let (mut removals_lookup, mut restores_ancestors) = (HashSet::new(), HashSet::new());
     for (status, rel) in entries {
         let buf = validate_rel_path(&rel)?;
-        if status.starts_with('A') {
-            removals_lookup.insert(fs_key(&rel));
-            removals.push((rel.clone(), buf));
-        } else if status.starts_with('M') || status.starts_with('D') || status.starts_with('T') {
-            for (anc, _) in collect_ancestors(&rel) {
-                restores_ancestors.insert(fs_key(&anc));
-            }
-            restores.push((rel.clone(), buf, status.starts_with('D')));
+        let diff_status = if status.starts_with('A') {
+            RestoreDiffStatus::Added
+        } else if status.starts_with('M') {
+            RestoreDiffStatus::Modified
+        } else if status.starts_with('D') {
+            RestoreDiffStatus::Deleted
+        } else if status.starts_with('T') {
+            RestoreDiffStatus::TypeChanged
         } else {
             return Err(format!(
                 "unexpected git diff-tree status '{status}' for path '{rel}'"
             ));
+        };
+        let in_target_tree = !matches!(diff_status, RestoreDiffStatus::Added);
+        match classify_restore_entry(diff_status, in_target_tree) {
+            RestoreEntryAction::RemoveOnly => {
+                removals_lookup.insert(fs_key(&rel));
+                removals.push((rel.clone(), buf));
+            }
+            RestoreEntryAction::RestoreOverwrite => {
+                for (anc, _) in collect_ancestors(&rel) {
+                    restores_ancestors.insert(fs_key(&anc));
+                }
+                restores.push((rel.clone(), buf, false));
+            }
+            RestoreEntryAction::RefuseIfPresent => {
+                for (anc, _) in collect_ancestors(&rel) {
+                    restores_ancestors.insert(fs_key(&anc));
+                }
+                restores.push((rel.clone(), buf, true));
+            }
         }
         ordered_files.push(rel);
     }
@@ -846,23 +837,30 @@ pub fn find_checkpoint_with_lineage(
     entry_id: &str,
     prompt_preview: Option<&str>,
 ) -> Result<Option<TurnCheckpoint>, String> {
+    let candidates: Vec<CheckpointCandidate<'_>> = store
+        .checkpoints
+        .iter()
+        .map(|checkpoint| CheckpointCandidate {
+            session_id: checkpoint.session_id.as_str(),
+            entry_id: checkpoint.entry_id.as_str(),
+            valid_tree_oid: validate_tree_oid(&checkpoint.tree_oid).is_ok(),
+        })
+        .collect();
+    let lineage: Vec<&str> = session_ids.iter().map(String::as_str).collect();
+    match select_checkpoint_index(&candidates, &lineage, entry_id) {
+        CheckpointMatch::Matched(idx) => return Ok(Some(store.checkpoints[idx].clone())),
+        CheckpointMatch::Ambiguous => {
+            return Err("Multiple code snapshots claim this Pi entry. The project files were left unchanged.".into());
+        }
+        CheckpointMatch::None => {}
+    }
+
     let checkpoints = store.checkpoints.iter().filter(|checkpoint| {
         session_ids
             .iter()
             .any(|id| id == checkpoint.session_id.trim())
             && validate_tree_oid(&checkpoint.tree_oid).is_ok()
     });
-    let mut exact = checkpoints.clone().filter(|checkpoint| {
-        !is_legacy_checkpoint(&checkpoint.entry_id) && checkpoint.entry_id == entry_id
-    });
-    if let Some(checkpoint) = exact.next() {
-        return if exact.next().is_none() {
-            Ok(Some(checkpoint.clone()))
-        } else {
-            Err("Multiple code snapshots claim this Pi entry. The project files were left unchanged.".into())
-        };
-    }
-
     if checkpoints.into_iter().any(|checkpoint| {
         is_legacy_checkpoint(&checkpoint.entry_id)
             && prompt_preview.is_none_or(|prompt| {
@@ -1457,5 +1455,29 @@ pub(crate) mod tests {
         let _ = env.capture();
         let missing_oid = "a".repeat(40);
         assert!(redo_targeted_revert_checked(&env.project, &missing_oid, &[], None).is_err());
+    }
+
+    #[test]
+    fn validate_rel_path_rejects_case_insensitive_dot_git_and_unsafe_paths() {
+        for rejected in [
+            ".git/config",
+            ".GIT/config",
+            ".git./HEAD",
+            "sub/.GiT/hooks/pre-commit",
+            "../escape.txt",
+            "a\\b.txt",
+            "CON.txt",
+            "bad\0name.txt",
+            "/etc/passwd",
+        ] {
+            assert!(
+                validate_rel_path(rejected).is_err(),
+                "expected rejection for {rejected:?}"
+            );
+        }
+        assert_eq!(
+            validate_rel_path("src/main.rs").unwrap(),
+            PathBuf::from("src/main.rs")
+        );
     }
 }

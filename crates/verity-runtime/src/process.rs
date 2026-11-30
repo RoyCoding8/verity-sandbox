@@ -14,14 +14,30 @@ impl Deadline {
         Self { started, timeout }
     }
 
-    pub(crate) fn remaining(&self, cancelled: &AtomicBool) -> Result<Duration, String> {
+    pub(crate) fn abort_signal(&self, cancelled: &AtomicBool) -> verity_core::AbortSignal {
         if cancelled.load(Ordering::Relaxed) {
-            return Err("cancelled".into());
-        }
-        self.timeout
+            verity_core::AbortSignal::Cancelled
+        } else if self
+            .timeout
             .checked_sub(self.started.elapsed())
-            .filter(|remaining| !remaining.is_zero())
-            .ok_or_else(|| "delegation wall-clock timeout".into())
+            .is_none_or(|remaining| remaining.is_zero())
+        {
+            verity_core::AbortSignal::TimedOut
+        } else {
+            verity_core::AbortSignal::None
+        }
+    }
+
+    pub(crate) fn remaining(&self, cancelled: &AtomicBool) -> Result<Duration, String> {
+        match self.abort_signal(cancelled) {
+            verity_core::AbortSignal::Cancelled => Err("cancelled".into()),
+            verity_core::AbortSignal::TimedOut => Err("delegation wall-clock timeout".into()),
+            verity_core::AbortSignal::None => self
+                .timeout
+                .checked_sub(self.started.elapsed())
+                .filter(|remaining| !remaining.is_zero())
+                .ok_or_else(|| "delegation wall-clock timeout".into()),
+        }
     }
 }
 

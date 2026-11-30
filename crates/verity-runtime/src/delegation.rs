@@ -10,7 +10,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use verity_core::delegation::*;
-use verity_core::{check_scope, CommitOid, RelPath, TaskId};
+use verity_core::{
+    check_scope, resolve_delegation_outcome, AbortSignal, CommitOid, RelPath, TaskId,
+};
 
 #[derive(Clone, Default)]
 pub struct DelegateOptions {
@@ -43,25 +45,14 @@ fn ge(error: GitError) -> String {
     error.to_string()
 }
 
-fn native_path(path: PathBuf) -> PathBuf {
-    #[cfg(windows)]
-    {
-        let text = path.to_string_lossy();
-        if let Some(rest) = text.strip_prefix(r"\\?\") {
-            return PathBuf::from(rest);
-        }
-    }
-    path
-}
-
 fn repository(path: &Path) -> Result<PathBuf, String> {
-    let path = native_path(path.canonicalize().map_err(io)?);
+    let path = checks::external_native_path(&path.canonicalize().map_err(io)?);
     let output = git::run_git(&path, &["rev-parse", "--show-toplevel"]).map_err(ge)?;
     if !output.status.success() {
         return Err("repo_path is not a Git working tree".into());
     }
-    let top = native_path(
-        Path::new(String::from_utf8_lossy(&output.stdout).trim())
+    let top = checks::external_native_path(
+        &Path::new(String::from_utf8_lossy(&output.stdout).trim())
             .canonicalize()
             .map_err(io)?,
     );
@@ -76,7 +67,7 @@ fn storage(repo: &Path) -> Result<PathBuf, String> {
         .map_err(ge)?
         .canonicalize()
         .map_err(io)?;
-    Ok(native_path(common).join("verity-delegations"))
+    Ok(checks::external_native_path(&common).join("verity-delegations"))
 }
 
 fn task_directory(repo: &Path, task: &str) -> Result<PathBuf, String> {
@@ -171,10 +162,6 @@ pub fn candidate_ref(task_id: &str) -> Result<String, String> {
     Ok(format!("refs/verity/candidates/{task_id}"))
 }
 
-pub fn delegate(request: DelegationRequest) -> Result<DelegationResult, String> {
-    delegate_with_options(request, DelegateOptions::from_environment())
-}
-
 pub fn delegate_with_options(
     request: DelegationRequest,
     options: DelegateOptions,
@@ -210,6 +197,7 @@ pub fn delegate_with_options(
         checks: vec![], evidence: vec![directory.join("request.json").to_string_lossy().into_owned()], summary: String::new(), elapsed_ms: 0, tool_calls: 0, cleaned_up: false,
         claim_limits: vec!["Native shell commands are cooperative. Dedicated edit/write guards are not OS filesystem isolation.".into(), "Passing tests establish the observed cases, not complete capture of the requested goal.".into(), "Formal scope, assumptions and bounds belong to each required check. A model check does not prove production code.".into(), "No candidate is automatically accepted or merged. Later edits require checking again.".into()],
     };
+    let mut worker_timed_out = false;
     let outcome = execute(
         &request,
         &options,
@@ -217,27 +205,8 @@ pub fn delegate_with_options(
         &directory,
         &deadline,
         &mut result,
+        &mut worker_timed_out,
     );
-    let outcome = deadline
-        .remaining(&options.cancelled)
-        .map(|_| ())
-        .and(outcome);
-    if let Err(reason) = outcome {
-        result.lifecycle = if options.cancelled.load(Ordering::Relaxed) {
-            Lifecycle::Cancelled
-        } else if reason.contains("timed out") || reason.contains("wall-clock timeout") {
-            Lifecycle::TimedOut
-        } else {
-            Lifecycle::Failed
-        };
-        result.reason = reason;
-        if matches!(
-            request.mode,
-            DelegationMode::Tested { .. } | DelegationMode::Formal { .. }
-        ) {
-            result.checking = CheckingOutcome::Failed;
-        }
-    }
     if result.checked_commit.is_none() {
         if let Some(worktree) = &result.worktree_path {
             if let Ok(Some(candidate)) = git::read_ref(Path::new(worktree), "HEAD") {
@@ -261,19 +230,34 @@ pub fn delegate_with_options(
     if directory.join("cancel-requested").is_file() {
         options.cancelled.store(true, Ordering::Relaxed);
     }
-    if let Err(reason) = deadline.remaining(&options.cancelled) {
-        result.lifecycle = if options.cancelled.load(Ordering::Relaxed) {
-            Lifecycle::Cancelled
-        } else {
-            Lifecycle::TimedOut
-        };
-        if matches!(
-            request.mode,
-            DelegationMode::Tested { .. } | DelegationMode::Formal { .. }
-        ) {
-            result.checking = CheckingOutcome::Failed;
+    let abort = match deadline.abort_signal(&options.cancelled) {
+        AbortSignal::None if worker_timed_out => AbortSignal::TimedOut,
+        signal => signal,
+    };
+    let worker_ok = outcome.is_ok();
+    let checks_passed = worker_ok
+        && !result.checks.is_empty()
+        && result
+            .checks
+            .iter()
+            .all(|check| check.outcome == CheckingOutcome::Passed);
+    let (lifecycle, checking) =
+        resolve_delegation_outcome(abort, request.mode.mode_kind(), worker_ok, checks_passed);
+    result.lifecycle = lifecycle;
+    result.checking = checking;
+    match abort {
+        AbortSignal::Cancelled => result.reason = "cancelled".into(),
+        AbortSignal::TimedOut => {
+            result.reason = match outcome {
+                Err(reason) if worker_timed_out => reason,
+                _ => "delegation wall-clock timeout".into(),
+            };
         }
-        result.reason = reason;
+        AbortSignal::None => {
+            if let Err(reason) = outcome {
+                result.reason = reason;
+            }
+        }
     }
     result.elapsed_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
     atomic_write(&directory.join("result.json"), &result.to_json())?;
@@ -382,6 +366,7 @@ fn execute(
     directory: &Path,
     deadline: &Deadline,
     result: &mut DelegationResult,
+    worker_timed_out: &mut bool,
 ) -> Result<(), String> {
     let task = TaskId::parse(&request.task_id).map_err(|e| e.to_string())?;
     let mut frozen = BTreeMap::new();
@@ -426,7 +411,7 @@ fn execute(
         )?;
         let worktree = repo.join(".verity/worktrees").join(&request.task_id);
         git::create_worktree(repo, &worktree, &task, &base).map_err(ge)?;
-        let worktree = native_path(worktree.canonicalize().map_err(io)?);
+        let worktree = checks::external_native_path(&worktree.canonicalize().map_err(io)?);
         result.worktree_path = Some(worktree.to_string_lossy().into_owned());
         result.base_commit = Some(base.as_str().into());
         git::update_ref_cas(repo, &candidate_ref(&request.task_id)?, &base, None).map_err(ge)?;
@@ -515,8 +500,7 @@ fn execute(
     )
     .map_err(io)?;
     let environment = worker_environment(request, options, directory, &cwd)?;
-    let mut cfg =
-        PiRpcConfig::default_pi(cwd.clone(), matches!(request.mode, DelegationMode::Audit));
+    let mut cfg = PiRpcConfig::default_pi(cwd.clone());
     if let Some(program) = &options.pi_program {
         cfg.program = program.clone();
     }
@@ -564,7 +548,10 @@ fn execute(
         &directory.join("worker"),
     )
     .map_err(|error| match error {
-        PiRpcError::Timeout => "worker timed out".to_string(),
+        PiRpcError::Timeout => {
+            *worker_timed_out = true;
+            "worker timed out".to_string()
+        }
         other => other.to_string(),
     })?;
     result.tool_calls = worker.tool_calls;
@@ -751,14 +738,8 @@ pub fn try_load_result(repo: &Path, task_id: &str) -> Result<Option<DelegationRe
 }
 
 pub fn load_result(repo: &Path, task_id: &str) -> Result<DelegationResult, String> {
-    let repo = repository(repo)?;
-    let raw =
-        fs::read_to_string(task_directory(&repo, task_id)?.join("result.json")).map_err(io)?;
-    let result = DelegationResult::from_json(&raw)?;
-    if result.task_id != task_id {
-        return Err("result task identity mismatch".into());
-    }
-    Ok(result)
+    try_load_result(repo, task_id)?
+        .ok_or_else(|| format!("delegation result not found for task '{task_id}'"))
 }
 
 pub fn cancel(repo: &Path, task_id: &str) -> Result<(), String> {
@@ -791,8 +772,11 @@ pub fn list_results(repo: &Path) -> Result<Vec<DelegationResult>, String> {
     for entry in fs::read_dir(root).map_err(io)? {
         let entry = entry.map_err(io)?;
         let task = entry.file_name().to_string_lossy().into_owned();
-        if entry.path().join("result.json").is_file() {
-            results.push(load_result(&repo, &task)?);
+        if TaskId::parse(&task).is_err() || !entry.path().join("result.json").is_file() {
+            continue;
+        }
+        if let Ok(result) = load_result(&repo, &task) {
+            results.push(result);
         }
     }
     results.sort_by(|a, b| a.task_id.cmp(&b.task_id));
@@ -832,17 +816,17 @@ pub fn cleanup(
     );
     let expected_path = repo.join(".verity/worktrees").join(task_id);
     if worktree != expected_path
-        || native_path(worktree.canonicalize().map_err(io)?) != expected_path
+        || checks::external_native_path(&worktree.canonicalize().map_err(io)?) != expected_path
     {
         return Err("refusing unknown or redirected worker path".into());
     }
-    if native_path(
-        git::git_common_dir(&worktree)
+    if checks::external_native_path(
+        &git::git_common_dir(&worktree)
             .map_err(ge)?
             .canonicalize()
             .map_err(io)?,
-    ) != native_path(
-        git::git_common_dir(&repo)
+    ) != checks::external_native_path(
+        &git::git_common_dir(&repo)
             .map_err(ge)?
             .canonicalize()
             .map_err(io)?,
@@ -887,4 +871,66 @@ pub fn cleanup(
     result.cleaned_up = true;
     atomic_write(&directory.join("result.json"), &result.to_json())?;
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn list_results_skips_corrupt_and_non_task_id_entries() {
+        let root =
+            std::env::temp_dir().join(format!("verity-list-results-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let init = git::run_git(&root, &["init"]).unwrap();
+        assert!(init.status.success());
+
+        let store = storage(&root).unwrap();
+        fs::create_dir_all(&store).unwrap();
+
+        // Valid result entry
+        let valid = DelegationResult {
+            schema_version: SCHEMA_VERSION,
+            task_id: "valid-task".into(),
+            mode: "audit".into(),
+            lifecycle: Lifecycle::Completed,
+            checking: CheckingOutcome::NotChecked,
+            reason: "ok".into(),
+            provider: "openai".into(),
+            model: "gpt-5".into(),
+            thinking: None,
+            worktree_path: None,
+            base_commit: None,
+            candidate_commit: None,
+            checked_commit: None,
+            request_digest: "0".repeat(64),
+            checks: vec![],
+            evidence: vec![],
+            summary: "done".into(),
+            elapsed_ms: 1,
+            tool_calls: 0,
+            claim_limits: vec![],
+            cleaned_up: false,
+        };
+        let valid_dir = store.join("valid-task");
+        fs::create_dir_all(&valid_dir).unwrap();
+        fs::write(valid_dir.join("result.json"), valid.to_json()).unwrap();
+
+        // Corrupt result.json entry
+        let corrupt_dir = store.join("corrupt-task");
+        fs::create_dir_all(&corrupt_dir).unwrap();
+        fs::write(corrupt_dir.join("result.json"), "{not valid json").unwrap();
+
+        // Non-TaskId directory name (spaces / invalid chars)
+        let bad_name_dir = store.join("not a task id!");
+        fs::create_dir_all(&bad_name_dir).unwrap();
+        fs::write(bad_name_dir.join("result.json"), valid.to_json()).unwrap();
+
+        let listed = list_results(&root).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].task_id, "valid-task");
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }

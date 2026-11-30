@@ -303,7 +303,7 @@ function registerVeritySubagentTools(pi: ExtensionAPI): void {
     parameters: Type.Object({
       task_id: Type.String({ minLength: 1 }), goal: Type.String({ minLength: 1 }),
       repo_path: Type.Optional(Type.String()), retry_of: Type.Optional(Type.String()),
-      timeout_secs: Type.Integer({ minimum: 1 }), max_tool_calls: Type.Integer({ minimum: 1 }), mode: modeSchema,
+      timeout_secs: Type.Integer({ minimum: 1, maximum: 86400 }), max_tool_calls: Type.Integer({ minimum: 1 }), mode: modeSchema,
     }, { additionalProperties: false }),
     async execute(_id, params, signal, onUpdate, ctx) {
       if (!ctx.model) throw new Error("Select a provider and model before delegation");
@@ -345,7 +345,7 @@ function registerVeritySubagentTools(pi: ExtensionAPI): void {
         const running = pi.exec(verityBin, ["delegate", `@${requestFile}`], { cwd: repo });
         signal?.addEventListener("abort", cancel, { once: true });
         if (signal?.aborted) cancel();
-        deadline = setTimeout(cancel, (params.timeout_secs + 120) * 1000);
+        deadline = setTimeout(cancel, Math.min((params.timeout_secs + 120) * 1000, 2_147_483_647));
         result = await running;
       } finally {
         settled = true;
