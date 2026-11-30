@@ -3,8 +3,8 @@ use crate::git::{self, GitError};
 use crate::pi_rpc::{run_selected_pi_prompt, PiRpcConfig, PiRpcError};
 use crate::process::Deadline;
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs::{self, OpenOptions, TryLockError};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -114,6 +114,62 @@ impl Drop for ActiveTask {
     }
 }
 
+fn controller_active(marker: &Path) -> Result<bool, String> {
+    let mut file = match OpenOptions::new().read(true).write(true).open(marker) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(io(error)),
+    };
+    match file.try_lock() {
+        Ok(()) => {}
+        Err(TryLockError::WouldBlock) => return Ok(true),
+        Err(TryLockError::Error(error)) => return Err(io(error)),
+    }
+    let mut owner = String::new();
+    file.read_to_string(&mut owner).map_err(io)?;
+    if owner == "locked\n" {
+        return Ok(false);
+    }
+    match owner.parse::<u32>() {
+        Ok(pid) if pid != 0 => legacy_controller_alive(pid),
+        _ => Ok(true),
+    }
+}
+
+#[cfg(unix)]
+fn legacy_controller_alive(pid: u32) -> Result<bool, String> {
+    unsafe extern "C" {
+        fn kill(pid: i32, signal: i32) -> i32;
+    }
+    let pid = i32::try_from(pid).map_err(|_| "invalid controller PID")?;
+    if unsafe { kill(pid, 0) } == 0 {
+        return Ok(true);
+    }
+    const ESRCH: i32 = 3;
+    Ok(std::io::Error::last_os_error().raw_os_error() != Some(ESRCH))
+}
+
+#[cfg(windows)]
+fn legacy_controller_alive(pid: u32) -> Result<bool, String> {
+    use std::ffi::c_void;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
+        fn WaitForSingleObject(handle: *mut c_void, timeout: u32) -> u32;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+    }
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    const ERROR_INVALID_PARAMETER: i32 = 87;
+    const WAIT_OBJECT_0: u32 = 0;
+    let handle = unsafe { OpenProcess(SYNCHRONIZE, 0, pid) };
+    if handle.is_null() {
+        return Ok(std::io::Error::last_os_error().raw_os_error() != Some(ERROR_INVALID_PARAMETER));
+    }
+    let status = unsafe { WaitForSingleObject(handle, 0) };
+    unsafe { CloseHandle(handle) };
+    Ok(status != WAIT_OBJECT_0)
+}
+
 struct CheckerTree {
     repo: PathBuf,
     path: PathBuf,
@@ -185,8 +241,15 @@ pub fn delegate_with_options(
     })?;
     private_directory(&directory)?;
     let active_path = directory.join("active");
-    fs::write(&active_path, std::process::id().to_string()).map_err(io)?;
-    let _active = ActiveTask(active_path);
+    let _active = ActiveTask(active_path.clone());
+    let mut ownership = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&active_path)
+        .map_err(io)?;
+    ownership.lock().map_err(io)?;
+    ownership.write_all(b"locked\n").map_err(io)?;
+    ownership.sync_all().map_err(io)?;
     let cancellation = CancellationMonitor::start(&directory, options.cancelled.clone());
     atomic_write(&directory.join("request.json"), &request.to_json())?;
     let mut result = DelegationResult {
@@ -359,6 +422,18 @@ fn clean_candidate(worktree: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn verify_checker_checkout(worktree: &Path, expected: &CommitOid) -> Result<(), String> {
+    if git::read_ref(worktree, "HEAD").map_err(ge)?.as_ref() != Some(expected) {
+        return Err("checker HEAD changed from the pinned commit; verdict rejected".into());
+    }
+    let diff =
+        git::run_git(worktree, &["diff", "--exit-code", expected.as_str(), "--"]).map_err(ge)?;
+    if !diff.status.success() {
+        return Err("checker changed tracked candidate inputs; verdict rejected".into());
+    }
+    Ok(())
+}
+
 fn execute(
     request: &DelegationRequest,
     options: &DelegateOptions,
@@ -385,9 +460,13 @@ fn execute(
             .flat_map(|check| {
                 check.artifacts.iter().map(|artifact| {
                     if check.project_dir == "." {
-                        artifact.path.clone()
+                        artifact.path.trim_end_matches('/').to_owned()
                     } else {
-                        format!("{}/{}", check.project_dir, artifact.path)
+                        format!(
+                            "{}/{}",
+                            check.project_dir.trim_end_matches('/'),
+                            artifact.path.trim_end_matches('/')
+                        )
                     }
                 })
             })
@@ -405,10 +484,6 @@ fn execute(
             frozen = checks::freeze_runner_configs(repo, &base, &formal_projects)?;
             frozen.retain(|path, _| !authoritative.contains(path));
         }
-        atomic_write(
-            &directory.join("baseline.json"),
-            &serde_json::to_string(&frozen).map_err(|e| e.to_string())?,
-        )?;
         let worktree = repo.join(".verity/worktrees").join(&request.task_id);
         git::create_worktree(repo, &worktree, &task, &base).map_err(ge)?;
         let worktree = checks::external_native_path(&worktree.canonicalize().map_err(io)?);
@@ -416,6 +491,7 @@ fn execute(
         result.base_commit = Some(base.as_str().into());
         git::update_ref_cas(repo, &candidate_ref(&request.task_id)?, &base, None).map_err(ge)?;
         result.candidate_commit = Some(base.as_str().into());
+        atomic_write(&directory.join("result.json"), &result.to_json())?;
         worktree
     } else {
         repo.to_path_buf()
@@ -442,17 +518,28 @@ fn execute(
         let evidence = directory.join("baseline-checks");
         private_directory(&evidence)?;
         let mut number = 0;
-        for check in required {
+        for (index, check) in required.iter().enumerate() {
             let mut identities = vec![];
-            for target in &check.targets {
-                let project = baseline.path.join(&check.project_dir);
+            let project = baseline.path.join(check.project_dir.trim_end_matches('/'));
+            let cargo_targets = if check.adapter == TestAdapter::Cargo {
+                let context = CheckContext {
+                    repo,
+                    checkout: &baseline.path,
+                    evidence: &evidence,
+                    timeout: deadline.remaining(&options.cancelled)?,
+                    cancelled: &options.cancelled,
+                };
+                let paths = checks::baseline_cargo_targets(&context, check, index)?;
+                checks::freeze_cargo_targets(repo, &base, check, &paths, &mut frozen)?;
+                paths
+            } else {
+                vec![]
+            };
+            for (index, target) in check.targets.iter().enumerate() {
                 let existed = if check.adapter == TestAdapter::Cargo {
-                    target == "lib"
-                        || project
-                            .join(format!("tests/{}.rs", target.trim_start_matches("test:")))
-                            .is_file()
+                    cargo_targets[index].is_some()
                 } else {
-                    project.join(target).is_file()
+                    project.join(target.trim_end_matches('/')).is_file()
                 };
                 if !existed {
                     continue;
@@ -468,6 +555,7 @@ fn execute(
                 };
                 let discovery = checks::run_test(&context, &single, number);
                 deadline.remaining(&options.cancelled)?;
+                verify_checker_checkout(&baseline.path, &base)?;
                 number += 1;
                 if discovery.case_ids.is_empty()
                     || discovery.unavailable
@@ -490,6 +578,12 @@ fn execute(
         result
             .evidence
             .push(evidence.to_string_lossy().into_owned());
+    }
+    if result.base_commit.is_some() {
+        atomic_write(
+            &directory.join("baseline.json"),
+            &serde_json::to_string(&frozen).map_err(|e| e.to_string())?,
+        )?;
     }
     atomic_write(&directory.join("result.json"), &result.to_json())?;
     let bootstrap = directory.join("verity-worker.ts");
@@ -610,6 +704,7 @@ fn execute(
     }
     git::update_ref_cas(repo, &candidate_ref(&request.task_id)?, &head, Some(&base)).map_err(ge)?;
     result.candidate_commit = Some(head.as_str().into());
+    atomic_write(&directory.join("result.json"), &result.to_json())?;
     let changed = git::changed_paths(repo, &base, &head).map_err(ge)?;
     let (_, scope, forbidden) = request.mode.workspace().ok_or("missing write scope")?;
     let paths = |values: &[String]| {
@@ -639,9 +734,20 @@ fn execute(
         repo: repo.to_path_buf(),
         path: checker_path,
     };
+    verify_checker_checkout(&checker.path, &head)?;
     if let DelegationMode::Formal { contract, .. } = &request.mode {
         checks::validate_formal_artifacts(&checker.path, &contract.checks)?;
     }
+    let mut record = |mut checked: CheckResult| -> Result<(), String> {
+        let verified = verify_checker_checkout(&checker.path, &head);
+        if let Err(reason) = &verified {
+            checked.outcome = CheckingOutcome::Failed;
+            checked.reason.clone_from(reason);
+        }
+        result.checks.push(checked);
+        verified?;
+        deadline.remaining(&options.cancelled).map(|_| ())
+    };
     match &request.mode {
         DelegationMode::Tested { checks, .. } => {
             for (index, check) in checks.iter().enumerate() {
@@ -663,8 +769,7 @@ fn execute(
                             format!("required baseline test case did not execute: {missing}");
                     }
                 }
-                result.checks.push(checked);
-                deadline.remaining(&options.cancelled)?;
+                record(checked)?;
             }
         }
         DelegationMode::Formal { contract, .. } => {
@@ -676,18 +781,10 @@ fn execute(
                     timeout: deadline.remaining(&options.cancelled)?,
                     cancelled: &options.cancelled,
                 };
-                result
-                    .checks
-                    .push(checks::run_formal(&context, check, index));
-                deadline.remaining(&options.cancelled)?;
+                record(checks::run_formal(&context, check, index))?;
             }
         }
         _ => unreachable!(),
-    }
-    let changed_checker =
-        git::run_git(&checker.path, &["diff", "--exit-code", "HEAD", "--"]).map_err(ge)?;
-    if !changed_checker.status.success() {
-        return Err("checker changed tracked candidate inputs; verdict rejected".into());
     }
     if git::read_ref(&cwd, "HEAD").map_err(ge)?.as_ref() != Some(&head)
         || git::read_ref(repo, &candidate_ref(&request.task_id)?)
@@ -745,7 +842,7 @@ pub fn load_result(repo: &Path, task_id: &str) -> Result<DelegationResult, Strin
 pub fn cancel(repo: &Path, task_id: &str) -> Result<(), String> {
     let repo = repository(repo)?;
     let directory = task_directory(&repo, task_id)?;
-    if !directory.join("active").is_file() {
+    if !controller_active(&directory.join("active"))? {
         return Err("task is not active".into());
     }
     match OpenOptions::new()
@@ -791,7 +888,8 @@ pub fn cleanup(
     let repo = repository(repo)?;
     let expected = CommitOid::parse(expected_candidate).map_err(|e| e.to_string())?;
     let directory = task_directory(&repo, task_id)?;
-    if directory.join("active").exists() {
+    let active = directory.join("active");
+    if controller_active(&active)? {
         return Err("refusing cleanup of active or interrupted-unknown worker".into());
     }
     let lock = directory.join("cleanup.lock");
@@ -869,7 +967,16 @@ pub fn cleanup(
         return Err("candidate ref changed during cleanup; record retained".into());
     }
     result.cleaned_up = true;
+    if result.lifecycle == Lifecycle::Running {
+        result.lifecycle = Lifecycle::Failed;
+        result.reason = "controller interrupted before completion".into();
+    }
     atomic_write(&directory.join("result.json"), &result.to_json())?;
+    match fs::remove_file(active) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(io(error)),
+    }
     Ok(result)
 }
 

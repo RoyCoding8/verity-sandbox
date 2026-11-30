@@ -60,6 +60,7 @@ pub fn relevant_config(path: &str, project: &str) -> bool {
     if !runner_config(path) {
         return false;
     }
+    let project = project.trim_end_matches('/');
     project == "."
         || path.starts_with(&format!("{project}/"))
         || path.rsplit_once('/').is_none_or(|(parent, _)| {
@@ -118,7 +119,14 @@ pub fn parse_libtest(
     let mut observed = BTreeSet::new();
     let mut failed = 0;
     let mut skipped = 0;
+    let mut summary = None;
     for line in output.lines() {
+        if let Some(fields) = line.strip_prefix("test result: ") {
+            if summary.replace(fields).is_some() {
+                return Err("duplicate libtest summary".into());
+            }
+            continue;
+        }
         let Some(case) = line.strip_prefix("test ") else {
             continue;
         };
@@ -126,7 +134,7 @@ pub fn parse_libtest(
             continue;
         };
         let name = name.strip_suffix(" - should panic").unwrap_or(name);
-        if !required.contains(name) || !observed.insert(name.to_string()) {
+        if summary.is_some() || !required.contains(name) || !observed.insert(name.to_string()) {
             return Err("unexpected or duplicate libtest case".into());
         }
         match status {
@@ -136,8 +144,47 @@ pub fn parse_libtest(
             _ => return Err("unsupported libtest status".into()),
         }
     }
-    if observed != *required || !output.lines().any(|line| line.starts_with("test result: ")) {
+    if observed != *required {
         return Err("libtest omitted required cases or final summary".into());
+    }
+    let (status, fields) = summary
+        .and_then(|summary| summary.split_once(". "))
+        .ok_or("missing or malformed libtest summary")?;
+    let mut fields = fields.split("; ");
+    let passed = observed.len() - failed - skipped;
+    for (suffix, expected) in [
+        (" passed", passed),
+        (" failed", failed),
+        (" ignored", skipped),
+        (" measured", 0),
+        (" filtered out", 0),
+    ] {
+        let count = fields
+            .next()
+            .and_then(|field| field.strip_suffix(suffix))
+            .filter(|count| count.bytes().all(|byte| byte.is_ascii_digit()))
+            .and_then(|count| count.parse::<usize>().ok());
+        if count != Some(expected) {
+            return Err("libtest summary counts disagree with case lines".into());
+        }
+    }
+    let elapsed = fields
+        .next()
+        .and_then(|field| field.strip_prefix("finished in "))
+        .and_then(|field| field.strip_suffix('s'))
+        .and_then(|field| field.split_once('.'));
+    if status != if failed == 0 { "ok" } else { "FAILED" }
+        || !elapsed.is_some_and(|(seconds, fraction)| {
+            !seconds.is_empty()
+                && !fraction.is_empty()
+                && seconds
+                    .bytes()
+                    .chain(fraction.bytes())
+                    .all(|byte| byte.is_ascii_digit())
+        })
+        || fields.next().is_some()
+    {
+        return Err("malformed or contradictory libtest summary".into());
     }
     Ok((observed.len() - skipped, failed, skipped))
 }
@@ -399,9 +446,29 @@ pub fn validate_tlc(stdout: &str, success: bool) -> Result<(), String> {
     Ok(())
 }
 
+pub fn tlc_distinct_states(stdout: &str) -> Option<u64> {
+    stdout.lines().find_map(|line| {
+        let (_, counts) = line.split_once(" states generated, ")?;
+        let (distinct, _) = counts.split_once(" distinct states found")?;
+        distinct.replace(',', "").parse().ok()
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn libtest_rejects_malformed_or_contradictory_case_summaries() {
+        let required = BTreeSet::from(["required".into()]);
+        for summary in [
+            "test result: arbitrary",
+            "test result: ok. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+        ] {
+            let output = format!("test required ... ok\n{summary}\n");
+            assert!(parse_libtest(&output, &required).is_err(), "{summary}");
+        }
+    }
 
     #[test]
     fn validate_lean_axioms_rejects_sorry_even_if_allowlisted() {
