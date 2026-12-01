@@ -1948,10 +1948,14 @@ async function main() {
           await tauriApi.piGetSessionStats("3");
           await tauriApi.setModel("openai", "gpt-6.1-sol", "3");
           await tauriApi.setThinkingLevel("high", "3");
+          await tauriApi.abort("3");
+          await tauriApi.abortRetry("3");
           assert.deepEqual(calls, [
             { cmd: "pi_get_session_stats", expectedGeneration: "3" },
             { cmd: "pi_set_model", expectedGeneration: "3" },
             { cmd: "pi_set_thinking_level", expectedGeneration: "3" },
+            { cmd: "pi_abort", expectedGeneration: "3" },
+            { cmd: "pi_abort_retry", expectedGeneration: "3" },
           ]);
         } finally {
           globalThis.window = prevWindow;

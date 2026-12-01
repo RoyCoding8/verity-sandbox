@@ -304,11 +304,6 @@
   box-shadow: 0 0 0 3px var(--md-sys-color-primary-container);
 }
 
-.vr-input--mono {
-  font-family: var(--font-mono);
-  font-size: 12px;
-}
-
 .vr-textarea {
   resize: vertical;
   min-height: 60px;
@@ -1184,6 +1179,3 @@
   overflow-wrap: anywhere;
 }
 
-.vr-segmented {
-  flex-wrap: wrap;
-}
