@@ -600,7 +600,8 @@ fn scenario(
     for &(attempt, result, snapshot) in checks {
         fixture.check(attempt, result, snapshot);
     }
-    fixture.trace.borrow().clone()
+    let trace = fixture.trace.borrow().clone();
+    trace
 }
 
 fn single(
