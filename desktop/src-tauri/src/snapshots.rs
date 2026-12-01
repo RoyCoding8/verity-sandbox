@@ -208,11 +208,11 @@ fn run_command_with_timeout(
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
-                    if let Some(h) = stdin_handle {
-                        let _ = h.join();
-                    }
-                    let _ = stdout_handle.join();
-                    let _ = stderr_handle.join();
+                    // Detach pipe reader/writer threads on timeout: an orphaned grandchild
+                    // may still hold inherited pipe descriptors, so joining would deadlock.
+                    drop(stdin_handle);
+                    drop(stdout_handle);
+                    drop(stderr_handle);
                     return Err(format!(
                         "{desc} timed out after {}s",
                         GIT_COMMAND_TIMEOUT.as_secs()
@@ -520,6 +520,9 @@ fn check_dir_all_descendants_removable(
 
 fn clear_readonly(path: &Path) {
     if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return;
+        }
         let mut perms = meta.permissions();
         if perms.readonly() {
             #[cfg(unix)]
@@ -554,30 +557,66 @@ fn rename_clearing_readonly(src: &Path, dst: &Path) -> std::io::Result<()> {
     }
 }
 
+fn unique_sibling_tmp(dst: &Path) -> PathBuf {
+    let parent = dst
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let seq = STAGE_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    parent.join(format!(
+        ".verity-stage-{}-{nanos}-{seq}.tmp",
+        std::process::id()
+    ))
+}
+
 fn move_staged_entry(src: &Path, dst: &Path) -> Result<(), String> {
     if rename_clearing_readonly(src, dst).is_ok() {
         return Ok(());
     }
     let meta = fs::symlink_metadata(src)
         .map_err(|e| format!("inspect staged entry '{}': {e}", src.display()))?;
+    if fs::symlink_metadata(dst).is_ok_and(|m| m.file_type().is_symlink()) {
+        remove_file_clearing_readonly(dst)
+            .map_err(|e| format!("unlink symlink '{}': {e}", dst.display()))?;
+    }
+    let tmp = unique_sibling_tmp(dst);
     if meta.file_type().is_symlink() {
         let target = fs::read_link(src)
             .map_err(|e| format!("read staged symlink '{}': {e}", src.display()))?;
-        let _ = remove_file_clearing_readonly(dst);
         #[cfg(unix)]
-        std::os::unix::fs::symlink(&target, dst)
-            .map_err(|e| format!("create symlink '{}': {e}", dst.display()))?;
+        std::os::unix::fs::symlink(&target, &tmp)
+            .map_err(|e| format!("create temp symlink '{}': {e}", tmp.display()))?;
         #[cfg(windows)]
-        std::os::windows::fs::symlink_file(&target, dst)
-            .map_err(|e| format!("create symlink '{}': {e}", dst.display()))?;
-        let _ = fs::remove_file(src);
+        std::os::windows::fs::symlink_file(&target, &tmp)
+            .map_err(|e| format!("create temp symlink '{}': {e}", tmp.display()))?;
+        if let Err(e) = rename_clearing_readonly(&tmp, dst) {
+            let _ = remove_file_clearing_readonly(&tmp);
+            return Err(format!("replace with symlink '{}': {e}", dst.display()));
+        }
+        let _ = remove_file_clearing_readonly(src);
         return Ok(());
     }
-    clear_readonly(dst);
-    let bytes = fs::read(src).map_err(|e| format!("read staged file '{}': {e}", src.display()))?;
-    fs::write(dst, &bytes).map_err(|e| format!("write restored file '{}': {e}", dst.display()))?;
-    let _ = fs::set_permissions(dst, meta.permissions());
-    let _ = fs::remove_file(src);
+    let copy_res = (|| -> std::io::Result<()> {
+        let mut reader = fs::File::open(src)?;
+        let mut writer = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        std::io::copy(&mut reader, &mut writer)?;
+        writer.sync_all()?;
+        drop(writer);
+        let _ = fs::set_permissions(&tmp, meta.permissions());
+        rename_clearing_readonly(&tmp, dst)
+    })();
+    if let Err(e) = copy_res {
+        let _ = remove_file_clearing_readonly(&tmp);
+        return Err(format!("write restored file '{}': {e}", dst.display()));
+    }
+    let _ = remove_file_clearing_readonly(src);
     Ok(())
 }
 
@@ -698,11 +737,54 @@ impl EntryDigest {
     }
 }
 
+fn remove_empty_dir_tree(dir: &Path) -> std::io::Result<()> {
+    for entry_res in fs::read_dir(dir)? {
+        let entry = entry_res?;
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path)?;
+        if is_real_dir(&meta) {
+            remove_empty_dir_tree(&path)?;
+        } else {
+            return Err(std::io::Error::new(
+                ErrorKind::DirectoryNotEmpty,
+                format!("unexpected entry '{}' inside directory", path.display()),
+            ));
+        }
+    }
+    fs::remove_dir(dir)
+}
+
+fn remove_dir_all_clearing_readonly(dir: &Path) -> std::io::Result<()> {
+    match fs::remove_dir_all(dir) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        Err(_) => {
+            fn clear_tree_readonly(path: &Path) {
+                let Ok(meta) = fs::symlink_metadata(path) else {
+                    return;
+                };
+                if is_real_dir(&meta) {
+                    clear_readonly(path);
+                    if let Ok(entries) = fs::read_dir(path) {
+                        for entry in entries.flatten() {
+                            clear_tree_readonly(&entry.path());
+                        }
+                    }
+                } else if !meta.file_type().is_symlink() {
+                    clear_readonly(path);
+                }
+            }
+            clear_tree_readonly(dir);
+            fs::remove_dir_all(dir)
+        }
+    }
+}
+
 struct StageDirGuard(PathBuf);
 
 impl Drop for StageDirGuard {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        let _ = remove_dir_all_clearing_readonly(&self.0);
     }
 }
 
@@ -719,7 +801,7 @@ fn cleanup_stale_stage_dirs(shadow: &Path) {
             .to_str()
             .is_some_and(|name| name.starts_with("restore-stage-"))
         {
-            let _ = fs::remove_dir_all(entry.path());
+            let _ = remove_dir_all_clearing_readonly(&entry.path());
         }
     }
 }
@@ -738,12 +820,52 @@ fn fresh_stage_dir(shadow: &Path) -> Result<StageDirGuard, String> {
     Ok(StageDirGuard(dir))
 }
 
+fn tree_entry_mode(shadow: &Path, tree_oid: &str, rel: &str) -> Result<Option<String>, String> {
+    let pathspec = format!(":(literal){rel}");
+    let raw = run_git(
+        Some(shadow),
+        None,
+        &["ls-tree", "-r", "-z", tree_oid, "--", &pathspec],
+    )?;
+    for rec in raw.split(|&b| b == 0).filter(|r| !r.is_empty()) {
+        let tab = rec
+            .iter()
+            .position(|&b| b == b'\t')
+            .ok_or("malformed git ls-tree -z output")?;
+        let path = std::str::from_utf8(&rec[tab + 1..])
+            .map_err(|e| format!("non-utf8 ls-tree path: {e}"))?;
+        if path == rel {
+            let header = std::str::from_utf8(&rec[..tab])
+                .map_err(|e| format!("non-utf8 ls-tree header: {e}"))?;
+            let mode = header
+                .split_whitespace()
+                .next()
+                .ok_or("malformed git ls-tree -z header")?;
+            return Ok(Some(mode.to_string()));
+        }
+    }
+    Ok(None)
+}
+
 fn entry_matches_target(
     shadow: &Path,
     tree_oid: &str,
     rel: &str,
     actual: &EntryDigest,
 ) -> Result<bool, String> {
+    if matches!(actual, EntryDigest::Missing | EntryDigest::Dir) {
+        return Ok(false);
+    }
+    let Some(mode) = tree_entry_mode(shadow, tree_oid, rel)? else {
+        return Ok(false);
+    };
+    let is_target_link = mode == "120000";
+    let is_target_file = mode == "100644" || mode == "100755";
+    match actual {
+        EntryDigest::File(_) if !is_target_file => return Ok(false),
+        EntryDigest::Link(_) if !is_target_link => return Ok(false),
+        _ => {}
+    }
     let spec = format!("{tree_oid}:{rel}");
     let bytes = run_git(Some(shadow), None, &["cat-file", "blob", &spec])?;
     Ok(match actual {
@@ -940,7 +1062,7 @@ impl RestoreJournal {
             if let Some(meta) = meta_opt(&full, "inspect removal target")? {
                 if is_real_dir(&meta) {
                     if !keep_dirs.contains(fs_key(rel).as_str()) {
-                        fs::remove_dir(&full)
+                        remove_empty_dir_tree(&full)
                             .map_err(|e| format!("apply restore at '{rel}': {e}"))?;
                     }
                 } else {
@@ -952,6 +1074,15 @@ impl RestoreJournal {
             tests::restore_boundary("after");
             for (_, anc_buf) in collect_ancestors(rel).into_iter().rev() {
                 let _ = fs::remove_dir(project.join(anc_buf));
+            }
+        }
+        if recovering {
+            for rel in &self.removals {
+                for (anc_rel, anc_buf) in collect_ancestors(rel).into_iter().rev() {
+                    if !keep_dirs.contains(fs_key(&anc_rel).as_str()) {
+                        let _ = fs::remove_dir(project.join(anc_buf));
+                    }
+                }
             }
         }
 
@@ -985,7 +1116,7 @@ impl RestoreJournal {
                         .map_err(|e| format!("create restore parent dir for '{rel}': {e}"))?;
                 }
                 if meta_opt(&full, "inspect restore target")?.is_some_and(|m| is_real_dir(&m)) {
-                    fs::remove_dir(&full)
+                    remove_empty_dir_tree(&full)
                         .map_err(|e| format!("remove directory at restore path '{rel}': {e}"))?;
                 }
                 #[cfg(test)]
@@ -1620,13 +1751,13 @@ pub(crate) mod tests {
         env.rm("shape");
         env.write("a.txt", "new a");
         env.write("z.txt", "new z");
-        env.write("shape/leaf", "new shape");
+        env.write("shape/a/leaf", "new shape");
         env.write("shared/removed", "new sibling");
         let before = env.capture();
         let files = vec![
             "a.txt".into(),
             "shape".into(),
-            "shape/leaf".into(),
+            "shape/a/leaf".into(),
             "shared/removed".into(),
             "z.txt".into(),
         ];
