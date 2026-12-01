@@ -2,9 +2,8 @@ use crate::process::{self, Deadline};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Command, Output};
 use std::sync::{atomic::AtomicBool, Arc};
 use std::time::{Duration, Instant};
 use verity_core::git_parse::{parse_merge_tree_z, parse_raw_diff_z};
@@ -107,7 +106,31 @@ pub fn run_git(repo_dir: &Path, args: &[&str]) -> Result<Output, GitError> {
     Ok(output)
 }
 
-/// Batch-reads blob contents for a set of object IDs in a single `git cat-file --batch` call.
+const MAX_CAT_FILE_BLOB_BYTES: usize = 4 * 1024 * 1024;
+
+fn run_git_with_stdin(
+    repo_dir: &Path,
+    args: &[&str],
+    stdin_data: Vec<u8>,
+) -> Result<Output, GitError> {
+    let mut cmd = git_command(repo_dir, args);
+    BUDGET
+        .with_borrow(|budget| match budget {
+            Some((deadline, cancelled)) => {
+                process::output_with_stdin(&mut cmd, stdin_data, deadline, cancelled)
+            }
+            None => process::output_with_stdin(
+                &mut cmd,
+                stdin_data,
+                &Deadline::new(Instant::now(), Duration::from_secs(30)),
+                &AtomicBool::new(false),
+            ),
+        })
+        .map_err(GitError::Io)
+}
+
+/// Batch-reads blob contents for a set of object IDs via `git cat-file --batch`.
+/// Blobs larger than `MAX_CAT_FILE_BLOB_BYTES` are skipped before reading their bodies.
 pub(crate) fn cat_file_batch(
     repo_dir: &Path,
     oids: &[&str],
@@ -115,54 +138,50 @@ pub(crate) fn cat_file_batch(
     if oids.is_empty() {
         return Ok(BTreeMap::new());
     }
-    let mut input = Vec::new();
+    let mut check_input = Vec::new();
     for oid in oids.iter().copied().collect::<BTreeSet<_>>() {
-        input.extend_from_slice(oid.as_bytes());
-        input.push(b'\n');
+        check_input.extend_from_slice(oid.as_bytes());
+        check_input.push(b'\n');
     }
-    let mut cmd = git_command(repo_dir, &["cat-file", "--batch"]);
-    cmd.stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = cmd.spawn().map_err(|e| GitError::Io(e.to_string()))?;
-    let mut stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| GitError::Io("missing git stdin".into()))?;
-    let mut stdout_pipe = child
-        .stdout
-        .take()
-        .ok_or_else(|| GitError::Io("missing git stdout".into()))?;
-    let mut stderr_pipe = child
-        .stderr
-        .take()
-        .ok_or_else(|| GitError::Io("missing git stderr".into()))?;
-    let writer = std::thread::Builder::new()
-        .spawn(move || {
-            let _ = stdin.write_all(&input);
-        })
-        .map_err(|e| GitError::Io(e.to_string()))?;
-    let stderr_reader = std::thread::Builder::new()
-        .spawn(move || {
-            let mut buf = Vec::new();
-            let _ = stderr_pipe.read_to_end(&mut buf);
-            buf
-        })
-        .map_err(|e| GitError::Io(e.to_string()))?;
-    let mut stdout = Vec::new();
-    let read_res = stdout_pipe.read_to_end(&mut stdout);
-    let status = child.wait().map_err(|e| GitError::Io(e.to_string()))?;
-    let until = process::cleanup_deadline();
-    let _ = process::join_until(writer, until);
-    let stderr = process::join_until(stderr_reader, until).unwrap_or_default();
-    read_res.map_err(|e| GitError::Io(e.to_string()))?;
-    if !status.success() {
+    let check_out = run_git_with_stdin(repo_dir, &["cat-file", "--batch-check"], check_input)?;
+    if !check_out.status.success() {
         return Err(GitError::CommandFailed {
-            args: vec!["cat-file".into(), "--batch".into()],
-            code: status.code(),
-            stderr: String::from_utf8_lossy(&stderr).into_owned(),
+            args: vec!["cat-file".into(), "--batch-check".into()],
+            code: check_out.status.code(),
+            stderr: String::from_utf8_lossy(&check_out.stderr).into_owned(),
         });
     }
+    let mut batch_input = Vec::new();
+    let check_stdout = std::str::from_utf8(&check_out.stdout)
+        .map_err(|e| GitError::InvalidOutput(e.to_string()))?;
+    for line in check_stdout.lines() {
+        let mut parts = line.split(' ');
+        let Some(oid) = parts.next() else {
+            continue;
+        };
+        if parts.next() != Some("blob") {
+            continue;
+        }
+        let Some(size) = parts.next().and_then(|s| s.parse::<usize>().ok()) else {
+            continue;
+        };
+        if size <= MAX_CAT_FILE_BLOB_BYTES {
+            batch_input.extend_from_slice(oid.as_bytes());
+            batch_input.push(b'\n');
+        }
+    }
+    if batch_input.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let out = run_git_with_stdin(repo_dir, &["cat-file", "--batch"], batch_input)?;
+    if !out.status.success() {
+        return Err(GitError::CommandFailed {
+            args: vec!["cat-file".into(), "--batch".into()],
+            code: out.status.code(),
+            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        });
+    }
+    let stdout = out.stdout;
 
     let mut cursor = 0usize;
     let mut contents = BTreeMap::new();
@@ -191,7 +210,9 @@ pub(crate) fn cat_file_batch(
         if cursor + size > stdout.len() {
             return Err(GitError::InvalidOutput("truncated cat-file body".into()));
         }
-        contents.insert(oid.to_string(), stdout[cursor..cursor + size].to_vec());
+        if size <= MAX_CAT_FILE_BLOB_BYTES {
+            contents.insert(oid.to_string(), stdout[cursor..cursor + size].to_vec());
+        }
         cursor += size;
         if stdout.get(cursor) == Some(&b'\n') {
             cursor += 1;

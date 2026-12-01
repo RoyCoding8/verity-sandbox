@@ -114,28 +114,41 @@ fn atomic_write(path: &Path, text: &str) -> Result<(), String> {
 struct ActiveTask {
     file: Option<File>,
     path: PathBuf,
+    unlink_on_drop: bool,
 }
 
 impl ActiveTask {
     fn acquire_new(path: PathBuf) -> Result<Self, String> {
-        let file = OpenOptions::new()
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = NEXT.fetch_add(1, Ordering::Relaxed);
+        let temp = path.with_extension(format!("{}.{seq}.tmp", std::process::id()));
+        let mut file = OpenOptions::new()
             .write(true)
             .create_new(true)
-            .open(&path)
+            .open(&temp)
             .map_err(io)?;
-        let mut guard = Self {
+        let published = (|| -> Result<(), String> {
+            file.lock().map_err(io)?;
+            file.write_all(b"locked\n").map_err(io)?;
+            file.sync_all().map_err(io)?;
+            fs::hard_link(&temp, &path).map_err(io)?;
+            Ok(())
+        })();
+        if let Err(error) = published {
+            drop(file);
+            let _ = fs::remove_file(&temp);
+            return Err(error);
+        }
+        let _ = fs::remove_file(&temp);
+        Ok(Self {
             file: Some(file),
             path,
-        };
-        let file = guard.file.as_mut().unwrap();
-        file.lock().map_err(io)?;
-        file.write_all(b"locked\n").map_err(io)?;
-        file.sync_all().map_err(io)?;
-        Ok(guard)
+            unlink_on_drop: true,
+        })
     }
 
     fn try_acquire(path: PathBuf) -> Result<Self, String> {
-        let mut file = OpenOptions::new()
+        let file = OpenOptions::new()
             .create(true)
             .truncate(false)
             .write(true)
@@ -150,19 +163,30 @@ impl ActiveTask {
                 return Err(format!("cleanup already active or unknown: {error}"));
             }
         }
-        let _ = file.set_len(0);
-        let _ = file.write_all(b"locked\n");
         Ok(Self {
             file: Some(file),
             path,
+            unlink_on_drop: false,
         })
     }
 }
 
 impl Drop for ActiveTask {
     fn drop(&mut self) {
-        drop(self.file.take());
-        let _ = fs::remove_file(&self.path);
+        if self.unlink_on_drop {
+            #[cfg(unix)]
+            {
+                let _ = fs::remove_file(&self.path);
+                drop(self.file.take());
+            }
+            #[cfg(not(unix))]
+            {
+                drop(self.file.take());
+                let _ = fs::remove_file(&self.path);
+            }
+        } else {
+            drop(self.file.take());
+        }
     }
 }
 
@@ -179,7 +203,7 @@ fn controller_active(marker: &Path) -> Result<bool, String> {
     }
     let mut owner = String::new();
     file.read_to_string(&mut owner).map_err(io)?;
-    if owner.is_empty() || owner == "locked\n" {
+    if owner == "locked\n" {
         return Ok(false);
     }
     match owner.trim().parse::<u32>() {

@@ -420,8 +420,26 @@ fn cargo_lib_unit_tests_and_package_json_entrypoints_are_not_frozen() {
             ),
             ("src/helper.rs", "pub fn helper() -> u32 { 1 }\n"),
             (
+                "helpers/rust_helper.rs",
+                "pub fn check() -> u32 { 1 }\n",
+            ),
+            (
                 "tests/integration.rs",
-                "#[test] fn ext() { assert_eq!(1, 1); }\n",
+                "#[path = \"../helpers/rust_helper.rs\"]\nmod rust_helper;\n#[test] fn ext() { assert_eq!(rust_helper::check(), 1); }\n",
+            ),
+            ("helpers/node_helper.mjs", "export const expected = 2;\n"),
+            (
+                "tests/value.test.mjs",
+                "import {test} from 'node:test';\nimport {expected} from '../helpers/node_helper.mjs';\nimport {value} from '../src/value.mjs';\ntest('ok', () => expected + value);\n",
+            ),
+            (
+                "src/widget.test.mjs",
+                "import {test} from 'node:test';\ntest('sibling-src-test', () => {});\n",
+            ),
+            ("helpers/py_helper.py", "EXPECTED = 2\n"),
+            (
+                "tests/test_py.py",
+                "from ..helpers import py_helper\ndef test_ok(): assert py_helper.EXPECTED == 2\n",
             ),
             (
                 "package.json",
@@ -449,28 +467,44 @@ fn cargo_lib_unit_tests_and_package_json_entrypoints_are_not_frozen() {
             targets: vec!["tests/value.test.mjs".into()],
             protected_paths: vec![],
         },
+        TestCheck {
+            id: "py".into(),
+            language: Language::Python,
+            adapter: TestAdapter::Pytest,
+            project_dir: ".".into(),
+            targets: vec!["tests/test_py.py".into()],
+            protected_paths: vec![],
+        },
     ];
     let frozen = verity_runtime::checks::freeze_baseline(repo.path(), &base, &checks).unwrap();
-    assert!(frozen.contains_key("Cargo.toml"));
-    assert!(frozen.contains_key("tests/integration.rs"));
-    assert!(frozen.contains_key("package.json"));
-    assert!(frozen.contains_key("tests/value.test.mjs"));
-    assert!(
-        !frozen.contains_key("src/lib.rs"),
-        "Cargo lib source must not be frozen"
-    );
-    assert!(
-        !frozen.contains_key("src/helper.rs"),
-        "production Rust modules must not be frozen"
-    );
-    assert!(
-        !frozen.contains_key("index.js"),
-        "package.json main entrypoint must not be frozen"
-    );
-    assert!(
-        !frozen.contains_key("cli.js"),
-        "package.json bin entrypoint must not be frozen"
-    );
+    for expected_frozen in [
+        "Cargo.toml",
+        "tests/integration.rs",
+        "helpers/rust_helper.rs",
+        "package.json",
+        "tests/value.test.mjs",
+        "helpers/node_helper.mjs",
+        "src/widget.test.mjs",
+        "tests/test_py.py",
+        "helpers/py_helper.py",
+    ] {
+        assert!(
+            frozen.contains_key(expected_frozen),
+            "expected {expected_frozen} to be frozen"
+        );
+    }
+    for expected_unfrozen in [
+        "src/lib.rs",
+        "src/helper.rs",
+        "src/value.mjs",
+        "index.js",
+        "cli.js",
+    ] {
+        assert!(
+            !frozen.contains_key(expected_unfrozen),
+            "{expected_unfrozen} must not be frozen"
+        );
+    }
 }
 
 #[test]
