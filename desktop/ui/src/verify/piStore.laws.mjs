@@ -957,6 +957,11 @@ async function main() {
       const redone = await tauriApi.piRedoRevert();
       assert.ok(redone.restoredFiles.length >= 1);
 
+      await tauriApi.sendPrompt("Export <script>&check</script>", [], target);
+      const exported = await tauriApi.exportSessionHtml();
+      assert.ok(exported.html.includes("Export &lt;script&gt;&amp;check&lt;/script&gt;"), "S18: exportSessionHtml must include escaped transcript messages");
+      assert.equal(exported.html.includes("<script>"), false, "S18: exportSessionHtml must escape raw HTML");
+
       await tauriApi.piDeleteSession(freshSession.id);
     }]);
 
