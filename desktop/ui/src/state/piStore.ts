@@ -1715,7 +1715,7 @@ export function usePiWorkspace() {
       apply: (next: T) => void,
       persist: (next: T, gen: string) => Promise<T | void>,
       label: string
-    ) => {
+    ): Promise<boolean> => {
       const gen = stateRef.current.generation;
       if (!(key in lastConfirmedSettingsRef.current)) {
         lastConfirmedSettingsRef.current[key] = readCurrent();
@@ -1725,14 +1725,16 @@ export function usePiWorkspace() {
       apply(value);
       try {
         const confirmed = await persist(value, gen);
-        if (stateRef.current.generation !== gen || reqId !== settingRequestIdsRef.current[key]) return;
+        if (stateRef.current.generation !== gen || reqId !== settingRequestIdsRef.current[key]) return false;
         const resolved = confirmed !== undefined ? confirmed : value;
         lastConfirmedSettingsRef.current[key] = resolved;
         if (confirmed !== undefined) apply(confirmed);
+        return true;
       } catch (err: unknown) {
-        if (stateRef.current.generation !== gen || reqId !== settingRequestIdsRef.current[key]) return;
+        if (stateRef.current.generation !== gen || reqId !== settingRequestIdsRef.current[key]) return false;
         apply(lastConfirmedSettingsRef.current[key] as T);
         notify(`Failed to update ${label}: ${formatErrorMessage(err)}`, "error");
+        return false;
       }
     },
     [notify]
@@ -1805,8 +1807,7 @@ export function usePiWorkspace() {
         }
         pushToast(`Switched model to ${resolution.model.label}`);
       } else if (resolution.kind === "fallback_set_model") {
-        await selectModel(resolution.model.provider, resolution.model.modelId);
-        if (stateRef.current.generation === gen && modelKey(stateRef.current.selectedModel) === modelKey(resolution.model)) {
+        if (await selectModel(resolution.model.provider, resolution.model.modelId)) {
           pushToast(`Switched model to ${resolution.model.label}`);
         }
       } else {
@@ -1833,8 +1834,7 @@ export function usePiWorkspace() {
         dispatch({ type: "thinking_selected", level: resolution.level });
         pushToast(`Thinking level set to ${resolution.level}`);
       } else if (resolution.kind === "fallback_set_thinking") {
-        await selectThinkingLevel(resolution.level);
-        if (stateRef.current.generation === gen && stateRef.current.thinkingLevel === resolution.level) {
+        if (await selectThinkingLevel(resolution.level)) {
           pushToast(`Thinking level set to ${resolution.level}`);
         }
       }
@@ -1950,24 +1950,35 @@ export function usePiWorkspace() {
       if (stateRef.current.retryBanner) {
         const results = await Promise.allSettled([tauriApi.abort(gen), tauriApi.abortRetry(gen)]);
         const rejected = results.find((r): r is PromiseRejectedResult => r.status === "rejected");
-        if (rejected) notify(`Failed to abort turn: ${formatErrorMessage(rejected.reason)}`, "error");
+        if (rejected && stateRef.current.generation === gen) {
+          notify(`Failed to abort turn: ${formatErrorMessage(rejected.reason)}`, "error");
+        }
       } else {
         await tauriApi.abort(gen);
       }
     } catch (err: unknown) {
-      notify(`Failed to abort turn: ${formatErrorMessage(err)}`, "error");
+      if (stateRef.current.generation === gen) {
+        notify(`Failed to abort turn: ${formatErrorMessage(err)}`, "error");
+      }
     } finally {
-      if (!tauriApi.isDesktop()) dispatch({ type: "turn_aborted" });
+      if (!tauriApi.isDesktop() && stateRef.current.generation === gen) {
+        dispatch({ type: "turn_aborted" });
+      }
     }
   }, [notify]);
 
   const abortRetry = useCallback(async () => {
+    const gen = stateRef.current.generation;
     try {
-      await tauriApi.abortRetry(stateRef.current.generation);
+      await tauriApi.abortRetry(gen);
     } catch (err: unknown) {
-      notify(`Failed to cancel retry: ${formatErrorMessage(err)}`, "error");
+      if (stateRef.current.generation === gen) {
+        notify(`Failed to cancel retry: ${formatErrorMessage(err)}`, "error");
+      }
     } finally {
-      if (!tauriApi.isDesktop()) dispatch({ type: "turn_aborted" });
+      if (!tauriApi.isDesktop() && stateRef.current.generation === gen) {
+        dispatch({ type: "turn_aborted" });
+      }
     }
   }, [notify]);
 
