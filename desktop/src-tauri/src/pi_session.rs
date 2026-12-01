@@ -3219,14 +3219,15 @@ done
 
         // Table-driven MessageUpdate cases: nested deltas, thinking lifecycle, snake_case,
         // whitespace-only deltas, Anthropic content_block_delta, and flat compatibility keys.
-        let update_cases: &[(
-            &str,
-            Option<&str>,
-            Option<&str>,
-            Option<&str>,
-            Option<&str>,
-            Option<&str>,
-        )] = &[
+        type UpdateCase<'a> = (
+            &'a str,
+            Option<&'a str>,
+            Option<&'a str>,
+            Option<&'a str>,
+            Option<&'a str>,
+            Option<&'a str>,
+        );
+        let update_cases: &[UpdateCase<'_>] = &[
             (
                 r#"{"type":"message_update","message":{"id":"msg-42","role":"assistant"},"assistantMessageEvent":{"type":"thinking_delta","delta":"Checking imports"}}"#,
                 Some("msg-42"),
