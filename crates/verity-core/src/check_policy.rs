@@ -380,14 +380,10 @@ pub fn tlc_help_version(output: &str, exit_code: Option<i32>) -> Result<String, 
 }
 
 pub fn tlc_distinct_states(stdout: &str) -> Option<u64> {
-    stdout.lines().find_map(|line| {
-        line.split_once(" distinct states found")?
-            .0
-            .split_whitespace()
-            .last()?
-            .replace(',', "")
-            .parse()
-            .ok()
+    stdout.lines().rev().find_map(|line| {
+        let (_, after_generated) = line.split_once(" states generated, ")?;
+        let (distinct, _) = after_generated.split_once(" distinct states found")?;
+        distinct.trim().replace(',', "").parse().ok()
     })
 }
 
@@ -483,6 +479,9 @@ Model checking completed. No error has been found.
 ";
         assert!(validate_tlc(ok_stdout, true).is_ok());
         assert!(validate_tlc(ok_stdout, false).is_err());
+        let progress_stdout = "Progress(0) at 2026-01-01 00:00:00: 0 states generated, 0 distinct states found\n10 states generated, 5 distinct states found\nModel checking completed. No error has been found.\n";
+        assert_eq!(tlc_distinct_states(progress_stdout), Some(5));
+        assert!(validate_tlc(progress_stdout, true).is_ok());
         assert!(validate_tlc(
             "0 distinct states found
 Model checking completed. No error has been found.",
