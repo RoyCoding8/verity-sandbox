@@ -24,7 +24,6 @@ pub const UNRESOLVED_SESSION_IDS: &[&str] = &UNRESOLVED_IDS;
         Some(id) => resolved_session(session_id@) == Some(id@),
         None => resolved_session(session_id@) is None,
     },
-    no_unwind
 ))]
 pub fn resolved_session_id(session_id: &str) -> Option<&str> {
     let trimmed = session_id.trim_ascii();

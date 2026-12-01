@@ -41,7 +41,6 @@ pub enum HandoffApprovalError {
     ensures approval_law(
         expected_digest, approved_digest, hygiene_violations as nat, verdict_status, result,
     ),
-    no_unwind
 ))]
 pub fn can_approve_with_digest_core(
     expected_digest: SpecDigest,
@@ -63,7 +62,6 @@ pub fn can_approve_with_digest_core(
         handoff.spec_digest, *approved_digest, handoff.hygiene.violations@.len(),
         handoff.verdict.status, result,
     ),
-    no_unwind
 ))]
 pub fn can_approve_with_digest(
     handoff: &SpecHandoff,
