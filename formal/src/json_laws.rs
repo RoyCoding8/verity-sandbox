@@ -1,6 +1,5 @@
 // Kani formal verification harnesses for json_laws.
 
-#[cfg(kani)]
 use verity_core::json::{
     classify_json_escape, classify_json_number, decode_utf16_surrogate_pair, parse_hex4_bytes,
     validate_json_number_bytes, JsonEscape, JsonNumberKind,
@@ -8,7 +7,6 @@ use verity_core::json::{
 
 /// Law: UTF-16 surrogate pair decoding and 4-byte hex parsing are total,
 /// panic-free, and exact for all 16-bit code units and 4-byte inputs.
-#[cfg(kani)]
 #[kani::proof]
 pub fn prove_utf16_surrogate_pair_and_hex4_laws() {
     let hi: u16 = kani::any();
@@ -69,12 +67,10 @@ pub fn prove_utf16_surrogate_pair_and_hex4_laws() {
     kani::cover!(parsed.is_none(), "hex4_invalid");
 }
 
-#[cfg(kani)]
 fn decimal_digits(bytes: &[u8]) -> bool {
     !bytes.is_empty() && bytes.iter().all(u8::is_ascii_digit)
 }
 
-#[cfg(kani)]
 fn json_number_grammar(bytes: &[u8]) -> bool {
     let mut exponent_parts = bytes.splitn(2, |&byte| matches!(byte, b'e' | b'E'));
     let mantissa = exponent_parts.next().unwrap_or_default();
@@ -103,7 +99,6 @@ fn json_number_grammar(bytes: &[u8]) -> bool {
 }
 
 /// Exact RFC 8259 number syntax over all byte slices of length zero to eight.
-#[cfg(kani)]
 #[kani::proof]
 #[kani::unwind(10)]
 pub fn prove_json_number_syntax_laws() {
@@ -129,7 +124,6 @@ pub fn prove_json_number_syntax_laws() {
 /// Law: JSON number serialization classification never emits non-finite floats
 /// (all NaN/+Inf/-Inf bit patterns map to `NonFinite`), and string escape
 /// classification never passes through control chars (< 0x20), `"`, or `\`.
-#[cfg(kani)]
 #[kani::proof]
 #[kani::unwind(6)]
 pub fn prove_json_number_serialization_and_escape_laws() {

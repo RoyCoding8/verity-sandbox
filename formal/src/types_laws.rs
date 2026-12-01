@@ -1,12 +1,10 @@
 //! Formal verification of Verity core branded types (`TaskId`, `CommitOid`, `RelPath`, `SpecDigest`).
 
-#[cfg(kani)]
 use verity_core::types::{
     validate_commit_oid_bytes, validate_rel_path_bytes, validate_spec_digest_bytes,
     validate_task_id_bytes, TypeError,
 };
 
-#[cfg(kani)]
 fn spec_eq_ascii_ci(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
@@ -21,7 +19,6 @@ fn spec_eq_ascii_ci(a: &[u8], b: &[u8]) -> bool {
     true
 }
 
-#[cfg(kani)]
 fn spec_is_windows_reserved(seg: &[u8]) -> bool {
     let mut stem_len = 0;
     while stem_len < seg.len() && seg[stem_len] != b'.' {
@@ -46,7 +43,6 @@ fn spec_is_windows_reserved(seg: &[u8]) -> bool {
     }
 }
 
-#[cfg(kani)]
 #[kani::proof]
 #[kani::unwind(66)]
 pub fn prove_task_id_and_hex_digest_laws() {
@@ -177,7 +173,6 @@ pub fn prove_task_id_and_hex_digest_laws() {
     kani::cover!(digest_res.is_err(), "spec_digest_invalid_char_reachable");
 }
 
-#[cfg(kani)]
 #[kani::proof]
 #[kani::unwind(11)]
 pub fn prove_rel_path_traversal_and_windows_laws() {

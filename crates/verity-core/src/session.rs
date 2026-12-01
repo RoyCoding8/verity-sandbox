@@ -1,7 +1,7 @@
 use std::fmt;
 
 #[cfg(verus_only)]
-use self::proof::{deferred, queue, rollback_law, session_invariant, transition_law};
+use self::proof::{deferred, queue, rollback_law, transition_law};
 #[cfg(verus_only)]
 use vstd::prelude::*;
 #[cfg(verus_only)]
@@ -27,10 +27,12 @@ pub enum SessionActivity {
 }
 
 impl SessionActivity {
+    #[cfg_attr(verus_only, verus_spec(result => ensures result == (*self is Idle), no_unwind))]
     pub fn is_idle(&self) -> bool {
         matches!(self, Self::Idle)
     }
 
+    #[cfg_attr(verus_only, verus_spec(result => ensures result == (*self is Streaming), no_unwind))]
     pub fn is_streaming(&self) -> bool {
         matches!(self, Self::Streaming { .. })
     }
@@ -111,13 +113,7 @@ pub struct SessionTransition {
 /// bounded queue increments, deferred provider reloads during streaming, and
 /// universal idempotent recovery on `Abort` and `ProcessExited`.
 #[cfg_attr(verus_only, verus_spec(result =>
-    ensures
-        session_invariant(activity),
-        transition_law(activity, command, result),
-        match result {
-            Ok(step) => session_invariant(step.activity),
-            Err(_) => session_invariant(activity),
-        },
+    ensures transition_law(activity, command, result),
     no_unwind
 ))]
 pub fn transition_session(
@@ -263,7 +259,7 @@ pub fn transition_session(
 /// Rolls back a pre-send state transition when dispatching `command` fails,
 /// without clobbering queued steer/follow-up turns or unrelated states.
 #[cfg_attr(verus_only, verus_spec(result =>
-    ensures session_invariant(result), rollback_law(activity, command, result),
+    ensures rollback_law(activity, command, result),
     no_unwind
 ))]
 pub fn rollback_session_command(

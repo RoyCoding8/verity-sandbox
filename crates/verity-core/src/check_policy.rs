@@ -189,81 +189,29 @@ pub fn parse_libtest(
     Ok((observed.len() - skipped, failed, skipped))
 }
 
-fn find_byte(bytes: &[u8], needle: u8, start: usize) -> Option<usize> {
-    let mut i = start;
-    while i < bytes.len() {
-        if bytes[i] == needle {
-            return Some(i);
-        }
-        i += 1;
-    }
-    None
-}
-
-fn find_line_with_prefix<'a>(stdout: &'a str, prefix: &str) -> Option<&'a str> {
-    let bytes = stdout.as_bytes();
-    let len = bytes.len();
-    let mut start = 0usize;
-    while start <= len {
-        let end = find_byte(bytes, b'\n', start).unwrap_or(len);
-        let line_end = if end > start && bytes[end - 1] == b'\r' {
-            end - 1
-        } else {
-            end
-        };
-        let line = &stdout[start..line_end];
-        if line.starts_with(prefix) {
-            return Some(line);
-        }
-        if end == len {
-            break;
-        }
-        start = end + 1;
-    }
-    None
-}
-
 pub fn validate_lean_axioms(
     stdout: &str,
     obligations: &[Obligation],
     allowed: &[String],
 ) -> Result<(), String> {
     for obligation in obligations {
-        let mut prefix = String::with_capacity(obligation.name.len() + 3);
-        prefix.push('\'');
-        prefix.push_str(&obligation.name);
-        prefix.push_str("' ");
-        let Some(line) = find_line_with_prefix(stdout, &prefix) else {
-            let mut msg = String::from("Lean did not report axioms for ");
-            msg.push_str(&obligation.name);
-            return Err(msg);
-        };
+        let prefix = format!("'{}' ", obligation.name);
+        let line = stdout
+            .lines()
+            .find(|line| line.starts_with(&prefix))
+            .ok_or_else(|| format!("Lean did not report axioms for {}", obligation.name))?;
         if line.contains("does not depend on any axioms") {
             continue;
         }
-        let line_bytes = line.as_bytes();
-        let open = find_byte(line_bytes, b'[', 0).ok_or("malformed Lean axiom report")?;
-        let close = find_byte(line_bytes, b']', open + 1).ok_or("malformed Lean axiom report")?;
-        let axioms = &line[open + 1..close];
-        let ax_bytes = axioms.as_bytes();
-        let mut start = 0usize;
-        while start <= ax_bytes.len() {
-            let end = find_byte(ax_bytes, b',', start).unwrap_or(ax_bytes.len());
-            let axiom = axioms[start..end].trim();
-            if !axiom.is_empty() {
-                if axiom == "sorryAx" {
-                    return Err("unauthorized Lean axiom sorryAx".into());
-                }
-                if !allowed.iter().any(|name| name == axiom) {
-                    let mut msg = String::from("unauthorized Lean axiom ");
-                    msg.push_str(axiom);
-                    return Err(msg);
-                }
+        let axioms = line
+            .split_once('[')
+            .and_then(|(_, rest)| rest.split_once(']'))
+            .map(|(inner, _)| inner)
+            .ok_or("malformed Lean axiom report")?;
+        for axiom in axioms.split(',').map(str::trim).filter(|a| !a.is_empty()) {
+            if axiom == "sorryAx" || !allowed.iter().any(|name| name == axiom) {
+                return Err(format!("unauthorized Lean axiom {axiom}"));
             }
-            if end == ax_bytes.len() {
-                break;
-            }
-            start = end + 1;
         }
     }
     Ok(())
@@ -431,27 +379,26 @@ pub fn tlc_help_version(output: &str, exit_code: Option<i32>) -> Result<String, 
     }
 }
 
+pub fn tlc_distinct_states(stdout: &str) -> Option<u64> {
+    stdout.lines().find_map(|line| {
+        line.split_once(" distinct states found")?
+            .0
+            .split_whitespace()
+            .last()?
+            .replace(',', "")
+            .parse()
+            .ok()
+    })
+}
+
 pub fn validate_tlc(stdout: &str, success: bool) -> Result<(), String> {
     if !success
         || !stdout.contains("Model checking completed. No error has been found.")
-        || !stdout.lines().any(|line| {
-            line.split_once(" distinct states found")
-                .and_then(|(before, _)| before.split_whitespace().last())
-                .and_then(|count| count.replace(',', "").parse::<u64>().ok())
-                .is_some_and(|count| count > 0)
-        })
+        || !tlc_distinct_states(stdout).is_some_and(|count| count > 0)
     {
         return Err("TLC did not finish a nonempty exhaustive exploration".into());
     }
     Ok(())
-}
-
-pub fn tlc_distinct_states(stdout: &str) -> Option<u64> {
-    stdout.lines().find_map(|line| {
-        let (_, counts) = line.split_once(" states generated, ")?;
-        let (distinct, _) = counts.split_once(" distinct states found")?;
-        distinct.replace(',', "").parse().ok()
-    })
 }
 
 #[cfg(test)]

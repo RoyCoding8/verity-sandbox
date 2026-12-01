@@ -80,6 +80,10 @@ pub fn validate_task_id_bytes(bytes: &[u8]) -> Result<(), TypeError> {
     Ok(())
 }
 
+fn is_lower_hex(b: u8) -> bool {
+    matches!(b, b'0'..=b'9' | b'a'..=b'f')
+}
+
 /// Pure, allocation-free byte validator for 40-char SHA-1 or 64-char SHA-256 lowercase hex OIDs.
 pub fn validate_commit_oid_bytes(bytes: &[u8]) -> Result<(), TypeError> {
     let len = bytes.len();
@@ -88,7 +92,7 @@ pub fn validate_commit_oid_bytes(bytes: &[u8]) -> Result<(), TypeError> {
     }
     let mut i = 0;
     while i < len {
-        if !matches!(bytes[i], b'0'..=b'9' | b'a'..=b'f') {
+        if !is_lower_hex(bytes[i]) {
             return Err(TypeError::InvalidCommitOid);
         }
         i += 1;
@@ -103,7 +107,7 @@ pub fn validate_spec_digest_bytes(bytes: &[u8]) -> Result<(), TypeError> {
     }
     let mut i = 0;
     while i < 64 {
-        if !matches!(bytes[i], b'0'..=b'9' | b'a'..=b'f') {
+        if !is_lower_hex(bytes[i]) {
             return Err(TypeError::InvalidSpecDigest);
         }
         i += 1;
@@ -119,20 +123,6 @@ fn hex_nibble(b: u8) -> u8 {
     }
 }
 
-fn eq_ascii_ci(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut i = 0;
-    while i < a.len() {
-        if a[i].to_ascii_uppercase() != b[i] {
-            return false;
-        }
-        i += 1;
-    }
-    true
-}
-
 fn is_windows_reserved_bytes(segment: &[u8]) -> bool {
     let mut stem_len = 0;
     while stem_len < segment.len() && segment[stem_len] != b'.' {
@@ -143,17 +133,17 @@ fn is_windows_reserved_bytes(segment: &[u8]) -> bool {
     }
     let stem = &segment[..stem_len];
     if stem.len() == 3 {
-        eq_ascii_ci(stem, b"CON")
-            || eq_ascii_ci(stem, b"PRN")
-            || eq_ascii_ci(stem, b"AUX")
-            || eq_ascii_ci(stem, b"NUL")
+        stem.eq_ignore_ascii_case(b"CON")
+            || stem.eq_ignore_ascii_case(b"PRN")
+            || stem.eq_ignore_ascii_case(b"AUX")
+            || stem.eq_ignore_ascii_case(b"NUL")
     } else if stem.len() == 4 || stem.len() == 5 {
         matches!(&stem[3..], [b'1'..=b'9'] | [0xc2, 0xb2 | 0xb3 | 0xb9])
-            && (eq_ascii_ci(&stem[..3], b"COM") || eq_ascii_ci(&stem[..3], b"LPT"))
+            && (stem[..3].eq_ignore_ascii_case(b"COM") || stem[..3].eq_ignore_ascii_case(b"LPT"))
     } else if stem.len() == 6 {
-        eq_ascii_ci(stem, b"CONIN$")
+        stem.eq_ignore_ascii_case(b"CONIN$")
     } else if stem.len() == 7 {
-        eq_ascii_ci(stem, b"CONOUT$")
+        stem.eq_ignore_ascii_case(b"CONOUT$")
     } else {
         false
     }

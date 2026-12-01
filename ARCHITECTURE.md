@@ -32,11 +32,11 @@ flowchart LR
 
 | Path | Contents |
 | :--- | :--- |
-| [`crates/verity-core`](crates/verity-core) | Zero-IO Rust domain types, Pi session transitions and wire parsing, provider URL validation, write-scope rules with a co-located Verus proof in [`crates/verity-core/src/scope/proof.rs`](crates/verity-core/src/scope/proof.rs), Kani verdict classification, and JSON parsing. |
+| [`crates/verity-core`](crates/verity-core) | Zero-IO Rust domain types, Pi session transitions and wire parsing, provider URL validation, write-scope rules, approval/handoff/restore policies, and co-located Verus proofs (`scope`, `session`, `delegation`, `handoff`, `restore_policy`, `git_parse`, `verdict`), plus Kani verdict classification and JSON parsing. |
 | [`crates/verity-runtime`](crates/verity-runtime) | Native workers and checker processes, automatic Git worktrees, committed-candidate scope checks, test and formal adapters, durable results, and explicit cleanup. The trusted Pi bootstrap guards edit and write operations. |
 | [`crates/verity-cli`](crates/verity-cli) | Headless delegation, result inspection, cleanup, and historical formal approval commands, plus the local STDIO JSON-RPC 2.0 MCP server. |
 | [`desktop/`](desktop) | Tauri v2 Rust backend (`desktop/src-tauri/`) and Material Design 3 React 19 frontend (`desktop/ui/`). |
-| [`formal/`](formal) | Kani proof harnesses for `verity-core` (`formal/src/`) and TLA+ models plus trace replay scripts for approval and desktop checkpoint restore (`formal/tla/`). |
+| [`formal/`](formal) | Kani proof harnesses for `verity-core` (`formal/src/`) and TLA+ models plus trace replay scripts for approval, desktop checkpoint restore, and desktop session protocol (`formal/tla/`). |
 
 ## Write task lifecycle and merge approval
 
@@ -152,7 +152,7 @@ The hygiene scanners reject recognized admissions and bypasses. A worker comment
 
 Project proof CI verifies Verity's own codebase independently of the app checkers that run on user write tasks. Verity's verification suite has three layers:
 
-1. **Formal verification.** Kani `0.68.0` harnesses in [`formal/src/`](formal/src) check bounded properties for path validation, Pi session transitions, verifier verdicts, provider URLs, restore paths, and JSON. A Verus proof in [`crates/verity-core/src/scope/proof.rs`](crates/verity-core/src/scope/proof.rs) verifies the shared Rust scope decision across all supported input lengths, assuming stable, non-unwinding `AsRef` path views as specified in that proof. CI checks reachability and finite-domain inductiveness for approval, desktop restore, and the desktop session protocol. Path-filtered jobs on pull requests replay recorded Git approval and native restore traces. Restore also checks synthetic restart traces. The [verification obligations](docs/verification/obligations.md) document the scope of each check.
+1. **Formal verification.** Co-located Verus proofs in [`crates/verity-core/src/`](crates/verity-core/src) verify core decisions unboundedly with `no_unwind` across write scope (`scope`), Pi session transitions and rollback (`session`), delegation outcome resolution (`delegation`), handoff/approval gates (`handoff`, `verdict`), merge decisions (`git_parse`), and restore checkpoint selection/classification (`restore_policy`). Kani `0.68.0` harnesses in [`formal/src/`](formal/src) check bounded bit-level, byte-slice, and scalar properties for path/ID validation, Kani verdict classification and export summary gating, provider URLs, restore path overlap, attachment metadata, extension UI deadlines, MCP/Pi wire checks, and JSON number/escape/surrogate helpers. CI checks reachability and finite-domain inductiveness for approval (`Competing.cfg`, `RepeatTask.cfg`, and single-attempt projection `ApprovalInduction.tla`), desktop restore (including `RestoreJournal.tla`), and the desktop session protocol (including connected-state child exit and dialog liveness). Path-filtered jobs on pull requests replay recorded Git approval and native restore traces. The [verification obligations](docs/verification/obligations.md) document the scope of each check.
 2. **Runtime and desktop backend tests.** Tests in [`crates/verity-runtime/tests/`](crates/verity-runtime/tests) and [`desktop/src-tauri/`](desktop/src-tauri) exercise real Git worktrees and `merge-tree`, native worker lifecycle and dedicated editing restrictions, handoff digests, Kani and Lean export parsing, targeted snapshot restore and redo, and Pi JSONL commands.
 3. **Frontend and Pi extension tests.** Tests in [`desktop/ui/src/verify/`](desktop/ui/src/verify) check the TypeScript event parser and store laws, render approval and merge views, and exercise the bundled Pi extension offline.
 
@@ -184,7 +184,7 @@ Run the Kani `0.68.0` proofs in `formal/`:
 npm run formal
 ```
 
-The workflows in [`.github/workflows/formal.yml`](.github/workflows/formal.yml), [`.github/workflows/desktop.yml`](.github/workflows/desktop.yml), and [`.github/workflows/tests.yml`](.github/workflows/tests.yml) run Verus on the shared scope policy, live Linux Kani, Lean, Verus, and TLC adapter checks, and the approval, restore, and session TLA+ models. Native harness jobs exercise Pi delegation, supported test runners, cancellation, and worktree retention on Linux, Windows, and macOS. To install TLC locally with Java available, run `bash formal/tla/install-tool.sh /tmp/tla2tools.jar`.
+The workflows in [`.github/workflows/formal.yml`](.github/workflows/formal.yml), [`.github/workflows/desktop.yml`](.github/workflows/desktop.yml), and [`.github/workflows/tests.yml`](.github/workflows/tests.yml) run Verus on `verity-core` proofs, live Linux Kani, Lean, Verus, and TLC adapter checks, and the approval, restore, and session TLA+ models. Native harness jobs exercise Pi delegation, supported test runners, cancellation, and worktree retention on Linux, Windows, and macOS. To install TLC locally with Java available, run `bash formal/tla/install-tool.sh /tmp/tla2tools.jar`.
 
 ### Validate a local branch on GitHub
 

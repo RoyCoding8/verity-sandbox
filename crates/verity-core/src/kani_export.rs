@@ -1,6 +1,5 @@
 use crate::hygiene::{
-    find_rust_raw_string_end, find_rust_string_end, is_ident_byte, match_rust_char_literal,
-    match_rust_raw_string_start, parse_rust_string_literal, skip_ws, starts_with_ident,
+    is_ident_byte, parse_rust_string_literal, skip_rust_literal, skip_ws, starts_with_ident,
     strip_rust_source,
 };
 use crate::json::{parse_json, JsonValue};
@@ -42,16 +41,8 @@ fn extract_cover_label(source: &str, open_pos: usize) -> (Option<String>, usize)
     let mut after_first_comma: Option<usize> = None;
 
     while i < len && depth > 0 {
-        if let Some((content_start, hashes)) = match_rust_raw_string_start(bytes, i) {
-            i = find_rust_raw_string_end(bytes, content_start, hashes).unwrap_or(len);
-            continue;
-        }
-        if bytes[i] == b'"' {
-            i = find_rust_string_end(bytes, i);
-            continue;
-        }
-        if let Some(after_char) = match_rust_char_literal(bytes, i) {
-            i = after_char;
+        if let Some(next_i) = skip_rust_literal(bytes, i) {
+            i = next_i;
             continue;
         }
 
@@ -118,16 +109,8 @@ pub fn discover_kani_proofs(files: &[(RelPath, String)]) -> Vec<KaniProofTarget>
 
         while i < len {
             // Skip literals so strings containing `#[kani::proof]` or `kani::cover!` never match.
-            if let Some((content_start, hashes)) = match_rust_raw_string_start(bytes, i) {
-                i = find_rust_raw_string_end(bytes, content_start, hashes).unwrap_or(len);
-                continue;
-            }
-            if bytes[i] == b'"' {
-                i = find_rust_string_end(bytes, i);
-                continue;
-            }
-            if let Some(after_char) = match_rust_char_literal(bytes, i) {
-                i = after_char;
+            if let Some(next_i) = skip_rust_literal(bytes, i) {
+                i = next_i;
                 continue;
             }
 
@@ -137,16 +120,8 @@ pub fn discover_kani_proofs(files: &[(RelPath, String)]) -> Vec<KaniProofTarget>
                 let mut j = attr_start;
                 let mut depth = 1usize;
                 while j < len && depth > 0 {
-                    if let Some((cs, h)) = match_rust_raw_string_start(bytes, j) {
-                        j = find_rust_raw_string_end(bytes, cs, h).unwrap_or(len);
-                        continue;
-                    }
-                    if bytes[j] == b'"' {
-                        j = find_rust_string_end(bytes, j);
-                        continue;
-                    }
-                    if let Some(ac) = match_rust_char_literal(bytes, j) {
-                        j = ac;
+                    if let Some(next_j) = skip_rust_literal(bytes, j) {
+                        j = next_j;
                         continue;
                     }
                     match bytes[j] {

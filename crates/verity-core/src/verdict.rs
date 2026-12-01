@@ -414,7 +414,7 @@ pub fn classify_kani_report(report: &KaniReport, expected_probes: &[&str]) -> Ch
     }
 }
 
-/// Allocation-free core approval gate verified directly by Kani.
+/// Allocation-free core approval gate verified directly by Verus.
 #[cfg_attr(verus_only, verus_spec(result =>
     ensures result == if hygiene_violations != 0 {
         Err(GateError::HygieneFailed(hygiene_violations))

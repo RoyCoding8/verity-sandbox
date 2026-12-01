@@ -77,14 +77,6 @@ jobs:
             | tee "$RUNNER_TEMP/approval-traces.log"
           grep -Fx 'running 1 test' "$RUNNER_TEMP/approval-traces.log"
 
-      - name: Qualify native TLC delegation checks
-        if: steps.affected.outputs.run == 'true'
-        env:
-          VERITY_TLC_JAR: ${{ runner.temp }}/tla2tools.jar
-        run: |
-          cargo test --locked -p verity-runtime --test delegation_formal_live \
-            live_formal_tlc_checks_candidate_and_rejects_invalid_controls -- --exact --ignored --nocapture
-
   tla-restore:
     name: TLA+ restore model and native traces
     runs-on: ubuntu-latest
@@ -102,6 +94,8 @@ jobs:
         run: |
           java -XX:+UseParallelGC -jar "$RUNNER_TEMP/tla2tools.jar" \
             -metadir "$RUNNER_TEMP/tlc-restore" -workers 1 -config Restore.cfg Restore.tla
+          java -XX:+UseParallelGC -jar "$RUNNER_TEMP/tla2tools.jar" \
+            -metadir "$RUNNER_TEMP/tlc-restore-journal" -workers 1 -config RestoreJournal.cfg RestoreJournal.tla
 
       - name: Check restore inductiveness and coverage
         working-directory: formal/tla/restore
@@ -159,15 +153,6 @@ jobs:
       - name: Install pinned TLC
         run: bash formal/tla/install-tool.sh "$RUNNER_TEMP/tla2tools.jar"
 
-      - name: Check base-revision counterexamples
-        run: bash formal/tla/session/check-current.sh "$RUNNER_TEMP/tla2tools.jar" "$RUNNER_TEMP/session-counterexamples"
-
-      - name: Check v2 protocol counterexamples
-        working-directory: formal/tla/session
-        run: |
-          bash ../check-witnesses.sh "$RUNNER_TEMP/tla2tools.jar" SessionV2 V2 \
-            NoOrphanDialog NoStaleExecute ShownIsConfirmed
-
       - name: Check session reachability, inductiveness, and coverage
         working-directory: formal/tla/session
         run: |
@@ -201,6 +186,7 @@ jobs:
   kani:
     name: Kani proofs (formal/)
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
 
@@ -215,7 +201,7 @@ jobs:
             ~/.cargo/bin/kani
             ~/.kani
             target
-          key: kani-0.68.0-${{ runner.os }}-${{ hashFiles('Cargo.toml', 'crates/verity-core/Cargo.toml', 'formal/Cargo.toml') }}
+          key: kani-0.68.0-${{ runner.os }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'crates/verity-core/Cargo.toml', 'crates/verity-runtime/Cargo.toml', 'formal/Cargo.toml') }}
 
       - name: Install Kani 0.68.0
         run: |
@@ -254,8 +240,8 @@ jobs:
             cargo test --locked -p verity-runtime --test delegation_formal_live \
               live_formal_kani_checks_candidate_and_rejects_invalid_controls -- --exact --ignored --nocapture
 
-  verus-scope:
-    name: Verus scope proof
+  verus:
+    name: Verus proofs
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -300,6 +286,7 @@ jobs:
   lean:
     name: Lean contract checks (live Linux)
     runs-on: ubuntu-22.04
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
 

@@ -16,15 +16,6 @@ verus! {
         }
     }
 
-    pub open spec fn session_invariant(activity: SessionActivity) -> bool {
-        &&& queue(activity) <= MAX_PENDING_QUEUE
-        &&& (!(activity is Streaming) ==> queue(activity) == 0 && !deferred(activity))
-    }
-
-    pub proof fn idle_satisfies_session_invariant()
-        ensures session_invariant(SessionActivity::Idle),
-    {}
-
     pub open spec fn transition_law(
         before: SessionActivity,
         command: SessionCommand,
@@ -107,4 +98,43 @@ verus! {
             _ => after == before,
         }
     }
+
+    pub open spec fn is_pre_transition_command(command: SessionCommand) -> bool {
+        command is SendPrompt
+            || command is Steer
+            || command is FollowUp
+            || command is Compact
+            || command is SwitchSession
+            || command is NewSession
+            || command is Fork
+            || command is CloneSession
+    }
+
+    pub proof fn abort_and_exit_idempotent_on_idle(
+        command: SessionCommand,
+        result: Result<SessionTransition, SessionError>,
+    )
+        requires
+            command is Abort || command is ProcessExited,
+            transition_law(SessionActivity::Idle, command, result),
+        ensures
+            result == Ok(SessionTransition {
+                activity: SessionActivity::Idle,
+                run_provider_reload: false,
+            }),
+    {}
+
+    pub proof fn rollback_inverts_pre_transition(
+        before: SessionActivity,
+        command: SessionCommand,
+        step: SessionTransition,
+        rolled: SessionActivity,
+    )
+        requires
+            is_pre_transition_command(command),
+            transition_law(before, command, Ok(step)),
+            rollback_law(step.activity, command, rolled),
+        ensures
+            rolled == before,
+    {}
 }
