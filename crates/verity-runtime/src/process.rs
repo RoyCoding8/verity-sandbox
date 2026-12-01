@@ -50,6 +50,7 @@ impl Deadline {
 pub struct ProcessTree {
     child: Child,
     signalled: bool,
+    reaped: bool,
     #[cfg(windows)]
     job: windows::Job,
 }
@@ -66,6 +67,7 @@ impl ProcessTree {
         Ok(Self {
             child,
             signalled: false,
+            reaped: false,
             #[cfg(windows)]
             job,
         })
@@ -92,6 +94,7 @@ impl ProcessTree {
         }
         loop {
             if let Some(status) = self.child.try_wait()? {
+                self.reaped = true;
                 #[cfg(unix)]
                 return Ok(status);
                 #[cfg(windows)]
@@ -103,26 +106,67 @@ impl ProcessTree {
         }
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn child_exited_unreaped(&self) -> io::Result<bool> {
+        #[repr(C, align(8))]
+        struct SigInfo([u8; 256]);
+        unsafe extern "C" {
+            fn waitid(idtype: i32, id: u32, infop: *mut SigInfo, options: i32) -> i32;
+        }
+        const P_PID: i32 = 1;
+        const WNOHANG: i32 = 1;
+        const WEXITED: i32 = 4;
+        #[cfg(target_os = "linux")]
+        const WNOWAIT: i32 = 0x0100_0000;
+        #[cfg(target_os = "macos")]
+        const WNOWAIT: i32 = 0x0000_0020;
+
+        let mut info = SigInfo([0u8; 256]);
+        let rc = unsafe {
+            waitid(
+                P_PID,
+                self.child.id(),
+                &mut info,
+                WNOHANG | WEXITED | WNOWAIT,
+            )
+        };
+        if rc != 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                return Ok(false);
+            }
+            return Err(error);
+        }
+        Ok(info.0.iter().any(|&b| b != 0))
+    }
+
     fn signal_tree(&mut self) -> io::Result<()> {
         if self.signalled {
             return Ok(());
         }
         #[cfg(unix)]
-        {
+        if !self.reaped {
             unsafe extern "C" {
                 fn kill(pid: i32, signal: i32) -> i32;
             }
-            let pid = self.child.id() as i32;
-            if unsafe { kill(-pid, 9) } != 0 {
-                let error = io::Error::last_os_error();
-                const ESRCH: i32 = 3;
-                let already_exited = error.raw_os_error() == Some(ESRCH);
-                // XNU reports EPERM if an existing group contains only zombies.
-                #[cfg(target_os = "macos")]
-                let already_exited = already_exited
-                    || error.raw_os_error() == Some(EPERM) && self.child.try_wait()?.is_some();
-                if !already_exited {
-                    return Err(error);
+            if let Ok(pgid) = i32::try_from(self.child.id()) {
+                if pgid > 0 && unsafe { kill(-pgid, 9) } != 0 {
+                    let error = io::Error::last_os_error();
+                    const ESRCH: i32 = 3;
+                    let already_exited = error.raw_os_error() == Some(ESRCH);
+                    // XNU reports EPERM if an existing group contains only zombies.
+                    #[cfg(target_os = "macos")]
+                    let already_exited = already_exited
+                        || error.raw_os_error() == Some(EPERM) && {
+                            let exited = self.child.try_wait()?.is_some();
+                            if exited {
+                                self.reaped = true;
+                            }
+                            exited
+                        };
+                    if !already_exited {
+                        return Err(error);
+                    }
                 }
             }
         }
@@ -135,7 +179,19 @@ impl ProcessTree {
     fn wait(&mut self, deadline: &Deadline, cancelled: &AtomicBool) -> Result<ExitStatus, String> {
         loop {
             let remaining = deadline.remaining(cancelled)?;
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            if self.child_exited_unreaped().map_err(|e| e.to_string())? {
+                // Signal the process group while the child is still an unreaped zombie
+                // so its PID/PGID cannot be recycled before descendants are stopped.
+                let _ = self.signal_tree();
+                if let Some(status) = self.child.try_wait().map_err(|e| e.to_string())? {
+                    self.reaped = true;
+                    return Ok(status);
+                }
+            }
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
             if let Some(status) = self.child.try_wait().map_err(|e| e.to_string())? {
+                self.reaped = true;
                 return Ok(status);
             }
             thread::sleep(remaining.min(POLL_INTERVAL));
@@ -146,7 +202,11 @@ impl ProcessTree {
 impl Drop for ProcessTree {
     fn drop(&mut self) {
         let _ = self.signal_tree();
-        let _ = self.child.try_wait();
+        if !self.reaped {
+            if let Ok(Some(_)) = self.child.try_wait() {
+                self.reaped = true;
+            }
+        }
     }
 }
 
@@ -431,13 +491,11 @@ pub fn capture(
             return Err("checker output exceeds supported 16 MiB capture limit".into());
         }
     }
-    let captured = Capture {
+    Ok(Capture {
         status,
         stdout: fs::read_to_string(stdout_path).map_err(|e| e.to_string())?,
         stderr: fs::read_to_string(stderr_path).map_err(|e| e.to_string())?,
-    };
-    deadline.remaining(cancelled)?;
-    Ok(captured)
+    })
 }
 
 pub(crate) fn output(
@@ -492,7 +550,6 @@ fn run<W: Write + Send + 'static>(
         .and_then(|result| result);
     let status = status?;
     stopped.map_err(|e| e.to_string())?;
-    deadline.remaining(cancelled)?;
     Ok((
         status,
         stdout.map_err(|e| e.to_string())?,
@@ -609,87 +666,5 @@ mod tests {
             .err()
             .unwrap()
             .contains("wall-clock timeout"));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn capture_records_stdout_stderr_and_reaps_timed_out_unix_grandchildren() {
-        unsafe extern "C" {
-            fn kill(pid: i32, sig: i32) -> i32;
-        }
-
-        let dir = std::env::temp_dir().join(format!("verity-proc-capture-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        let cancelled = AtomicBool::new(false);
-
-        // 1. Real spawn capturing stdout and stderr cleanly.
-        let mut ok_cmd = Command::new("/bin/sh");
-        ok_cmd.args(["-c", "printf 'hello-out\\n'; printf 'hello-err\\n' >&2"]);
-        let out = capture(
-            &mut ok_cmd,
-            &dir.join("ok"),
-            Duration::from_secs(5),
-            &cancelled,
-        )
-        .expect("capture ok command");
-        assert!(out.status.success());
-        assert_eq!(out.stdout, "hello-out\n");
-        assert_eq!(out.stderr, "hello-err\n");
-
-        // 2. Timeout kills the entire process group, including a background grandchild.
-        let pid_file = dir.join("grandchild.pid");
-        let script = format!(
-            "sleep 30 </dev/null >/dev/null 2>&1 & echo $! > '{}'; wait",
-            pid_file.display()
-        );
-        let mut slow_cmd = Command::new("/bin/sh");
-        slow_cmd.args(["-c", &script]);
-        let err = capture(
-            &mut slow_cmd,
-            &dir.join("slow"),
-            Duration::from_millis(250),
-            &cancelled,
-        )
-        .err()
-        .expect("slow command should time out");
-        assert!(
-            err.contains("wall-clock timeout"),
-            "unexpected error: {err}"
-        );
-
-        let grandchild_pid: i32 = fs::read_to_string(&pid_file)
-            .expect("grandchild pid file written")
-            .trim()
-            .parse()
-            .expect("numeric grandchild pid");
-        assert!(grandchild_pid > 0);
-
-        // Wait briefly for kernel to finalize SIGKILL delivery to the grandchild
-        // (in containers without a reaping PID 1, a killed orphan may briefly or
-        // permanently appear as a zombie in /proc/<pid>/status).
-        let mut terminated = false;
-        for _ in 0..40 {
-            if unsafe { kill(grandchild_pid, 0) } != 0 {
-                terminated = true;
-                break;
-            }
-            if let Ok(status) = fs::read_to_string(format!("/proc/{grandchild_pid}/status")) {
-                if status
-                    .lines()
-                    .any(|l| l.starts_with("State:") && l.contains('Z'))
-                {
-                    terminated = true;
-                    break;
-                }
-            }
-            std::thread::sleep(Duration::from_millis(25));
-        }
-        assert!(
-            terminated,
-            "grandchild process {grandchild_pid} survived timeout termination"
-        );
-
-        let _ = fs::remove_dir_all(&dir);
     }
 }

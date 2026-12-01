@@ -1,9 +1,8 @@
+mod common;
+
+use common::{init_git_repo, TempDir};
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::atomic::AtomicBool;
-use std::time::Duration;
-use verity_core::delegation::Execution;
+use std::path::Path;
 use verity_core::{CheckerVerdict, CommitOid, RelPath, TaskId, VerdictStatus, VerifierKind};
 use verity_runtime::git::{
     commit_tree, commit_worktree_changes, create_worktree, read_ref, remove_worktree, run_git,
@@ -14,158 +13,21 @@ use verity_runtime::orchestrator::{
     approve_and_merge, handoff_path_for, handoff_to_json, worktree_path_for, MergeResult,
     OrchestratorError, PersistedHandoff,
 };
-use verity_runtime::pi_rpc::{run_selected_pi_prompt, PiRpcConfig, PiRpcError};
 
-fn temp_dir(label: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("verity_p3_{}_{}", label, std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
-    dir
-}
-
-fn init_git_repo(dir: &Path) {
-    assert!(Command::new("git")
-        .current_dir(dir)
-        .args(["init", "-b", "main"])
-        .status()
-        .unwrap()
-        .success());
-    assert!(Command::new("git")
-        .current_dir(dir)
-        .args(["config", "user.name", "Test"])
-        .status()
-        .unwrap()
-        .success());
-    assert!(Command::new("git")
-        .current_dir(dir)
-        .args(["config", "user.email", "test@local"])
-        .status()
-        .unwrap()
-        .success());
-    fs::create_dir_all(dir.join("src")).unwrap();
-    fs::write(dir.join("src/lib.rs"), "pub fn base() -> u32 { 0 }\n").unwrap();
-    fs::write(dir.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
-    assert!(Command::new("git")
-        .current_dir(dir)
-        .args(["add", "-A"])
-        .status()
-        .unwrap()
-        .success());
-    assert!(Command::new("git")
-        .current_dir(dir)
-        .args(["commit", "-m", "initial"])
-        .status()
-        .unwrap()
-        .success());
-}
-
-#[test]
-fn pi_rpc_handles_jsonl_stream_and_enforces_tool_budget_and_timeout() {
-    let dir = temp_dir("pi_rpc");
-    let execution = Execution {
-        provider: "openai".into(),
-        model: "gpt-5".into(),
-        thinking: None,
-        timeout_secs: 5,
-        max_tool_calls: 5,
-    };
-    let cancelled = AtomicBool::new(false);
-    let handshake = r#"read -r m
-printf '{"type":"response","id":"verity-model","success":true}\n'
-read -r s
-printf '{"type":"response","id":"verity-state","success":true,"data":{"model":{"provider":"openai","id":"gpt-5"}}}\n'"#;
-
-    // 1. Happy path mock Pi RPC responder.
-    let ok_cfg = PiRpcConfig {
-        program: "sh".to_string(),
-        args: vec![
-            "-c".to_string(),
-            format!(
-                r#"{handshake}
-read line
-printf '{{"type":"message_update","delta":"Found 2 invariants."}}\n'
-printf '{{"type":"tool_call","name":"read"}}\n'
-printf '{{"type":"agent_settled"}}\n'"#
-            ),
+fn init_demo_repo(dir: &Path) {
+    init_git_repo(
+        dir,
+        &[
+            ("src/lib.rs", "pub fn base() -> u32 { 0 }\n"),
+            ("Cargo.toml", "[package]\nname = \"demo\"\n"),
         ],
-        cwd: dir.clone(),
-        timeout: Duration::from_secs(5),
-        max_tool_calls: 5,
-    };
-    let res = run_selected_pi_prompt(
-        &ok_cfg,
-        &execution,
-        &[],
-        "inspect src/",
-        &cancelled,
-        &dir.join("ok"),
-    )
-    .unwrap();
-    assert!(res.settled);
-    assert_eq!(res.tool_calls, 1);
-    assert_eq!(res.final_text, "Found 2 invariants.");
-
-    // 2. Tool call cap enforcement kills runaway worker.
-    let cap_cfg = PiRpcConfig {
-        program: "sh".to_string(),
-        args: vec![
-            "-c".to_string(),
-            format!(
-                r#"{handshake}
-read line
-printf '{{"type":"tool_call","name":"read"}}\n'
-printf '{{"type":"tool_call","name":"read"}}\n'
-printf '{{"type":"tool_call","name":"read"}}\n'"#
-            ),
-        ],
-        cwd: dir.clone(),
-        timeout: Duration::from_secs(5),
-        max_tool_calls: 2,
-    };
-    let err = run_selected_pi_prompt(
-        &cap_cfg,
-        &execution,
-        &[],
-        "loop",
-        &cancelled,
-        &dir.join("cap"),
-    )
-    .unwrap_err();
-    assert_eq!(
-        err,
-        PiRpcError::ToolCallBudgetExceeded { used: 3, limit: 2 }
+        "initial",
     );
-
-    // 3. Hard wall-clock timeout kills hung worker.
-    let timeout_cfg = PiRpcConfig {
-        program: "sh".to_string(),
-        args: vec![
-            "-c".to_string(),
-            format!("{handshake}\nread line; sleep 10"),
-        ],
-        cwd: dir.clone(),
-        timeout: Duration::from_millis(200),
-        max_tool_calls: 5,
-    };
-    assert_eq!(
-        run_selected_pi_prompt(
-            &timeout_cfg,
-            &execution,
-            &[],
-            "hang",
-            &cancelled,
-            &dir.join("timeout"),
-        )
-        .unwrap_err(),
-        PiRpcError::Timeout
-    );
-
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn spec_only_handoff_preserves_contract_and_records_candidate_digest() {
-    let dir = temp_dir("handoff");
+    let dir = TempDir::new("verity-p3-handoff");
     let src = r#"
 pub fn safe_sub(a: u32, b: u32) -> u32 {
     let secret_internal_body = a.saturating_sub(b);
@@ -207,7 +69,7 @@ fn verify_safe_sub() {
     assert_eq!(handoff.extracted_spec, spec);
     assert_eq!(handoff.candidate_commit.as_str(), "b".repeat(40));
 
-    let log = RunLog::open(&dir).unwrap();
+    let log = RunLog::open(dir.path()).unwrap();
     log.append_event("math-1", "merged", &digest.to_hex())
         .unwrap();
     let lines = log.read_lines().unwrap();
@@ -227,22 +89,20 @@ fn verify_safe_sub() {
             .and_then(verity_core::json::JsonValue::as_str),
         Some(digest.to_hex().as_str())
     );
-
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn approval_rejects_changed_candidate_and_advances_clean_checkout_once() {
-    let repo = temp_dir("approve");
-    init_git_repo(&repo);
+    let repo = TempDir::new("verity-p3-approve");
+    init_demo_repo(repo.path());
     let task_id = TaskId::parse("approve").unwrap();
-    let base_oid = read_ref(&repo, "HEAD").unwrap().unwrap();
-    let worktree = worktree_path_for(&repo, &task_id);
-    create_worktree(&repo, &worktree, &task_id, &base_oid).unwrap();
+    let base_oid = read_ref(repo.path(), "HEAD").unwrap().unwrap();
+    let worktree = worktree_path_for(repo.path(), &task_id);
+    create_worktree(repo.path(), &worktree, &task_id, &base_oid).unwrap();
     let source = "pub fn safe_add(a: u32, b: u32) -> u32 { a.saturating_add(b) }\n";
     fs::write(worktree.join("src/math.rs"), source).unwrap();
     let candidate = commit_worktree_changes(&worktree, "verified candidate").unwrap();
-    remove_worktree(&repo, &worktree).unwrap();
+    remove_worktree(repo.path(), &worktree).unwrap();
     let verifier = VerifierKind::RustKani;
     let handoff = build_spec_handoff(
         candidate,
@@ -263,44 +123,44 @@ fn approval_rejects_changed_candidate_and_advances_clean_checkout_once() {
         verifier,
         handoff,
     };
-    let handoff_path = handoff_path_for(&repo, &task_id);
+    let handoff_path = handoff_path_for(repo.path(), &task_id);
     fs::create_dir_all(handoff_path.parent().unwrap()).unwrap();
     let verified_json = handoff_to_json(&verified);
     verified.handoff.candidate_commit = base_oid.clone();
     fs::write(&handoff_path, handoff_to_json(&verified)).unwrap();
     assert!(matches!(
-        approve_and_merge(&repo, &task_id, "refs/heads/main", &digest_hex),
+        approve_and_merge(repo.path(), &task_id, "refs/heads/main", &digest_hex),
         Err(OrchestratorError::CorruptHandoff(ref msg)) if msg.contains("spec_digest integrity check failed")
     ));
     assert_eq!(
-        read_ref(&repo, "refs/heads/main").unwrap().as_ref(),
+        read_ref(repo.path(), "refs/heads/main").unwrap().as_ref(),
         Some(&base_oid)
     );
 
     fs::write(&handoff_path, verified_json).unwrap();
-    let base_tree = read_ref(&repo, "HEAD^{tree}").unwrap().unwrap();
-    let advanced = commit_tree(&repo, &base_tree, &[&base_oid], "advanced target").unwrap();
-    update_ref_cas(&repo, "refs/heads/advanced", &advanced, None).unwrap();
+    let base_tree = read_ref(repo.path(), "HEAD^{tree}").unwrap().unwrap();
+    let advanced = commit_tree(repo.path(), &base_tree, &[&base_oid], "advanced target").unwrap();
+    update_ref_cas(repo.path(), "refs/heads/advanced", &advanced, None).unwrap();
     assert!(matches!(
-        approve_and_merge(&repo, &task_id, "advanced", &digest_hex),
+        approve_and_merge(repo.path(), &task_id, "advanced", &digest_hex),
         Err(OrchestratorError::TargetMoved)
     ));
     assert_eq!(
-        read_ref(&repo, "refs/heads/advanced").unwrap(),
+        read_ref(repo.path(), "refs/heads/advanced").unwrap(),
         Some(advanced)
     );
     let MergeResult::Merged {
         commit,
         already_merged: false,
-    } = approve_and_merge(&repo, &task_id, "refs/heads/main", &digest_hex).unwrap()
+    } = approve_and_merge(repo.path(), &task_id, "refs/heads/main", &digest_hex).unwrap()
     else {
         panic!("expected clean merge");
     };
-    let show = run_git(&repo, &["show", "refs/heads/main:src/math.rs"]).unwrap();
+    let show = run_git(repo.path(), &["show", "refs/heads/main:src/math.rs"]).unwrap();
     assert!(show.status.success());
     assert!(String::from_utf8_lossy(&show.stdout).contains("pub fn safe_add"));
     assert_eq!(
-        fs::read_to_string(repo.join("src/math.rs"))
+        fs::read_to_string(repo.path().join("src/math.rs"))
             .unwrap()
             .lines()
             .next()
@@ -308,30 +168,28 @@ fn approval_rejects_changed_candidate_and_advances_clean_checkout_once() {
         source.trim_end()
     );
     assert_eq!(
-        approve_and_merge(&repo, &task_id, "refs/heads/main", &digest_hex).unwrap(),
+        approve_and_merge(repo.path(), &task_id, "refs/heads/main", &digest_hex).unwrap(),
         MergeResult::Merged {
             commit,
             already_merged: true
         }
     );
-
-    let _ = fs::remove_dir_all(&repo);
 }
 
 #[test]
 fn approve_and_merge_rejects_tampered_verdict_and_hygiene_on_disk() {
-    let repo = temp_dir("tamper_handoff");
-    init_git_repo(&repo);
-    let base_oid = read_ref(&repo, "refs/heads/main").unwrap().unwrap();
+    let repo = TempDir::new("verity-p3-tamper-handoff");
+    init_demo_repo(repo.path());
+    let base_oid = read_ref(repo.path(), "refs/heads/main").unwrap().unwrap();
 
     // 1. Write a handoff with VerdictStatus::Counterexample, tamper on disk to flip status -> "pass".
     let task_id = TaskId::parse("tampered-verdict").unwrap();
-    let worktree = worktree_path_for(&repo, &task_id);
-    create_worktree(&repo, &worktree, &task_id, &base_oid).unwrap();
+    let worktree = worktree_path_for(repo.path(), &task_id);
+    create_worktree(repo.path(), &worktree, &task_id, &base_oid).unwrap();
     let source = "pub fn safe_add(a: u32, b: u32) -> u32 { a.saturating_add(b) }\n";
     fs::write(worktree.join("src/math.rs"), source).unwrap();
     let candidate = commit_worktree_changes(&worktree, "candidate with counterexample").unwrap();
-    remove_worktree(&repo, &worktree).unwrap();
+    remove_worktree(repo.path(), &worktree).unwrap();
 
     let handoff = build_spec_handoff(
         candidate.clone(),
@@ -352,20 +210,20 @@ fn approve_and_merge_rejects_tampered_verdict_and_hygiene_on_disk() {
         verifier: VerifierKind::RustKani,
         handoff,
     };
-    let handoff_path = handoff_path_for(&repo, &task_id);
+    let handoff_path = handoff_path_for(repo.path(), &task_id);
     fs::create_dir_all(handoff_path.parent().unwrap()).unwrap();
     let raw_json = handoff_to_json(&persisted);
     let tampered_json = raw_json.replacen(r#""status":"counterexample""#, r#""status":"pass""#, 1);
     assert_ne!(raw_json, tampered_json);
     fs::write(&handoff_path, tampered_json).unwrap();
 
-    let err = approve_and_merge(&repo, &task_id, "refs/heads/main", &digest_hex).unwrap_err();
+    let err = approve_and_merge(repo.path(), &task_id, "refs/heads/main", &digest_hex).unwrap_err();
     assert!(
         matches!(err, OrchestratorError::CorruptHandoff(ref msg) if msg.contains("spec_digest integrity check failed")),
         "expected CorruptHandoff integrity error, got: {err:?}"
     );
     assert_eq!(
-        read_ref(&repo, "refs/heads/main").unwrap().as_ref(),
+        read_ref(repo.path(), "refs/heads/main").unwrap().as_ref(),
         Some(&base_oid)
     );
 
@@ -395,7 +253,7 @@ fn approve_and_merge_rejects_tampered_verdict_and_hygiene_on_disk() {
         verifier: VerifierKind::RustKani,
         handoff: dirty_handoff,
     };
-    let dirty_path = handoff_path_for(&repo, &hygiene_task);
+    let dirty_path = handoff_path_for(repo.path(), &hygiene_task);
     let dirty_json = handoff_to_json(&dirty_persisted);
     let start = dirty_json.find(r#""hygiene":{"clean":false,"#).unwrap();
     let end = dirty_json[start..].find(r#","verdict":"#).unwrap() + start;
@@ -407,16 +265,14 @@ fn approve_and_merge_rejects_tampered_verdict_and_hygiene_on_disk() {
     );
     fs::write(&dirty_path, tampered_hygiene).unwrap();
 
-    let err =
-        approve_and_merge(&repo, &hygiene_task, "refs/heads/main", &dirty_digest).unwrap_err();
+    let err = approve_and_merge(repo.path(), &hygiene_task, "refs/heads/main", &dirty_digest)
+        .unwrap_err();
     assert!(
         matches!(err, OrchestratorError::CorruptHandoff(ref msg) if msg.contains("spec_digest integrity check failed")),
         "expected CorruptHandoff integrity error, got: {err:?}"
     );
     assert_eq!(
-        read_ref(&repo, "refs/heads/main").unwrap().as_ref(),
+        read_ref(repo.path(), "refs/heads/main").unwrap().as_ref(),
         Some(&base_oid)
     );
-
-    let _ = fs::remove_dir_all(&repo);
 }

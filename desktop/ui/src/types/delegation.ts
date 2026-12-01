@@ -57,7 +57,7 @@ export type DelegationResult = ResultIdentity & (
   | { mode: "tested" | "formal"; lifecycle: Exclude<ResultIdentity["lifecycle"], "running">; checking: "passed" | "failed" }
 );
 
-function isRecord(value: unknown): value is Record<string, unknown> {
+export function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 function record(value: unknown): Record<string, unknown> {

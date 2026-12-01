@@ -21,7 +21,6 @@ pub use attachments::{
     validate_image_bytes, validate_pending_attachment_meta, validate_pending_attachment_meta_bytes,
     AttachmentError, ImageMimeType, MAX_BASE64_IMAGE_BYTES, MAX_IMAGE_BYTES,
 };
-#[cfg(not(verus_only))]
 pub use delegation::{resolve_delegation_outcome, AbortSignal, ModeKind};
 pub use git_parse::{
     decide_merge_action, is_regular_git_mode, normalize_branch_ref, parse_merge_tree_z,
@@ -29,10 +28,11 @@ pub use git_parse::{
 };
 pub use handoff::{
     build_spec_handoff, can_approve_with_digest, can_approve_with_digest_core,
-    candidate_spec_digest, extract_spec_only, handoff_to_json, parse_handoff_json,
-    parse_verdict_status, parse_verifier_kind, verdict_status_str, verifier_kind_str,
-    HandoffApprovalError, PersistedHandoff, SpecHandoff,
+    candidate_spec_digest, extract_spec_only, parse_verdict_status, parse_verifier_kind,
+    verdict_status_str, verifier_kind_str, HandoffApprovalError, PersistedHandoff, SpecHandoff,
 };
+#[cfg(not(verus_only))]
+pub use handoff::{handoff_to_json, parse_handoff_json};
 pub use kani_export::{
     classify_kani_export_with_crate, discover_kani_proofs, no_checker_evidence,
     normalize_kani_source_path, parse_kani_export, validate_kani_export_summary_core, KaniExport,

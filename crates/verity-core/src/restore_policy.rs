@@ -249,6 +249,7 @@ pub fn paths_overlap_bytes(a: &[u8], b: &[u8]) -> bool {
 /// Returns `true` iff `entry_id` uses the legacy ordinal format `turn-<digits>`.
 #[cfg_attr(verus_only, verus_spec(result =>
     ensures result == legacy_checkpoint(entry_id.spec_bytes()),
+    no_unwind
 ))]
 pub fn is_legacy_checkpoint(entry_id: &str) -> bool {
     let bytes = entry_id.as_bytes();

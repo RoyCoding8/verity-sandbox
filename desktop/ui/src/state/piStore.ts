@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
 import {
+  isThinkingLevel,
+  modelKey,
   tauriApi,
   type DialogKind,
   type ExtensionToastItem,
@@ -25,11 +27,9 @@ import {
   type SlashOrSkillCommand,
   type ThinkingLevel,
 } from "../api/tauri";
-import {
-  parseBashPrefix,
-  parseBuiltinSlashInvocation,
-} from "../lib/slashCommands";
+import { parseBashPrefix, parseBuiltinSlashInvocation } from "../lib/slashCommands";
 import { applyMd3Theme, detectPreferredTheme, type ThemeMode } from "../theme/md3";
+import { isRecord } from "../types/delegation";
 
 // ============================================================
 // Pure State Types
@@ -106,7 +106,6 @@ export interface PiWorkspaceState {
   readonly extensionSnackbars: readonly ExtensionSnackbar[];
   readonly extensionWidgets: readonly ExtensionWidget[];
   readonly extensionTitle: string | null;
-  readonly extensionWidgetLines: Readonly<Record<string, readonly string[]>>;
   readonly extensionToasts: readonly ExtensionToastItem[];
   readonly extensionStatus: Readonly<Record<string, string>>;
   readonly editorPrefillText: string | null;
@@ -142,20 +141,14 @@ const DEFAULT_THINKING_LEVELS: readonly ThinkingLevel[] = [
 ];
 
 let clientIdCounter = 0;
-
 function nextClientId(prefix: string): string {
-  clientIdCounter += 1;
-  return `${prefix}-${clientIdCounter}`;
+  return `${prefix}-${++clientIdCounter}`;
 }
 
 function readStoredTheme(): ThemeMode {
   try {
-    if (typeof window !== "undefined" && window.localStorage) {
-      const stored = window.localStorage.getItem(THEME_STORAGE_KEY);
-      if (stored === "light" || stored === "dark") {
-        return stored;
-      }
-    }
+    const stored = typeof window !== "undefined" ? window.localStorage?.getItem(THEME_STORAGE_KEY) : null;
+    if (stored === "light" || stored === "dark") return stored;
   } catch {
     // Ignore storage access failures in restricted environments.
   }
@@ -164,33 +157,20 @@ function readStoredTheme(): ThemeMode {
 
 function persistTheme(theme: ThemeMode): void {
   try {
-    if (typeof window !== "undefined" && window.localStorage) {
-      window.localStorage.setItem(THEME_STORAGE_KEY, theme);
-    }
+    if (typeof window !== "undefined") window.localStorage?.setItem(THEME_STORAGE_KEY, theme);
   } catch {
     // Ignore storage access failures in restricted environments.
   }
 }
 
-function modelKey(model: Pick<ModelOption, "provider" | "modelId">): string {
-  return `${model.provider}::${model.modelId}`;
-}
-
-function providerProfilesToModels(
-  providers: readonly PublicProviderProfile[]
-): ModelOption[] {
+function providerProfilesToModels(providers: readonly PublicProviderProfile[]): ModelOption[] {
   const result: ModelOption[] = [];
   for (const provider of providers) {
     const providerId = provider.id.trim();
     if (!providerId) continue;
     for (const rawModelId of provider.models) {
       const modelId = rawModelId.trim();
-      if (!modelId) continue;
-      result.push({
-        provider: providerId,
-        modelId,
-        label: modelId,
-      });
+      if (modelId) result.push({ provider: providerId, modelId, label: modelId });
     }
   }
   return result;
@@ -201,7 +181,6 @@ function collectModels(
   providers: readonly PublicProviderProfile[] = []
 ): ModelOption[] {
   const byKey = new Map<string, ModelOption>();
-
   for (const model of models) {
     const key = modelKey(model);
     const existing = byKey.get(key);
@@ -209,14 +188,10 @@ function collectModels(
       byKey.set(key, model);
     }
   }
-
   for (const providerModel of providerProfilesToModels(providers)) {
     const key = modelKey(providerModel);
-    if (!byKey.has(key)) {
-      byKey.set(key, providerModel);
-    }
+    if (!byKey.has(key)) byKey.set(key, providerModel);
   }
-
   return Array.from(byKey.values());
 }
 
@@ -227,9 +202,7 @@ export function normalizeModels(
 ): readonly ModelOption[] {
   const collected = collectModels(models, providers);
   const selectedKey = modelKey(selectedModel);
-  if (!collected.some((m) => modelKey(m) === selectedKey)) {
-    collected.push(selectedModel);
-  }
+  if (!collected.some((m) => modelKey(m) === selectedKey)) collected.push(selectedModel);
   return collected.length > 0 ? collected : [selectedModel];
 }
 
@@ -237,18 +210,15 @@ export function normalizeThinkingLevels(
   levels: readonly ThinkingLevel[],
   selectedLevel: ThinkingLevel
 ): readonly ThinkingLevel[] {
-  const source = levels.length > 0 ? levels : DEFAULT_THINKING_LEVELS;
   const seen = new Set<ThinkingLevel>();
   const result: ThinkingLevel[] = [];
-  for (const level of source) {
+  for (const level of levels.length > 0 ? levels : DEFAULT_THINKING_LEVELS) {
     if (!seen.has(level)) {
       seen.add(level);
       result.push(level);
     }
   }
-  if (!seen.has(selectedLevel)) {
-    result.push(selectedLevel);
-  }
+  if (!seen.has(selectedLevel)) result.push(selectedLevel);
   return result;
 }
 
@@ -256,44 +226,18 @@ function formatErrorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function readNonEmptyString(obj: Record<string, unknown>, key: string): string | null {
-  const value = obj[key];
-  if (typeof value !== "string") return null;
-  const trimmed = value.trim();
-  return trimmed.length > 0 ? trimmed : null;
-}
-
-function parseThinkingLevelValue(raw: string | null): ThinkingLevel | undefined {
-  if (
-    raw === "off" ||
-    raw === "minimal" ||
-    raw === "low" ||
-    raw === "medium" ||
-    raw === "high" ||
-    raw === "xhigh"
-  ) {
-    return raw;
+function readNonEmptyString(obj: Record<string, unknown>, ...keys: string[]): string | null {
+  for (const key of keys) {
+    const value = obj[key];
+    if (typeof value === "string" && value.trim().length > 0) return value.trim();
   }
-  return undefined;
+  return null;
 }
 
 export type ResolveCycledModelResult =
-  | {
-      readonly kind: "cycled";
-      readonly model: ModelOption;
-      readonly thinkingLevel?: ThinkingLevel;
-    }
-  | {
-      readonly kind: "fallback_set_model";
-      readonly model: ModelOption;
-    }
-  | {
-      readonly kind: "single_model";
-    };
+  | { readonly kind: "cycled"; readonly model: ModelOption; readonly thinkingLevel?: ThinkingLevel }
+  | { readonly kind: "fallback_set_model"; readonly model: ModelOption }
+  | { readonly kind: "single_model" };
 
 export function resolveCycledModel(
   models: readonly ModelOption[],
@@ -305,65 +249,32 @@ export function resolveCycledModel(
   let parsedLabel: string | null = null;
   let parsedThinkingLevel: ThinkingLevel | undefined;
 
-  if (isPlainRecord(wirePayload)) {
-    const nested = isPlainRecord(wirePayload["model"]) ? wirePayload["model"] : null;
-    parsedProvider =
-      (nested ? readNonEmptyString(nested, "provider") : null) ??
-      readNonEmptyString(wirePayload, "provider");
-    parsedModelId =
-      (nested
-        ? readNonEmptyString(nested, "modelId") ?? readNonEmptyString(nested, "id")
-        : null) ??
-      readNonEmptyString(wirePayload, "modelId") ??
-      readNonEmptyString(wirePayload, "id");
-    parsedLabel =
-      (nested
-        ? readNonEmptyString(nested, "label") ?? readNonEmptyString(nested, "name")
-        : null) ??
-      readNonEmptyString(wirePayload, "label") ??
-      readNonEmptyString(wirePayload, "name");
+  if (isRecord(wirePayload)) {
+    const nested = isRecord(wirePayload["model"]) ? wirePayload["model"] : null;
+    parsedProvider = (nested ? readNonEmptyString(nested, "provider") : null) ?? readNonEmptyString(wirePayload, "provider");
+    parsedModelId = (nested ? readNonEmptyString(nested, "modelId", "id") : null) ?? readNonEmptyString(wirePayload, "modelId", "id");
+    parsedLabel = (nested ? readNonEmptyString(nested, "label", "name") : null) ?? readNonEmptyString(wirePayload, "label", "name");
     const rawThinking =
-      readNonEmptyString(wirePayload, "thinkingLevel") ??
-      readNonEmptyString(wirePayload, "thinking_level") ??
-      (nested
-        ? readNonEmptyString(nested, "thinkingLevel") ??
-          readNonEmptyString(nested, "thinking_level")
-        : null);
-    parsedThinkingLevel = parseThinkingLevelValue(rawThinking);
+      readNonEmptyString(wirePayload, "thinkingLevel", "thinking_level") ??
+      (nested ? readNonEmptyString(nested, "thinkingLevel", "thinking_level") : null);
+    if (isThinkingLevel(rawThinking)) parsedThinkingLevel = rawThinking;
   }
 
   if (parsedModelId && !parsedProvider) {
-    const byId = models.find((m) => m.modelId === parsedModelId);
-    parsedProvider = byId?.provider ?? selectedModel.provider;
+    parsedProvider = models.find((m) => m.modelId === parsedModelId)?.provider ?? selectedModel.provider;
   }
 
-  if (
-    !parsedProvider ||
-    !parsedModelId ||
-    (parsedProvider === selectedModel.provider && parsedModelId === selectedModel.modelId)
-  ) {
+  if (!parsedProvider || !parsedModelId || (parsedProvider === selectedModel.provider && parsedModelId === selectedModel.modelId)) {
     if (models.length >= 2) {
-      const currentIdx = models.findIndex(
-        (m) => m.provider === selectedModel.provider && m.modelId === selectedModel.modelId
-      );
-      const nextIdx = (currentIdx + 1) % models.length;
-      return { kind: "fallback_set_model", model: models[nextIdx] };
+      const idx = models.findIndex((m) => modelKey(m) === modelKey(selectedModel));
+      return { kind: "fallback_set_model", model: models[(idx + 1) % models.length] };
     }
     return { kind: "single_model" };
   }
 
-  const existing = models.find(
-    (m) => m.provider === parsedProvider && m.modelId === parsedModelId
-  );
-  const matchedOrNewModel: ModelOption = existing ?? {
-    provider: parsedProvider,
-    modelId: parsedModelId,
-    label: parsedLabel ?? parsedModelId,
-  };
-
-  return parsedThinkingLevel
-    ? { kind: "cycled", model: matchedOrNewModel, thinkingLevel: parsedThinkingLevel }
-    : { kind: "cycled", model: matchedOrNewModel };
+  const existing = models.find((m) => m.provider === parsedProvider && m.modelId === parsedModelId);
+  const model: ModelOption = existing ?? { provider: parsedProvider, modelId: parsedModelId, label: parsedLabel ?? parsedModelId };
+  return parsedThinkingLevel ? { kind: "cycled", model, thinkingLevel: parsedThinkingLevel } : { kind: "cycled", model };
 }
 
 export type ResolveCycledThinkingResult =
@@ -376,24 +287,16 @@ export function resolveCycledThinkingLevel(
   currentLevel: ThinkingLevel,
   wirePayload: unknown
 ): ResolveCycledThinkingResult {
-  let parsedLevel: ThinkingLevel | undefined;
-  if (isPlainRecord(wirePayload)) {
-    const raw =
-      readNonEmptyString(wirePayload, "level") ??
-      readNonEmptyString(wirePayload, "thinkingLevel") ??
-      readNonEmptyString(wirePayload, "thinking_level");
-    parsedLevel = parseThinkingLevelValue(raw);
-  }
+  const raw = isRecord(wirePayload) ? readNonEmptyString(wirePayload, "level", "thinkingLevel", "thinking_level") : null;
+  const parsedLevel = isThinkingLevel(raw) ? raw : undefined;
 
   if (!parsedLevel || parsedLevel === currentLevel) {
     if (thinkingLevels.length >= 2) {
-      const currentIdx = thinkingLevels.indexOf(currentLevel);
-      const nextIdx = (currentIdx + 1) % thinkingLevels.length;
-      return { kind: "fallback_set_thinking", level: thinkingLevels[nextIdx] };
+      const idx = thinkingLevels.indexOf(currentLevel);
+      return { kind: "fallback_set_thinking", level: thinkingLevels[(idx + 1) % thinkingLevels.length] };
     }
     return { kind: "single_level" };
   }
-
   return { kind: "cycled", level: parsedLevel };
 }
 
@@ -402,14 +305,8 @@ export function formatChatTranscriptMarkdown(messages: readonly PiChatMessage[])
   for (const msg of messages) {
     const content = msg.content.trim();
     if (!content) continue;
-    const heading =
-      msg.role === "user"
-        ? "## You"
-        : msg.role === "assistant"
-          ? "## Verity"
-          : "## System";
-    sections.push(`${heading}
-${content}`);
+    const heading = msg.role === "user" ? "## You" : msg.role === "assistant" ? "## Verity" : "## System";
+    sections.push(`${heading}\n${content}`);
   }
   return sections.join("\n\n");
 }
@@ -446,7 +343,6 @@ export function createInitialPiState(): PiWorkspaceState {
     extensionSnackbars: [],
     extensionWidgets: [],
     extensionTitle: null,
-    extensionWidgetLines: {},
     extensionToasts: [],
     extensionStatus: {},
     editorPrefillText: null,
@@ -466,7 +362,7 @@ export function createInitialPiState(): PiWorkspaceState {
 }
 
 // ============================================================
-// Pure ComposerRecall & Completion Helpers
+// Pure ComposerRecall Helpers
 // ============================================================
 
 export function recallUp(
@@ -476,16 +372,10 @@ export function recallUp(
   if (recall.history.length === 0) return { recall, nextDraft: currentDraft };
   if (recall.index === null) {
     const idx = recall.history.length - 1;
-    return {
-      recall: { ...recall, index: idx, draftSnapshot: currentDraft },
-      nextDraft: recall.history[idx],
-    };
+    return { recall: { ...recall, index: idx, draftSnapshot: currentDraft }, nextDraft: recall.history[idx] };
   }
   const nextIdx = Math.max(0, recall.index - 1);
-  return {
-    recall: { ...recall, index: nextIdx },
-    nextDraft: recall.history[nextIdx],
-  };
+  return { recall: { ...recall, index: nextIdx }, nextDraft: recall.history[nextIdx] };
 }
 
 export function recallDown(
@@ -494,16 +384,10 @@ export function recallDown(
 ): { recall: ComposerRecallState; nextDraft: string } {
   if (recall.index === null) return { recall, nextDraft: currentDraft };
   if (recall.index >= recall.history.length - 1) {
-    return {
-      recall: { ...recall, index: null },
-      nextDraft: recall.draftSnapshot,
-    };
+    return { recall: { ...recall, index: null }, nextDraft: recall.draftSnapshot };
   }
   const nextIdx = recall.index + 1;
-  return {
-    recall: { ...recall, index: nextIdx },
-    nextDraft: recall.history[nextIdx],
-  };
+  return { recall: { ...recall, index: nextIdx }, nextDraft: recall.history[nextIdx] };
 }
 
 // ============================================================
@@ -519,42 +403,22 @@ export type PiAction =
   | { readonly type: "set_error"; readonly error: string | null }
   | { readonly type: "event_stream_failed"; readonly error: string }
   | { readonly type: "toggle_theme" }
-  | {
-      readonly type: "session_switched" | "session_created";
-      readonly session: PiSessionSummary;
-      readonly messages: readonly PiChatMessage[];
-    }
+  | { readonly type: "session_switched" | "session_created"; readonly session: PiSessionSummary; readonly messages: readonly PiChatMessage[] }
   | { readonly type: "session_renamed"; readonly session: PiSessionSummary }
   | { readonly type: "set_draft"; readonly draft: string }
   | { readonly type: "clear_composer" }
-  | {
-      readonly type: "restore_composer";
-      readonly composerEdit: number;
-      readonly draft: string;
-      readonly attachments: readonly PendingAttachment[];
-    }
+  | { readonly type: "restore_composer"; readonly composerEdit: number; readonly draft: string; readonly attachments: readonly PendingAttachment[] }
   | { readonly type: "recall_up" }
   | { readonly type: "recall_down" }
   | { readonly type: "add_attachment"; readonly attachment: PendingAttachment }
   | { readonly type: "remove_attachment"; readonly filename: string }
   | { readonly type: "prompt_submitted"; readonly message: PiChatMessage }
-  | {
-      readonly type: "prompt_failed";
-      readonly composerEdit?: number;
-      readonly messageId?: string;
-      readonly draft?: string;
-      readonly attachments?: readonly PendingAttachment[];
-    }
+  | { readonly type: "prompt_failed"; readonly composerEdit?: number; readonly messageId?: string; readonly draft?: string; readonly attachments?: readonly PendingAttachment[] }
   | { readonly type: "turn_aborted" }
   | { readonly type: "model_selected"; readonly model: ModelOption }
   | { readonly type: "thinking_selected"; readonly level: ThinkingLevel }
   | { readonly type: "set_modal"; readonly modal: ActiveModal }
-  | {
-      readonly type: "providers_updated";
-      readonly providers: readonly PublicProviderProfile[];
-      readonly refreshedModels?: readonly ModelOption[];
-      readonly deletedProviderId?: string;
-    }
+  | { readonly type: "providers_updated"; readonly providers: readonly PublicProviderProfile[]; readonly refreshedModels?: readonly ModelOption[]; readonly deletedProviderId?: string }
   | { readonly type: "pi_event"; readonly event: PiUiEvent }
   | { readonly type: "shift_extension_dialog"; readonly dialogId: string }
   | { readonly type: "push_snackbar"; readonly snackbar: ExtensionSnackbar }
@@ -568,11 +432,7 @@ export type PiAction =
   | { readonly type: "set_follow_up_mode"; readonly mode: PiQueueMode }
   | { readonly type: "set_session_stats"; readonly stats: PiSessionStats | null }
   | { readonly type: "bash_started"; readonly command: string }
-  | {
-      readonly type: "bash_finished";
-      readonly command: string;
-      readonly result: PiBashResult;
-    }
+  | { readonly type: "bash_finished"; readonly command: string; readonly result: PiBashResult }
   | { readonly type: "bash_aborted" }
   | { readonly type: "open_settings_modal"; readonly tab?: SettingsModalTab }
   | { readonly type: "close_settings_modal" }
@@ -588,87 +448,27 @@ export type PiAction =
   | { readonly type: "revert_redone" };
 
 function nowTimeLabel(): string {
-  return new Date().toLocaleTimeString([], {
-    hour: "numeric",
-    minute: "2-digit",
-  });
+  return new Date().toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
 }
 
-const TERMINAL_ASSISTANT_STOP_REASONS = new Set<string>([
-  "stop",
-  "end_turn",
-  "length",
-  "max_tokens",
-  "error",
-  "aborted",
-  "cancelled",
-  "canceled",
+const TERMINAL_ASSISTANT_STOP_REASONS = new Set([
+  "stop", "end_turn", "length", "max_tokens", "error", "aborted", "cancelled", "canceled",
+]);
+
+const NON_ASSISTANT_ROLES = new Set(["user", "system", "developer", "toolResult", "tool_result", "tool"]);
+
+const TURN_SCOPED_EVENTS = new Set<PiUiEvent["type"]>([
+  "agent_start", "turn_start", "turn_end", "message_start", "message_update", "message_end",
+  "tool_execution_start", "tool_execution_update", "tool_execution_end",
+  "queue_update", "auto_retry_start", "auto_retry_end", "agent_settled",
 ]);
 
 function isNonAssistantMessageRole(role: string | null | undefined): boolean {
-  return (
-    role === "user" ||
-    role === "system" ||
-    role === "developer" ||
-    role === "toolResult" ||
-    role === "tool_result" ||
-    role === "tool"
-  );
-}
-
-function isTurnScopedEvent(event: PiUiEvent): boolean {
-  switch (event.type) {
-    case "agent_start":
-    case "turn_start":
-    case "turn_end":
-    case "message_start":
-    case "message_update":
-    case "message_end":
-    case "tool_execution_start":
-    case "tool_execution_update":
-    case "tool_execution_end":
-    case "queue_update":
-    case "auto_retry_start":
-    case "auto_retry_end":
-    case "agent_settled":
-      return true;
-    case "compaction_start":
-    case "compaction_end":
-    case "bash_execution_update":
-    case "session_info_changed":
-    case "thinking_level_changed":
-    case "error":
-    case "process_exited":
-    case "extension_ui_request":
-    case "extension_snackbar":
-    case "extension_widget":
-    case "extension_ui_effect":
-      return false;
-    default: {
-      const _exhaustive: never = event;
-      return _exhaustive;
-    }
-  }
+  return Boolean(role && NON_ASSISTANT_ROLES.has(role));
 }
 
 function hasToolIdInMessages(messages: readonly PiChatMessage[], id: string): boolean {
   return messages.some((m) => Boolean(m.toolCalls?.some((t) => t.id === id)));
-}
-
-function collectToolIdsExcludingIndex(
-  messages: readonly PiChatMessage[],
-  excludeIdx: number
-): Set<string> {
-  const ids = new Set<string>();
-  for (let i = 0; i < messages.length; i += 1) {
-    if (i === excludeIdx) continue;
-    const tools = messages[i].toolCalls;
-    if (!tools) continue;
-    for (const tool of tools) {
-      ids.add(tool.id);
-    }
-  }
-  return ids;
 }
 
 function filterUniqueIncomingTools(
@@ -677,9 +477,11 @@ function filterUniqueIncomingTools(
   incoming: readonly PiToolCallState[]
 ): readonly PiToolCallState[] {
   if (incoming.length === 0) return incoming;
-  const takenElsewhere = collectToolIdsExcludingIndex(messages, targetIdx);
-  if (takenElsewhere.size === 0) return incoming;
-  return incoming.filter((t) => !takenElsewhere.has(t.id));
+  const taken = new Set<string>();
+  messages.forEach((m, i) => {
+    if (i !== targetIdx) m.toolCalls?.forEach((t) => taken.add(t.id));
+  });
+  return taken.size === 0 ? incoming : incoming.filter((t) => !taken.has(t.id));
 }
 
 function updateToolInMessages(
@@ -687,13 +489,11 @@ function updateToolInMessages(
   id: string,
   updater: (tool: PiToolCallState) => PiToolCallState
 ): readonly PiChatMessage[] {
-  return messages.map((m) => {
-    if (!m.toolCalls || !m.toolCalls.some((t) => t.id === id)) return m;
-    return {
-      ...m,
-      toolCalls: m.toolCalls.map((t) => (t.id === id ? updater(t) : t)),
-    };
-  });
+  return messages.map((m) =>
+    m.toolCalls?.some((t) => t.id === id)
+      ? { ...m, toolCalls: m.toolCalls.map((t) => (t.id === id ? updater(t) : t)) }
+      : m
+  );
 }
 
 function mergeToolCalls(
@@ -701,20 +501,9 @@ function mergeToolCalls(
   incoming: readonly PiToolCallState[]
 ): readonly PiToolCallState[] | undefined {
   if (incoming.length === 0) return existing;
-  if (!existing || existing.length === 0) {
-    const byId = new Map<string, PiToolCallState>();
-    for (const tool of incoming) {
-      byId.set(tool.id, tool);
-    }
-    return Array.from(byId.values());
-  }
   const byId = new Map<string, PiToolCallState>();
-  for (const tool of existing) {
-    byId.set(tool.id, tool);
-  }
-  for (const tool of incoming) {
-    byId.set(tool.id, tool);
-  }
+  existing?.forEach((t) => byId.set(t.id, t));
+  incoming.forEach((t) => byId.set(t.id, t));
   return Array.from(byId.values());
 }
 
@@ -724,25 +513,15 @@ function settleRunningTools(tools: readonly PiToolCallState[]): readonly PiToolC
 
 function findLatestAssistantIndexInCurrentTurn(messages: readonly PiChatMessage[]): number {
   for (let i = messages.length - 1; i >= 0; i -= 1) {
-    const msg = messages[i];
-    if (msg.role === "assistant") {
-      return i;
-    }
-    if (msg.role === "user") {
-      return -1;
-    }
+    if (messages[i].role === "assistant") return i;
+    if (messages[i].role === "user") return -1;
   }
   return -1;
 }
 
 function finalizeMessageThinking(m: PiChatMessage, nowMs: number): PiChatMessage {
-  const needsStopStreaming = m.streaming === true;
-  const needsStopThinking = m.thinkingStreaming === true;
-  const needsDuration =
-    m.thinkingStartedAtMs !== undefined && m.thinkingDurationMs === undefined;
-  if (!needsStopStreaming && !needsStopThinking && !needsDuration) {
-    return m;
-  }
+  const needsDuration = m.thinkingStartedAtMs !== undefined && m.thinkingDurationMs === undefined;
+  if (m.streaming !== true && m.thinkingStreaming !== true && !needsDuration) return m;
   return {
     ...m,
     streaming: false,
@@ -758,14 +537,10 @@ function attachToolsAndClearStreaming(
   toolsToAttach: readonly PiToolCallState[]
 ): readonly PiChatMessage[] {
   const nowMs = Date.now();
-  const latestAssistantIdx =
-    toolsToAttach.length > 0 ? findLatestAssistantIndexInCurrentTurn(messages) : -1;
-  const uniqueTools =
-    latestAssistantIdx >= 0
-      ? filterUniqueIncomingTools(messages, latestAssistantIdx, toolsToAttach)
-      : [];
+  const latestIdx = toolsToAttach.length > 0 ? findLatestAssistantIndexInCurrentTurn(messages) : -1;
+  const uniqueTools = latestIdx >= 0 ? filterUniqueIncomingTools(messages, latestIdx, toolsToAttach) : [];
   return messages.map((m, idx) => {
-    const shouldAttach = idx === latestAssistantIdx && uniqueTools.length > 0;
+    const shouldAttach = idx === latestIdx && uniqueTools.length > 0;
     const finalized = finalizeMessageThinking(m, nowMs);
     if (finalized === m && !shouldAttach) return m;
     return {
@@ -783,57 +558,43 @@ function attachErrorToActiveTurn(
 ): readonly PiChatMessage[] {
   const nowMs = Date.now();
   const settledTools = settleRunningTools(liveTools);
-  const latestAssistantIdx = findLatestAssistantIndexInCurrentTurn(messages);
-  if (latestAssistantIdx >= 0) {
-    const target = messages[latestAssistantIdx];
-    if (target.streaming || isStreaming) {
-      const uniqueTools = filterUniqueIncomingTools(messages, latestAssistantIdx, settledTools);
-      return messages.map((m, idx) => {
-        if (idx === latestAssistantIdx) {
-          const finalized = finalizeMessageThinking(m, nowMs);
-          return {
-            ...finalized,
-            streaming: false,
-            stopReason: "error",
-            errorMessage,
-            toolCalls: mergeToolCalls(finalized.toolCalls, uniqueTools),
-          };
-        }
-        return finalizeMessageThinking(m, nowMs);
-      });
-    }
+  const latestIdx = findLatestAssistantIndexInCurrentTurn(messages);
+  if (latestIdx >= 0 && (messages[latestIdx].streaming || isStreaming)) {
+    const uniqueTools = filterUniqueIncomingTools(messages, latestIdx, settledTools);
+    return messages.map((m, idx) => {
+      const finalized = finalizeMessageThinking(m, nowMs);
+      return idx === latestIdx
+        ? { ...finalized, streaming: false, stopReason: "error", errorMessage, toolCalls: mergeToolCalls(finalized.toolCalls, uniqueTools) }
+        : finalized;
+    });
   }
-  if (!isStreaming) {
-    return messages.map((m) => finalizeMessageThinking(m, nowMs));
-  }
+  if (!isStreaming) return messages.map((m) => finalizeMessageThinking(m, nowMs));
   const uniqueTools = filterUniqueIncomingTools(messages, -1, settledTools);
-  const failedTurn: PiChatMessage = {
-    id: nextClientId("stream"),
-    role: "assistant",
-    content: "",
-    timestamp: nowTimeLabel(),
-    streaming: false,
-    stopReason: "error",
-    errorMessage,
-    toolCalls: uniqueTools.length > 0 ? uniqueTools : undefined,
-  };
   return [
     ...messages.map((m) => finalizeMessageThinking(m, nowMs)),
-    failedTurn,
+    {
+      id: nextClientId("stream"),
+      role: "assistant",
+      content: "",
+      timestamp: nowTimeLabel(),
+      streaming: false,
+      stopReason: "error",
+      errorMessage,
+      toolCalls: uniqueTools.length > 0 ? uniqueTools : undefined,
+    },
   ];
 }
 
 function isNonEmptyAssistantMessage(m: PiChatMessage): boolean {
-  if (m.role === "system") {
-    return m.content.trim().length > 0 || Boolean(m.attachments && m.attachments.length > 0);
-  }
+  if (m.role === "system") return m.content.trim().length > 0 || Boolean(m.attachments?.length);
   if (m.role !== "assistant") return true;
-  const hasText = m.content.trim().length > 0;
-  const hasThinking = Boolean(m.thinking && m.thinking.trim().length > 0);
-  const hasTools = Boolean(m.toolCalls && m.toolCalls.length > 0);
-  const hasError =
-    m.stopReason === "error" || Boolean(m.errorMessage && m.errorMessage.trim().length > 0);
-  return hasText || hasThinking || hasTools || hasError;
+  return Boolean(
+    m.content.trim() ||
+    m.thinking?.trim() ||
+    m.toolCalls?.length ||
+    m.stopReason === "error" ||
+    m.errorMessage?.trim()
+  );
 }
 
 type AssistantTarget =
@@ -841,34 +602,64 @@ type AssistantTarget =
   | { readonly kind: "user_message" }
   | { readonly kind: "none" };
 
-function resolveAssistantTarget(
-  messages: readonly PiChatMessage[],
-  targetId: string | null
-): AssistantTarget {
+function resolveAssistantTarget(messages: readonly PiChatMessage[], targetId: string | null): AssistantTarget {
   if (targetId) {
     const exactIdx = messages.findIndex((m) => m.id === targetId);
     if (exactIdx >= 0) {
-      return messages[exactIdx].role === "user"
-        ? { kind: "user_message" }
-        : { kind: "found", index: exactIdx };
+      return messages[exactIdx].role === "user" ? { kind: "user_message" } : { kind: "found", index: exactIdx };
     }
   }
   for (let i = messages.length - 1; i >= 0; i -= 1) {
-    const msg = messages[i];
-    if (msg.role === "assistant" && msg.streaming) {
-      return { kind: "found", index: i };
-    }
-    if (msg.role === "user") {
-      break;
-    }
+    if (messages[i].role === "assistant" && messages[i].streaming) return { kind: "found", index: i };
+    if (messages[i].role === "user") break;
   }
   return { kind: "none" };
 }
 
-function applyPiEvent(state: PiWorkspaceState, event: PiUiEvent): PiWorkspaceState {
-  if (state.ignoreStaleTurnEvents && isTurnScopedEvent(event)) {
-    return state;
+function updateToolCall(
+  state: PiWorkspaceState,
+  id: string | null,
+  matchFallback: (t: PiToolCallState) => boolean,
+  updater: (t: PiToolCallState) => PiToolCallState,
+  options?: { readonly createIfMissing?: PiToolCallState; readonly markStreaming?: boolean }
+): PiWorkspaceState {
+  const streamingPatch = options?.markStreaming ? { isStreaming: true } : {};
+  if (id) {
+    if (state.liveTools.some((t) => t.id === id)) {
+      return { ...state, ...streamingPatch, liveTools: state.liveTools.map((t) => (t.id === id ? updater(t) : t)) };
+    }
+    if (hasToolIdInMessages(state.messages, id)) {
+      return { ...state, ...streamingPatch, messages: updateToolInMessages(state.messages, id, updater) };
+    }
+    return options?.createIfMissing
+      ? { ...state, ...streamingPatch, liveTools: [...state.liveTools, options.createIfMissing] }
+      : state;
   }
+  const matchIdx = state.liveTools.findIndex(matchFallback);
+  if (matchIdx < 0) return state;
+  return {
+    ...state,
+    ...streamingPatch,
+    liveTools: state.liveTools.map((t, idx) => (idx === matchIdx ? updater(t) : t)),
+  };
+}
+
+function pushSnackbarState(state: PiWorkspaceState, snackbar: ExtensionSnackbar): readonly ExtensionSnackbar[] {
+  return [...state.extensionSnackbars.slice(-3), snackbar];
+}
+
+function pushToastState(state: PiWorkspaceState, toast: ExtensionToastItem): readonly ExtensionToastItem[] {
+  return [...state.extensionToasts.slice(-5), toast];
+}
+
+function upsertWidgetState(state: PiWorkspaceState, widget: ExtensionWidget): readonly ExtensionWidget[] {
+  return state.extensionWidgets.some((w) => w.id === widget.id)
+    ? state.extensionWidgets.map((w) => (w.id === widget.id ? widget : w))
+    : [...state.extensionWidgets, widget];
+}
+
+function applyPiEvent(state: PiWorkspaceState, event: PiUiEvent): PiWorkspaceState {
+  if (state.ignoreStaleTurnEvents && TURN_SCOPED_EVENTS.has(event.type)) return state;
 
   switch (event.type) {
     case "agent_start":
@@ -885,23 +676,16 @@ function applyPiEvent(state: PiWorkspaceState, event: PiUiEvent): PiWorkspaceSta
         if (state.messages[existingIdx].role === "user") {
           return state.isStreaming ? state : { ...state, isStreaming: true };
         }
-        const messages = state.messages.map((m, idx) =>
-          idx === existingIdx ? { ...m, streaming: true } : m
-        );
-        return { ...state, isStreaming: true, messages };
+        return {
+          ...state,
+          isStreaming: true,
+          messages: state.messages.map((m, idx) => (idx === existingIdx ? { ...m, streaming: true } : m)),
+        };
       }
-      const nextMessage: PiChatMessage = {
-        id,
-        role: "assistant",
-        content: "",
-        timestamp: nowTimeLabel(),
-        streaming: true,
-        toolCalls: [],
-      };
       return {
         ...state,
         isStreaming: true,
-        messages: [...state.messages, nextMessage],
+        messages: [...state.messages, { id, role: "assistant", content: "", timestamp: nowTimeLabel(), streaming: true, toolCalls: [] }],
       };
     }
 
@@ -916,41 +700,29 @@ function applyPiEvent(state: PiWorkspaceState, event: PiUiEvent): PiWorkspaceSta
       }
       const nowMs = Date.now();
       const target = resolveAssistantTarget(state.messages, event.message_id);
-      if (target.kind === "user_message") {
-        return state;
-      }
+      if (target.kind === "user_message") return state;
       if (target.kind === "found") {
         const messages = state.messages.map((m, idx) => {
           if (idx !== target.index) return m;
-          const nextContent = delta
-            ? m.content + delta
-            : m.content.length === 0 && textEndContent
-              ? textEndContent
-              : m.content;
+          const nextContent = delta ? m.content + delta : !m.content && textEndContent ? textEndContent : m.content;
           const nextThinking = thinkingDelta
             ? (m.thinking ?? "") + thinkingDelta
-            : (!m.thinking || m.thinking.length === 0) && thinkingEndContent
+            : !m.thinking && thinkingEndContent
               ? thinkingEndContent
               : m.thinking;
-
           let nextThinkingStreaming = m.thinkingStreaming;
           let nextThinkingStartedAtMs = m.thinkingStartedAtMs;
           let nextThinkingDurationMs = m.thinkingDurationMs;
-
           if (thinkingPhase === "start" || thinkingDelta.length > 0) {
             nextThinkingStreaming = true;
             nextThinkingStartedAtMs = m.thinkingStartedAtMs ?? nowMs;
           }
-          if (
-            thinkingPhase === "end" ||
-            (delta.length > 0 && (nextThinkingStreaming === true || m.thinkingStreaming === true))
-          ) {
+          if (thinkingPhase === "end" || (delta.length > 0 && (nextThinkingStreaming === true || m.thinkingStreaming === true))) {
             nextThinkingStreaming = false;
             if (nextThinkingStartedAtMs !== undefined) {
               nextThinkingDurationMs = Math.max(0, nowMs - nextThinkingStartedAtMs);
             }
           }
-
           return {
             ...m,
             content: nextContent,
@@ -963,73 +735,50 @@ function applyPiEvent(state: PiWorkspaceState, event: PiUiEvent): PiWorkspaceSta
         });
         return { ...state, isStreaming: true, messages };
       }
-
       const startsThinking = thinkingPhase === "start" || thinkingDelta.length > 0;
       const endsThinking = thinkingPhase === "end" || (delta.length > 0 && startsThinking);
       const thinkingStartedAtMs = startsThinking ? nowMs : undefined;
-      const thinkingStreaming = endsThinking ? false : startsThinking ? true : undefined;
-      const thinkingDurationMs =
-        endsThinking && thinkingStartedAtMs !== undefined
-          ? Math.max(0, nowMs - thinkingStartedAtMs)
-          : undefined;
-
-      const created: PiChatMessage = {
-        id: event.message_id ?? nextClientId("stream"),
-        role: "assistant",
-        content: delta || textEndContent,
-        thinking: thinkingDelta || thinkingEndContent || undefined,
-        thinkingStartedAtMs,
-        thinkingDurationMs,
-        thinkingStreaming,
-        timestamp: nowTimeLabel(),
-        streaming: true,
-        toolCalls: [],
-      };
       return {
         ...state,
         isStreaming: true,
-        messages: [...state.messages, created],
+        messages: [
+          ...state.messages,
+          {
+            id: event.message_id ?? nextClientId("stream"),
+            role: "assistant",
+            content: delta || textEndContent,
+            thinking: thinkingDelta || thinkingEndContent || undefined,
+            thinkingStartedAtMs,
+            thinkingDurationMs: endsThinking && thinkingStartedAtMs !== undefined ? Math.max(0, nowMs - thinkingStartedAtMs) : undefined,
+            thinkingStreaming: endsThinking ? false : startsThinking ? true : undefined,
+            timestamp: nowTimeLabel(),
+            streaming: true,
+            toolCalls: [],
+          },
+        ],
       };
     }
 
     case "message_end": {
-      if (isNonAssistantMessageRole(event.role)) {
-        return state;
-      }
+      if (isNonAssistantMessageRole(event.role)) return state;
       const nowMs = Date.now();
       const finalText = event.text ?? null;
       const finalThinking = event.thinking ?? null;
       const stopReason = event.stop_reason ?? null;
       const errorMessage = event.error_message ?? null;
-      const isTerminalStop =
-        stopReason !== null && TERMINAL_ASSISTANT_STOP_REASONS.has(stopReason);
-      const toolsToAttach = isTerminalStop
-        ? settleRunningTools(state.liveTools)
-        : state.liveTools;
+      const isTerminalStop = stopReason !== null && TERMINAL_ASSISTANT_STOP_REASONS.has(stopReason);
+      const toolsToAttach = isTerminalStop ? settleRunningTools(state.liveTools) : state.liveTools;
       const target = resolveAssistantTarget(state.messages, event.message_id);
-      if (target.kind === "user_message") {
-        return state;
-      }
+      if (target.kind === "user_message") return state;
       if (target.kind === "found") {
-        const uniqueTools = filterUniqueIncomingTools(
-          state.messages,
-          target.index,
-          toolsToAttach
-        );
+        const uniqueTools = filterUniqueIncomingTools(state.messages, target.index, toolsToAttach);
         const messages = state.messages.map((m, idx) => {
-          if (idx !== target.index) {
-            return isTerminalStop ? finalizeMessageThinking(m, nowMs) : m;
-          }
-          const hydratedContent = m.content.length === 0 && finalText ? finalText : m.content;
-          const hydratedThinking =
-            (!m.thinking || m.thinking.length === 0) && finalThinking
-              ? finalThinking
-              : m.thinking;
+          if (idx !== target.index) return isTerminalStop ? finalizeMessageThinking(m, nowMs) : m;
           const finalized = finalizeMessageThinking(m, nowMs);
           return {
             ...finalized,
-            content: hydratedContent,
-            thinking: hydratedThinking,
+            content: !m.content && finalText ? finalText : m.content,
+            thinking: !m.thinking && finalThinking ? finalThinking : m.thinking,
             streaming: false,
             thinkingStreaming: false,
             stopReason: stopReason ?? m.stopReason,
@@ -1037,158 +786,80 @@ function applyPiEvent(state: PiWorkspaceState, event: PiUiEvent): PiWorkspaceSta
             toolCalls: mergeToolCalls(m.toolCalls, uniqueTools),
           };
         });
-        return {
-          ...state,
-          messages,
-          liveTools: [],
-        };
+        return { ...state, messages, liveTools: [] };
       }
-      const hasError =
-        stopReason === "error" || Boolean(errorMessage && errorMessage.trim().length > 0);
+      const hasError = stopReason === "error" || Boolean(errorMessage?.trim());
       const uniqueTools = filterUniqueIncomingTools(state.messages, -1, toolsToAttach);
       if (!finalText && !finalThinking && !hasError && uniqueTools.length === 0) {
-        if (!isTerminalStop) {
-          return state;
-        }
-        return {
-          ...state,
-          liveTools: [],
-          messages: state.messages.map((m) => finalizeMessageThinking(m, nowMs)),
-        };
+        return isTerminalStop
+          ? { ...state, liveTools: [], messages: state.messages.map((m) => finalizeMessageThinking(m, nowMs)) }
+          : state;
       }
-      const completed: PiChatMessage = {
-        id: event.message_id ?? nextClientId("stream"),
-        role: "assistant",
-        content: finalText ?? "",
-        thinking: finalThinking ?? undefined,
-        thinkingStreaming: false,
-        timestamp: nowTimeLabel(),
-        streaming: false,
-        stopReason,
-        errorMessage,
-        toolCalls: uniqueTools.length > 0 ? uniqueTools : undefined,
-      };
-      const baseMessages = isTerminalStop
-        ? state.messages.map((m) => finalizeMessageThinking(m, nowMs))
-        : state.messages;
+      const baseMessages = isTerminalStop ? state.messages.map((m) => finalizeMessageThinking(m, nowMs)) : state.messages;
       return {
         ...state,
-        messages: [...baseMessages, completed],
         liveTools: [],
+        messages: [
+          ...baseMessages,
+          {
+            id: event.message_id ?? nextClientId("stream"),
+            role: "assistant",
+            content: finalText ?? "",
+            thinking: finalThinking ?? undefined,
+            thinkingStreaming: false,
+            timestamp: nowTimeLabel(),
+            streaming: false,
+            stopReason,
+            errorMessage,
+            toolCalls: uniqueTools.length > 0 ? uniqueTools : undefined,
+          },
+        ],
       };
     }
 
     case "tool_execution_start": {
       const id = event.tool_call_id ?? nextClientId("tool");
-      const name = event.tool_name ?? "tool";
-      const nextTool: PiToolCallState = { id, name, status: "running" };
-      if (state.liveTools.some((t) => t.id === id)) {
-        const liveTools = state.liveTools.map((t) => (t.id === id ? nextTool : t));
-        return { ...state, isStreaming: true, liveTools };
-      }
-      if (hasToolIdInMessages(state.messages, id)) {
-        const messages = updateToolInMessages(state.messages, id, () => nextTool);
-        return { ...state, isStreaming: true, messages };
-      }
-      return { ...state, isStreaming: true, liveTools: [...state.liveTools, nextTool] };
+      const nextTool: PiToolCallState = { id, name: event.tool_name ?? "tool", status: "running" };
+      return updateToolCall(state, id, () => false, () => nextTool, { createIfMissing: nextTool, markStreaming: true });
     }
 
     case "tool_execution_update": {
       const partial = event.partial_output;
-      if (partial === null) {
-        return state;
-      }
-      const id = event.tool_call_id;
-      const summaryDetail = partial.trim().split(/\r?\n/)[0]?.slice(0, 120) || undefined;
-      if (id) {
-        if (state.liveTools.some((t) => t.id === id)) {
-          const liveTools = state.liveTools.map((t) =>
-            t.id === id
-              ? { ...t, partialOutput: partial, detail: summaryDetail ?? t.detail }
-              : t
-          );
-          return { ...state, isStreaming: true, liveTools };
+      if (partial === null) return state;
+      const detail = partial.trim().split(/\r?\n/)[0]?.slice(0, 120) || undefined;
+      return updateToolCall(
+        state,
+        event.tool_call_id,
+        (t) => (event.tool_name ? t.name === event.tool_name : true) && t.status === "running",
+        (t) => ({ ...t, partialOutput: partial, detail: detail ?? t.detail }),
+        {
+          createIfMissing: event.tool_call_id
+            ? { id: event.tool_call_id, name: event.tool_name ?? "tool", status: "running", detail, partialOutput: partial }
+            : undefined,
+          markStreaming: true,
         }
-        if (hasToolIdInMessages(state.messages, id)) {
-          const messages = updateToolInMessages(state.messages, id, (t) => ({
-            ...t,
-            partialOutput: partial,
-            detail: summaryDetail ?? t.detail,
-          }));
-          return { ...state, isStreaming: true, messages };
-        }
-        const created: PiToolCallState = {
-          id,
-          name: event.tool_name ?? "tool",
-          status: "running",
-          detail: summaryDetail,
-          partialOutput: partial,
-        };
-        return { ...state, isStreaming: true, liveTools: [...state.liveTools, created] };
-      }
-      const matchIdx = state.liveTools.findIndex(
-        (t) =>
-          (event.tool_name ? t.name === event.tool_name : true) && t.status === "running"
       );
-      if (matchIdx < 0) {
-        return state;
-      }
-      const liveTools = state.liveTools.map((t, idx) =>
-        idx === matchIdx
-          ? { ...t, partialOutput: partial, detail: summaryDetail ?? t.detail }
-          : t
-      );
-      return { ...state, isStreaming: true, liveTools };
     }
 
     case "tool_execution_end": {
-      const id = event.tool_call_id;
       const nextStatus: PiToolCallState["status"] = event.is_error ? "error" : "done";
       const endResult = event.result ?? null;
-      const endDetail =
-        endResult !== null
-          ? endResult.trim().split(/\r?\n/)[0]?.slice(0, 120) || undefined
-          : undefined;
-      const finalizeTool = (t: PiToolCallState): PiToolCallState => ({
-        ...t,
-        status: nextStatus,
-        partialOutput:
-          (!t.partialOutput || t.partialOutput.trim().length === 0) && endResult !== null
-            ? endResult
-            : t.partialOutput,
-        detail:
-          (!t.detail || t.detail.trim().length === 0) && endDetail !== undefined
-            ? endDetail
-            : t.detail,
-      });
-      if (id) {
-        if (state.liveTools.some((t) => t.id === id)) {
-          const liveTools = state.liveTools.map((t) => (t.id === id ? finalizeTool(t) : t));
-          return { ...state, liveTools };
-        }
-        if (hasToolIdInMessages(state.messages, id)) {
-          const messages = updateToolInMessages(state.messages, id, finalizeTool);
-          return { ...state, messages };
-        }
-        return state;
-      }
-      const matchIdx = state.liveTools.findIndex(
-        (t) => t.name === event.tool_name && t.status === "running"
+      const endDetail = endResult !== null ? endResult.trim().split(/\r?\n/)[0]?.slice(0, 120) || undefined : undefined;
+      return updateToolCall(
+        state,
+        event.tool_call_id,
+        (t) => t.name === event.tool_name && t.status === "running",
+        (t) => ({
+          ...t,
+          status: nextStatus,
+          partialOutput: !t.partialOutput?.trim() && endResult !== null ? endResult : t.partialOutput,
+          detail: !t.detail?.trim() && endDetail !== undefined ? endDetail : t.detail,
+        })
       );
-      if (matchIdx < 0) {
-        return state;
-      }
-      const liveTools = state.liveTools.map((t, idx) =>
-        idx === matchIdx ? finalizeTool(t) : t
-      );
-      return { ...state, liveTools };
     }
 
     case "queue_update":
-      return {
-        ...state,
-        pendingQueueCount: state.isStreaming ? Math.max(0, event.pending_count ?? 0) : 0,
-      };
+      return { ...state, pendingQueueCount: state.isStreaming ? Math.max(0, event.pending_count ?? 0) : 0 };
 
     case "auto_retry_start":
       return {
@@ -1203,49 +874,27 @@ function applyPiEvent(state: PiWorkspaceState, event: PiUiEvent): PiWorkspaceSta
       };
 
     case "auto_retry_end": {
-      if (event.success === false) {
-        const finalError = event.final_error?.trim() || "Auto-retry failed.";
-        const snackbar: ExtensionSnackbar = {
-          id: nextClientId("sb"),
-          message: finalError,
-          tone: "error",
-        };
-        const messages = attachErrorToActiveTurn(
-          state.messages,
-          state.liveTools,
-          state.isStreaming,
-          finalError
-        );
-        return {
-          ...state,
-          retryBanner: null,
-          liveTools: [],
-          messages,
-          extensionSnackbars: [...state.extensionSnackbars.slice(-3), snackbar],
-        };
-      }
-      return { ...state, retryBanner: null };
-    }
-
-    case "error": {
-      const errMessage = event.message.trim() || "Unknown runtime error.";
-      const snackbar: ExtensionSnackbar = {
-        id: nextClientId("sb"),
-        message: errMessage,
-        tone: "error",
-      };
-      const messages = attachErrorToActiveTurn(
-        state.messages,
-        state.liveTools,
-        state.isStreaming,
-        errMessage
-      );
+      if (event.success !== false) return { ...state, retryBanner: null };
+      const finalError = event.final_error?.trim() || "Auto-retry failed.";
       return {
         ...state,
         retryBanner: null,
         liveTools: [],
-        messages,
-        extensionSnackbars: [...state.extensionSnackbars.slice(-3), snackbar],
+        messages: attachErrorToActiveTurn(state.messages, state.liveTools, state.isStreaming, finalError),
+        extensionSnackbars: pushSnackbarState(state, { id: nextClientId("sb"), message: finalError, tone: "error" }),
+      };
+    }
+
+    case "error": {
+      const errMessage = event.message.trim() || "Unknown runtime error.";
+      return {
+        ...state,
+        isStreaming: false,
+        pendingQueueCount: 0,
+        retryBanner: null,
+        liveTools: [],
+        messages: attachErrorToActiveTurn(state.messages, state.liveTools, state.isStreaming, errMessage),
+        extensionSnackbars: pushSnackbarState(state, { id: nextClientId("sb"), message: errMessage, tone: "error" }),
       };
     }
 
@@ -1255,17 +904,6 @@ function applyPiEvent(state: PiWorkspaceState, event: PiUiEvent): PiWorkspaceSta
       const errMessage = tail
         ? `Pi process exited (${exitLabel}): ${tail}`
         : `Pi process exited unexpectedly (${exitLabel}).`;
-      const snackbar: ExtensionSnackbar = {
-        id: nextClientId("sb"),
-        message: errMessage,
-        tone: "error",
-      };
-      const messages = attachErrorToActiveTurn(
-        state.messages,
-        state.liveTools,
-        state.isStreaming,
-        errMessage
-      );
       return {
         ...state,
         connectionState: "disconnected",
@@ -1273,233 +911,113 @@ function applyPiEvent(state: PiWorkspaceState, event: PiUiEvent): PiWorkspaceSta
         retryBanner: null,
         pendingQueueCount: 0,
         liveTools: [],
-        messages,
+        messages: attachErrorToActiveTurn(state.messages, state.liveTools, state.isStreaming, errMessage),
         extensionDialogs: [],
-        extensionSnackbars: [...state.extensionSnackbars.slice(-3), snackbar],
+        extensionSnackbars: pushSnackbarState(state, { id: nextClientId("sb"), message: errMessage, tone: "error" }),
       };
     }
 
     case "turn_end":
       return state;
 
-    case "agent_settled": {
-      const settledTools = settleRunningTools(state.liveTools);
-      const finalized = attachToolsAndClearStreaming(state.messages, settledTools).filter(
-        isNonEmptyAssistantMessage
-      );
+    case "agent_settled":
       return {
         ...state,
         isStreaming: false,
         liveTools: [],
         retryBanner: null,
         pendingQueueCount: 0,
-        messages: finalized,
+        messages: attachToolsAndClearStreaming(state.messages, settleRunningTools(state.liveTools)).filter(isNonEmptyAssistantMessage),
       };
-    }
 
-    case "extension_ui_request": {
-      if (state.extensionDialogs.some((d) => d.id === event.id)) {
-        return state;
-      }
-      const nextDialog: QueuedExtensionDialog = {
-        id: event.id,
-        kind: event.kind,
-        title: event.title ?? "Extension prompt",
-        options: event.options,
-        timeoutMs: event.timeout_ms,
-      };
+    case "extension_ui_request":
+      if (state.extensionDialogs.some((d) => d.id === event.id)) return state;
       return {
         ...state,
-        extensionDialogs: [...state.extensionDialogs, nextDialog],
+        extensionDialogs: [
+          ...state.extensionDialogs,
+          { id: event.id, kind: event.kind, title: event.title ?? "Extension prompt", options: event.options, timeoutMs: event.timeout_ms },
+        ],
       };
-    }
 
     case "extension_snackbar":
       return {
         ...state,
-        extensionSnackbars: [
-          ...state.extensionSnackbars.slice(-3),
-          { id: event.id, message: event.message, tone: event.tone },
-        ],
+        extensionSnackbars: pushSnackbarState(state, { id: event.id, message: event.message, tone: event.tone }),
       };
 
     case "extension_widget": {
       if (event.dismissed) {
-        const nextWidgetLines = { ...state.extensionWidgetLines };
-        delete nextWidgetLines[event.id];
-        return {
-          ...state,
-          extensionWidgets: state.extensionWidgets.filter((w) => w.id !== event.id),
-          extensionWidgetLines: nextWidgetLines,
-        };
+        return { ...state, extensionWidgets: state.extensionWidgets.filter((w) => w.id !== event.id) };
       }
-      const lines = event.body.split(/\r?\n/);
-      const nextWidget: ExtensionWidget = {
-        id: event.id,
-        title: event.title,
-        body: event.body,
-        lines,
-      };
-      const exists = state.extensionWidgets.some((w) => w.id === event.id);
-      return {
-        ...state,
-        extensionWidgets: exists
-          ? state.extensionWidgets.map((w) => (w.id === event.id ? nextWidget : w))
-          : [...state.extensionWidgets, nextWidget],
-        extensionWidgetLines: {
-          ...state.extensionWidgetLines,
-          [event.id]: lines,
-        },
-      };
+      const widget: ExtensionWidget = { id: event.id, title: event.title, body: event.body, lines: event.body.split(/\r?\n/) };
+      return { ...state, extensionWidgets: upsertWidgetState(state, widget) };
     }
 
     case "compaction_start":
-      return {
-        ...state,
-        isCompacting: true,
-      };
+      return { ...state, isCompacting: true };
 
     case "compaction_end": {
-      if (event.error_message && event.error_message.trim().length > 0) {
-        const errText = event.error_message.trim();
-        const toast: ExtensionToastItem = {
-          id: nextClientId("toast"),
-          message: errText,
-          notifyType: "error",
-          timestamp: nowTimeLabel(),
-        };
-        const snackbar: ExtensionSnackbar = {
-          id: toast.id,
-          message: errText,
-          tone: "error",
-        };
-        return {
-          ...state,
-          isCompacting: false,
-          extensionToasts: [...state.extensionToasts.slice(-5), toast],
-          extensionSnackbars: [...state.extensionSnackbars.slice(-3), snackbar],
-        };
-      }
+      const errText = event.error_message?.trim();
+      if (!errText) return { ...state, isCompacting: false };
       return {
         ...state,
         isCompacting: false,
+        extensionToasts: pushToastState(state, { id: nextClientId("toast"), message: errText, notifyType: "error", timestamp: nowTimeLabel() }),
       };
     }
 
-    case "bash_execution_update": {
-      const nextOutput = event.chunk ? state.bashOutput + event.chunk : state.bashOutput;
-      return {
-        ...state,
-        bashRunning: !event.done,
-        bashOutput: nextOutput,
-      };
-    }
+    case "bash_execution_update":
+      return { ...state, bashRunning: !event.done, bashOutput: event.chunk ? state.bashOutput + event.chunk : state.bashOutput };
 
     case "session_info_changed": {
       const nextName = event.name?.trim();
-      if (!nextName) return state;
       const targetId = event.session_id ?? state.activeSessionId;
-      if (!targetId) return state;
-      return {
-        ...state,
-        sessions: state.sessions.map((s) =>
-          s.id === targetId ? { ...s, name: nextName } : s
-        ),
-      };
+      if (!nextName || !targetId) return state;
+      return { ...state, sessions: state.sessions.map((s) => (s.id === targetId ? { ...s, name: nextName } : s)) };
     }
 
     case "thinking_level_changed":
-      return {
-        ...state,
-        thinkingLevel: event.level,
-        thinkingLevels: normalizeThinkingLevels(state.thinkingLevels, event.level),
-      };
+      return { ...state, thinkingLevel: event.level, thinkingLevels: normalizeThinkingLevels(state.thinkingLevels, event.level) };
 
     case "extension_ui_effect": {
-      const method = event.method;
+      const { method } = event;
       if (method === "notify") {
         const message = (event.message ?? event.text ?? "").trim();
         if (!message) return state;
-        const rawType = (event.notifyType ?? event.notify_type ?? "info").toLowerCase();
+        const rawType = (event.notifyType ?? "info").toLowerCase();
         const notifyType: ExtensionToastItem["notifyType"] =
           rawType === "error" ? "error" : rawType === "warning" || rawType === "warn" ? "warning" : "info";
-        const toast: ExtensionToastItem = {
-          id: nextClientId("toast"),
-          message,
-          notifyType,
-          timestamp: nowTimeLabel(),
-        };
-        const snackbar: ExtensionSnackbar = {
-          id: toast.id,
-          message,
-          tone: notifyType === "error" ? "error" : "info",
-        };
         return {
           ...state,
-          extensionToasts: [...state.extensionToasts.slice(-5), toast],
-          extensionSnackbars: [...state.extensionSnackbars.slice(-3), snackbar],
+          extensionToasts: pushToastState(state, { id: nextClientId("toast"), message, notifyType, timestamp: nowTimeLabel() }),
         };
       }
-
       if (method === "setStatus" || method === "set_status") {
-        const key = (event.statusKey ?? event.status_key ?? "").trim();
+        const key = (event.statusKey ?? "").trim();
         if (!key) return state;
-        const text = event.statusText ?? event.status_text;
         const nextStatus = { ...state.extensionStatus };
-        if (text === null || text === undefined || text.trim().length === 0) {
-          delete nextStatus[key];
-        } else {
-          nextStatus[key] = text;
-        }
-        return {
-          ...state,
-          extensionStatus: nextStatus,
-        };
+        if (!event.statusText?.trim()) delete nextStatus[key];
+        else nextStatus[key] = event.statusText;
+        return { ...state, extensionStatus: nextStatus };
       }
-
       if (method === "setWidget" || method === "set_widget") {
-        const key = (event.widgetKey ?? event.widget_key ?? "").trim();
+        const key = (event.widgetKey ?? "").trim();
         if (!key) return state;
-        const lines = event.widgetLines ?? event.widget_lines;
-        const nextWidgetLines = { ...state.extensionWidgetLines };
+        const lines = event.widgetLines;
         if (!lines || lines.length === 0) {
-          delete nextWidgetLines[key];
-          return {
-            ...state,
-            extensionWidgets: state.extensionWidgets.filter((w) => w.id !== key),
-            extensionWidgetLines: nextWidgetLines,
-          };
+          return { ...state, extensionWidgets: state.extensionWidgets.filter((w) => w.id !== key) };
         }
         const copiedLines = [...lines];
-        nextWidgetLines[key] = copiedLines;
-        const nextWidget: ExtensionWidget = {
-          id: key,
-          title: event.title?.trim() || key,
-          body: copiedLines.join("\n"),
-          lines: copiedLines,
-        };
-        const exists = state.extensionWidgets.some((w) => w.id === key);
-        return {
-          ...state,
-          extensionWidgets: exists
-            ? state.extensionWidgets.map((w) => (w.id === key ? nextWidget : w))
-            : [...state.extensionWidgets, nextWidget],
-          extensionWidgetLines: nextWidgetLines,
-        };
+        const widget: ExtensionWidget = { id: key, title: event.title?.trim() || key, body: copiedLines.join("\n"), lines: copiedLines };
+        return { ...state, extensionWidgets: upsertWidgetState(state, widget) };
       }
-
       if (method === "set_title" || method === "setTitle") {
         return { ...state, extensionTitle: event.title?.trim() || null };
       }
-
       if (method === "set_editor_text" || method === "setEditorText") {
-        const text = event.text ?? event.message ?? "";
-        return {
-          ...state,
-          editorPrefillText: text,
-        };
+        return { ...state, editorPrefillText: event.text ?? event.message ?? "" };
       }
-
       return state;
     }
 
@@ -1515,8 +1033,8 @@ function resetWorkspaceEffects() {
     extensionDialogs: [],
     extensionTitle: null,
     extensionWidgets: [],
-    extensionWidgetLines: {},
     extensionStatus: {},
+    sessionStats: null,
     bashRunning: false,
     bashOutput: "",
     modal: { kind: "none" } satisfies ActiveModal,
@@ -1551,10 +1069,8 @@ export function piReducer(state: PiWorkspaceState, action: PiAction): PiWorkspac
           return applyPiEvent(state, event.payload);
         case "bash_started":
           return piReducer(state, { type: "bash_started", command: event.payload });
-        case "bash_finished": {
-          const { command, response } = event.payload;
-          return piReducer(state, { type: "bash_finished", command, result: response });
-        }
+        case "bash_finished":
+          return piReducer(state, { type: "bash_finished", command: event.payload.command, result: event.payload.response });
         case "bash_aborted":
           return piReducer(state, { type: "bash_aborted" });
         case "turn_reverted":
@@ -1569,19 +1085,13 @@ export function piReducer(state: PiWorkspaceState, action: PiAction): PiWorkspac
       return "modal" in action
         ? { ...state, modal: action.modal }
         : piReducer(state, { type: "push_snackbar", snackbar: action.snackbar });
+
     case "bootstrap_start":
-      return {
-        ...state,
-        loading: true,
-        error: null,
-        connectionState: "connecting",
-      };
+      return { ...state, loading: true, error: null, connectionState: "connecting" };
 
     case "bootstrap_loaded": {
-      const listenerAlreadyFailed =
-        state.connectionState === "disconnected" && state.error !== null;
-      const changed = state.activeSessionId !== action.data.activeSessionId
-        || state.activeProjectId !== action.data.activeProjectId;
+      const listenerAlreadyFailed = state.connectionState === "disconnected" && state.error !== null;
+      const changed = state.activeSessionId !== action.data.activeSessionId || state.activeProjectId !== action.data.activeProjectId;
       return {
         ...state,
         ...(changed ? resetWorkspaceEffects() : {}),
@@ -1599,16 +1109,9 @@ export function piReducer(state: PiWorkspaceState, action: PiAction): PiWorkspac
         activeProjectId: action.data.activeProjectId,
         activeSessionId: action.data.activeSessionId,
         messages: action.data.messages,
-        models: normalizeModels(
-          action.data.models,
-          action.data.selectedModel,
-          action.data.providers
-        ),
+        models: normalizeModels(action.data.models, action.data.selectedModel, action.data.providers),
         selectedModel: action.data.selectedModel,
-        thinkingLevels: normalizeThinkingLevels(
-          action.data.thinkingLevels,
-          action.data.thinkingLevel
-        ),
+        thinkingLevels: normalizeThinkingLevels(action.data.thinkingLevels, action.data.thinkingLevel),
         thinkingLevel: action.data.thinkingLevel,
         commands: action.data.commands,
         providers: action.data.providers,
@@ -1617,16 +1120,8 @@ export function piReducer(state: PiWorkspaceState, action: PiAction): PiWorkspac
       };
     }
 
-    case "set_error": {
-      if (!action.error) {
-        return {
-          ...state,
-          error: null,
-          loading: false,
-        };
-      }
-      const settledTools = settleRunningTools(state.liveTools);
-      const messages = attachToolsAndClearStreaming(state.messages, settledTools);
+    case "set_error":
+      if (!action.error) return { ...state, error: null, loading: false };
       return {
         ...state,
         error: action.error,
@@ -1636,22 +1131,12 @@ export function piReducer(state: PiWorkspaceState, action: PiAction): PiWorkspac
         liveTools: [],
         retryBanner: null,
         pendingQueueCount: 0,
-        messages,
+        messages: attachToolsAndClearStreaming(state.messages, settleRunningTools(state.liveTools)),
       };
-    }
 
     case "event_stream_failed": {
       const detail = action.error.trim() || "Unknown event stream error";
-      const message = detail.startsWith("Event stream unavailable:")
-        ? detail
-        : `Event stream unavailable: ${detail}`;
-      const snackbar: ExtensionSnackbar = {
-        id: nextClientId("sb"),
-        message,
-        tone: "error",
-      };
-      const settledTools = settleRunningTools(state.liveTools);
-      const messages = attachToolsAndClearStreaming(state.messages, settledTools);
+      const message = detail.startsWith("Event stream unavailable:") ? detail : `Event stream unavailable: ${detail}`;
       return {
         ...state,
         error: message,
@@ -1661,8 +1146,8 @@ export function piReducer(state: PiWorkspaceState, action: PiAction): PiWorkspac
         liveTools: [],
         retryBanner: null,
         pendingQueueCount: 0,
-        messages,
-        extensionSnackbars: [...state.extensionSnackbars.slice(-3), snackbar],
+        messages: attachToolsAndClearStreaming(state.messages, settleRunningTools(state.liveTools)),
+        extensionSnackbars: pushSnackbarState(state, { id: nextClientId("sb"), message, tone: "error" }),
       };
     }
 
@@ -1671,11 +1156,10 @@ export function piReducer(state: PiWorkspaceState, action: PiAction): PiWorkspac
 
     case "session_switched":
     case "session_created": {
-      const session = action.session;
-      const updateExisting = action.type === "session_switched"
-        && state.sessions.some((s) => s.id === session.id);
+      const { session } = action;
+      const updateExisting = action.type === "session_switched" && state.sessions.some((s) => s.id === session.id);
       const sessions = updateExisting
-        ? state.sessions.map((s) => s.id === session.id ? session : s)
+        ? state.sessions.map((s) => (s.id === session.id ? session : s))
         : [session, ...state.sessions.filter((s) => s.id !== session.id)];
       return {
         ...state,
@@ -1696,37 +1180,18 @@ export function piReducer(state: PiWorkspaceState, action: PiAction): PiWorkspac
     }
 
     case "session_renamed":
-      return {
-        ...state,
-        sessions: state.sessions.map((s) =>
-          s.id === action.session.id ? action.session : s
-        ),
-      };
+      return { ...state, sessions: state.sessions.map((s) => (s.id === action.session.id ? action.session : s)) };
 
     case "set_draft":
-      return {
-        ...state,
-        draft: action.draft,
-        composerEdit: state.composerEdit + 1,
-        recall: { ...state.recall, index: null },
-      };
+      return { ...state, draft: action.draft, composerEdit: state.composerEdit + 1, recall: { ...state.recall, index: null } };
 
     case "clear_composer":
-      return {
-        ...state,
-        draft: "",
-        attachments: [],
-        recall: { ...state.recall, index: null },
-      };
+      return { ...state, draft: "", attachments: [], recall: { ...state.recall, index: null } };
 
     case "restore_composer":
-      if (action.composerEdit !== state.composerEdit) return state;
-      return {
-        ...state,
-        draft: action.draft,
-        attachments: action.attachments,
-        recall: { ...state.recall, index: null },
-      };
+      return action.composerEdit !== state.composerEdit
+        ? state
+        : { ...state, draft: action.draft, attachments: action.attachments, recall: { ...state.recall, index: null } };
 
     case "recall_up": {
       const res = recallUp(state.recall, state.draft);
@@ -1739,21 +1204,12 @@ export function piReducer(state: PiWorkspaceState, action: PiAction): PiWorkspac
     }
 
     case "add_attachment":
-      if (state.attachments.some((a) => a.filename === action.attachment.filename)) {
-        return state;
-      }
-      return {
-        ...state,
-        attachments: [...state.attachments, action.attachment],
-        composerEdit: state.composerEdit + 1,
-      };
+      return state.attachments.some((a) => a.filename === action.attachment.filename)
+        ? state
+        : { ...state, attachments: [...state.attachments, action.attachment], composerEdit: state.composerEdit + 1 };
 
     case "remove_attachment":
-      return {
-        ...state,
-        attachments: state.attachments.filter((a) => a.filename !== action.filename),
-        composerEdit: state.composerEdit + 1,
-      };
+      return { ...state, attachments: state.attachments.filter((a) => a.filename !== action.filename), composerEdit: state.composerEdit + 1 };
 
     case "prompt_submitted": {
       const trimmed = action.message.content.trim();
@@ -1776,9 +1232,7 @@ export function piReducer(state: PiWorkspaceState, action: PiAction): PiWorkspac
 
     case "prompt_failed": {
       const nowMs = Date.now();
-      const filteredMessages = action.messageId
-        ? state.messages.filter((m) => m.id !== action.messageId)
-        : state.messages;
+      const filteredMessages = action.messageId ? state.messages.filter((m) => m.id !== action.messageId) : state.messages;
       return {
         ...state,
         isStreaming: false,
@@ -1792,32 +1246,21 @@ export function piReducer(state: PiWorkspaceState, action: PiAction): PiWorkspac
       };
     }
 
-    case "turn_aborted": {
-      const settledTools = settleRunningTools(state.liveTools);
-      const messages = attachToolsAndClearStreaming(state.messages, settledTools);
+    case "turn_aborted":
       return {
         ...state,
         isStreaming: false,
         retryBanner: null,
         pendingQueueCount: 0,
         liveTools: [],
-        messages,
+        messages: attachToolsAndClearStreaming(state.messages, settleRunningTools(state.liveTools)),
       };
-    }
 
     case "model_selected":
-      return {
-        ...state,
-        selectedModel: action.model,
-        models: normalizeModels(state.models, action.model),
-      };
+      return { ...state, selectedModel: action.model, models: normalizeModels(state.models, action.model) };
 
     case "thinking_selected":
-      return {
-        ...state,
-        thinkingLevel: action.level,
-        thinkingLevels: normalizeThinkingLevels(state.thinkingLevels, action.level),
-      };
+      return { ...state, thinkingLevel: action.level, thinkingLevels: normalizeThinkingLevels(state.thinkingLevels, action.level) };
 
     case "set_modal":
       return { ...state, modal: action.modal };
@@ -1825,12 +1268,8 @@ export function piReducer(state: PiWorkspaceState, action: PiAction): PiWorkspac
     case "providers_updated": {
       const baseModels = action.refreshedModels ?? state.models;
       const deletedId = action.deletedProviderId;
-      const providerWasDeleted = Boolean(
-        deletedId && !action.providers.some((p) => p.id === deletedId)
-      );
-      const filteredBase = providerWasDeleted
-        ? baseModels.filter((m) => m.provider !== deletedId)
-        : baseModels;
+      const providerWasDeleted = Boolean(deletedId && !action.providers.some((p) => p.id === deletedId));
+      const filteredBase = providerWasDeleted ? baseModels.filter((m) => m.provider !== deletedId) : baseModels;
       const remainingModels = collectModels(filteredBase, action.providers);
       const nextSelectedModel =
         providerWasDeleted && state.selectedModel.provider === deletedId
@@ -1848,48 +1287,22 @@ export function piReducer(state: PiWorkspaceState, action: PiAction): PiWorkspac
       return applyPiEvent(state, action.event);
 
     case "shift_extension_dialog":
-      return {
-        ...state,
-        extensionDialogs: state.extensionDialogs.filter((d) => d.id !== action.dialogId),
-      };
+      return { ...state, extensionDialogs: state.extensionDialogs.filter((d) => d.id !== action.dialogId) };
 
     case "push_snackbar":
-      return {
-        ...state,
-        extensionSnackbars: [
-          ...state.extensionSnackbars.slice(-3),
-          action.snackbar,
-        ],
-      };
+      return { ...state, extensionSnackbars: pushSnackbarState(state, action.snackbar) };
 
     case "dismiss_snackbar":
-      return {
-        ...state,
-        extensionSnackbars: state.extensionSnackbars.filter((s) => s.id !== action.id),
-      };
+      return { ...state, extensionSnackbars: state.extensionSnackbars.filter((s) => s.id !== action.id) };
 
     case "push_toast":
-      return {
-        ...state,
-        extensionToasts: [...state.extensionToasts.slice(-5), action.toast],
-      };
+      return { ...state, extensionToasts: pushToastState(state, action.toast) };
 
     case "dismiss_toast":
-      return {
-        ...state,
-        extensionToasts: state.extensionToasts.filter((t) => t.id !== action.id),
-        extensionSnackbars: state.extensionSnackbars.filter((s) => s.id !== action.id),
-      };
+      return { ...state, extensionToasts: state.extensionToasts.filter((t) => t.id !== action.id) };
 
-    case "dismiss_widget": {
-      const nextWidgetLines = { ...state.extensionWidgetLines };
-      delete nextWidgetLines[action.id];
-      return {
-        ...state,
-        extensionWidgets: state.extensionWidgets.filter((w) => w.id !== action.id),
-        extensionWidgetLines: nextWidgetLines,
-      };
-    }
+    case "dismiss_widget":
+      return { ...state, extensionWidgets: state.extensionWidgets.filter((w) => w.id !== action.id) };
 
     case "set_auto_compaction":
       return { ...state, autoCompactionEnabled: action.enabled };
@@ -1907,57 +1320,39 @@ export function piReducer(state: PiWorkspaceState, action: PiAction): PiWorkspac
       return { ...state, sessionStats: action.stats };
 
     case "bash_started":
-      return {
-        ...state,
-        bashRunning: true,
-        bashOutput: `$ ${action.command}\n`,
-      };
+      return { ...state, bashRunning: true, bashOutput: `$ ${action.command}\n` };
 
     case "bash_finished": {
-      const exitLabel =
-        action.result.exitCode !== null ? `exit ${action.result.exitCode}` : "finished";
+      const exitLabel = action.result.exitCode !== null ? `exit ${action.result.exitCode}` : "finished";
       const statusSuffix = action.result.cancelled ? " (cancelled)" : "";
-      const bodyText = action.result.output.trim().length > 0
-        ? action.result.output
-        : "(no output)";
-      const bashMessage: PiChatMessage = {
-        id: nextClientId("bash"),
-        role: "system",
-        content: `\`$ ${action.command}\` — ${exitLabel}${statusSuffix}\n\n\`\`\`\n${bodyText}\n\`\`\``,
-        timestamp: nowTimeLabel(),
-      };
+      const bodyText = action.result.output.trim().length > 0 ? action.result.output : "(no output)";
       return {
         ...state,
         bashRunning: false,
         bashOutput: action.result.output,
-        messages: [...state.messages, bashMessage],
+        messages: [
+          ...state.messages,
+          {
+            id: nextClientId("bash"),
+            role: "system",
+            content: `\`$ ${action.command}\` — ${exitLabel}${statusSuffix}\n\n\`\`\`\n${bodyText}\n\`\`\``,
+            timestamp: nowTimeLabel(),
+          },
+        ],
       };
     }
 
     case "bash_aborted":
-      return {
-        ...state,
-        bashRunning: false,
-      };
+      return { ...state, bashRunning: false };
 
     case "open_settings_modal":
-      return {
-        ...state,
-        settingsModalOpen: true,
-        settingsModalTab: action.tab ?? state.settingsModalTab,
-      };
+      return { ...state, settingsModalOpen: true, settingsModalTab: action.tab ?? state.settingsModalTab };
 
     case "close_settings_modal":
-      return {
-        ...state,
-        settingsModalOpen: false,
-      };
+      return { ...state, settingsModalOpen: false };
 
     case "consume_editor_prefill":
-      return {
-        ...state,
-        editorPrefillText: null,
-      };
+      return { ...state, editorPrefillText: null };
 
     case "turn_reverted": {
       const hasSession = state.sessions.some((s) => s.id === action.session.id);
@@ -1977,17 +1372,12 @@ export function piReducer(state: PiWorkspaceState, action: PiAction): PiWorkspac
         pendingQueueCount: 0,
         canRedoRevert: action.canRedo,
         lastRevertedFiles: action.revertedFiles,
-        editorPrefillText:
-          action.restoredPrompt !== null ? action.restoredPrompt : state.editorPrefillText,
+        editorPrefillText: action.restoredPrompt !== null ? action.restoredPrompt : state.editorPrefillText,
       };
     }
 
     case "revert_redone":
-      return {
-        ...state,
-        canRedoRevert: false,
-        lastRevertedFiles: [],
-      };
+      return { ...state, canRedoRevert: false, lastRevertedFiles: [] };
 
     default: {
       const _exhaustive: never = action;
@@ -2007,16 +1397,11 @@ export function usePiWorkspace() {
   const stateRef = useRef(state);
   stateRef.current = state;
 
-  const modelRequestIdRef = useRef(0);
-  const thinkingRequestIdRef = useRef(0);
   const providerRequestIdRef = useRef(0);
   const settingRequestIdsRef = useRef<Record<string, number>>({});
   const lastConfirmedSettingsRef = useRef<Record<string, unknown>>({});
   const submittingRef = useRef(false);
   const changingWorkspaceRef = useRef(false);
-
-  const lastConfirmedModelRef = useRef<ModelOption>(state.selectedModel);
-  const lastConfirmedThinkingRef = useRef<ThinkingLevel>(state.thinkingLevel);
 
   // Sync dynamic MD3 tokens and persist theme preference whenever theme changes
   useEffect(() => {
@@ -2024,11 +1409,15 @@ export function usePiWorkspace() {
     persistTheme(state.theme);
   }, [state.theme]);
 
+  // Clear optimistic setting rollback cache on every workspace/session generation change
+  useEffect(() => {
+    lastConfirmedSettingsRef.current = {};
+  }, [state.generation]);
+
   // Bootstrap workspace data + subscribe to Pi JSONL stdout events
   useEffect(() => {
     let active = true;
     let unlisten: (() => void) | null = null;
-
     dispatch({ type: "bootstrap_start" });
 
     void (async () => {
@@ -2036,43 +1425,28 @@ export function usePiWorkspace() {
         const fn = tauriApi.isDesktop()
           ? await tauriApi.listenWorkspaceEvents((event) => {
               if (!active) return;
-              if (event.kind === "workspace" && event.payload.data) {
-                lastConfirmedModelRef.current = event.payload.data.selectedModel;
-                lastConfirmedThinkingRef.current = event.payload.data.thinkingLevel;
+              if (event.kind === "workspace" && event.generation !== stateRef.current.generation) {
+                lastConfirmedSettingsRef.current = {};
               }
               dispatch({ type: "workspace_event", event });
             })
           : await tauriApi.listenPiEvents((event) => {
               if (active) dispatch({ type: "pi_event", event });
             });
-        if (active) {
-          unlisten = fn;
-        } else {
-          fn();
-          return;
-        }
+        if (active) unlisten = fn;
+        else { fn(); return; }
       } catch (err: unknown) {
-        if (!active) return;
-        dispatch({
-          type: "event_stream_failed",
-          error: formatErrorMessage(err),
-        });
+        if (active) dispatch({ type: "event_stream_failed", error: formatErrorMessage(err) });
         return;
       }
 
       try {
         const data = await tauriApi.bootstrapPiWorkspace(stateRef.current.generation);
         if (!active || !data) return;
-        lastConfirmedModelRef.current = data.selectedModel;
-        lastConfirmedThinkingRef.current = data.thinkingLevel;
+        lastConfirmedSettingsRef.current = {};
         dispatch({ type: "bootstrap_loaded", data });
       } catch (err: unknown) {
-        if (active) {
-          dispatch({
-            type: "set_error",
-            error: formatErrorMessage(err),
-          });
-        }
+        if (active) dispatch({ type: "set_error", error: formatErrorMessage(err) });
       }
     })();
 
@@ -2083,102 +1457,93 @@ export function usePiWorkspace() {
   }, [bootstrapNonce]);
 
   const notify = useCallback((message: string, tone: "info" | "error" = "info") => {
+    dispatch({ type: "push_snackbar", snackbar: { id: nextClientId("sb"), message, tone } });
+  }, []);
+
+  const pushToast = useCallback((message: string, notifyType: ExtensionToastItem["notifyType"] = "info") => {
     dispatch({
-      type: "push_snackbar",
-      snackbar: { id: nextClientId("sb"), message, tone },
+      type: "push_toast",
+      toast: { id: nextClientId("toast"), message, notifyType, timestamp: nowTimeLabel() },
     });
   }, []);
 
-  const retryBootstrap = useCallback(() => {
-    setBootstrapNonce((n) => n + 1);
-  }, []);
+  const retryBootstrap = useCallback(() => setBootstrapNonce((n) => n + 1), []);
 
   const hydrateBootstrap = useCallback((data: PiBootstrapData) => {
-    lastConfirmedModelRef.current = data.selectedModel;
-    lastConfirmedThinkingRef.current = data.thinkingLevel;
+    lastConfirmedSettingsRef.current = {};
     dispatch({ type: "bootstrap_loaded", data });
   }, []);
 
-  const changeWorkspace = useCallback(async (operation: () => Promise<void>) => {
+  const runGuardedOp = useCallback(async (errorPrefix: string, op: (gen: string) => Promise<void>) => {
+    try {
+      await op(stateRef.current.generation);
+    } catch (err: unknown) {
+      notify(`${errorPrefix}: ${formatErrorMessage(err)}`, "error");
+    }
+  }, [notify]);
+
+  const runWorkspaceOp = useCallback(async (errorPrefix: string, op: (gen: string) => Promise<void>) => {
     if (changingWorkspaceRef.current || submittingRef.current || stateRef.current.isStreaming) {
       notify("Wait for the current chat operation to finish.", "error");
       return;
     }
     changingWorkspaceRef.current = true;
     try {
-      await operation();
+      await op(stateRef.current.generation);
+    } catch (err: unknown) {
+      notify(`${errorPrefix}: ${formatErrorMessage(err)}`, "error");
     } finally {
       changingWorkspaceRef.current = false;
     }
   }, [notify]);
 
   const selectProject = useCallback(
-    async (pathOrId: string) => changeWorkspace(async () => {
-      const matched = stateRef.current.projects.find(
-        (p) => p.path === pathOrId || p.id === pathOrId
-      );
-      const targetPath = matched?.path ?? pathOrId;
-      try {
-        const data = await tauriApi.piSwitchProject(targetPath, stateRef.current.generation);
-        if (data) hydrateBootstrap(data);
-      } catch (err: unknown) {
-        notify(`Failed to switch project: ${formatErrorMessage(err)}`, "error");
-      }
+    (pathOrId: string) => runWorkspaceOp("Failed to switch project", async (gen) => {
+      const targetPath = stateRef.current.projects.find((p) => p.path === pathOrId || p.id === pathOrId)?.path ?? pathOrId;
+      const data = await tauriApi.piSwitchProject(targetPath, gen);
+      if (data) hydrateBootstrap(data);
     }),
-    [changeWorkspace, hydrateBootstrap, notify]
+    [hydrateBootstrap, runWorkspaceOp]
   );
 
   const addProject = useCallback(
-    async (path: string) => changeWorkspace(async () => {
+    (path: string) => runWorkspaceOp("Failed to add project", async (gen) => {
       const trimmed = path.trim();
       if (!trimmed) return;
-      try {
-        const data = await tauriApi.piAddProject(trimmed, stateRef.current.generation);
-        if (data) hydrateBootstrap(data);
-        notify(`Added project "${trimmed}"`);
-      } catch (err: unknown) {
-        notify(`Failed to add project: ${formatErrorMessage(err)}`, "error");
-      }
+      const data = await tauriApi.piAddProject(trimmed, gen);
+      if (data) hydrateBootstrap(data);
+      notify(`Added project "${trimmed}"`);
     }),
-    [changeWorkspace, hydrateBootstrap, notify]
+    [hydrateBootstrap, notify, runWorkspaceOp]
   );
 
-  const pickAndAddProject = useCallback(async () => {
-    try {
+  const pickAndAddProject = useCallback(
+    () => runGuardedOp("Failed to pick project folder", async () => {
       const picked = await tauriApi.piPickProjectFolder();
-      if (picked) {
-        await addProject(picked);
-      }
-    } catch (err: unknown) {
-      notify(`Failed to pick project folder: ${formatErrorMessage(err)}`, "error");
-    }
-  }, [addProject, notify]);
+      if (picked) await addProject(picked);
+    }),
+    [addProject, runGuardedOp]
+  );
 
   const removeProject = useCallback(
-    async (path: string) => changeWorkspace(async () => {
+    (path: string) => runWorkspaceOp("Failed to remove project", async (gen) => {
       const trimmed = path.trim();
       if (!trimmed) return;
-      try {
-        const data = await tauriApi.piRemoveProject(trimmed, stateRef.current.generation);
-        if (data) hydrateBootstrap(data);
-        notify(`Removed project "${trimmed}"`);
-      } catch (err: unknown) {
-        notify(`Failed to remove project: ${formatErrorMessage(err)}`, "error");
-      }
+      const data = await tauriApi.piRemoveProject(trimmed, gen);
+      if (data) hydrateBootstrap(data);
+      notify(`Removed project "${trimmed}"`);
     }),
-    [changeWorkspace, hydrateBootstrap, notify]
+    [hydrateBootstrap, notify, runWorkspaceOp]
   );
 
   const activateSession = useCallback(async (
     type: "session_switched" | "session_created",
     result: SessionWithMessages
   ) => {
+    lastConfirmedSettingsRef.current = {};
     if (result.session.projectId !== stateRef.current.activeProjectId) {
       const data = await tauriApi.bootstrapPiWorkspace().catch(() => null);
-      if (
-        data?.activeProjectId === result.session.projectId &&
-        data.activeSessionId === result.session.id
-      ) {
+      if (data?.activeProjectId === result.session.projectId && data.activeSessionId === result.session.id) {
         hydrateBootstrap(data);
       }
     }
@@ -2186,154 +1551,102 @@ export function usePiWorkspace() {
   }, [hydrateBootstrap]);
 
   const switchSession = useCallback(
-    async (session: PiSessionSummary) => changeWorkspace(async () => {
-      try {
-        const result = await tauriApi.switchSession(session, stateRef.current.generation);
-        if (result && !tauriApi.isDesktop()) await activateSession("session_switched", result);
-      } catch (err: unknown) {
-        notify(`Failed to switch session: ${formatErrorMessage(err)}`, "error");
-      }
+    (session: PiSessionSummary) => runWorkspaceOp("Failed to switch session", async (gen) => {
+      const result = await tauriApi.switchSession(session, gen);
+      if (result && !tauriApi.isDesktop()) await activateSession("session_switched", result);
     }),
-    [activateSession, changeWorkspace, notify]
-  );
-
-  const pushToast = useCallback(
-    (message: string, notifyType: ExtensionToastItem["notifyType"] = "info") => {
-      const id = nextClientId("toast");
-      dispatch({
-        type: "push_toast",
-        toast: { id, message, notifyType, timestamp: nowTimeLabel() },
-      });
-      dispatch({
-        type: "push_snackbar",
-        snackbar: { id, message, tone: notifyType === "error" ? "error" : "info" },
-      });
-    },
-    []
+    [activateSession, runWorkspaceOp]
   );
 
   const createSession = useCallback(
-    async (projectPathOrId?: string) => changeWorkspace(async () => {
+    (projectPathOrId?: string) => runWorkspaceOp("Failed to create session", async (gen) => {
       const current = stateRef.current;
-      try {
-        const project = current.projects.find(
-          (p) => p.path === projectPathOrId || p.id === (projectPathOrId ?? current.activeProjectId)
-        );
-        if (!project) throw new Error("Select a project first.");
-        const result = await tauriApi.newSession(project.id, undefined, stateRef.current.generation);
-        if (result && !tauriApi.isDesktop()) await activateSession("session_created", result);
-      } catch (err: unknown) {
-        notify(`Failed to create session: ${formatErrorMessage(err)}`, "error");
-      }
+      const project = current.projects.find((p) => p.path === projectPathOrId || p.id === (projectPathOrId ?? current.activeProjectId));
+      if (!project) throw new Error("Select a project first.");
+      const result = await tauriApi.newSession(project.id, undefined, gen);
+      if (result && !tauriApi.isDesktop()) await activateSession("session_created", result);
     }),
-    [activateSession, changeWorkspace, notify]
+    [activateSession, runWorkspaceOp]
   );
 
   const renameSession = useCallback(
-    async (sessionId: string, name: string) => changeWorkspace(async () => {
-      try {
-        const session = stateRef.current.sessions.find((entry) => entry.id === sessionId);
-        if (!session) throw new Error("The selected chat is unavailable.");
-        const updated = await tauriApi.renameSession(session, name, stateRef.current.generation);
-        if (updated) {
-          dispatch({ type: "session_renamed", session: updated });
-        }
-      } catch (err: unknown) {
-        notify(`Failed to rename session: ${formatErrorMessage(err)}`, "error");
-      }
+    (sessionId: string, name: string) => runWorkspaceOp("Failed to rename session", async (gen) => {
+      const session = stateRef.current.sessions.find((entry) => entry.id === sessionId);
+      if (!session) throw new Error("The selected chat is unavailable.");
+      const updated = await tauriApi.renameSession(session, name, gen);
+      if (updated) dispatch({ type: "session_renamed", session: updated });
     }),
-    [changeWorkspace, notify]
+    [runWorkspaceOp]
   );
 
   const archiveSession = useCallback(
-    async (sessionId: string, archived: boolean) => changeWorkspace(async () => {
-      try {
-        const data = await tauriApi.piArchiveSession(sessionId, archived, stateRef.current.generation);
-        if (data) hydrateBootstrap(data);
-        pushToast(archived ? "Chat archived." : "Chat restored.");
-      } catch (err: unknown) {
-        notify(
-          `Failed to ${archived ? "archive" : "restore"} chat: ${formatErrorMessage(err)}`,
-          "error"
-        );
-      }
+    (sessionId: string, archived: boolean) => runWorkspaceOp(`Failed to ${archived ? "archive" : "restore"} chat`, async (gen) => {
+      const data = await tauriApi.piArchiveSession(sessionId, archived, gen);
+      if (data) hydrateBootstrap(data);
+      pushToast(archived ? "Chat archived." : "Chat restored.");
     }),
-    [changeWorkspace, hydrateBootstrap, notify, pushToast]
+    [hydrateBootstrap, pushToast, runWorkspaceOp]
   );
 
   const deleteSession = useCallback(
-    async (sessionId: string) => changeWorkspace(async () => {
-      try {
-        const data = await tauriApi.piDeleteSession(sessionId, stateRef.current.generation);
-        if (data) hydrateBootstrap(data);
-        pushToast("Chat deleted.");
-      } catch (err: unknown) {
-        notify(`Failed to delete chat: ${formatErrorMessage(err)}`, "error");
-      }
+    (sessionId: string) => runWorkspaceOp("Failed to delete chat", async (gen) => {
+      const data = await tauriApi.piDeleteSession(sessionId, gen);
+      if (data) hydrateBootstrap(data);
+      pushToast("Chat deleted.");
     }),
-    [changeWorkspace, hydrateBootstrap, notify, pushToast]
+    [hydrateBootstrap, pushToast, runWorkspaceOp]
   );
 
   const loadWorkspaceModal = useCallback(
     async (name: string, load: (generation: string) => Promise<ActiveModal>) => {
       const generation = stateRef.current.generation;
       try {
-        const modal = await load(generation);
-        dispatch({ type: "workspace_modal", generation, modal });
+        dispatch({ type: "workspace_modal", generation, modal: await load(generation) });
       } catch (err: unknown) {
         dispatch({
-          type: "workspace_modal", generation,
+          type: "workspace_modal",
+          generation,
           snackbar: { id: nextClientId("sb"), message: `Failed to load ${name}: ${formatErrorMessage(err)}`, tone: "error" },
         });
       }
-    }, []
+    },
+    []
   );
 
-  const openHistoryTree = useCallback(() => loadWorkspaceModal("history tree", async generation => ({
-    kind: "history_tree", nodes: await tauriApi.getHistoryTree(generation),
+  const openHistoryTree = useCallback(() => loadWorkspaceModal("history tree", async (gen) => ({
+    kind: "history_tree", nodes: await tauriApi.getHistoryTree(gen),
   })), [loadWorkspaceModal]);
 
-  const openForkModal = useCallback(() => loadWorkspaceModal("fork points", async generation => ({
-    kind: "fork", candidates: await tauriApi.getForkCandidates(generation),
+  const openForkModal = useCallback(() => loadWorkspaceModal("fork points", async (gen) => ({
+    kind: "fork", candidates: await tauriApi.getForkCandidates(gen),
   })), [loadWorkspaceModal]);
 
-  const openProvidersModal = useCallback(() => {
-    dispatch({ type: "set_modal", modal: { kind: "providers" } });
-  }, []);
-
-  const closeModal = useCallback(() => {
-    dispatch({ type: "set_modal", modal: { kind: "none" } });
-  }, []);
+  const openProvidersModal = useCallback(() => dispatch({ type: "set_modal", modal: { kind: "providers" } }), []);
+  const closeModal = useCallback(() => dispatch({ type: "set_modal", modal: { kind: "none" } }), []);
 
   const forkAtEntry = useCallback(
-    async (entryId: string) => changeWorkspace(async () => {
-      try {
-        const result = await tauriApi.forkSession(entryId, stateRef.current.generation);
-        if (result) dispatch({ type: "session_created", ...result });
-        notify(result ? `Forked session "${result.session.name}"` : "Forked session.");
-      } catch (err: unknown) {
-        notify(`Failed to fork session: ${formatErrorMessage(err)}`, "error");
-      }
+    (entryId: string) => runWorkspaceOp("Failed to fork session", async (gen) => {
+      const result = await tauriApi.forkSession(entryId, gen);
+      if (result) dispatch({ type: "session_created", ...result });
+      notify(result ? `Forked session "${result.session.name}"` : "Forked session.");
     }),
-    [changeWorkspace, notify]
+    [notify, runWorkspaceOp]
   );
 
-  const cloneCurrentSession = useCallback(async () => changeWorkspace(async () => {
-    try {
-      const result = await tauriApi.cloneSession(undefined, stateRef.current.generation);
+  const cloneCurrentSession = useCallback(
+    () => runWorkspaceOp("Failed to clone session", async (gen) => {
+      const result = await tauriApi.cloneSession(undefined, gen);
       if (result) dispatch({ type: "session_created", ...result });
       notify(result ? `Cloned session "${result.session.name}"` : "Cloned session.");
-    } catch (err: unknown) {
-      notify(`Failed to clone session: ${formatErrorMessage(err)}`, "error");
-    }
-  }), [changeWorkspace, notify]);
+    }),
+    [notify, runWorkspaceOp]
+  );
 
-  const exportSessionHtml = useCallback(async () => {
-    try {
-      const exported = await tauriApi.exportSessionHtml(undefined, stateRef.current.generation);
+  const exportSessionHtml = useCallback(
+    () => runGuardedOp("Failed to export HTML", async (gen) => {
+      const exported = await tauriApi.exportSessionHtml(undefined, gen);
       if (!tauriApi.isDesktop() && typeof document !== "undefined") {
-        const blob = new Blob([exported.html], { type: "text/html;charset=utf-8" });
-        const url = URL.createObjectURL(blob);
+        const url = URL.createObjectURL(new Blob([exported.html], { type: "text/html;charset=utf-8" }));
         const link = document.createElement("a");
         link.href = url;
         link.download = `${stateRef.current.activeSessionId || "pi-session"}.html`;
@@ -2341,60 +1654,55 @@ export function usePiWorkspace() {
         URL.revokeObjectURL(url);
       }
       notify(`Exported HTML to ${exported.path}`);
+    }),
+    [notify, runGuardedOp]
+  );
+
+  const compactSession = useCallback(
+    (customInstructions?: string) => runGuardedOp("Failed to compact session", async (gen) => {
+      await tauriApi.compactSession(customInstructions, gen);
+      notify("Compacted session context.");
+    }),
+    [notify, runGuardedOp]
+  );
+
+  const runBash = useCallback(async (command: string, excludeFromContext = false) => {
+    const trimmed = command.trim();
+    if (!trimmed) return;
+    const generation = stateRef.current.generation;
+    const preview = !tauriApi.isDesktop();
+    if (preview) dispatch({ type: "workspace_event", event: { kind: "bash_started", generation, payload: trimmed } });
+    try {
+      const response = await tauriApi.piBash(trimmed, excludeFromContext, generation);
+      if (preview && response) {
+        dispatch({ type: "workspace_event", event: { kind: "bash_finished", generation, payload: { command: trimmed, response } } });
+      }
     } catch (err: unknown) {
-      notify(`Failed to export HTML: ${formatErrorMessage(err)}`, "error");
+      if (preview) dispatch({ type: "workspace_event", event: { kind: "bash_aborted", generation } });
+      notify(`Bash execution failed: ${formatErrorMessage(err)}`, "error");
     }
   }, [notify]);
 
-  const compactSession = useCallback(
-    async (customInstructions?: string) => {
-      try {
-        await tauriApi.compactSession(customInstructions, stateRef.current.generation);
-        notify("Compacted session context.");
-      } catch (err: unknown) {
-        notify(`Failed to compact session: ${formatErrorMessage(err)}`, "error");
-      }
-    },
-    [notify]
-  );
-
-  const runBash = useCallback(
-    async (command: string, excludeFromContext = false) => {
-      const trimmed = command.trim();
-      if (!trimmed) return;
-      const generation = stateRef.current.generation;
-      const preview = !tauriApi.isDesktop();
-      if (preview) dispatch({ type: "workspace_event", event: {
-        kind: "bash_started", generation, payload: trimmed,
-      } });
-      try {
-        const response = await tauriApi.piBash(trimmed, excludeFromContext, generation);
-        if (preview && response) dispatch({ type: "workspace_event", event: {
-          kind: "bash_finished", generation, payload: { command: trimmed, response },
-        } });
-      } catch (err: unknown) {
-        if (preview) dispatch({ type: "workspace_event", event: { kind: "bash_aborted", generation } });
-        notify(`Bash execution failed: ${formatErrorMessage(err)}`, "error");
-      }
-    },
-    [notify]
-  );
-
   const abortBash = useCallback(async () => {
+    const gen = stateRef.current.generation;
     try {
-      await tauriApi.piAbortBash(stateRef.current.generation);
+      await tauriApi.piAbortBash(gen);
     } catch (err: unknown) {
+      if (stateRef.current.generation !== gen) return;
       notify(`Failed to abort bash: ${formatErrorMessage(err)}`, "error");
     } finally {
-      dispatch({ type: "bash_aborted" });
+      if (stateRef.current.generation === gen) dispatch({ type: "bash_aborted" });
     }
   }, [notify]);
 
   const refreshSessionStats = useCallback(async () => {
+    const gen = stateRef.current.generation;
     try {
-      const stats = await tauriApi.piGetSessionStats(stateRef.current.generation);
+      const stats = await tauriApi.piGetSessionStats(gen);
+      if (stateRef.current.generation !== gen) return;
       dispatch({ type: "set_session_stats", stats });
     } catch (err: unknown) {
+      if (stateRef.current.generation !== gen) return;
       notify(`Failed to load session stats: ${formatErrorMessage(err)}`, "error");
     }
   }, [notify]);
@@ -2405,9 +1713,10 @@ export function usePiWorkspace() {
       value: T,
       readCurrent: () => T,
       apply: (next: T) => void,
-      persist: (next: T) => Promise<void>,
+      persist: (next: T, gen: string) => Promise<T | void>,
       label: string
     ) => {
+      const gen = stateRef.current.generation;
       if (!(key in lastConfirmedSettingsRef.current)) {
         lastConfirmedSettingsRef.current[key] = readCurrent();
       }
@@ -2415,374 +1724,235 @@ export function usePiWorkspace() {
       settingRequestIdsRef.current[key] = reqId;
       apply(value);
       try {
-        await persist(value);
-        if (reqId === settingRequestIdsRef.current[key]) {
-          lastConfirmedSettingsRef.current[key] = value;
-        }
+        const confirmed = await persist(value, gen);
+        if (stateRef.current.generation !== gen || reqId !== settingRequestIdsRef.current[key]) return;
+        const resolved = confirmed !== undefined ? confirmed : value;
+        lastConfirmedSettingsRef.current[key] = resolved;
+        if (confirmed !== undefined) apply(confirmed);
       } catch (err: unknown) {
-        if (reqId === settingRequestIdsRef.current[key]) {
-          apply(lastConfirmedSettingsRef.current[key] as T);
-          notify(`Failed to update ${label}: ${formatErrorMessage(err)}`, "error");
-        }
+        if (stateRef.current.generation !== gen || reqId !== settingRequestIdsRef.current[key]) return;
+        apply(lastConfirmedSettingsRef.current[key] as T);
+        notify(`Failed to update ${label}: ${formatErrorMessage(err)}`, "error");
       }
     },
     [notify]
   );
 
   const setAutoCompaction = useCallback(
-    (enabled: boolean) =>
-      updateOptimisticSetting(
-        "autoCompaction",
-        enabled,
-        () => stateRef.current.autoCompactionEnabled,
-        (next) => dispatch({ type: "set_auto_compaction", enabled: next }),
-        (next) => tauriApi.piSetAutoCompaction(next, stateRef.current.generation),
-        "auto-compaction"
-      ),
+    (enabled: boolean) => updateOptimisticSetting("autoCompaction", enabled, () => stateRef.current.autoCompactionEnabled, (v) => dispatch({ type: "set_auto_compaction", enabled: v }), tauriApi.piSetAutoCompaction, "auto-compaction"),
     [updateOptimisticSetting]
   );
 
   const setAutoRetry = useCallback(
-    (enabled: boolean) =>
-      updateOptimisticSetting(
-        "autoRetry",
-        enabled,
-        () => stateRef.current.autoRetryEnabled,
-        (next) => dispatch({ type: "set_auto_retry", enabled: next }),
-        (next) => tauriApi.piSetAutoRetry(next, stateRef.current.generation),
-        "auto-retry"
-      ),
+    (enabled: boolean) => updateOptimisticSetting("autoRetry", enabled, () => stateRef.current.autoRetryEnabled, (v) => dispatch({ type: "set_auto_retry", enabled: v }), tauriApi.piSetAutoRetry, "auto-retry"),
     [updateOptimisticSetting]
   );
 
   const setSteeringMode = useCallback(
-    (mode: PiQueueMode) =>
-      updateOptimisticSetting(
-        "steeringMode",
-        mode,
-        () => stateRef.current.steeringMode,
-        (next) => dispatch({ type: "set_steering_mode", mode: next }),
-        (next) => tauriApi.piSetSteeringMode(next, stateRef.current.generation),
-        "steering mode"
-      ),
+    (mode: PiQueueMode) => updateOptimisticSetting("steeringMode", mode, () => stateRef.current.steeringMode, (v) => dispatch({ type: "set_steering_mode", mode: v }), tauriApi.piSetSteeringMode, "steering mode"),
     [updateOptimisticSetting]
   );
 
   const setFollowUpMode = useCallback(
-    (mode: PiQueueMode) =>
-      updateOptimisticSetting(
-        "followUpMode",
-        mode,
-        () => stateRef.current.followUpMode,
-        (next) => dispatch({ type: "set_follow_up_mode", mode: next }),
-        (next) => tauriApi.piSetFollowUpMode(next, stateRef.current.generation),
-        "follow-up mode"
-      ),
+    (mode: PiQueueMode) => updateOptimisticSetting("followUpMode", mode, () => stateRef.current.followUpMode, (v) => dispatch({ type: "set_follow_up_mode", mode: v }), tauriApi.piSetFollowUpMode, "follow-up mode"),
     [updateOptimisticSetting]
   );
 
   const selectModel = useCallback(
-    async (provider: string, modelId: string) => {
-      const optimisticModel =
-        stateRef.current.models.find((m) => m.provider === provider && m.modelId === modelId) ?? {
-          provider,
-          modelId,
-          label: modelId,
-        };
-      const reqId = ++modelRequestIdRef.current;
-      dispatch({ type: "model_selected", model: optimisticModel });
-      try {
-        const model = await tauriApi.setModel(provider, modelId, stateRef.current.generation);
-        if (reqId === modelRequestIdRef.current) {
-          lastConfirmedModelRef.current = model;
-          dispatch({ type: "model_selected", model });
-        }
-      } catch (err: unknown) {
-        if (reqId === modelRequestIdRef.current) {
-          dispatch({ type: "model_selected", model: lastConfirmedModelRef.current });
-          notify(`Failed to switch model: ${formatErrorMessage(err)}`, "error");
-        }
-      }
+    (provider: string, modelId: string) => {
+      const optimistic = stateRef.current.models.find((m) => m.provider === provider && m.modelId === modelId) ?? { provider, modelId, label: modelId };
+      return updateOptimisticSetting(
+        "model",
+        optimistic,
+        () => stateRef.current.selectedModel,
+        (model) => dispatch({ type: "model_selected", model }),
+        (m, gen) => tauriApi.setModel(m.provider, m.modelId, gen),
+        "model"
+      );
     },
-    [notify]
+    [updateOptimisticSetting]
   );
 
   const selectThinkingLevel = useCallback(
-    async (level: ThinkingLevel) => {
-      const reqId = ++thinkingRequestIdRef.current;
-      dispatch({ type: "thinking_selected", level });
-      try {
-        const next = await tauriApi.setThinkingLevel(level, stateRef.current.generation);
-        if (reqId === thinkingRequestIdRef.current) {
-          lastConfirmedThinkingRef.current = next;
-          dispatch({ type: "thinking_selected", level: next });
-        }
-      } catch (err: unknown) {
-        if (reqId === thinkingRequestIdRef.current) {
-          dispatch({ type: "thinking_selected", level: lastConfirmedThinkingRef.current });
-          notify(`Failed to update thinking level: ${formatErrorMessage(err)}`, "error");
-        }
-      }
-    },
-    [notify]
+    (level: ThinkingLevel) =>
+      updateOptimisticSetting(
+        "thinkingLevel",
+        level,
+        () => stateRef.current.thinkingLevel,
+        (next) => dispatch({ type: "thinking_selected", level: next }),
+        tauriApi.setThinkingLevel,
+        "thinking level"
+      ),
+    [updateOptimisticSetting]
   );
 
   const cycleModel = useCallback(async () => {
-    const reqId = ++modelRequestIdRef.current;
+    const gen = stateRef.current.generation;
+    const reqId = (settingRequestIdsRef.current["model"] ?? 0) + 1;
+    settingRequestIdsRef.current["model"] = reqId;
     try {
-      const cycled = await tauriApi.piCycleModel(stateRef.current.generation);
-      if (reqId !== modelRequestIdRef.current) return;
+      const cycled = await tauriApi.piCycleModel(gen);
+      if (stateRef.current.generation !== gen || reqId !== settingRequestIdsRef.current["model"]) return;
       const current = stateRef.current;
       const resolution = resolveCycledModel(current.models, current.selectedModel, cycled);
-      switch (resolution.kind) {
-        case "cycled":
-          lastConfirmedModelRef.current = resolution.model;
-          dispatch({ type: "model_selected", model: resolution.model });
-          if (resolution.thinkingLevel) {
-            thinkingRequestIdRef.current += 1;
-            lastConfirmedThinkingRef.current = resolution.thinkingLevel;
-            dispatch({ type: "thinking_selected", level: resolution.thinkingLevel });
-          }
-          pushToast(`Switched model to ${resolution.model.label}`);
-          return;
-        case "fallback_set_model":
-          await selectModel(resolution.model.provider, resolution.model.modelId);
-          if (
-            lastConfirmedModelRef.current.provider === resolution.model.provider &&
-            lastConfirmedModelRef.current.modelId === resolution.model.modelId
-          ) {
-            pushToast(`Switched model to ${resolution.model.label}`);
-          }
-          return;
-        case "single_model":
-          pushToast(
-            "Only one model is configured. Add more models in Provider Settings.",
-            "warning"
-          );
-          return;
-        default: {
-          const _exhaustive: never = resolution;
-          return _exhaustive;
+      if (resolution.kind === "cycled") {
+        lastConfirmedSettingsRef.current["model"] = resolution.model;
+        dispatch({ type: "model_selected", model: resolution.model });
+        if (resolution.thinkingLevel) {
+          settingRequestIdsRef.current["thinkingLevel"] = (settingRequestIdsRef.current["thinkingLevel"] ?? 0) + 1;
+          lastConfirmedSettingsRef.current["thinkingLevel"] = resolution.thinkingLevel;
+          dispatch({ type: "thinking_selected", level: resolution.thinkingLevel });
         }
+        pushToast(`Switched model to ${resolution.model.label}`);
+      } else if (resolution.kind === "fallback_set_model") {
+        await selectModel(resolution.model.provider, resolution.model.modelId);
+        if (stateRef.current.generation === gen && modelKey(stateRef.current.selectedModel) === modelKey(resolution.model)) {
+          pushToast(`Switched model to ${resolution.model.label}`);
+        }
+      } else {
+        pushToast("Only one model is configured. Add more models in Provider Settings.", "warning");
       }
     } catch (err: unknown) {
-      if (reqId === modelRequestIdRef.current) {
+      if (stateRef.current.generation === gen && reqId === settingRequestIdsRef.current["model"]) {
         notify(`Failed to cycle model: ${formatErrorMessage(err)}`, "error");
       }
     }
   }, [notify, pushToast, selectModel]);
 
   const cycleThinkingLevel = useCallback(async () => {
-    const reqId = ++thinkingRequestIdRef.current;
+    const gen = stateRef.current.generation;
+    const reqId = (settingRequestIdsRef.current["thinkingLevel"] ?? 0) + 1;
+    settingRequestIdsRef.current["thinkingLevel"] = reqId;
     try {
-      const cycled = await tauriApi.piCycleThinkingLevel(stateRef.current.generation);
-      if (reqId !== thinkingRequestIdRef.current) return;
+      const cycled = await tauriApi.piCycleThinkingLevel(gen);
+      if (stateRef.current.generation !== gen || reqId !== settingRequestIdsRef.current["thinkingLevel"]) return;
       const current = stateRef.current;
-      const resolution = resolveCycledThinkingLevel(
-        current.thinkingLevels,
-        current.thinkingLevel,
-        cycled
-      );
-      switch (resolution.kind) {
-        case "cycled":
-          lastConfirmedThinkingRef.current = resolution.level;
-          dispatch({ type: "thinking_selected", level: resolution.level });
+      const resolution = resolveCycledThinkingLevel(current.thinkingLevels, current.thinkingLevel, cycled);
+      if (resolution.kind === "cycled") {
+        lastConfirmedSettingsRef.current["thinkingLevel"] = resolution.level;
+        dispatch({ type: "thinking_selected", level: resolution.level });
+        pushToast(`Thinking level set to ${resolution.level}`);
+      } else if (resolution.kind === "fallback_set_thinking") {
+        await selectThinkingLevel(resolution.level);
+        if (stateRef.current.generation === gen && stateRef.current.thinkingLevel === resolution.level) {
           pushToast(`Thinking level set to ${resolution.level}`);
-          return;
-        case "fallback_set_thinking":
-          await selectThinkingLevel(resolution.level);
-          if (lastConfirmedThinkingRef.current === resolution.level) {
-            pushToast(`Thinking level set to ${resolution.level}`);
-          }
-          return;
-        case "single_level":
-          return;
-        default: {
-          const _exhaustive: never = resolution;
-          return _exhaustive;
         }
       }
     } catch (err: unknown) {
-      if (reqId === thinkingRequestIdRef.current) {
+      if (stateRef.current.generation === gen && reqId === settingRequestIdsRef.current["thinkingLevel"]) {
         notify(`Failed to cycle thinking level: ${formatErrorMessage(err)}`, "error");
       }
     }
   }, [notify, pushToast, selectThinkingLevel]);
 
   const revertTurn = useCallback(
-    async (
-      entryId: string,
-      revertCode: boolean,
-      fallbackPromptText?: string,
-      userTurnIndex?: number
-    ) => changeWorkspace(async () => {
-      const resolvedUserTurnIndex =
-        userTurnIndex !== undefined
-          ? userTurnIndex
-          : (() => {
-              const userMessages = stateRef.current.messages.filter((m) => m.role === "user");
-              const idx = userMessages.findIndex((m) => m.id === entryId);
-              return idx >= 0 ? idx : undefined;
-            })();
-      try {
-        const result = await tauriApi.piRevertTurn(
-          entryId,
-          revertCode,
-          resolvedUserTurnIndex,
-          fallbackPromptText,
-          stateRef.current.generation,
-        );
-        if ("session" in result) dispatch({ ...result, type: "turn_reverted",
-          restoredPrompt: result.restoredPrompt ?? fallbackPromptText ?? null,
-        });
+    (entryId: string, revertCode: boolean, fallbackPromptText?: string, userTurnIndex?: number) =>
+      runWorkspaceOp("Failed to revert turn", async (gen) => {
+        const resolvedIdx =
+          userTurnIndex !== undefined
+            ? userTurnIndex
+            : (() => {
+                const idx = stateRef.current.messages.filter((m) => m.role === "user").findIndex((m) => m.id === entryId);
+                return idx >= 0 ? idx : undefined;
+              })();
+        const result = await tauriApi.piRevertTurn(entryId, revertCode, resolvedIdx, fallbackPromptText, gen);
+        if ("session" in result) {
+          dispatch({ ...result, type: "turn_reverted", restoredPrompt: result.restoredPrompt ?? fallbackPromptText ?? null });
+        }
         if (result.codeRevertNote) {
           pushToast(result.codeRevertNote, "warning");
         } else if (result.codeReverted) {
           const count = result.revertedFiles.length;
-          pushToast(
-            count === 1 ? "Reverted chat and 1 file." : `Reverted chat and ${count} files.`
-          );
+          pushToast(count === 1 ? "Reverted chat and 1 file." : `Reverted chat and ${count} files.`);
         } else {
           pushToast("Reverted chat only.");
         }
-      } catch (err: unknown) {
-        notify(`Failed to revert turn: ${formatErrorMessage(err)}`, "error");
-      }
-    }),
-    [changeWorkspace, notify, pushToast]
+      }),
+    [pushToast, runWorkspaceOp]
   );
 
-  const redoRevert = useCallback(async () => changeWorkspace(async () => {
-    try {
-      const result = await tauriApi.piRedoRevert(stateRef.current.generation);
+  const redoRevert = useCallback(
+    () => runWorkspaceOp("Failed to restore reverted files", async (gen) => {
+      const result = await tauriApi.piRedoRevert(gen);
       if (!tauriApi.isDesktop()) dispatch({ type: "revert_redone" });
       const count = result.restoredFiles.length;
-      pushToast(
-        count === 1 ? "Restored 1 reverted file." : `Restored ${count} reverted files.`
-      );
-    } catch (err: unknown) {
-      notify(`Failed to restore reverted files: ${formatErrorMessage(err)}`, "error");
-    }
-  }), [changeWorkspace, notify, pushToast]);
-
-  const copyFullChat = useCallback(async () => {
-    try {
-      const markdown = formatChatTranscriptMarkdown(stateRef.current.messages);
-      if (!markdown) {
-        pushToast("No messages available to copy.", "warning");
-        return;
-      }
-      if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
-        await navigator.clipboard.writeText(markdown);
-        pushToast("Copied full chat to clipboard.");
-      } else {
-        pushToast("Clipboard API unavailable in this environment.", "warning");
-      }
-    } catch (err: unknown) {
-      notify(`Failed to copy chat: ${formatErrorMessage(err)}`, "error");
-    }
-  }, [notify, pushToast]);
-
-  const copyLastAssistantText = useCallback(async () => {
-    try {
-      const text = await tauriApi.piGetLastAssistantText(stateRef.current.generation);
-      if (!text || text.trim().length === 0) {
-        pushToast("No assistant response available to copy.", "warning");
-        return;
-      }
-      if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
-        await navigator.clipboard.writeText(text);
-        pushToast("Copied last assistant response to clipboard.");
-      } else {
-        pushToast("Clipboard API unavailable in this environment.", "warning");
-      }
-    } catch (err: unknown) {
-      notify(`Failed to copy response: ${formatErrorMessage(err)}`, "error");
-    }
-  }, [notify, pushToast]);
-
-  const openSettingsModal = useCallback(
-    (tab?: SettingsModalTab) => {
-      dispatch({ type: "open_settings_modal", tab });
-      if (tab === "stats") {
-        void refreshSessionStats();
-      }
-    },
-    [refreshSessionStats]
+      pushToast(count === 1 ? "Restored 1 reverted file." : `Restored ${count} reverted files.`);
+    }),
+    [pushToast, runWorkspaceOp]
   );
 
-  const closeSettingsModal = useCallback(() => {
-    dispatch({ type: "close_settings_modal" });
-  }, []);
+  const copyToClipboard = useCallback(
+    (loadText: (gen: string) => Promise<string | null> | string | null, emptyMsg: string, successMsg: string, errorPrefix: string) =>
+      runGuardedOp(errorPrefix, async (gen) => {
+        const text = await loadText(gen);
+        if (!text?.trim()) { pushToast(emptyMsg, "warning"); return; }
+        if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+          await navigator.clipboard.writeText(text);
+          pushToast(successMsg);
+        } else {
+          pushToast("Clipboard API unavailable in this environment.", "warning");
+        }
+      }),
+    [pushToast, runGuardedOp]
+  );
 
-  const dismissToast = useCallback((id: string) => {
-    dispatch({ type: "dismiss_toast", id });
-  }, []);
+  const copyFullChat = useCallback(
+    () => copyToClipboard(() => formatChatTranscriptMarkdown(stateRef.current.messages), "No messages available to copy.", "Copied full chat to clipboard.", "Failed to copy chat"),
+    [copyToClipboard]
+  );
+
+  const copyLastAssistantText = useCallback(
+    () => copyToClipboard((gen) => tauriApi.piGetLastAssistantText(gen), "No assistant response available to copy.", "Copied last assistant response to clipboard.", "Failed to copy response"),
+    [copyToClipboard]
+  );
+
+  const openSettingsModal = useCallback((tab?: SettingsModalTab) => {
+    dispatch({ type: "open_settings_modal", tab });
+    if (tab === "stats") void refreshSessionStats();
+  }, [refreshSessionStats]);
+
+  const closeSettingsModal = useCallback(() => dispatch({ type: "close_settings_modal" }), []);
+  const dismissToast = useCallback((id: string) => dispatch({ type: "dismiss_toast", id }), []);
 
   const consumeEditorPrefill = useCallback((): string | null => {
     const current = stateRef.current.editorPrefillText;
-    if (current !== null) {
-      dispatch({ type: "consume_editor_prefill" });
-    }
+    if (current !== null) dispatch({ type: "consume_editor_prefill" });
     return current;
   }, []);
 
-  const steerPrompt = useCallback(async () => {
-    if (submittingRef.current || changingWorkspaceRef.current) return;
-    const { draft: prevDraft, attachments: prevAttachments, composerEdit } = stateRef.current;
-    const text = prevDraft.trim();
-    if (!text) return;
+  const submitQueuedPrompt = useCallback(
+    async (send: (text: string, attachments: readonly PendingAttachment[], gen: string) => Promise<void>, errorPrefix: string) => {
+      if (submittingRef.current || changingWorkspaceRef.current) return;
+      const { draft: prevDraft, attachments: prevAttachments, composerEdit } = stateRef.current;
+      const text = prevDraft.trim();
+      if (!text) return;
+      submittingRef.current = true;
+      dispatch({ type: "clear_composer" });
+      try {
+        await send(text, prevAttachments, stateRef.current.generation);
+      } catch (err: unknown) {
+        dispatch({ type: "restore_composer", composerEdit, draft: prevDraft, attachments: prevAttachments });
+        notify(`${errorPrefix}: ${formatErrorMessage(err)}`, "error");
+      } finally {
+        submittingRef.current = false;
+      }
+    },
+    [notify]
+  );
 
-    submittingRef.current = true;
-    dispatch({ type: "clear_composer" });
-    try {
-      await tauriApi.steer(text, prevAttachments, stateRef.current.generation);
-    } catch (err: unknown) {
-      dispatch({ type: "restore_composer", composerEdit, draft: prevDraft, attachments: prevAttachments });
-      notify(`Failed to send steering instruction: ${formatErrorMessage(err)}`, "error");
-    } finally {
-      submittingRef.current = false;
-    }
-  }, [notify]);
-
-  const followUpPrompt = useCallback(async () => {
-    if (submittingRef.current || changingWorkspaceRef.current) return;
-    const { draft: prevDraft, attachments: prevAttachments, composerEdit } = stateRef.current;
-    const text = prevDraft.trim();
-    if (!text) return;
-
-    submittingRef.current = true;
-    dispatch({ type: "clear_composer" });
-    try {
-      await tauriApi.followUp(text, prevAttachments, stateRef.current.generation);
-    } catch (err: unknown) {
-      dispatch({ type: "restore_composer", composerEdit, draft: prevDraft, attachments: prevAttachments });
-      notify(`Failed to queue follow-up: ${formatErrorMessage(err)}`, "error");
-    } finally {
-      submittingRef.current = false;
-    }
-  }, [notify]);
-
-  const clearQueue = useCallback(async () => {
-    try {
-      await tauriApi.clearQueue(stateRef.current.generation);
-    } catch (err: unknown) {
-      notify(`Failed to clear queue: ${formatErrorMessage(err)}`, "error");
-    }
-  }, [notify]);
+  const steerPrompt = useCallback(() => submitQueuedPrompt(tauriApi.steer, "Failed to send steering instruction"), [submitQueuedPrompt]);
+  const followUpPrompt = useCallback(() => submitQueuedPrompt(tauriApi.followUp, "Failed to queue follow-up"), [submitQueuedPrompt]);
+  const clearQueue = useCallback(() => runGuardedOp("Failed to clear queue", tauriApi.clearQueue), [runGuardedOp]);
 
   const abortTurn = useCallback(async () => {
+    const gen = stateRef.current.generation;
     try {
       if (stateRef.current.retryBanner) {
-        const results = await Promise.allSettled([tauriApi.abort(stateRef.current.generation), tauriApi.abortRetry(stateRef.current.generation)]);
-        const rejected = results.find(
-          (r): r is PromiseRejectedResult => r.status === "rejected"
-        );
-        if (rejected) {
-          notify(`Failed to abort turn: ${formatErrorMessage(rejected.reason)}`, "error");
-        }
+        const results = await Promise.allSettled([tauriApi.abort(gen), tauriApi.abortRetry(gen)]);
+        const rejected = results.find((r): r is PromiseRejectedResult => r.status === "rejected");
+        if (rejected) notify(`Failed to abort turn: ${formatErrorMessage(rejected.reason)}`, "error");
       } else {
-        await tauriApi.abort(stateRef.current.generation);
+        await tauriApi.abort(gen);
       }
     } catch (err: unknown) {
       notify(`Failed to abort turn: ${formatErrorMessage(err)}`, "error");
@@ -2822,46 +1992,22 @@ export function usePiWorkspace() {
     if (slashInvocation) {
       dispatch({ type: "set_draft", draft: "" });
       switch (slashInvocation.command) {
-        case "new":
-          await createSession();
-          return;
+        case "new": await createSession(); return;
         case "name": {
           const title = slashInvocation.args.trim();
-          const activeId = stateRef.current.activeSessionId;
-          if (!title) {
-            pushToast("Usage: /name <title>", "warning");
-            return;
-          }
-          if (activeId) {
-            await renameSession(activeId, title);
-          }
+          if (!title) { pushToast("Usage: /name <title>", "warning"); return; }
+          if (stateRef.current.activeSessionId) await renameSession(stateRef.current.activeSessionId, title);
           return;
         }
-        case "compact":
-          await compactSession(slashInvocation.args || undefined);
-          return;
-        case "fork":
-          await openForkModal();
-          return;
-        case "tree":
-          await openHistoryTree();
-          return;
-        case "export":
-          await exportSessionHtml();
-          return;
-        case "session":
-          openSettingsModal("stats");
-          await refreshSessionStats();
-          return;
-        case "copy":
-          await copyLastAssistantText();
-          return;
+        case "compact": await compactSession(slashInvocation.args || undefined); return;
+        case "fork": await openForkModal(); return;
+        case "tree": await openHistoryTree(); return;
+        case "export": await exportSessionHtml(); return;
+        case "session": openSettingsModal("stats"); return;
+        case "copy": await copyLastAssistantText(); return;
         case "model": {
           const arg = slashInvocation.args.trim().toLowerCase();
-          if (!arg) {
-            await cycleModel();
-            return;
-          }
+          if (!arg) { await cycleModel(); return; }
           const matched = stateRef.current.models.find(
             (m) =>
               m.modelId.toLowerCase() === arg ||
@@ -2870,39 +2016,18 @@ export function usePiWorkspace() {
               m.modelId.toLowerCase().includes(arg) ||
               m.label.toLowerCase().includes(arg)
           );
-          if (matched) {
-            await selectModel(matched.provider, matched.modelId);
-          } else {
-            pushToast(`No model matching "${slashInvocation.args.trim()}".`, "warning");
-          }
+          if (matched) await selectModel(matched.provider, matched.modelId);
+          else pushToast(`No model matching "${slashInvocation.args.trim()}".`, "warning");
           return;
         }
         case "thinking": {
           const arg = slashInvocation.args.trim().toLowerCase();
-          if (!arg) {
-            await cycleThinkingLevel();
-            return;
-          }
-          if (
-            arg === "off" ||
-            arg === "minimal" ||
-            arg === "low" ||
-            arg === "medium" ||
-            arg === "high" ||
-            arg === "xhigh"
-          ) {
-            await selectThinkingLevel(arg);
-          } else {
-            pushToast(
-              `Invalid thinking level "${slashInvocation.args.trim()}". Use off, minimal, low, medium, high, or xhigh.`,
-              "warning"
-            );
-          }
+          if (!arg) { await cycleThinkingLevel(); return; }
+          if (isThinkingLevel(arg)) await selectThinkingLevel(arg);
+          else pushToast(`Invalid thinking level "${slashInvocation.args.trim()}". Use off, minimal, low, medium, high, or xhigh.`, "warning");
           return;
         }
-        case "settings":
-          openSettingsModal("behavior");
-          return;
+        case "settings": openSettingsModal("behavior"); return;
         default: {
           const _exhaustive: never = slashInvocation.command;
           return _exhaustive;
@@ -2920,122 +2045,69 @@ export function usePiWorkspace() {
     };
     dispatch({ type: "prompt_submitted", message: optimisticMsg });
     try {
-      await tauriApi.sendPrompt(text, attachments, {
-        projectId: stateRef.current.activeProjectId,
-        sessionId: stateRef.current.activeSessionId,
-      }, stateRef.current.generation);
-    } catch (err: unknown) {
-      dispatch({
-        type: "prompt_failed",
-        messageId: optimisticMsg.id,
-        composerEdit,
-        draft: prevDraft,
+      await tauriApi.sendPrompt(
+        text,
         attachments,
-      });
+        { projectId: stateRef.current.activeProjectId, sessionId: stateRef.current.activeSessionId },
+        stateRef.current.generation
+      );
+    } catch (err: unknown) {
+      dispatch({ type: "prompt_failed", messageId: optimisticMsg.id, composerEdit, draft: prevDraft, attachments });
       notify(`Failed to send prompt: ${formatErrorMessage(err)}`, "error");
     } finally {
       submittingRef.current = false;
     }
   }, [
-    runBash,
-    createSession,
-    renameSession,
-    compactSession,
-    openForkModal,
-    openHistoryTree,
-    exportSessionHtml,
-    openSettingsModal,
-    refreshSessionStats,
-    copyLastAssistantText,
-    cycleModel,
-    selectModel,
-    cycleThinkingLevel,
-    selectThinkingLevel,
-    pushToast,
-    notify,
+    runBash, createSession, renameSession, compactSession, openForkModal, openHistoryTree,
+    exportSessionHtml, openSettingsModal, copyLastAssistantText, cycleModel, selectModel,
+    cycleThinkingLevel, selectThinkingLevel, pushToast, notify,
   ]);
 
-  const upsertProvider = useCallback(
-    async (input: ProviderProfileInput) => {
+  const mutateProvider = useCallback(
+    async (mutate: () => Promise<unknown>, successMsg: string, errorPrefix: string, deletedProviderId?: string) => {
       const reqId = ++providerRequestIdRef.current;
       try {
-        await tauriApi.upsertProvider(input);
+        await mutate();
         const [list, refreshed] = await Promise.all([
           tauriApi.listProviders(),
           tauriApi.isDesktop() ? null : tauriApi.bootstrapPiWorkspace().catch(() => null),
         ]);
         if (reqId === providerRequestIdRef.current) {
-          dispatch({
-            type: "providers_updated",
-            providers: list,
-            refreshedModels: refreshed?.models,
-          });
-          notify(`Saved provider "${input.name}"`);
+          if (deletedProviderId && !list.some((p) => p.id === deletedProviderId)) {
+            const cached = lastConfirmedSettingsRef.current["model"] as ModelOption | undefined;
+            if (cached?.provider === deletedProviderId) delete lastConfirmedSettingsRef.current["model"];
+          }
+          dispatch({ type: "providers_updated", providers: list, refreshedModels: refreshed?.models, deletedProviderId });
+          notify(successMsg);
         }
       } catch (err: unknown) {
-        if (reqId === providerRequestIdRef.current) {
-          notify(`Failed to save provider: ${formatErrorMessage(err)}`, "error");
-        }
+        if (reqId === providerRequestIdRef.current) notify(`${errorPrefix}: ${formatErrorMessage(err)}`, "error");
         throw err;
       }
     },
     [notify]
+  );
+
+  const upsertProvider = useCallback(
+    (input: ProviderProfileInput) => mutateProvider(() => tauriApi.upsertProvider(input), `Saved provider "${input.name}"`, "Failed to save provider"),
+    [mutateProvider]
   );
 
   const deleteProvider = useCallback(
-    async (id: string) => {
-      const reqId = ++providerRequestIdRef.current;
-      try {
-        await tauriApi.deleteProvider(id);
-        const [list, refreshed] = await Promise.all([
-          tauriApi.listProviders(),
-          tauriApi.isDesktop() ? null : tauriApi.bootstrapPiWorkspace().catch(() => null),
-        ]);
-        if (reqId === providerRequestIdRef.current) {
-          const baseModels = refreshed?.models ?? stateRef.current.models;
-          const filteredBase = baseModels.filter((m) => m.provider !== id);
-          const remainingModels = collectModels(filteredBase, list);
-          if (
-            lastConfirmedModelRef.current.provider === id &&
-            !list.some((p) => p.id === id)
-          ) {
-            lastConfirmedModelRef.current = remainingModels[0] ?? FALLBACK_MODEL;
-          }
-          dispatch({
-            type: "providers_updated",
-            providers: list,
-            refreshedModels: refreshed?.models,
-            deletedProviderId: id,
-          });
-          notify(`Deleted provider "${id}"`);
-        }
-      } catch (err: unknown) {
-        if (reqId === providerRequestIdRef.current) {
-          notify(`Failed to delete provider: ${formatErrorMessage(err)}`, "error");
-        }
-        throw err;
-      }
-    },
-    [notify]
+    (id: string) => mutateProvider(() => tauriApi.deleteProvider(id), `Deleted provider "${id}"`, "Failed to delete provider", id),
+    [mutateProvider]
   );
 
   const respondExtensionDialog = useCallback(
-    async (dialogId: string, answer: ExtensionUiAnswer) => {
-      try {
-        await tauriApi.respondExtensionUi(dialogId, answer, stateRef.current.generation);
-        dispatch({ type: "shift_extension_dialog", dialogId });
-      } catch (err: unknown) {
-        notify(`Failed to send dialog response: ${formatErrorMessage(err)}`, "error");
-      }
-    },
-    [notify]
+    (dialogId: string, answer: ExtensionUiAnswer) => runGuardedOp("Failed to send dialog response", async (gen) => {
+      await tauriApi.respondExtensionUi(dialogId, answer, gen);
+      dispatch({ type: "shift_extension_dialog", dialogId });
+    }),
+    [runGuardedOp]
   );
 
   const projectSessions = useMemo(
-    () =>
-      state.activeProjectId
-        ? state.sessions.filter((s) => s.projectId === state.activeProjectId)
-        : state.sessions,
+    () => (state.activeProjectId ? state.sessions.filter((s) => s.projectId === state.activeProjectId) : state.sessions),
     [state.sessions, state.activeProjectId]
   );
 
@@ -3071,10 +2143,8 @@ export function usePiWorkspace() {
       setDraft: (draft: string) => dispatch({ type: "set_draft", draft }),
       recallUp: () => dispatch({ type: "recall_up" }),
       recallDown: () => dispatch({ type: "recall_down" }),
-      addAttachment: (attachment: PendingAttachment) =>
-        dispatch({ type: "add_attachment", attachment }),
-      removeAttachment: (filename: string) =>
-        dispatch({ type: "remove_attachment", filename }),
+      addAttachment: (attachment: PendingAttachment) => dispatch({ type: "add_attachment", attachment }),
+      removeAttachment: (filename: string) => dispatch({ type: "remove_attachment", filename }),
       sendPrompt,
       steerPrompt,
       followUpPrompt,

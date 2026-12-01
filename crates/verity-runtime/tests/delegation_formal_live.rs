@@ -1,3 +1,6 @@
+mod common;
+
+use common::{git_ok, init_git_repo, TempDir};
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -11,82 +14,36 @@ use verity_core::delegation::{
 };
 use verity_runtime::checks::{run_formal, CheckContext};
 
-static NEXT_FIXTURE: AtomicUsize = AtomicUsize::new(0);
 static CHECKER_ENVIRONMENT: Mutex<()> = Mutex::new(());
 
 struct Fixture {
-    root: PathBuf,
+    root: TempDir,
     repo: PathBuf,
     checkout: PathBuf,
     next_run: AtomicUsize,
 }
 
-fn git(dir: &Path, args: &[&OsStr]) -> String {
-    let output = Command::new("git")
-        .current_dir(dir)
-        .args(args)
-        .output()
-        .expect("Git must be installed for live formal qualification");
-    assert!(
-        output.status.success(),
-        "git {args:?}: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    String::from_utf8(output.stdout).unwrap().trim().into()
-}
-
 impl Fixture {
     fn new(label: &str, files: &[(&str, &str)]) -> Self {
-        let root = std::env::temp_dir().join(format!(
-            "verity-formal-live-{label}-{}-{}",
-            std::process::id(),
-            NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir(&root).expect("create a new disposable fixture, never reuse existing data");
-        let repo = root.join("repo");
-        let checkout = root.join("checkout");
+        let root = TempDir::new(&format!("verity-formal-live-{label}"));
+        let repo = root.path().join("repo");
+        let checkout = root.path().join("checkout");
         fs::create_dir(&repo).unwrap();
-        git(&repo, &[OsStr::new("init"), OsStr::new("--quiet")]);
-        for (name, value) in [
-            ("user.name", "Formal live test"),
-            ("user.email", "test@local"),
-        ] {
-            git(
-                &repo,
-                &[OsStr::new("config"), OsStr::new(name), OsStr::new(value)],
-            );
-        }
-        for (path, content) in files {
-            let path = repo.join(path);
-            fs::create_dir_all(path.parent().unwrap()).unwrap();
-            fs::write(path, content).unwrap();
-        }
-        git(&repo, &[OsStr::new("add"), OsStr::new("--all")]);
-        git(
+        init_git_repo(&repo, files, "pin formal candidate");
+        git_ok(
             &repo,
             &[
-                OsStr::new("-c"),
-                OsStr::new("commit.gpgsign=false"),
-                OsStr::new("commit"),
-                OsStr::new("--quiet"),
-                OsStr::new("-m"),
-                OsStr::new("pin formal candidate"),
-            ],
-        );
-        git(
-            &repo,
-            &[
-                OsStr::new("worktree"),
-                OsStr::new("add"),
-                OsStr::new("--quiet"),
-                OsStr::new("--detach"),
-                checkout.as_os_str(),
-                OsStr::new("HEAD"),
+                "worktree",
+                "add",
+                "--quiet",
+                "--detach",
+                checkout.to_str().unwrap(),
+                "HEAD",
             ],
         );
         assert_eq!(
-            git(&repo, &[OsStr::new("rev-parse"), OsStr::new("HEAD")]),
-            git(&checkout, &[OsStr::new("rev-parse"), OsStr::new("HEAD")])
+            git_ok(&repo, &["rev-parse", "HEAD"]),
+            git_ok(&checkout, &["rev-parse", "HEAD"])
         );
         Self {
             root,
@@ -98,7 +55,7 @@ impl Fixture {
 
     fn run(&self, check: &FormalCheck) -> CheckResult {
         let index = self.next_run.fetch_add(1, Ordering::Relaxed);
-        let evidence = self.root.join(format!("evidence-{index}"));
+        let evidence = self.root.path().join(format!("evidence-{index}"));
         fs::create_dir(&evidence).unwrap();
         let result = run_formal(
             &CheckContext {
@@ -121,12 +78,6 @@ impl Fixture {
             }
         }
         result
-    }
-}
-
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.root);
     }
 }
 
@@ -249,7 +200,7 @@ fn assert_missing_and_wrong_target(fixture: &Fixture, check: &FormalCheck, wrong
 }
 
 fn assert_unavailable(fixture: &Fixture, check: &FormalCheck, key: &'static str) {
-    let missing = fixture.root.join("checker-does-not-exist");
+    let missing = fixture.root.path().join("checker-does-not-exist");
     if key == "PATH" {
         fs::create_dir(&missing).unwrap();
         let name = if cfg!(windows) { "git.exe" } else { "git" };

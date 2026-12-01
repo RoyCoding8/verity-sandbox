@@ -1,50 +1,17 @@
-#[cfg(kani)]
 use verity_core::git_parse::{
-    decide_merge_action, is_regular_git_mode, normalize_branch_ref_bytes,
-    raw_diff_header_is_regular, MergeAction, BRANCH_REF_PREFIX,
+    is_regular_git_mode, normalize_branch_ref_bytes, raw_diff_header_is_regular, BRANCH_REF_PREFIX,
 };
-#[cfg(kani)]
 use verity_core::json::JsonValue;
-#[cfg(kani)]
 use verity_core::mcp::{is_valid_jsonrpc_number_id, validate_jsonrpc_id, MAX_SAFE_JSONRPC_ID};
-#[cfg(kani)]
 use verity_core::pi_wire::check_record_depth_bytes;
 
-/// Exhaustive merge decision truth table + zero-allocation branch ref normalization laws:
-/// - `decide_merge_action` returns `AlreadyMerged` iff `candidate_is_ancestor_of_target`.
-/// - Otherwise returns `TargetMoved` iff `!target_equals_base`, and `ProceedToMerge` iff `target_equals_base`.
+/// Zero-allocation branch ref normalization laws:
 /// - `normalize_branch_ref_bytes` always starts with `"refs/heads/"`, is idempotent,
 ///   preserves inputs that already start with `"refs/heads/"`, handles empty refs,
 ///   and returns `None` iff the output buffer is too small.
-#[cfg(kani)]
 #[kani::proof]
 #[kani::unwind(20)]
 pub fn prove_merge_decision_and_ref_laws() {
-    let is_ancestor: bool = kani::any();
-    let target_eq_base: bool = kani::any();
-    let action = decide_merge_action(is_ancestor, target_eq_base);
-
-    if is_ancestor {
-        assert_eq!(action, MergeAction::AlreadyMerged);
-    } else if !target_eq_base {
-        assert_eq!(action, MergeAction::TargetMoved);
-    } else {
-        assert_eq!(action, MergeAction::ProceedToMerge);
-    }
-
-    kani::cover!(
-        action == MergeAction::AlreadyMerged,
-        "merge_already_merged_reachable"
-    );
-    kani::cover!(
-        action == MergeAction::TargetMoved,
-        "merge_target_moved_reachable"
-    );
-    kani::cover!(
-        action == MergeAction::ProceedToMerge,
-        "merge_proceed_reachable"
-    );
-
     let prefix = BRANCH_REF_PREFIX.as_bytes();
     let already_prefixed: bool = kani::any();
     let suffix_len: usize = kani::any();
@@ -107,7 +74,6 @@ pub fn prove_merge_decision_and_ref_laws() {
 /// - `is_regular_git_mode` accepts ONLY `000000`, `100644`, `100755`.
 /// - Symlinks (`120000`), gitlinks/submodules (`160000`), and trees (`040000`) are rejected.
 /// - `raw_diff_header_is_regular` accepts `:old new` iff both `old` and `new` are regular modes.
-#[cfg(kani)]
 #[kani::proof]
 #[kani::unwind(16)]
 pub fn prove_git_raw_diff_mode_laws() {
@@ -137,7 +103,6 @@ pub fn prove_git_raw_diff_mode_laws() {
 /// - Never panics or underflows on unmatched closing brackets.
 /// - Brackets inside quoted strings (including escaped quotes/backslashes) never exceed depth 0.
 /// - Unquoted nesting of depth `k` is accepted iff `k <= max_depth`.
-#[cfg(kani)]
 #[kani::proof]
 #[kani::unwind(8)]
 pub fn prove_check_record_depth_laws() {
@@ -148,17 +113,7 @@ pub fn prove_check_record_depth_laws() {
     let mut buf = [0u8; 4];
     let mut i = 0;
     while i < 4 {
-        let tag: u8 = kani::any();
-        kani::assume(tag <= 6);
-        buf[i] = match tag {
-            0 => b'[',
-            1 => b']',
-            2 => b'{',
-            3 => b'}',
-            4 => b'"',
-            5 => b'\\',
-            _ => b'a',
-        };
+        buf[i] = crate::pick(&[b'[', b']', b'{', b'}', b'"', b'\\', b'a']);
         i += 1;
     }
     let len: usize = kani::any();
@@ -207,7 +162,6 @@ pub fn prove_check_record_depth_laws() {
 /// - `Null` and `Bool` are always rejected.
 /// - Safe integers `|i| <= 2^53 - 1` are accepted by `is_valid_jsonrpc_number_id`.
 /// - `NaN`, `+/-Infinity`, fractional floats, and integers with `|n| > 2^53 - 1` are rejected.
-#[cfg(kani)]
 #[kani::proof]
 pub fn prove_mcp_id_validation_laws() {
     assert!(validate_jsonrpc_id(&JsonValue::Null).is_err());

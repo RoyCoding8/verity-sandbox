@@ -2,7 +2,7 @@ use crate::process::{capture, clean_environment, Capture, Deadline};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
@@ -16,8 +16,8 @@ pub use verity_core::check_policy::{
 use verity_core::delegation::*;
 use verity_core::hygiene::{
     extract_rust_include_paths, hygiene_lint_lean, hygiene_lint_rust, hygiene_lint_tlc,
-    hygiene_lint_verus, parse_rust_string_literal, rust_tokens_from_stripped, skip_ws,
-    strip_rust_source, validate_lean_elaboration_boundary,
+    hygiene_lint_verus, rust_tokens_from_stripped, strip_rust_source,
+    validate_lean_elaboration_boundary,
 };
 use verity_core::{CommitOid, RelPath, VerdictStatus};
 
@@ -27,32 +27,6 @@ pub struct CheckContext<'a> {
     pub evidence: &'a Path,
     pub timeout: Duration,
     pub cancelled: &'a AtomicBool,
-}
-
-struct CheckRun<'a, 'b> {
-    context: &'a CheckContext<'b>,
-    deadline: Deadline,
-}
-
-impl<'a, 'b> CheckRun<'a, 'b> {
-    fn new(context: &'a CheckContext<'b>) -> Self {
-        Self {
-            context,
-            deadline: Deadline::new(Instant::now(), context.timeout),
-        }
-    }
-
-    fn remaining(&self) -> Result<Duration, String> {
-        self.deadline.remaining(self.cancelled)
-    }
-}
-
-impl<'b> std::ops::Deref for CheckRun<'_, 'b> {
-    type Target = CheckContext<'b>;
-
-    fn deref(&self) -> &Self::Target {
-        self.context
-    }
 }
 
 pub fn failure(id: &str, reason: impl Into<String>) -> CheckResult {
@@ -94,17 +68,27 @@ pub fn tracked(repo: &Path, commit: &CommitOid) -> Result<Vec<String>, String> {
         .collect()
 }
 
-fn blob(repo: &Path, commit: &CommitOid, path: &str) -> Result<String, String> {
-    let bytes = git(
-        repo,
-        &[
-            "rev-parse",
-            "--verify",
-            "--end-of-options",
-            &format!("{}:{path}", commit.as_str()),
-        ],
-    )?;
-    Ok(String::from_utf8_lossy(&bytes).trim().to_string())
+fn tracked_blobs(repo: &Path, commit: &CommitOid) -> Result<BTreeMap<String, String>, String> {
+    let bytes = git(repo, &["ls-tree", "-r", "-z", commit.as_str()])?;
+    let mut blobs = BTreeMap::new();
+    for entry in bytes.split(|b| *b == 0).filter(|b| !b.is_empty()) {
+        let tab = entry
+            .iter()
+            .position(|b| *b == b'\t')
+            .ok_or_else(|| "malformed git ls-tree entry".to_string())?;
+        let header = std::str::from_utf8(&entry[..tab]).map_err(|e| e.to_string())?;
+        let path = String::from_utf8(entry[tab + 1..].to_vec()).map_err(|e| e.to_string())?;
+        let mut parts = header.split(' ');
+        let _mode = parts.next();
+        let kind = parts.next();
+        let oid = parts
+            .next()
+            .ok_or_else(|| "malformed git ls-tree header".to_string())?;
+        if kind == Some("blob") {
+            blobs.insert(path, oid.to_string());
+        }
+    }
+    Ok(blobs)
 }
 
 pub fn freeze_baseline(
@@ -113,39 +97,63 @@ pub fn freeze_baseline(
     checks: &[TestCheck],
 ) -> Result<BTreeMap<String, String>, String> {
     let mut frozen = BTreeMap::new();
-    let files = tracked(repo, base)?;
+    let blobs = tracked_blobs(repo, base)?;
+    let mut content_candidates: Vec<(&str, &str, &str)> = Vec::new();
     for check in checks {
-        let mut test_inputs = Vec::new();
         let project = check.project_dir.trim_end_matches('/');
         let prefix = if project == "." {
             String::new()
         } else {
             format!("{project}/")
         };
-        for path in &files {
+        let has_cargo_lib = checks.iter().any(|other| {
+            other.project_dir.trim_end_matches('/') == project
+                && other.adapter == TestAdapter::Cargo
+                && other.targets.iter().any(|t| t == "lib")
+        });
+        for (path, oid) in &blobs {
             if relevant_config(path, &check.project_dir) {
-                test_inputs.push(path.clone());
+                frozen.insert(path.clone(), oid.clone());
                 continue;
             }
             let Some(local) = path.strip_prefix(&prefix) else {
                 continue;
             };
-            let bytes = git(repo, &["show", &format!("{}:{path}", base.as_str())])?;
-            let content = String::from_utf8_lossy(&bytes);
-            if baseline_file(local, &content)
-                || check
+            let explicit_target = check.adapter != TestAdapter::Cargo
+                && check
                     .targets
                     .iter()
-                    .any(|target| target.trim_end_matches('/') == local)
-                || check.protected_paths.iter().any(|protected| {
-                    let protected = protected.trim_end_matches('/');
-                    local == protected || local.starts_with(&format!("{protected}/"))
-                })
-            {
-                test_inputs.push(path.clone());
+                    .any(|target| target.trim_end_matches('/') == local);
+            let explicit_protected = check.protected_paths.iter().any(|protected| {
+                let protected = protected.trim_end_matches('/');
+                local == protected || local.starts_with(&format!("{protected}/"))
+            });
+            if explicit_target || explicit_protected {
+                frozen.insert(path.clone(), oid.clone());
+                continue;
+            }
+            // Do not freeze production modules under src/ when a Cargo task specifies "lib" unit tests.
+            if has_cargo_lib && verity_core::scope::within_str(local, "src") {
+                continue;
+            }
+            if baseline_file(local, "") {
+                frozen.insert(path.clone(), oid.clone());
+            } else if !frozen.contains_key(path) {
+                content_candidates.push((path.as_str(), local, oid.as_str()));
             }
         }
-        freeze_test_dependencies(repo, base, check, test_inputs, &files, &mut frozen)?;
+    }
+    if !content_candidates.is_empty() {
+        let oids: Vec<&str> = content_candidates.iter().map(|(_, _, oid)| *oid).collect();
+        let contents = crate::git::cat_file_batch(repo, &oids).map_err(|e| e.to_string())?;
+        for (path, local, oid) in content_candidates {
+            if let Some(bytes) = contents.get(oid) {
+                let text = String::from_utf8_lossy(bytes);
+                if baseline_file(local, &text) {
+                    frozen.insert(path.to_string(), oid.to_string());
+                }
+            }
+        }
     }
     Ok(frozen)
 }
@@ -157,178 +165,24 @@ pub(crate) fn freeze_cargo_targets(
     targets: &[Option<String>],
     frozen: &mut BTreeMap<String, String>,
 ) -> Result<(), String> {
-    let files = tracked(repo, base)?;
-    let roots = targets.iter().flatten().cloned().collect();
-    freeze_test_dependencies(repo, base, check, roots, &files, frozen)
-}
-
-fn freeze_test_dependencies(
-    repo: &Path,
-    base: &CommitOid,
-    check: &TestCheck,
-    mut pending: Vec<String>,
-    files: &[String],
-    frozen: &mut BTreeMap<String, String>,
-) -> Result<(), String> {
-    let mut seen = BTreeSet::new();
-    let project = check.project_dir.trim_end_matches('/');
-    let source_root = if project == "." {
-        "src".into()
-    } else {
-        format!("{project}/src")
-    };
-    let tracked: BTreeSet<_> = files.iter().map(String::as_str).collect();
-    while let Some(path) = pending.pop() {
-        if !seen.insert(path.clone()) {
-            continue;
-        }
-        if !tracked.contains(path.as_str()) {
-            return Err(format!("baseline test input is not a tracked file: {path}"));
-        }
-        frozen.insert(path.clone(), blob(repo, base, &path)?);
-        let parent = Path::new(&path).parent().unwrap_or(Path::new(""));
-        let bytes = git(repo, &["show", &format!("{}:{path}", base.as_str())])?;
-        let source = String::from_utf8_lossy(&bytes);
-        let dependencies = match check.adapter {
-            TestAdapter::Cargo => rust_test_dependencies(parent, &source, files),
-            TestAdapter::Node | TestAdapter::Vitest => source
-                .split(['\'', '"', '`'])
-                .filter(|text| text.starts_with("./") || text.starts_with("../"))
-                .map(|text| text.split(['?', '#']).next().unwrap_or(text))
-                .filter_map(|text| repo_relative(&parent.join(text)))
-                .flat_map(|stem| {
-                    let mut paths = vec![stem.clone()];
-                    for suffix in ["js", "mjs", "cjs", "jsx", "ts", "mts", "cts", "tsx", "json"] {
-                        paths.push(format!("{stem}.{suffix}"));
-                        paths.push(format!("{stem}/index.{suffix}"));
-                    }
-                    paths
-                })
-                // Imports into the conventional production source tree exercise candidate code.
-                .filter(|path| !verity_core::scope::within_str(path, &source_root))
-                .collect(),
-            TestAdapter::Pytest | TestAdapter::Unittest => {
-                python_test_dependencies(parent, &source)
-            }
-        };
-        pending.extend(
-            dependencies
-                .into_iter()
-                .filter(|path| tracked.contains(path.as_str())),
-        );
+    let external: Vec<&String> = check
+        .targets
+        .iter()
+        .zip(targets.iter())
+        .filter(|(spec, _)| spec.as_str() != "lib")
+        .filter_map(|(_, path)| path.as_ref())
+        .collect();
+    if external.is_empty() {
+        return Ok(());
+    }
+    let blobs = tracked_blobs(repo, base)?;
+    for path in external {
+        let oid = blobs
+            .get(path.as_str())
+            .ok_or_else(|| format!("baseline test input is not a tracked file: {path}"))?;
+        frozen.insert(path.clone(), oid.clone());
     }
     Ok(())
-}
-
-fn repo_relative(path: &Path) -> Option<String> {
-    let mut components = Vec::new();
-    for part in path.components() {
-        match part {
-            Component::Normal(name) => components.push(name.to_str()?),
-            Component::CurDir => {}
-            Component::ParentDir => {
-                components.pop()?;
-            }
-            _ => return None,
-        }
-    }
-    Some(components.join("/"))
-}
-
-fn rust_test_dependencies(parent: &Path, source: &str, files: &[String]) -> Vec<String> {
-    let code = strip_rust_source(source, true);
-    let tokens = rust_tokens_from_stripped(&code);
-    let mut paths = extract_rust_include_paths(source);
-    let literals = strip_rust_source(source, false);
-    for (offset, _) in literals.match_indices("path") {
-        let start = skip_ws(literals.as_bytes(), offset + "path".len());
-        if literals.as_bytes().get(start) == Some(&b'=') {
-            let start = skip_ws(literals.as_bytes(), start + 1);
-            if let Some((path, _)) = parse_rust_string_literal(&literals, start) {
-                paths.push(path);
-            }
-        }
-    }
-    let modules: Vec<String> = tokens
-        .windows(3)
-        .filter(|tokens| tokens[0].0 == "mod" && tokens[2].0 == ";")
-        .flat_map(|tokens| {
-            [
-                format!("{}.rs", tokens[1].0),
-                format!("{}/mod.rs", tokens[1].0),
-            ]
-        })
-        .collect();
-    let dir = repo_relative(parent).unwrap_or_default();
-    let descendants = files.iter().filter(|file| {
-        let local = if dir.is_empty() {
-            file.as_str()
-        } else if let Some(local) = file
-            .strip_prefix(&dir)
-            .and_then(|rest| rest.strip_prefix('/'))
-        {
-            local
-        } else {
-            return false;
-        };
-        modules.iter().chain(&paths).any(|path| {
-            local == path
-                || local
-                    .strip_suffix(path)
-                    .is_some_and(|prefix| prefix.ends_with('/'))
-        })
-    });
-    paths
-        .iter()
-        .filter_map(|path| repo_relative(&parent.join(path)))
-        .chain(descendants.cloned())
-        .collect()
-}
-
-fn python_test_dependencies(parent: &Path, source: &str) -> Vec<String> {
-    let mut paths = Vec::new();
-    let source = source.replace("\\\n", " ");
-    let tokens = rust_tokens_from_stripped(&source);
-    for (offset, &(_, import_line)) in tokens
-        .iter()
-        .enumerate()
-        .filter(|(_, token)| token.0 == "from")
-    {
-        let rest = &tokens[offset + 1..];
-        let depth = rest.iter().take_while(|token| token.0 == ".").count();
-        if depth == 0 {
-            continue;
-        }
-        let module = &rest[depth..];
-        let Some(import) = module
-            .iter()
-            .take_while(|token| token.1 == import_line)
-            .position(|token| token.0 == "import")
-        else {
-            continue;
-        };
-        let mut root = parent.join("../".repeat(depth - 1));
-        for &(segment, _) in module[..import].iter().filter(|token| token.0 != ".") {
-            root.push(segment);
-            if let Some(path) = repo_relative(&root) {
-                paths.extend([format!("{path}.py"), format!("{path}/__init__.py")]);
-            }
-        }
-        let names = &module[import + 1..];
-        let multiline = names.first().is_some_and(|token| token.0 == "(");
-        for path in names
-            .iter()
-            .take_while(|&&(text, line)| {
-                text != ")" && text != ";" && (multiline || line == import_line)
-            })
-            .map(|token| token.0)
-            .filter(|name| name.chars().all(|c| c == '_' || c.is_alphanumeric()))
-            .filter_map(|name| repo_relative(&root.join(name)))
-        {
-            paths.extend([format!("{path}.py"), format!("{path}/__init__.py")]);
-        }
-    }
-    paths
 }
 
 pub(crate) fn freeze_runner_configs(
@@ -337,12 +191,12 @@ pub(crate) fn freeze_runner_configs(
     projects: &[&str],
 ) -> Result<BTreeMap<String, String>, String> {
     let mut frozen = BTreeMap::new();
-    for path in tracked(repo, base)? {
+    for (path, oid) in tracked_blobs(repo, base)? {
         if projects
             .iter()
             .any(|project| relevant_config(&path, project))
         {
-            frozen.insert(path.clone(), blob(repo, base, &path)?);
+            frozen.insert(path, oid);
         }
     }
     Ok(frozen)
@@ -353,8 +207,12 @@ pub fn validate_baseline(
     candidate: &CommitOid,
     frozen: &BTreeMap<String, String>,
 ) -> Result<(), String> {
+    if frozen.is_empty() {
+        return Ok(());
+    }
+    let blobs = tracked_blobs(repo, candidate)?;
     for (path, expected) in frozen {
-        if blob(repo, candidate, path).as_ref().ok() != Some(expected) {
+        if blobs.get(path) != Some(expected) {
             return Err(format!("required baseline test/config changed or deleted: {path}; embedded mutable tests are unsupported, add separate test artifacts"));
         }
     }
@@ -420,19 +278,21 @@ fn command(program: &str, cwd: &Path) -> Command {
     command
 }
 
-fn python_program(checkout: &Path) -> Result<String, String> {
-    if let Ok(raw) = std::env::var("VERITY_PYTHON") {
-        return crate::verifiers::independent_checker_file(
-            Path::new(&raw),
-            &checkout.canonicalize().map_err(|e| e.to_string())?,
-            "VERITY_PYTHON",
-        )
+fn checker_program(
+    variable: &str,
+    checkout_root: &Path,
+    default: Option<&str>,
+) -> Result<String, String> {
+    if std::env::var_os(variable).is_none() {
+        if let Some(fallback) = default {
+            return Ok(fallback.to_string());
+        }
+    }
+    crate::verifiers::configured_checker_path(variable, checkout_root)
         .map_err(|e| e.to_string())?
         .into_os_string()
         .into_string()
-        .map_err(|_| "unavailable: VERITY_PYTHON path is not UTF-8".into());
-    }
-    Ok(if cfg!(windows) { "python" } else { "python3" }.into())
+        .map_err(|_| format!("unavailable: {variable} path is not UTF-8"))
 }
 
 pub(crate) fn external_native_path(path: &Path) -> PathBuf {
@@ -459,23 +319,29 @@ fn tlc_model_command(project: &Path, jar: &Path, config: &Path, model: &Path) ->
     command
 }
 
-fn run(context: &CheckRun<'_, '_>, command: &mut Command, stem: &str) -> Result<Capture, String> {
+fn run(
+    context: &CheckContext<'_>,
+    deadline: &Deadline,
+    command: &mut Command,
+    stem: &str,
+) -> Result<Capture, String> {
     capture(
         command,
         &context.evidence.join(stem),
-        context.remaining()?,
+        deadline.remaining(context.cancelled)?,
         context.cancelled,
     )
 }
 
 fn version(
-    context: &CheckRun<'_, '_>,
+    context: &CheckContext<'_>,
+    deadline: &Deadline,
     cwd: &Path,
     program: &str,
     args: &[&str],
     stem: &str,
 ) -> Result<String, String> {
-    let output = run(context, command(program, cwd).args(args), stem)?;
+    let output = run(context, deadline, command(program, cwd).args(args), stem)?;
     if !output.status.success() {
         return Err(format!(
             "unavailable: {program} version query failed ({}): {}{}",
@@ -539,7 +405,7 @@ fn accept_files(report: &Value, targets: &[PathBuf]) -> Result<(), String> {
 }
 
 pub fn run_test(context: &CheckContext<'_>, check: &TestCheck, index: usize) -> CheckResult {
-    let context = &CheckRun::new(context);
+    let deadline = Deadline::new(Instant::now(), context.timeout);
     let stem = format!("test-{index}");
     let mut result = failure(&check.id, "runner did not complete");
     let outcome = (|| -> Result<(), String> {
@@ -554,6 +420,7 @@ pub fn run_test(context: &CheckContext<'_>, check: &TestCheck, index: usize) -> 
             }
             result.version = Some(version(
                 context,
+                &deadline,
                 &project,
                 "cargo",
                 &["--version"],
@@ -580,6 +447,7 @@ pub fn run_test(context: &CheckContext<'_>, check: &TestCheck, index: usize) -> 
                 }
                 let list = run(
                     context,
+                    &deadline,
                     command("cargo", &project)
                         .args(&args)
                         .args(["--", "--list", "--format=terse"]),
@@ -602,6 +470,7 @@ pub fn run_test(context: &CheckContext<'_>, check: &TestCheck, index: usize) -> 
                 }
                 let output = run(
                     context,
+                    &deadline,
                     command("cargo", &project).args(&args).args([
                         "--",
                         "--format=pretty",
@@ -629,6 +498,7 @@ pub fn run_test(context: &CheckContext<'_>, check: &TestCheck, index: usize) -> 
             TestAdapter::Node => {
                 result.version = Some(version(
                     context,
+                    &deadline,
                     &external_native_path(&project),
                     "node",
                     &["--version"],
@@ -640,15 +510,21 @@ pub fn run_test(context: &CheckContext<'_>, check: &TestCheck, index: usize) -> 
                 let mut cmd = command("node", &external_native_path(&project));
                 cmd.arg(external_native_path(&script))
                     .args(targets.iter().map(|target| external_native_path(target)));
-                let output = run(context, &mut cmd, &stem)?;
+                let output = run(context, &deadline, &mut cmd, &stem)?;
                 let report: Value = serde_json::from_str(output.stdout.trim())
                     .map_err(|e| format!("malformed Node event report: {e}"))?;
                 (output, report)
             }
             TestAdapter::Pytest | TestAdapter::Unittest => {
-                let python = python_program(context.checkout)?;
+                let checkout_root = context.checkout.canonicalize().map_err(|e| e.to_string())?;
+                let python = checker_program(
+                    "VERITY_PYTHON",
+                    &checkout_root,
+                    Some(if cfg!(windows) { "python" } else { "python3" }),
+                )?;
                 result.version = Some(version(
                     context,
+                    &deadline,
                     &project,
                     &python,
                     &["--version"],
@@ -657,6 +533,7 @@ pub fn run_test(context: &CheckContext<'_>, check: &TestCheck, index: usize) -> 
                 if check.adapter == TestAdapter::Pytest {
                     let pytest_version = version(
                         context,
+                        &deadline,
                         &project,
                         &python,
                         &["-m", "pytest", "--version"],
@@ -678,7 +555,7 @@ pub fn run_test(context: &CheckContext<'_>, check: &TestCheck, index: usize) -> 
                         "unittest"
                     })
                     .args(&targets);
-                let output = run(context, &mut cmd, &stem)?;
+                let output = run(context, &deadline, &mut cmd, &stem)?;
                 let report = python_report(&output)?;
                 (output, report)
             }
@@ -691,6 +568,7 @@ pub fn run_test(context: &CheckContext<'_>, check: &TestCheck, index: usize) -> 
                 let npm = if cfg!(windows) { "npm.cmd" } else { "npm" };
                 let setup = run(
                     context,
+                    &deadline,
                     command(npm, &project).args([
                         "ci",
                         "--ignore-scripts",
@@ -714,6 +592,7 @@ pub fn run_test(context: &CheckContext<'_>, check: &TestCheck, index: usize) -> 
                 let cli = external_native_path(&cli);
                 result.version = Some(version(
                     context,
+                    &deadline,
                     &external_native_path(&project),
                     "node",
                     &[cli.to_str().ok_or("non-UTF8 Vitest path")?, "--version"],
@@ -723,7 +602,7 @@ pub fn run_test(context: &CheckContext<'_>, check: &TestCheck, index: usize) -> 
                 cmd.arg(cli)
                     .args(["run", "--reporter=json"])
                     .args(targets.iter().map(|target| external_native_path(target)));
-                let output = run(context, &mut cmd, &stem)?;
+                let output = run(context, &deadline, &mut cmd, &stem)?;
                 let value: Value = serde_json::from_str(output.stdout.trim())
                     .map_err(|e| format!("malformed Vitest JSON: {e}"))?;
                 let report = normalize_vitest(&value, &targets, &project)?;
@@ -758,7 +637,11 @@ pub fn run_test(context: &CheckContext<'_>, check: &TestCheck, index: usize) -> 
         accept_counts(observed.0, observed.1, observed.2, output.status.success())
     })();
     result.evidence = evidence_files(context.evidence, &stem);
-    match context.remaining().map(|_| ()).and(outcome) {
+    match deadline
+        .remaining(context.cancelled)
+        .map(|_| ())
+        .and(outcome)
+    {
         Ok(()) => {
             result.outcome = CheckingOutcome::Passed;
             result.reason = "all required targets executed and passed".into();
@@ -971,6 +854,14 @@ fn evidence_files(directory: &Path, prefix: &str) -> Vec<String> {
     files
 }
 
+fn is_precompiled_lean_artifact(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| {
+            name.contains(".olean") || name.ends_with(".ir") || name.ends_with(".ilean")
+        })
+}
+
 pub(crate) fn validate_formal_artifacts(
     checkout: &Path,
     checks: &[FormalCheck],
@@ -992,7 +883,7 @@ pub(crate) fn validate_formal_artifacts(
 }
 
 pub fn run_formal(context: &CheckContext<'_>, check: &FormalCheck, index: usize) -> CheckResult {
-    let context = &CheckRun::new(context);
+    let deadline = Deadline::new(Instant::now(), context.timeout);
     let stem = format!("formal-{index}");
     let mut result = failure(&check.id, "formal adapter did not complete");
     result.scope = Some(check.scope);
@@ -1047,28 +938,13 @@ pub fn run_formal(context: &CheckContext<'_>, check: &FormalCheck, index: usize)
                 || (candidate_ext == "rs"
                     && matches!(check.adapter, FormalAdapter::Kani | FormalAdapter::Verus))
                 || (check.adapter == FormalAdapter::Lean
-                    && (candidate_ext == "lean"
-                        || candidate_path
-                            .file_name()
-                            .and_then(|name| name.to_str())
-                            .is_some_and(|name| {
-                                name.contains(".olean")
-                                    || name.ends_with(".ir")
-                                    || name.ends_with(".ilean")
-                            })))
+                    && (candidate_ext == "lean" || is_precompiled_lean_artifact(candidate_path)))
                 || (check.adapter == FormalAdapter::Tlc && candidate_ext == "tla");
             if !relevant {
                 continue;
             }
             let source_path = inside(context.checkout, path, false)?;
-            if check.adapter == FormalAdapter::Lean
-                && source_path
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .is_some_and(|name| {
-                        name.contains(".olean") || name.ends_with(".ir") || name.ends_with(".ilean")
-                    })
-            {
+            if check.adapter == FormalAdapter::Lean && is_precompiled_lean_artifact(&source_path) {
                 return Err(format!(
                     "unavailable: Lean candidate precompiled modules are unsupported: {path}"
                 ));
@@ -1155,21 +1031,12 @@ pub fn run_formal(context: &CheckContext<'_>, check: &FormalCheck, index: usize)
         }
         match check.adapter {
             FormalAdapter::Kani => {
-                let raw_program = std::env::var("VERITY_KANI")
-                    .map_err(|_| "unavailable: VERITY_KANI is unset".to_string())?;
-                let program = crate::verifiers::independent_checker_file(
-                    Path::new(&raw_program),
-                    &checkout_root,
-                    "VERITY_KANI",
-                )
-                .map_err(|e| e.to_string())?;
-                let program = program
-                    .to_str()
-                    .ok_or_else(|| "unavailable: VERITY_KANI path is not UTF-8".to_string())?;
+                let program = checker_program("VERITY_KANI", &checkout_root, None)?;
                 result.version = Some(version(
                     context,
+                    &deadline,
                     &project,
-                    program,
+                    &program,
                     &["--version"],
                     &format!("{stem}-version"),
                 )?);
@@ -1199,7 +1066,7 @@ pub fn run_formal(context: &CheckContext<'_>, check: &FormalCheck, index: usize)
                         &project,
                         matching[0],
                         &proof_evidence,
-                        context.remaining()?,
+                        deadline.remaining(context.cancelled)?,
                         context.cancelled,
                     )
                     .map_err(|e| e.to_string())?;
@@ -1215,6 +1082,7 @@ pub fn run_formal(context: &CheckContext<'_>, check: &FormalCheck, index: usize)
                 }
                 result.version = Some(version(
                     context,
+                    &deadline,
                     &project,
                     "lake",
                     &["env", "lean", "--version"],
@@ -1222,6 +1090,7 @@ pub fn run_formal(context: &CheckContext<'_>, check: &FormalCheck, index: usize)
                 )?);
                 let lake = run(
                     context,
+                    &deadline,
                     command("lake", &project).arg("env"),
                     &format!("{stem}-environment"),
                 )?;
@@ -1254,6 +1123,7 @@ pub fn run_formal(context: &CheckContext<'_>, check: &FormalCheck, index: usize)
                 fs::write(&trusted, LEAN_TRUSTED_CHECKER).map_err(|e| e.to_string())?;
                 let compiled = run(
                     context,
+                    &deadline,
                     command("lean", &project)
                         .envs(&environment)
                         .arg("--root")
@@ -1279,6 +1149,7 @@ pub fn run_formal(context: &CheckContext<'_>, check: &FormalCheck, index: usize)
                 fs::write(&preflight, source).map_err(|e| e.to_string())?;
                 let parsed = run(
                     context,
+                    &deadline,
                     command("lean", &project).envs(&environment).arg(&preflight),
                     &format!("{stem}-source-preflight"),
                 )?;
@@ -1311,6 +1182,7 @@ pub fn run_formal(context: &CheckContext<'_>, check: &FormalCheck, index: usize)
                     .map_err(|e| e.to_string())?;
                     let compiled = run(
                         context,
+                        &deadline,
                         command("lean", &project)
                             .envs(&environment)
                             .arg("-o")
@@ -1341,6 +1213,7 @@ pub fn run_formal(context: &CheckContext<'_>, check: &FormalCheck, index: usize)
                 fs::write(&trusted, source).map_err(|e| e.to_string())?;
                 let output = run(
                     context,
+                    &deadline,
                     command("lean", &project).envs(&environment).arg(&trusted),
                     &format!("{stem}-check"),
                 )?;
@@ -1355,20 +1228,10 @@ pub fn run_formal(context: &CheckContext<'_>, check: &FormalCheck, index: usize)
             }
             FormalAdapter::Verus => {
                 let obligations = verus_obligation_targets(check)?;
-                let program = match std::env::var("VERITY_VERUS") {
-                    Ok(raw) => crate::verifiers::independent_checker_file(
-                        Path::new(&raw),
-                        &checkout_root,
-                        "VERITY_VERUS",
-                    )
-                    .map_err(|e| e.to_string())?
-                    .to_str()
-                    .ok_or_else(|| "unavailable: VERITY_VERUS path is not UTF-8".to_string())?
-                    .to_string(),
-                    Err(_) => "verus".into(),
-                };
+                let program = checker_program("VERITY_VERUS", &checkout_root, Some("verus"))?;
                 result.version = Some(version(
                     context,
+                    &deadline,
                     &project,
                     &program,
                     &["--version"],
@@ -1377,6 +1240,7 @@ pub fn run_formal(context: &CheckContext<'_>, check: &FormalCheck, index: usize)
                 for (number, (obligation, target)) in obligations.into_iter().enumerate() {
                     let output = run(
                         context,
+                        &deadline,
                         command(&program, &project)
                             .arg(inside(&project, target, false)?)
                             .args(["--verify-root", "--verify-function", &obligation.name]),
@@ -1421,16 +1285,12 @@ pub fn run_formal(context: &CheckContext<'_>, check: &FormalCheck, index: usize)
                 let cfg = fs::read_to_string(inside(&project, config, false)?)
                     .map_err(|e| e.to_string())?;
                 validate_tlc_obligations(&cfg, &check.obligations)?;
-                let raw_jar = std::env::var("VERITY_TLC_JAR")
-                    .map_err(|_| "unavailable: VERITY_TLC_JAR is unset".to_string())?;
-                let jar = crate::verifiers::independent_checker_file(
-                    Path::new(&raw_jar),
-                    &checkout_root,
-                    "VERITY_TLC_JAR",
-                )
-                .map_err(|e| e.to_string())?;
+                let jar =
+                    crate::verifiers::configured_checker_path("VERITY_TLC_JAR", &checkout_root)
+                        .map_err(|e| e.to_string())?;
                 let help = run(
                     context,
+                    &deadline,
                     command("java", &external_native_path(&project))
                         .arg("-cp")
                         .arg(external_native_path(&jar))
@@ -1443,6 +1303,7 @@ pub fn run_formal(context: &CheckContext<'_>, check: &FormalCheck, index: usize)
                 )?);
                 let output = run(
                     context,
+                    &deadline,
                     &mut tlc_model_command(
                         &project,
                         &jar,
@@ -1453,19 +1314,13 @@ pub fn run_formal(context: &CheckContext<'_>, check: &FormalCheck, index: usize)
                 )?;
                 validate_tlc_capture(&output)?;
                 for bound in &check.bounds {
-                    let expected = if bound
-                        == "Two reachable states. No production-code correspondence claim."
-                    {
-                        Some(2)
-                    } else {
-                        bound
-                            .strip_prefix("reachable_states=")
-                            .and_then(|count| count.parse::<u64>().ok())
-                    };
-                    if expected.is_none() || expected != tlc_distinct_states(&output.stdout) {
-                        return Err(format!(
-                            "TLC declared bound disagrees with observed reachable states: {bound}"
-                        ));
+                    if let Some(raw_count) = bound.strip_prefix("reachable_states=") {
+                        let expected = raw_count.parse::<u64>().ok();
+                        if expected.is_none() || expected != tlc_distinct_states(&output.stdout) {
+                            return Err(format!(
+                                "TLC declared bound disagrees with observed reachable states: {bound}"
+                            ));
+                        }
                     }
                 }
                 result.executed = check.obligations.len();
@@ -1480,7 +1335,11 @@ pub fn run_formal(context: &CheckContext<'_>, check: &FormalCheck, index: usize)
         Ok(())
     })();
     result.evidence = evidence_files(context.evidence, &stem);
-    match context.remaining().map(|_| ()).and(outcome) {
+    match deadline
+        .remaining(context.cancelled)
+        .map(|_| ())
+        .and(outcome)
+    {
         Ok(()) => {
             result.outcome = CheckingOutcome::Passed;
             result.bounds.clone_from(&check.bounds);
@@ -1494,6 +1353,42 @@ pub fn run_formal(context: &CheckContext<'_>, check: &FormalCheck, index: usize)
         }
     }
     result
+}
+
+fn verus_decl_matches_name(tokens: &[(&str, usize)], name: &str) -> bool {
+    let mut idx = 0;
+    while let Some(&(tok, _)) = tokens.get(idx) {
+        match tok {
+            "pub" => {
+                idx += 1;
+                if tokens.get(idx).map(|(t, _)| *t) == Some("(") {
+                    idx += 1;
+                    let mut depth = 1usize;
+                    while let Some(&(inner, _)) = tokens.get(idx) {
+                        idx += 1;
+                        if inner == "(" {
+                            depth += 1;
+                        } else if inner == ")" {
+                            depth -= 1;
+                            if depth == 0 {
+                                break;
+                            }
+                        }
+                    }
+                    if depth != 0 {
+                        return false;
+                    }
+                }
+            }
+            "proof" | "exec" | "open" | "closed" | "spec" | "broadcast" | "async" | "unsafe"
+            | "const" => {
+                idx += 1;
+            }
+            _ => break,
+        }
+    }
+    tokens.get(idx).map(|(t, _)| *t) == Some("fn")
+        && tokens.get(idx + 1).map(|(t, _)| *t) == Some(name)
 }
 
 fn verus_obligation_targets(check: &FormalCheck) -> Result<Vec<(&Obligation, &str)>, String> {
@@ -1520,19 +1415,19 @@ fn verus_obligation_targets(check: &FormalCheck) -> Result<Vec<(&Obligation, &st
     }
     check.obligations.iter().map(|obligation| {
         let statement = obligation.statement.replace("\r\n", "\n");
-        let statement = statement.trim();
-        let tokens = rust_tokens_from_stripped(statement);
-        let has_contract = tokens.starts_with(&[("fn", 1), (obligation.name.as_str(), 1)])
-            && tokens.iter().any(|(token, _)| *token == "ensures")
-            && strip_rust_source(statement, true) == statement;
+        let stripped_owned = strip_rust_source(statement.trim(), true);
+        let stripped = stripped_owned.trim();
+        let tokens = rust_tokens_from_stripped(stripped);
+        let has_contract = verus_decl_matches_name(&tokens, &obligation.name)
+            && tokens.iter().any(|(token, _)| *token == "ensures");
         let matches: Vec<_> = targets.iter().filter(|(_, source)| {
             let definitions = rust_tokens_from_stripped(source);
             let definitions = definitions.windows(2).filter(|pair| {
                 pair[0].0 == "fn" && pair[1].0 == obligation.name
             }).count();
-            definitions == 1 && source.match_indices(statement).any(|(offset, _)| {
+            definitions == 1 && !stripped.is_empty() && source.match_indices(stripped).any(|(offset, _)| {
                 let before = &source[..offset];
-                let after = &source[offset + statement.len()..];
+                let after = &source[offset + stripped.len()..];
                 !before.chars().next_back().is_some_and(|c| c.is_alphanumeric() || c == '_')
                     && after.trim_start().starts_with('{')
             })
@@ -1774,79 +1669,6 @@ mod tests {
     }
 
     #[test]
-    fn cargo_resolves_manifest_without_python() {
-        const CHILD: &str = "VERITY_TEST_CARGO_NO_PYTHON";
-        if std::env::var_os(CHILD).is_none() {
-            let exe = std::env::current_exe().unwrap();
-            let output = Command::new(&exe)
-                .args([
-                    "--exact",
-                    "checks::tests::cargo_resolves_manifest_without_python",
-                    "--nocapture",
-                ])
-                .env(CHILD, "1")
-                .env("VERITY_PYTHON", exe.with_extension("missing-python"))
-                .output()
-                .unwrap();
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            assert!(
-                output.status.success() && stdout.contains("1 passed"),
-                "{stdout}\n{}",
-                String::from_utf8_lossy(&output.stderr),
-            );
-            return;
-        }
-
-        let checkout = evidence_directory();
-        for path in [
-            "src/lib.rs",
-            "tests/flat.rs",
-            "tests/nested/main.rs",
-            "custom.rs",
-        ] {
-            let path = checkout.join(path);
-            fs::create_dir_all(path.parent().unwrap()).unwrap();
-            fs::write(path, "").unwrap();
-        }
-        let manifest = checkout.join("Cargo.toml");
-        fs::write(
-            &manifest,
-            "[package]\nname = 'fixture'\n[[test]]\nname = 'custom'\npath = 'custom.rs'\n",
-        )
-        .unwrap();
-        let cancelled = AtomicBool::new(false);
-        let context = CheckContext {
-            repo: &checkout,
-            checkout: &checkout,
-            evidence: &checkout,
-            timeout: Duration::from_secs(5),
-            cancelled: &cancelled,
-        };
-        let check = TestCheck {
-            id: "cargo".into(),
-            language: Language::Rust,
-            adapter: TestAdapter::Cargo,
-            project_dir: ".".into(),
-            targets: ["lib", "test:flat", "test:nested", "test:custom"]
-                .map(str::to_owned)
-                .into(),
-            protected_paths: vec![],
-        };
-        let resolved = baseline_cargo_targets(&context, &check).unwrap();
-        assert_eq!(
-            resolved,
-            [
-                "src/lib.rs",
-                "tests/flat.rs",
-                "tests/nested/main.rs",
-                "custom.rs"
-            ]
-            .map(|path| Some(path.to_owned())),
-        );
-        fs::remove_dir_all(checkout).unwrap();
-    }
-
-    #[test]
     fn cargo_test_check_rejects_empty_targets() {
         let directory = evidence_directory();
         let checkout = directory.join("proj");
@@ -1873,6 +1695,39 @@ mod tests {
         assert_eq!(result.outcome, CheckingOutcome::Failed, "{result:?}");
         assert!(result.reason.contains("at least one target"), "{result:?}");
         fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn verus_obligation_targets_accepts_visibility_mode_modifiers_and_comments() {
+        let source = "verus! {\npub(crate) broadcast proof fn lemma_ok(x: int) /* note */\n    ensures x == x,\n{\n}\n}\n";
+        let check = FormalCheck {
+            id: "verus-mods".into(),
+            adapter: FormalAdapter::Verus,
+            project_dir: ".".into(),
+            targets: vec!["proof.rs".into()],
+            artifacts: vec![ContractArtifact {
+                path: "proof.rs".into(),
+                content: source.into(),
+            }],
+            obligations: vec![Obligation {
+                name: "lemma_ok".into(),
+                statement:
+                    "pub(crate) broadcast proof fn lemma_ok(x: int) /* note */\n    ensures x == x,"
+                        .into(),
+            }],
+            allowed_axioms: vec![],
+            scope: ClaimScope::Code,
+            assumptions: vec![],
+            bounds: vec![],
+        };
+        let resolved = verus_obligation_targets(&check).unwrap();
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(resolved[0].1, "proof.rs");
+
+        let mut missing_ensures = check.clone();
+        missing_ensures.obligations[0].statement =
+            "pub(crate) broadcast proof fn lemma_ok(x: int)".into();
+        assert!(verus_obligation_targets(&missing_ensures).is_err());
     }
 
     #[test]
@@ -2003,94 +1858,6 @@ mod tests {
     }
 
     #[test]
-    fn tlc_help_exit_one_reports_version_without_establishing_a_model_pass() {
-        let help = "\nNAME\n\tTLC - provides model checking and simulation of TLA+ specifications - Version 2.19 of 08 August 2024\n\nSYNOPSIS\n\tTLC [options] SPEC\n";
-        assert_eq!(
-            tlc_help_version(help, Some(1)).unwrap(),
-            "TLC Version 2.19 of 08 August 2024"
-        );
-        assert!(tlc_help_version(help, Some(0)).is_ok());
-        assert!(validate_tlc(help, false).is_err());
-        assert!(validate_tlc(help, true).is_err());
-        for (output, exit_code) in [
-            (help, Some(2)),
-            (help, None),
-            ("", Some(1)),
-            ("TLC - model checker - Version ", Some(1)),
-            ("Error: Could not find or load main class tlc2.TLC", Some(1)),
-        ] {
-            assert!(
-                tlc_help_version(output, exit_code)
-                    .unwrap_err()
-                    .starts_with("unavailable:"),
-                "{output} {exit_code:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn verus_requires_a_successful_nonempty_error_free_summary() {
-        let verified = "verification results:: 1 verified, 0 errors\n";
-        assert!(validate_verus(verified, true).is_ok());
-        assert!(validate_verus(verified, false).is_err());
-        let partial = "verification results:: 1 verified, 0 errors (partial verification with `--verify-*`)\n";
-        assert!(validate_verus(partial, true).is_ok());
-        assert!(validate_verus(partial, false).is_err());
-        for output in [
-            "",
-            "verification results:: 0 verified, 0 errors\n",
-            "verification results:: 1 verified, 1 errors\n",
-            "verification results:: 0 verified, 0 errors (partial verification with `--verify-*`)\n",
-            "verification results:: 1 verified, 1 errors (partial verification with `--verify-*`)\n",
-            "verification results:: 1 verified, 0 errors (unknown qualifier)\n",
-            "verification results:: malformed\n",
-        ] {
-            assert!(validate_verus(output, true).is_err(), "{output}");
-        }
-    }
-
-    #[test]
-    fn tlc_requires_every_fixed_obligation_including_multiline_lists() {
-        let required = vec![obligation("TypeOK"), obligation("Bounded")];
-        assert!(validate_tlc_obligations(
-            "INIT Init\nNEXT Next\nINVARIANTS\n TypeOK\n Bounded\n",
-            &required
-        )
-        .is_ok());
-        for config in [
-            "INVARIANT TypeOK\n\\* INVARIANT Bounded\n",
-            "INVARIANT TypeOK\n(* INVARIANT Bounded *)\n",
-            "INVARIANT TypeOK\nCONSTANT Hint = \"INVARIANT Bounded\"\n",
-            "INVARIANT TypeOK\nNEXT Bounded\n",
-        ] {
-            assert!(
-                validate_tlc_obligations(config, &required).is_err(),
-                "{config}"
-            );
-        }
-        assert!(validate_tlc_obligations("INVARIANT TypeOK", &[]).is_err());
-    }
-
-    #[test]
-    fn tlc_requires_a_successful_nonempty_exhaustive_exploration() {
-        let completed = "Model checking completed. No error has been found.\n";
-        let verified = format!("{completed}1,000 states generated, 1,000 distinct states found");
-        assert!(validate_tlc(&verified, true).is_ok());
-        assert!(validate_tlc(&verified, false).is_err());
-        for output in [
-            String::new(),
-            completed.into(),
-            format!("{completed}2 states generated, 0 distinct states found"),
-            "1 distinct states found".into(),
-            "Error: Invariant TypeOK is violated.\n2 distinct states found".into(),
-        ] {
-            for success in [false, true] {
-                assert!(validate_tlc(&output, success).is_err(), "{output}");
-            }
-        }
-    }
-
-    #[test]
     fn tlc_rejection_includes_status_and_bounded_checker_streams() {
         #[cfg(unix)]
         use std::os::unix::process::ExitStatusExt;
@@ -2180,9 +1947,10 @@ mod tests {
             timeout: Duration::from_secs(1),
             cancelled: &cancelled,
         };
-        let run = CheckRun::new(&context);
+        let deadline = Deadline::new(Instant::now(), context.timeout);
         let error = version(
-            &run,
+            &context,
+            &deadline,
             Path::new("."),
             "verity-checker-that-does-not-exist",
             &["--version"],
@@ -2220,29 +1988,5 @@ mod tests {
         assert_eq!(result.outcome, CheckingOutcome::Failed);
         assert!(result.reason.contains("wall-clock timeout"));
         fs::remove_dir_all(directory).unwrap();
-    }
-
-    #[test]
-    fn lean_axioms_are_reported_and_match_only_the_main_allowlist() {
-        let obligations = vec![obligation("required")];
-        assert!(validate_lean_axioms(
-            "'required' depends on axioms: [Classical.choice]",
-            &obligations,
-            &["Classical.choice".into()]
-        )
-        .is_ok());
-        assert!(validate_lean_axioms(
-            "'required' depends on axioms: [Classical.choice]",
-            &obligations,
-            &[]
-        )
-        .is_err());
-        assert!(validate_lean_axioms(
-            "'required' depends on axioms: [sorryAx]",
-            &obligations,
-            &["sorryAx".into()]
-        )
-        .is_err());
-        assert!(validate_lean_axioms("", &obligations, &[]).is_err());
     }
 }

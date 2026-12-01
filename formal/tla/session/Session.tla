@@ -57,6 +57,9 @@ WorkspaceEvents(v) ==
      THEN {Workspace("begin", [v EXCEPT !.phase = "switching", !.attempt = @ + 1,
                                 !.readOnly = TRUE, !.dialog = FALSE, !.priorLive = (v.phase = "connected")])}
      ELSE {}) \cup
+    (IF v.phase = "connected"
+     THEN {Workspace("exited", View(v.gen, v.session, "disconnected", v.attempt))}
+     ELSE {}) \cup
     (IF v.phase = "switching"
      THEN {Workspace("failedDead", View(v.gen, v.session, "disconnected", v.attempt))} \cup
           (IF v.priorLive

@@ -1,8 +1,10 @@
 use crate::process::{self, Deadline};
 use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 use std::sync::{atomic::AtomicBool, Arc};
 use std::time::{Duration, Instant};
 use verity_core::git_parse::{parse_merge_tree_z, parse_raw_diff_z};
@@ -67,8 +69,7 @@ pub fn with_deadline<T>(
     run()
 }
 
-/// Runs git with scrubbed environment variables and disabled hooks/prompts.
-pub fn run_git(repo_dir: &Path, args: &[&str]) -> Result<Output, GitError> {
+fn git_command(repo_dir: &Path, args: &[&str]) -> Command {
     let mut cmd = Command::new("git");
     cmd.current_dir(repo_dir)
         .env_remove("GIT_DIR")
@@ -85,7 +86,12 @@ pub fn run_git(repo_dir: &Path, args: &[&str]) -> Result<Output, GitError> {
         .arg("-c")
         .arg("core.hooksPath=/dev/null")
         .args(args);
+    cmd
+}
 
+/// Runs git with scrubbed environment variables and disabled hooks/prompts.
+pub fn run_git(repo_dir: &Path, args: &[&str]) -> Result<Output, GitError> {
+    let mut cmd = git_command(repo_dir, args);
     let output = BUDGET
         .with_borrow(|budget| match budget {
             Some((deadline, cancelled)) => process::output(&mut cmd, deadline, cancelled),
@@ -99,6 +105,99 @@ pub fn run_git(repo_dir: &Path, args: &[&str]) -> Result<Output, GitError> {
     #[cfg(test)]
     approval_trace::after_command(repo_dir, args, &output);
     Ok(output)
+}
+
+/// Batch-reads blob contents for a set of object IDs in a single `git cat-file --batch` call.
+pub(crate) fn cat_file_batch(
+    repo_dir: &Path,
+    oids: &[&str],
+) -> Result<BTreeMap<String, Vec<u8>>, GitError> {
+    if oids.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let mut input = Vec::new();
+    for oid in oids.iter().copied().collect::<BTreeSet<_>>() {
+        input.extend_from_slice(oid.as_bytes());
+        input.push(b'\n');
+    }
+    let mut cmd = git_command(repo_dir, &["cat-file", "--batch"]);
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().map_err(|e| GitError::Io(e.to_string()))?;
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| GitError::Io("missing git stdin".into()))?;
+    let mut stdout_pipe = child
+        .stdout
+        .take()
+        .ok_or_else(|| GitError::Io("missing git stdout".into()))?;
+    let mut stderr_pipe = child
+        .stderr
+        .take()
+        .ok_or_else(|| GitError::Io("missing git stderr".into()))?;
+    let writer = std::thread::Builder::new()
+        .spawn(move || {
+            let _ = stdin.write_all(&input);
+        })
+        .map_err(|e| GitError::Io(e.to_string()))?;
+    let stderr_reader = std::thread::Builder::new()
+        .spawn(move || {
+            let mut buf = Vec::new();
+            let _ = stderr_pipe.read_to_end(&mut buf);
+            buf
+        })
+        .map_err(|e| GitError::Io(e.to_string()))?;
+    let mut stdout = Vec::new();
+    let read_res = stdout_pipe.read_to_end(&mut stdout);
+    let status = child.wait().map_err(|e| GitError::Io(e.to_string()))?;
+    let until = process::cleanup_deadline();
+    let _ = process::join_until(writer, until);
+    let stderr = process::join_until(stderr_reader, until).unwrap_or_default();
+    read_res.map_err(|e| GitError::Io(e.to_string()))?;
+    if !status.success() {
+        return Err(GitError::CommandFailed {
+            args: vec!["cat-file".into(), "--batch".into()],
+            code: status.code(),
+            stderr: String::from_utf8_lossy(&stderr).into_owned(),
+        });
+    }
+
+    let mut cursor = 0usize;
+    let mut contents = BTreeMap::new();
+    while cursor < stdout.len() {
+        let nl = stdout[cursor..]
+            .iter()
+            .position(|&b| b == b'\n')
+            .ok_or_else(|| GitError::InvalidOutput("truncated cat-file header".into()))?;
+        let header = std::str::from_utf8(&stdout[cursor..cursor + nl])
+            .map_err(|e| GitError::InvalidOutput(e.to_string()))?;
+        cursor += nl + 1;
+        let mut parts = header.split(' ');
+        let oid = parts
+            .next()
+            .ok_or_else(|| GitError::InvalidOutput("missing oid in cat-file header".into()))?;
+        let kind = parts
+            .next()
+            .ok_or_else(|| GitError::InvalidOutput("missing type in cat-file header".into()))?;
+        if kind == "missing" {
+            continue;
+        }
+        let size: usize = parts
+            .next()
+            .and_then(|s| s.parse().ok())
+            .ok_or_else(|| GitError::InvalidOutput("invalid size in cat-file header".into()))?;
+        if cursor + size > stdout.len() {
+            return Err(GitError::InvalidOutput("truncated cat-file body".into()));
+        }
+        contents.insert(oid.to_string(), stdout[cursor..cursor + size].to_vec());
+        cursor += size;
+        if stdout.get(cursor) == Some(&b'\n') {
+            cursor += 1;
+        }
+    }
+    Ok(contents)
 }
 
 fn require_git_ok(repo_dir: &Path, args: &[&str]) -> Result<Vec<u8>, GitError> {

@@ -1,4 +1,5 @@
-import type { DelegationMode, DelegationResult, ModeKind } from "./delegation";
+import { isRecord, type DelegationMode, type DelegationResult, type ModeKind } from "./delegation";
+export { isRecord };
 /**
  * Domain types and boundary parsers for Verity's formal-verification UI.
  * Wire shapes mirror `desktop/src-tauri/src/verity_bridge.rs` and
@@ -130,10 +131,6 @@ export interface RunLogEntry {
 // ---------------------------------------------------------------------------
 // Pure domain helpers & boundary parsers (zero React dependencies)
 // ---------------------------------------------------------------------------
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
 
 export function formatVerifierLabel(verifier: VerifierKind | null): string {
   if (verifier === null) {

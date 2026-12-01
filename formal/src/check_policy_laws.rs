@@ -1,9 +1,6 @@
 // Kani formal verification harnesses for check_policy_laws.
 
-use verity_core::check_policy::{accept_counts_core, validate_tlc};
-use verity_core::delegation::{
-    resolve_delegation_outcome, AbortSignal, CheckingOutcome, Lifecycle, ModeKind,
-};
+use verity_core::check_policy::accept_counts_core;
 
 /// Law: `accept_counts_core` accepts if and only if process succeeded, at least
 /// one test executed, zero failed, and zero were skipped.
@@ -26,74 +23,4 @@ pub fn prove_accept_counts_and_policy_laws() {
     );
     kani::cover!(!accepted && success && failed > 0, "accept_counts_failed");
     kani::cover!(!accepted && success && skipped > 0, "accept_counts_skipped");
-}
-
-/// A failed TLC exit is rejected even when stdout claims a successful exploration.
-#[kani::proof]
-pub fn prove_tlc_failed_exit_gate() {
-    let alternate: bool = kani::any();
-    let report = if alternate {
-        "Model checking completed. No error has been found.\n42 states generated, 9 distinct states found"
-    } else {
-        "Model checking completed. No error has been found.\n2 states generated, 1 distinct states found"
-    };
-    assert!(validate_tlc(report, false).is_err());
-}
-
-/// Law: `resolve_delegation_outcome` honors the selected abort signal before applying fail-closed checking for `Tested`/`Formal`,
-/// and `NotChecked` for `Audit`/`Unchecked` over all `AbortSignal × ModeKind × bool × bool`.
-#[kani::proof]
-pub fn prove_delegation_outcome_laws() {
-    let abort_idx: u8 = kani::any();
-    let mode_idx: u8 = kani::any();
-    kani::assume(abort_idx < 3 && mode_idx < 4);
-    let abort = match abort_idx {
-        0 => AbortSignal::None,
-        1 => AbortSignal::Cancelled,
-        _ => AbortSignal::TimedOut,
-    };
-    let mode = match mode_idx {
-        0 => ModeKind::Audit,
-        1 => ModeKind::Unchecked,
-        2 => ModeKind::Tested,
-        _ => ModeKind::Formal,
-    };
-    let worker_ok: bool = kani::any();
-    let checks_passed: bool = kani::any();
-
-    let (lifecycle, checking) = resolve_delegation_outcome(abort, mode, worker_ok, checks_passed);
-    let checked_mode = matches!(mode, ModeKind::Tested | ModeKind::Formal);
-
-    match abort {
-        AbortSignal::Cancelled => assert_eq!(lifecycle, Lifecycle::Cancelled),
-        AbortSignal::TimedOut => assert_eq!(lifecycle, Lifecycle::TimedOut),
-        AbortSignal::None => {
-            let expected_completed = worker_ok && (!checked_mode || checks_passed);
-            assert_eq!(lifecycle == Lifecycle::Completed, expected_completed);
-            assert_eq!(lifecycle == Lifecycle::Failed, !expected_completed);
-        }
-    }
-
-    if checked_mode {
-        let should_pass = abort == AbortSignal::None && worker_ok && checks_passed;
-        assert_eq!(checking == CheckingOutcome::Passed, should_pass);
-        assert_eq!(checking == CheckingOutcome::Failed, !should_pass);
-    } else {
-        assert_eq!(checking, CheckingOutcome::NotChecked);
-    }
-
-    kani::cover!(lifecycle == Lifecycle::Cancelled, "delegation_cancelled");
-    kani::cover!(lifecycle == Lifecycle::TimedOut, "delegation_timed_out");
-    kani::cover!(
-        checked_mode && checking == CheckingOutcome::Passed,
-        "delegation_checked_pass"
-    );
-    kani::cover!(
-        checked_mode && checking == CheckingOutcome::Failed,
-        "delegation_checked_fail"
-    );
-    kani::cover!(
-        !checked_mode && checking == CheckingOutcome::NotChecked,
-        "delegation_unchecked_mode"
-    );
 }

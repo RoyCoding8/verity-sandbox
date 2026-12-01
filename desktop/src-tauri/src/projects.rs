@@ -1,17 +1,20 @@
 pub use crate::fs_util::default_verity_home;
-use crate::fs_util::{atomic_write_bytes, read_json_or_default};
+use crate::fs_util::{
+    atomic_write_bytes, read_json_or_default, read_json_or_default_typed, JsonReadError,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::env;
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, ErrorKind};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 use verity_core::json::{parse_json, JsonValue};
 
 static PROJECTS_WRITE_LOCK: Mutex<()> = Mutex::new(());
 static SESSION_META_WRITE_LOCK: Mutex<()> = Mutex::new(());
+static DEGRADED_PROJECT_STORES: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -59,6 +62,39 @@ fn non_empty_env(var: &str) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+fn store_key(path: &Path) -> PathBuf {
+    if let (Some(parent), Some(name)) = (
+        path.parent().filter(|p| !p.as_os_str().is_empty()),
+        path.file_name(),
+    ) {
+        if let Ok(canon_parent) = fs::canonicalize(parent) {
+            return canon_parent.join(name);
+        }
+    }
+    normalize_project_path(path)
+}
+
+fn degraded_stores() -> &'static Mutex<HashSet<PathBuf>> {
+    DEGRADED_PROJECT_STORES.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn set_store_degraded(store_path: &Path, degraded: bool) {
+    let mut set = degraded_stores().lock().unwrap_or_else(|p| p.into_inner());
+    let key = store_key(store_path);
+    if degraded {
+        set.insert(key);
+    } else {
+        set.remove(&key);
+    }
+}
+
+fn is_store_degraded(store_path: &Path) -> bool {
+    degraded_stores()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .contains(&store_key(store_path))
+}
+
 /// Default path for the persistent project registry (`~/.verity/projects.json` or `$VERITY_HOME/projects.json`).
 pub fn default_projects_store_path() -> PathBuf {
     default_verity_home().join("projects.json")
@@ -87,19 +123,11 @@ pub(crate) fn try_load_archived_session_ids_from(
 }
 
 fn load_archived_session_ids_unlocked(meta_path: &Path) -> Result<HashSet<String>, String> {
-    let path = meta_path.display();
-    let raw = match fs::read(meta_path) {
-        Ok(raw) => raw,
-        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(HashSet::new()),
-        Err(err) => return Err(format!("failed to read session meta {path}: {err}")),
-    };
-    let store: SessionMetaStore = match std::str::from_utf8(&raw)
-        .map_err(|err| err.to_string())
-        .and_then(|text| serde_json::from_str(text).map_err(|err| err.to_string()))
-    {
+    let store: SessionMetaStore = match read_json_or_default_typed(meta_path) {
         Ok(store) => store,
-        Err(err) => {
-            let error = format!("failed to parse session meta {path}: {err}");
+        Err(err @ JsonReadError::Io(_)) => return Err(err.format(meta_path, "session meta")),
+        Err(err @ JsonReadError::Parse(_)) => {
+            let error = err.format(meta_path, "session meta");
             let backup = quarantine_store(meta_path)
                 .map_err(|err| format!("{error}. Could not preserve session meta: {err}"))?;
             eprintln!(
@@ -230,12 +258,6 @@ pub fn delete_session_file_with_root(
     Ok(true)
 }
 
-/// Safely deletes a Pi `.jsonl` session file using the default Pi sessions root.
-pub fn delete_session_file(session_path: &str) -> Result<bool, String> {
-    let global_root = default_pi_sessions_root();
-    delete_session_file_with_root(session_path, global_root.as_deref(), None)
-}
-
 /// Canonicalizes a path if possible, falling back to the original path if it cannot be canonicalized.
 pub fn normalize_project_path(path: &Path) -> PathBuf {
     fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
@@ -315,6 +337,12 @@ impl ProjectRegistry {
         let _guard = PROJECTS_WRITE_LOCK
             .lock()
             .expect("projects write lock poisoned");
+        if is_store_degraded(store_path) && fs::symlink_metadata(store_path).is_ok() {
+            return Err(format!(
+                "refusing to overwrite projects store {} after a degraded startup read",
+                store_path.display()
+            ));
+        }
         Self::load(store_path)?;
         self.save_atomic_unlocked(store_path)
     }
@@ -430,25 +458,36 @@ pub fn load_or_init_projects(store_path: &Path, default_cwd: &Path) -> ProjectRe
     let _guard = PROJECTS_WRITE_LOCK
         .lock()
         .expect("projects write lock poisoned");
-    let (mut registry, can_save) = match ProjectRegistry::load(store_path) {
-        Ok(registry) => (registry, true),
-        Err(err) => {
+    let (mut registry, can_save) = match read_json_or_default_typed::<ProjectRegistry>(store_path) {
+        Ok(registry) => {
+            set_store_degraded(store_path, false);
+            (registry, true)
+        }
+        Err(err @ JsonReadError::Parse(_)) => {
+            let msg = err.format(store_path, "projects store");
             let can_save = match quarantine_store(store_path) {
                 Ok(backup) => {
                     eprintln!(
-                        "Warning: {err}. Preserved the projects store at {}.",
+                        "Warning: {msg}. Preserved the projects store at {}.",
                         backup.display()
                     );
                     true
                 }
                 Err(backup_err) => {
                     eprintln!(
-                        "Warning: {err}. Could not preserve the projects store: {backup_err}"
+                        "Warning: {msg}. Could not preserve the projects store: {backup_err}"
                     );
                     false
                 }
             };
+            set_store_degraded(store_path, !can_save);
             (ProjectRegistry::default(), can_save)
+        }
+        Err(err @ JsonReadError::Io(_)) => {
+            let msg = err.format(store_path, "projects store");
+            eprintln!("Warning: {msg}. Keeping existing projects store untouched.");
+            set_store_degraded(store_path, true);
+            (ProjectRegistry::default(), false)
         }
     };
 
@@ -535,6 +574,42 @@ pub fn scan_project_sessions_with_archived(
     )
 }
 
+fn scan_sessions_in_dir(
+    dir: &Path,
+    project_id: &str,
+    canonical_cwd: &Path,
+    require_cwd_match: bool,
+    archived_ids: &HashSet<String>,
+    seen_files: &mut HashSet<PathBuf>,
+    sessions: &mut Vec<PiSessionSummary>,
+) -> usize {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut added = 0;
+    for entry in entries.flatten() {
+        let file_path = entry.path();
+        if !file_path.is_file() {
+            continue;
+        }
+        if file_path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+            continue;
+        }
+        let norm_file = normalize_project_path(&file_path);
+        if !seen_files.insert(norm_file) {
+            continue;
+        }
+        if let Some(mut summary) =
+            parse_jsonl_session_file(&file_path, project_id, canonical_cwd, require_cwd_match)
+        {
+            summary.archived = archived_ids.contains(&summary.id);
+            sessions.push(summary);
+            added += 1;
+        }
+    }
+    added
+}
+
 /// Scans Pi `.jsonl` session files with explicit global sessions root and archived session IDs.
 pub fn scan_project_sessions_with_root_and_archived(
     project_id: &str,
@@ -543,55 +618,57 @@ pub fn scan_project_sessions_with_root_and_archived(
     archived_ids: &HashSet<String>,
 ) -> Vec<PiSessionSummary> {
     let canonical_cwd = normalize_project_path(project_cwd);
-    let mut candidate_dirs: Vec<(PathBuf, bool)> = Vec::new();
     let mut seen_dirs: HashSet<PathBuf> = HashSet::new();
+    let mut seen_files: HashSet<PathBuf> = HashSet::new();
+    let mut sessions = Vec::new();
 
     let project_local = canonical_cwd.join(".pi").join("sessions");
     if project_local.is_dir() && seen_dirs.insert(project_local.clone()) {
-        candidate_dirs.push((project_local, false));
+        scan_sessions_in_dir(
+            &project_local,
+            project_id,
+            &canonical_cwd,
+            false,
+            archived_ids,
+            &mut seen_files,
+            &mut sessions,
+        );
     }
 
-    if let Some(root) = pi_sessions_root {
-        if root.is_dir() {
-            let encoded_dir = root.join(encode_pi_session_dir_name(&canonical_cwd));
+    if let Some(root) = pi_sessions_root.filter(|r| r.is_dir()) {
+        let mut found_in_encoded = 0usize;
+        for cwd in [canonical_cwd.as_path(), project_cwd] {
+            let encoded_dir = root.join(encode_pi_session_dir_name(cwd));
             if encoded_dir.is_dir() && seen_dirs.insert(encoded_dir.clone()) {
-                candidate_dirs.push((encoded_dir, true));
+                found_in_encoded += scan_sessions_in_dir(
+                    &encoded_dir,
+                    project_id,
+                    &canonical_cwd,
+                    true,
+                    archived_ids,
+                    &mut seen_files,
+                    &mut sessions,
+                );
             }
+        }
+        // Only fall back to scanning sibling directories if the direct encoded dir(s) had no
+        // matching sessions (e.g. sessions created under a symlink alias of the project path).
+        if found_in_encoded == 0 {
             if let Ok(entries) = fs::read_dir(root) {
                 for entry in entries.flatten() {
                     let path = entry.path();
                     if path.is_dir() && seen_dirs.insert(path.clone()) {
-                        candidate_dirs.push((path, true));
+                        scan_sessions_in_dir(
+                            &path,
+                            project_id,
+                            &canonical_cwd,
+                            true,
+                            archived_ids,
+                            &mut seen_files,
+                            &mut sessions,
+                        );
                     }
                 }
-            }
-        }
-    }
-
-    let mut sessions = Vec::new();
-    let mut seen_files: HashSet<PathBuf> = HashSet::new();
-
-    for (dir, require_cwd_match) in candidate_dirs {
-        let Ok(entries) = fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let file_path = entry.path();
-            if !file_path.is_file() {
-                continue;
-            }
-            if file_path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
-                continue;
-            }
-            let norm_file = normalize_project_path(&file_path);
-            if !seen_files.insert(norm_file) {
-                continue;
-            }
-            if let Some(mut summary) =
-                parse_jsonl_session_file(&file_path, project_id, &canonical_cwd, require_cwd_match)
-            {
-                summary.archived = archived_ids.contains(&summary.id);
-                sessions.push(summary);
             }
         }
     }
@@ -787,6 +864,58 @@ mod tests {
         fs::write(&store_path, corrupt).unwrap();
         assert!(recovered.save_atomic(&store_path).is_err());
         assert_eq!(fs::read(&store_path).unwrap(), corrupt);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn startup_io_error_does_not_quarantine_and_refuses_degraded_overwrite() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = unique_temp_dir("io-error-degraded");
+        let proj_a = root.join("alpha");
+        let proj_b = root.join("beta");
+        let default_proj = root.join("fallback");
+        fs::create_dir_all(&proj_a).unwrap();
+        fs::create_dir_all(&proj_b).unwrap();
+        fs::create_dir_all(&default_proj).unwrap();
+        let store_path = root.join("projects.json");
+
+        let mut initial = load_or_init_projects(&store_path, &proj_a);
+        initial.add_project(&proj_b).unwrap();
+        initial.save_atomic(&store_path).unwrap();
+        let saved_bytes = fs::read(&store_path).unwrap();
+
+        // Simulate transient PermissionDenied at startup (only effective for non-root).
+        fs::set_permissions(&store_path, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::read(&store_path).is_err() {
+            let mut degraded = load_or_init_projects(&store_path, &default_proj);
+            assert_eq!(degraded.projects.len(), 1);
+            assert_eq!(degraded.projects[0].name, "fallback");
+
+            // Must NOT quarantine on I/O error.
+            let backups: Vec<_> = fs::read_dir(&root)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .filter(|name| name.starts_with("projects.json.corrupt-"))
+                .collect();
+            assert!(backups.is_empty(), "must not quarantine on I/O error");
+
+            // Restore read permissions; degraded registry must still refuse to clobber disk.
+            fs::set_permissions(&store_path, fs::Permissions::from_mode(0o644)).unwrap();
+            let err = degraded.save_atomic(&store_path).unwrap_err();
+            assert!(err.contains("degraded startup read"), "{err}");
+            assert_eq!(fs::read(&store_path).unwrap(), saved_bytes);
+
+            // A clean reload clears degraded state and restores both saved projects.
+            let reloaded = load_or_init_projects(&store_path, &default_proj);
+            assert_eq!(reloaded.projects.len(), 2);
+            degraded.projects = reloaded.projects.clone();
+            reloaded.save_atomic(&store_path).unwrap();
+        } else {
+            fs::set_permissions(&store_path, fs::Permissions::from_mode(0o644)).unwrap();
+        }
 
         let _ = fs::remove_dir_all(&root);
     }
@@ -1031,7 +1160,7 @@ mod tests {
         fs::write(
             &s2,
             format!(
-                r#"{{"type":"session","id":"sess-b","name":"Beta","timestamp":"2026-11-21T10:00:00Z","cwd":{}}}"#,
+                r#"{{"type":"session","id":"sess-b","name":"Beta","timestamp":"2026-11-21T12:00:00Z","cwd":{}}}"#,
                 verity_core::json::escape_json_string(&canon_proj.to_string_lossy())
             ),
         )
@@ -1080,29 +1209,10 @@ mod tests {
         let local_sess = local_dir.join("l1.jsonl");
         let outside_jsonl = proj.join("important.jsonl");
         let non_jsonl = local_dir.join("notes.txt");
-        fs::write(
-            &global_sess,
-            "{}
-",
-        )
-        .unwrap();
-        fs::write(
-            &local_sess,
-            "{}
-",
-        )
-        .unwrap();
-        fs::write(
-            &outside_jsonl,
-            "{}
-",
-        )
-        .unwrap();
-        fs::write(
-            &non_jsonl, "keep
-",
-        )
-        .unwrap();
+        fs::write(&global_sess, "{}\n").unwrap();
+        fs::write(&local_sess, "{}\n").unwrap();
+        fs::write(&outside_jsonl, "{}\n").unwrap();
+        fs::write(&non_jsonl, "keep\n").unwrap();
 
         let empty_registry = ProjectRegistry::default();
         let mut registered = ProjectRegistry::default();

@@ -1,10 +1,8 @@
+use crate::process::Capture;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::process::Output;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::{env, fs};
-#[cfg(test)]
-use verity_core::hygiene::hygiene_lint_verus;
 pub use verity_core::hygiene::{hygiene_lint_lean, hygiene_lint_rust};
 pub use verity_core::kani_export::{
     classify_kani_export_with_crate, discover_kani_proofs, no_checker_evidence,
@@ -202,11 +200,6 @@ fn capture_kani_verdict(
                 Some(reason) => VerifierError::NotAvailable(reason.into()),
                 None => VerifierError::Io(reason),
             })?;
-    let out = Output {
-        status: captured.status,
-        stdout: captured.stdout.into_bytes(),
-        stderr: captured.stderr.into_bytes(),
-    };
     let expected_crate = match invocation.mode {
         KaniMode::Standalone => Some(KANI_CRATE),
         KaniMode::Cargo => None,
@@ -218,7 +211,7 @@ fn capture_kani_verdict(
             let raw = fs::read_to_string(&report_path).map_err(checker_io)?;
             Ok(classify_kani_export_with_crate(
                 &raw,
-                out.status.code(),
+                captured.status.code(),
                 &worktree_str,
                 target,
                 expected_crate,
@@ -232,21 +225,19 @@ fn capture_kani_verdict(
             VerdictStatus::Inconclusive,
             format!(
                 "Kani produced no report (exit {:?}): {}",
-                out.status.code(),
-                checker_diagnostic(&out),
+                captured.status.code(),
+                checker_diagnostic(&captured),
             ),
         )),
         Err(error) => Err(checker_io(error)),
     }
 }
 
-fn checker_diagnostic(out: &Output) -> String {
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let output = if stderr.trim().is_empty() {
-        &stdout
+fn checker_diagnostic(captured: &Capture) -> String {
+    let output = if captured.stderr.trim().is_empty() {
+        captured.stdout.as_str()
     } else {
-        &stderr
+        captured.stderr.as_str()
     };
     output.trim().chars().take(1024).collect()
 }
@@ -283,7 +274,10 @@ pub(crate) fn independent_checker_file(
     )))
 }
 
-fn configured_checker_path(variable: &str, worktree_dir: &Path) -> Result<PathBuf, VerifierError> {
+pub(crate) fn configured_checker_path(
+    variable: &str,
+    worktree_dir: &Path,
+) -> Result<PathBuf, VerifierError> {
     let path = env::var_os(variable)
         .ok_or_else(|| VerifierError::NotAvailable(format!("{variable} is unset")))?;
     independent_checker_file(Path::new(&path), worktree_dir, variable)
@@ -305,148 +299,6 @@ mod tests {
         assert_eq!(
             independent_checker_file(&independent, &worktree, "checker").unwrap(),
             canonical_path(&independent).unwrap(),
-        );
-    }
-
-    #[test]
-    fn rust_scanner_ignores_comments_and_strings_but_catches_smuggled_code() {
-        let clean = r##"
-// kani::assume(false); kani::stub(a, b);
-/* nested /* kani::assume(false) */ still comment: kani::should_panic */
-pub fn msg<'a, 'b>(_a: &'a str, _b: &'b str) -> &'static str {
-    let _s = "kani::assume(false) \" kani::stub";
-    let _r = r#"kani::should_panic and kani::assume(false)"#;
-    let _c = '"';
-    "ok"
-}
-"##;
-        assert!(hygiene_lint_rust("src/clean.rs", clean).is_clean());
-
-        let smuggled = "/* harmless /* nested */ */ kani::assume(false);\n\
-                        let s = \"verity:trusted-assume\"; kani::assume(x > 0);\n";
-        let report = hygiene_lint_rust("src/smuggled.rs", smuggled);
-        assert_eq!(report.violations.len(), 2);
-        assert_eq!(report.violations[0].line, 1);
-        assert_eq!(report.violations[0].rule, "unreviewed-kani-assume");
-        assert_eq!(report.violations[1].line, 2);
-        assert_eq!(report.violations[1].rule, "unreviewed-kani-assume");
-    }
-
-    #[test]
-    fn lean_scanner_ignores_nested_comments_and_strings_but_catches_smuggling() {
-        let clean = r#"
--- sorry axiom partial def
-/- outer /- inner sorry -/ still comment: unsafe native_decide -/
-def note : String := "sorry and partial def"
-"#;
-        assert!(hygiene_lint_lean("Spec.lean", clean).is_clean());
-
-        let smuggled = "/- ok /- nested -/ -/ sorry\n\
-                        partial /- gap -/ def loop (n : Nat) : Nat := loop n\n";
-        let report = hygiene_lint_lean("Bad.lean", smuggled);
-        assert_eq!(report.violations.len(), 2);
-        assert_eq!(report.violations[0].line, 1);
-        assert_eq!(report.violations[0].rule, "no-sorry");
-        assert_eq!(report.violations[1].line, 2);
-        assert_eq!(report.violations[1].rule, "no-partial");
-    }
-
-    #[test]
-    fn hygiene_lint_rust_catches_whitespace_split_and_imported_assume() {
-        let split_src = "fn harness() {
-    kani :: assume(false);
-}
-";
-        let split_report = hygiene_lint_rust("src/split.rs", split_src);
-        assert_eq!(split_report.violations.len(), 1);
-        assert_eq!(split_report.violations[0].rule, "unreviewed-kani-assume");
-        assert_eq!(split_report.violations[0].line, 2);
-
-        let imported_src = "use kani::assume;
-fn harness() {
-    assume(false);
-}
-";
-        let imported_report = hygiene_lint_rust("src/imported.rs", imported_src);
-        assert_eq!(imported_report.violations.len(), 2);
-        assert_eq!(imported_report.violations[0].rule, "no-kani-assume-import");
-        assert_eq!(imported_report.violations[1].rule, "unreviewed-kani-assume");
-        assert_eq!(imported_report.violations[1].line, 3);
-
-        let grouped_import_src = "use kani::{any, assume};
-fn harness() {
-    let _x: u8 = any();
-    assume(false);
-}
-";
-        let grouped_report = hygiene_lint_rust("src/grouped.rs", grouped_import_src);
-        assert_eq!(grouped_report.violations.len(), 2);
-        assert_eq!(grouped_report.violations[0].rule, "no-kani-assume-import");
-        assert_eq!(grouped_report.violations[1].rule, "unreviewed-kani-assume");
-        assert_eq!(grouped_report.violations[1].line, 4);
-    }
-
-    #[test]
-    fn hygiene_rejects_aliases_multiline_tokens_and_worker_trust_comments() {
-        for source in [
-            "fn required() { kani::\nassume\n(false); }",
-            "use kani::assume as restrict; fn required() { restrict(false); }",
-            "use kani::assume; fn required() { let restrict = assume; restrict(false); }",
-            "use kani as k; fn required() { k::assume(false); }",
-            "use kani as k; use k as alias; fn required() { alias::assume(false); }",
-            "use kani::{self as k, any}; fn required() { k::assume(false); }",
-            "pub use kani::assume as restrict;",
-            "pub use kani::*;",
-            "fn required() { kani::r#assume(false); }",
-            "fn required() { kani::assume(false); } // verity:trusted-assume",
-            "#[kani::\nstub(real, fake)] fn required() {}",
-            "#[kani::\nshould_panic] fn required() {}",
-            "use kani as k; #[k::stub(real, fake)] fn required() {}",
-            "use kani::{stub as s}; #[s(real, fake)] fn required() {}",
-        ] {
-            assert!(
-                !hygiene_lint_rust("proof.rs", source).is_clean(),
-                "{source}"
-            );
-        }
-        assert!(hygiene_lint_rust(
-            "proof.rs",
-            "// kani::assume(false)\nfn required() { let _ = \"kani::assume(false)\"; }"
-        )
-        .is_clean());
-    }
-
-    #[test]
-    fn formal_hygiene_uses_tokens_across_lines_without_matching_substrings() {
-        for source in [
-            "verus! { proof fn required() { assume /* gap */ (false); } }",
-            "verus! { #[verifier ::\n external] proof fn required() {} }",
-            "verus! { #[verifier::\n external_body] proof fn required() {} }",
-            "verus! { proof fn required() { r#assume(false); } }",
-        ] {
-            assert!(
-                !hygiene_lint_verus("proof.rs", source).is_clean(),
-                "{source}"
-            );
-        }
-        assert!(hygiene_lint_verus(
-            "proof.rs",
-            "fn reassume() { let _ = \"assume(false)\"; } // verifier::external\n"
-        )
-        .is_clean());
-        for source in [
-            "axiom\n bad : False",
-            "partial\n def required : Nat := required",
-            "@[\n implemented_by fake]\ndef required := 1",
-            "unsafe\n def required : Nat := 1",
-        ] {
-            assert!(
-                !hygiene_lint_lean("Proof.lean", source).is_clean(),
-                "{source}"
-            );
-        }
-        assert!(
-            hygiene_lint_lean("Proof.lean", "theorem not_sorry : True := True.intro\n").is_clean()
         );
     }
 

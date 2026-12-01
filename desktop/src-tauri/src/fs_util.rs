@@ -1,21 +1,43 @@
 use std::env;
 use std::fs::{self, OpenOptions};
-use std::io::{ErrorKind, Write};
+use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static ATOMIC_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+#[derive(Debug)]
+pub(crate) enum JsonReadError {
+    Io(io::Error),
+    Parse(String),
+}
+
+impl JsonReadError {
+    pub(crate) fn format(&self, path: &Path, label: &str) -> String {
+        match self {
+            Self::Io(e) => format!("failed to read {label} {}: {e}", path.display()),
+            Self::Parse(e) => format!("failed to parse {label} {}: {e}", path.display()),
+        }
+    }
+}
+
+pub(crate) fn read_json_or_default_typed<T: serde::de::DeserializeOwned + Default>(
+    path: &Path,
+) -> Result<T, JsonReadError> {
+    let raw = match fs::read(path) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(T::default()),
+        Err(e) => return Err(JsonReadError::Io(e)),
+    };
+    let text = std::str::from_utf8(&raw).map_err(|e| JsonReadError::Parse(e.to_string()))?;
+    serde_json::from_str(text).map_err(|e| JsonReadError::Parse(e.to_string()))
+}
+
 pub(crate) fn read_json_or_default<T: serde::de::DeserializeOwned + Default>(
     path: &Path,
     label: &str,
 ) -> Result<T, String> {
-    match fs::read_to_string(path) {
-        Ok(raw) => serde_json::from_str(&raw)
-            .map_err(|e| format!("failed to parse {label} {}: {e}", path.display())),
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(T::default()),
-        Err(e) => Err(format!("failed to read {label} {}: {e}", path.display())),
-    }
+    read_json_or_default_typed(path).map_err(|e| e.format(path, label))
 }
 
 fn non_empty_env_str(value: Option<&str>) -> Option<&str> {
@@ -61,9 +83,9 @@ pub fn default_verity_home() -> PathBuf {
     )
 }
 
-/// Atomically writes `bytes` to `path` via an explicit unique temp path (`create_new` + `sync_all`
-/// + `rename`), enforcing `0o600` permissions on Unix when `owner_only_unix` is `true` and
-///   cleaning up the temp file on any write/rename error.
+/// Atomically writes `bytes` to `path` via an explicit unique temp path (`create_new`, `sync_all`,
+/// and `rename`), enforcing `0o600` permissions on Unix when `owner_only_unix` is `true` and
+/// cleaning up the temp file on any write/rename error.
 pub fn atomic_write_bytes_with_tmp(
     path: &Path,
     tmp_path: &Path,
@@ -151,6 +173,37 @@ mod tests {
         ));
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn read_json_or_default_typed_distinguishes_io_and_parse_errors() {
+        let dir = unique_temp_dir("json-typed");
+
+        let missing: Vec<String> = read_json_or_default_typed(&dir.join("missing.json")).unwrap();
+        assert!(missing.is_empty());
+
+        let bad_utf8 = dir.join("bad-utf8.json");
+        fs::write(&bad_utf8, [0xff, 0xfe, 0xfd]).unwrap();
+        assert!(matches!(
+            read_json_or_default_typed::<Vec<String>>(&bad_utf8),
+            Err(JsonReadError::Parse(_))
+        ));
+
+        let bad_json = dir.join("bad.json");
+        fs::write(&bad_json, b"{not json").unwrap();
+        assert!(matches!(
+            read_json_or_default_typed::<Vec<String>>(&bad_json),
+            Err(JsonReadError::Parse(_))
+        ));
+
+        let is_dir = dir.join("subdir");
+        fs::create_dir(&is_dir).unwrap();
+        assert!(matches!(
+            read_json_or_default_typed::<Vec<String>>(&is_dir),
+            Err(JsonReadError::Io(_))
+        ));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
