@@ -637,7 +637,11 @@ pub fn run_test(context: &CheckContext<'_>, check: &TestCheck, index: usize) -> 
         accept_counts(observed.0, observed.1, observed.2, output.status.success())
     })();
     result.evidence = evidence_files(context.evidence, &stem);
-    match deadline.remaining(context.cancelled).map(|_| ()).and(outcome) {
+    match deadline
+        .remaining(context.cancelled)
+        .map(|_| ())
+        .and(outcome)
+    {
         Ok(()) => {
             result.outcome = CheckingOutcome::Passed;
             result.reason = "all required targets executed and passed".into();
@@ -1331,7 +1335,11 @@ pub fn run_formal(context: &CheckContext<'_>, check: &FormalCheck, index: usize)
         Ok(())
     })();
     result.evidence = evidence_files(context.evidence, &stem);
-    match deadline.remaining(context.cancelled).map(|_| ()).and(outcome) {
+    match deadline
+        .remaining(context.cancelled)
+        .map(|_| ())
+        .and(outcome)
+    {
         Ok(()) => {
             result.outcome = CheckingOutcome::Passed;
             result.bounds.clone_from(&check.bounds);
@@ -1703,7 +1711,9 @@ mod tests {
             }],
             obligations: vec![Obligation {
                 name: "lemma_ok".into(),
-                statement: "pub(crate) broadcast proof fn lemma_ok(x: int) /* note */\n    ensures x == x,".into(),
+                statement:
+                    "pub(crate) broadcast proof fn lemma_ok(x: int) /* note */\n    ensures x == x,"
+                        .into(),
             }],
             allowed_axioms: vec![],
             scope: ClaimScope::Code,

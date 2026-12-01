@@ -190,10 +190,7 @@ struct ActiveTaskGuard {
 
 impl Drop for ActiveTaskGuard {
     fn drop(&mut self) {
-        let mut tasks = self
-            .tasks
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+        let mut tasks = self.tasks.lock().unwrap_or_else(|error| error.into_inner());
         tasks.remove(&self.id);
     }
 }

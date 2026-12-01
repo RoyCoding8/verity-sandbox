@@ -25,6 +25,7 @@ import {
   filterSlashCommands,
   mergeSlashCommands,
   parseBashPrefix,
+  sourceBadgeMeta,
   type MergedSlashCommand,
 } from "../lib/slashCommands";
 import {

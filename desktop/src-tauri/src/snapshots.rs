@@ -643,7 +643,14 @@ fn apply_restore_plan(
     let restores: Vec<String> = plan.restores.into_iter().map(|(rel, _, _)| rel).collect();
     let keep_dirs: Vec<String> = plan.restores_ancestors.into_iter().collect();
     if !removals.is_empty() || !restores.is_empty() {
-        RestoreJournal::start(project, shadow, plan.tree_oid, removals, restores, keep_dirs)?;
+        RestoreJournal::start(
+            project,
+            shadow,
+            plan.tree_oid,
+            removals,
+            restores,
+            keep_dirs,
+        )?;
     }
     Ok(plan.ordered_files)
 }

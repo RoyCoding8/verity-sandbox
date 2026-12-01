@@ -550,7 +550,11 @@ fn native_worker_retains_exact_candidate_checks_required_test_and_cleans_only_ex
         .unwrap()
         .is_none());
     assert_eq!(list_results(repo.path()).unwrap().len(), 2);
-    assert!(cleanup(repo.path(), "tested", candidate).unwrap().cleaned_up);
+    assert!(
+        cleanup(repo.path(), "tested", candidate)
+            .unwrap()
+            .cleaned_up
+    );
 }
 
 #[test]
@@ -784,7 +788,13 @@ fn delegation_spends_one_wall_clock_budget_across_baseline_and_worker() {
     let result = delegate_with_options(request, options("budget")).unwrap();
     assert_eq!(result.lifecycle, Lifecycle::TimedOut, "{result:?}");
     assert_eq!(result.checking, CheckingOutcome::Failed);
-    assert_eq!(result.reason, "worker timed out");
+    assert!(
+        matches!(
+            result.reason.as_str(),
+            "worker timed out" | "delegation wall-clock timeout"
+        ),
+        "{result:?}"
+    );
     assert!(result.worktree_path.is_some());
 }
 

@@ -217,8 +217,7 @@ fn approve_and_merge_rejects_tampered_verdict_and_hygiene_on_disk() {
     assert_ne!(raw_json, tampered_json);
     fs::write(&handoff_path, tampered_json).unwrap();
 
-    let err =
-        approve_and_merge(repo.path(), &task_id, "refs/heads/main", &digest_hex).unwrap_err();
+    let err = approve_and_merge(repo.path(), &task_id, "refs/heads/main", &digest_hex).unwrap_err();
     assert!(
         matches!(err, OrchestratorError::CorruptHandoff(ref msg) if msg.contains("spec_digest integrity check failed")),
         "expected CorruptHandoff integrity error, got: {err:?}"

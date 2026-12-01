@@ -844,13 +844,8 @@ fn execute(
     match &request.mode {
         DelegationMode::Tested { checks, .. } => {
             for (index, check) in checks.iter().enumerate() {
-                let context = check_context(
-                    repo,
-                    &checker.path,
-                    directory,
-                    deadline,
-                    &options.cancelled,
-                )?;
+                let context =
+                    check_context(repo, &checker.path, directory, deadline, &options.cancelled)?;
                 let mut checked = checks::run_test(&context, check, index);
                 if let Some(required) = baseline_cases.get(&check.id) {
                     if let Some(missing) = required
@@ -867,13 +862,8 @@ fn execute(
         }
         DelegationMode::Formal { contract, .. } => {
             for (index, check) in contract.checks.iter().enumerate() {
-                let context = check_context(
-                    repo,
-                    &checker.path,
-                    directory,
-                    deadline,
-                    &options.cancelled,
-                )?;
+                let context =
+                    check_context(repo, &checker.path, directory, deadline, &options.cancelled)?;
                 record(checks::run_formal(&context, check, index))?;
             }
         }
@@ -1041,12 +1031,7 @@ pub fn cleanup(
     git::remove_worktree(&repo, &worktree).map_err(ge)?;
     let output = git::run_git(
         &repo,
-        &[
-            "update-ref",
-            "-d",
-            &candidate_reference,
-            expected_candidate,
-        ],
+        &["update-ref", "-d", &candidate_reference, expected_candidate],
     )
     .map_err(ge)?;
     if !output.status.success() {

@@ -122,7 +122,14 @@ impl ProcessTree {
         const WNOWAIT: i32 = 0x0000_0020;
 
         let mut info = SigInfo([0u8; 256]);
-        let rc = unsafe { waitid(P_PID, self.child.id(), &mut info, WNOHANG | WEXITED | WNOWAIT) };
+        let rc = unsafe {
+            waitid(
+                P_PID,
+                self.child.id(),
+                &mut info,
+                WNOHANG | WEXITED | WNOWAIT,
+            )
+        };
         if rc != 0 {
             let error = io::Error::last_os_error();
             if error.kind() == io::ErrorKind::Interrupted {
