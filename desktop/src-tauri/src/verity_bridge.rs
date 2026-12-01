@@ -366,7 +366,15 @@ pub async fn approve_and_merge_handoff(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fs_util::unique_temp_dir;
+    fn unique_temp_dir(label: &str) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("{label}-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
     use verity_core::{CheckerVerdict, CommitOid, RelPath, VerifierKind};
     use verity_runtime::handoff::build_spec_handoff;
     use verity_runtime::orchestrator::{handoff_path_for, handoff_to_json};
