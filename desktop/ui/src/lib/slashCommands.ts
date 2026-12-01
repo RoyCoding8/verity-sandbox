@@ -320,3 +320,31 @@ export function parseBuiltinSlashInvocation(
     args,
   };
 }
+
+export function normalizeCommandSource(source: string): string {
+  const lowered = source.trim().toLowerCase();
+  return lowered === "built-in" ? "builtin" : lowered;
+}
+
+export function sourceBadgeMeta(
+  source: PiCommandSource,
+  classPrefix: string
+): { readonly label: string; readonly className: string } {
+  switch (normalizeCommandSource(source)) {
+    case "skill":
+      return { label: "Skill", className: `${classPrefix}--skill` };
+    case "prompt":
+      return { label: "Prompt", className: `${classPrefix}--prompt` };
+    case "extension":
+      return { label: "Extension", className: `${classPrefix}--extension` };
+    case "builtin":
+      return { label: "Built-in", className: `${classPrefix}--builtin` };
+    default: {
+      const cleaned = source.trim();
+      return {
+        label: cleaned ? cleaned.charAt(0).toUpperCase() + cleaned.slice(1) : "Command",
+        className: `${classPrefix}--builtin`,
+      };
+    }
+  }
+}

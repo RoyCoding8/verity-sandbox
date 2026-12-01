@@ -5,14 +5,10 @@ import {
   isTauriRuntime,
   tauriApi,
   type ExtensionUiAnswer,
-  type PiSessionStats,
 } from "./api/tauri";
 import { ChatTranscript, STARTER_SUGGESTIONS } from "./components/ChatTranscript";
 import { Composer } from "./components/Composer";
-import {
-  ExtensionToastLayer,
-  type ExtensionToastItem as ToastLayerItem,
-} from "./components/ExtensionToastLayer";
+import { ExtensionToastLayer } from "./components/ExtensionToastLayer";
 import { ExtensionUiLayer } from "./components/ExtensionUiLayer";
 import { ForkModal } from "./components/ForkModal";
 import { HistoryTreeModal } from "./components/HistoryTreeModal";
@@ -28,17 +24,12 @@ import {
 import { MergeQueueModal } from "./components/MergeQueueModal";
 import { ProviderSettingsModal } from "./components/ProviderSettingsModal";
 import { RunLogDrawer } from "./components/RunLogDrawer";
-import {
-  SessionSettingsModal,
-  type SessionStatsView,
-  type SlashCommandDirectoryItem,
-} from "./components/SessionSettingsModal";
+import { SessionSettingsModal } from "./components/SessionSettingsModal";
 import { Sidebar } from "./components/Sidebar";
 import { SpecReviewDrawer } from "./components/SpecReviewDrawer";
 import { DelegationReview } from "./components/DelegationReview";
 import { appendMissingDelegations, delegationTask } from "./types/delegationTask";
 import { SubagentRail } from "./components/SubagentRail";
-import { displaySlashName, mergeSlashCommands } from "./lib/slashCommands";
 import { usePiWorkspace } from "./state/piStore";
 import type {
   HandoffView,
@@ -54,25 +45,6 @@ function parseVerdictStatus(raw: string): VerdictStatus {
   if (lower === "counterexample") return "counterexample";
   if (lower === "inconclusive") return "inconclusive";
   return "invalid_report";
-}
-
-function toSessionStatsView(stats: PiSessionStats | null): SessionStatsView | null {
-  if (!stats) return null;
-  return {
-    sessionId: stats.sessionId ?? undefined,
-    userMessages: stats.userMessages,
-    assistantMessages: stats.assistantMessages,
-    toolCalls: stats.toolCalls,
-    totalMessages: stats.totalMessages,
-    inputTokens: stats.tokens?.input,
-    outputTokens: stats.tokens?.output,
-    cacheReadTokens: stats.tokens?.cacheRead,
-    cacheWriteTokens: stats.tokens?.cacheWrite,
-    totalTokens: stats.tokens?.total,
-    cost: stats.cost,
-    contextWindow: stats.contextWindow ?? undefined,
-    contextUsagePercent: stats.contextUsagePercent ?? undefined,
-  };
 }
 
 export function App() {
@@ -201,57 +173,11 @@ function ProjectShell({ workspace }: { workspace: ReturnType<typeof usePiWorkspa
     [subagents]
   );
 
-  const sessionStatsView = useMemo(
-    () => toSessionStatsView(state.sessionStats),
-    [state.sessionStats]
-  );
-
   const contextUsagePercent = useMemo(() => {
     const raw = state.sessionStats?.contextUsagePercent;
     if (typeof raw !== "number" || !Number.isFinite(raw)) return null;
     return Math.max(0, Math.min(100, Math.round(raw)));
   }, [state.sessionStats]);
-
-  const commandDirectoryItems = useMemo<SlashCommandDirectoryItem[]>(
-    () =>
-      mergeSlashCommands(state.commands).map((cmd) => ({
-        name: cmd.normalizedName,
-        displayName: displaySlashName(cmd.name),
-        description: cmd.description || undefined,
-        source: cmd.source,
-        location: cmd.location,
-        usage: cmd.usage,
-      })),
-    [state.commands]
-  );
-
-  const toastLayerItems = useMemo<ToastLayerItem[]>(
-    () =>
-      state.extensionToasts.map((toast, idx) => ({
-        id: toast.id,
-        message: toast.message,
-        level: toast.notifyType,
-        createdAt: idx,
-      })),
-    [state.extensionToasts]
-  );
-
-  const unmirroredSnackbars = useMemo(() => {
-    if (state.extensionToasts.length === 0) return state.extensionSnackbars;
-    const toastIds = new Set(state.extensionToasts.map((toast) => toast.id));
-    return state.extensionSnackbars.filter((snackbar) => !toastIds.has(snackbar.id));
-  }, [state.extensionSnackbars, state.extensionToasts]);
-
-  const toastLayerWidgets = useMemo<Record<string, string[]>>(() => {
-    const renderedWidgetIds = new Set(state.extensionWidgets.map((widget) => widget.id));
-    const out: Record<string, string[]> = {};
-    for (const [key, lines] of Object.entries(state.extensionWidgetLines)) {
-      if (!renderedWidgetIds.has(key)) {
-        out[key] = [...lines];
-      }
-    }
-    return out;
-  }, [state.extensionWidgetLines, state.extensionWidgets]);
 
   const extensionStatusEntries = useMemo(
     () => Object.entries(state.extensionStatus),
@@ -837,9 +763,9 @@ function ProjectShell({ workspace }: { workspace: ReturnType<typeof usePiWorkspa
         onChangeFollowUpMode={(mode) => void actions.setFollowUpMode(mode)}
         onCycleModel={() => void actions.cycleModel()}
         onCycleThinkingLevel={() => void actions.cycleThinkingLevel()}
-        stats={sessionStatsView}
+        stats={state.sessionStats}
         onRefreshStats={() => void actions.refreshSessionStats()}
-        commands={commandDirectoryItems}
+        commands={state.commands}
         onInsertCommand={handleInsertCommand}
       />
       <MergeQueueModal
@@ -855,16 +781,15 @@ function ProjectShell({ workspace }: { workspace: ReturnType<typeof usePiWorkspa
       />
       <ExtensionUiLayer
         dialogs={state.extensionDialogs}
-        snackbars={unmirroredSnackbars}
+        snackbars={state.extensionSnackbars}
         widgets={state.extensionWidgets}
         onRespond={handleRespondExtensionDialog}
         onDismissSnackbar={actions.dismissSnackbar}
         onDismissWidget={actions.dismissWidget}
       />
       <ExtensionToastLayer
-        toasts={toastLayerItems}
+        toasts={state.extensionToasts}
         onDismissToast={actions.dismissToast}
-        widgets={toastLayerWidgets}
       />
     </div>
   );

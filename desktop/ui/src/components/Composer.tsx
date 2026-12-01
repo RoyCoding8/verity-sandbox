@@ -10,12 +10,15 @@ import {
   type DragEvent,
   type KeyboardEvent,
 } from "react";
-import type {
-  ModelOption,
-  PendingAttachment,
-  PiCommandSource,
-  SlashOrSkillCommand,
-  ThinkingLevel,
+import {
+  isAllowedRasterMime,
+  isThinkingLevel,
+  modelKey,
+  type ModelOption,
+  type PendingAttachment,
+  type PiCommandSource,
+  type SlashOrSkillCommand,
+  type ThinkingLevel,
 } from "../api/tauri";
 import {
   displaySlashName,
@@ -68,30 +71,6 @@ export interface ComposerProps {
 const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
 const MAX_TEXTAREA_HEIGHT_PX = 180;
 
-function isAllowedMime(mime: string): mime is PendingAttachment["mime_type"] {
-  return (
-    mime === "image/png" ||
-    mime === "image/jpeg" ||
-    mime === "image/webp" ||
-    mime === "image/gif"
-  );
-}
-
-function modelOptionKey(model: Pick<ModelOption, "provider" | "modelId">): string {
-  return `${model.provider}::${model.modelId}`;
-}
-
-function isThinkingLevel(value: string): value is ThinkingLevel {
-  return (
-    value === "off" ||
-    value === "minimal" ||
-    value === "low" ||
-    value === "medium" ||
-    value === "high" ||
-    value === "xhigh"
-  );
-}
-
 function formatThinkingLevel(level: ThinkingLevel): string {
   switch (level) {
     case "off":
@@ -126,29 +105,6 @@ interface CompletionMatch {
   readonly triggerStart: number;
   readonly triggerEnd: number;
   readonly items: readonly CompletionItem[];
-}
-
-function sourceBadgeMeta(source: PiCommandSource): {
-  readonly label: string;
-  readonly className: string;
-} {
-  const lowered = source.trim().toLowerCase();
-  if (lowered === "skill") {
-    return { label: "Skill", className: "pi-completion-badge--skill" };
-  }
-  if (lowered === "prompt") {
-    return { label: "Prompt", className: "pi-completion-badge--prompt" };
-  }
-  if (lowered === "extension") {
-    return { label: "Extension", className: "pi-completion-badge--extension" };
-  }
-  if (lowered === "builtin" || lowered === "built-in") {
-    return { label: "Built-in", className: "pi-completion-badge--builtin" };
-  }
-  return {
-    label: source.trim() || "Command",
-    className: "pi-completion-badge--builtin",
-  };
 }
 
 function resolveCompletions(
@@ -290,17 +246,17 @@ export function Composer({
     : 0;
 
   const canSubmit = draft.trim().length > 0 || attachments.length > 0;
-  const selectedModelKey = modelOptionKey(selectedModel);
+  const selectedModelKey = modelKey(selectedModel);
 
   const effectiveModels = useMemo<readonly ModelOption[]>(() => {
     const byKey = new Map<string, ModelOption>();
     for (const model of models) {
-      const key = modelOptionKey(model);
+      const key = modelKey(model);
       if (!byKey.has(key)) {
         byKey.set(key, model);
       }
     }
-    const selectedKey = modelOptionKey(selectedModel);
+    const selectedKey = modelKey(selectedModel);
     if (!byKey.has(selectedKey)) {
       byKey.set(selectedKey, selectedModel);
     }
@@ -310,7 +266,7 @@ export function Composer({
   const modelOptions = useMemo<readonly Md3SelectOption[]>(
     () =>
       effectiveModels.map((m) => ({
-        value: modelOptionKey(m),
+        value: modelKey(m),
         label: m.label,
         description: m.provider,
       })),
@@ -476,7 +432,7 @@ export function Composer({
 
       files.forEach((file, index) => {
         const rawMime = file.type;
-        if (!isAllowedMime(rawMime)) {
+        if (!isAllowedRasterMime(rawMime)) {
           firstError ??= "Only PNG, JPEG, WebP, and GIF images are supported.";
           return;
         }
@@ -708,7 +664,7 @@ export function Composer({
             </div>
             <div ref={completionListRef} className="pi-completion-list">
               {completion.items.map((item, idx) => {
-                const badge = sourceBadgeMeta(item.source);
+                const badge = sourceBadgeMeta(item.source, "pi-completion-badge");
                 return (
                   <button
                     key={item.key}
@@ -883,7 +839,7 @@ export function Composer({
                   options={modelOptions}
                   onChange={(nextValue) => {
                     const matched = effectiveModels.find(
-                      (m) => modelOptionKey(m) === nextValue
+                      (m) => modelKey(m) === nextValue
                     );
                     if (matched) {
                       onSelectModel(matched.provider, matched.modelId);

@@ -1,7 +1,20 @@
-import { parseDelegationResult, type DelegationRequest, type DelegationResult } from "../types/delegation";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import {
+  isRecord,
+  parseDelegationResult,
+  type DelegationRequest,
+  type DelegationResult,
+} from "../types/delegation";
+import type {
+  HandoffView,
+  HygieneViolationView,
+  MergeResponse,
+  VerdictView,
+} from "../types/verity";
 import { BrowserPreviewRuntime } from "./browserPreview";
+
+export type { HandoffView, HygieneViolationView, MergeResponse, VerdictView };
 
 // ============================================================
 // Domain Types (Boundary-Validated)
@@ -38,19 +51,47 @@ export type ProviderModelScanInput = Pick<ProviderProfileInput, "api" | "base_ur
   readonly provider_id?: string;
 };
 
+export type AllowedRasterMime = "image/png" | "image/jpeg" | "image/webp" | "image/gif";
+
+export const ALLOWED_RASTER_MIMES: ReadonlySet<string> = new Set<AllowedRasterMime>([
+  "image/png",
+  "image/jpeg",
+  "image/webp",
+  "image/gif",
+]);
+
+export function isAllowedRasterMime(mime: string): mime is AllowedRasterMime {
+  return ALLOWED_RASTER_MIMES.has(mime.trim().toLowerCase());
+}
+
 export interface PendingAttachment {
   readonly filename: string;
-  readonly mime_type: "image/png" | "image/jpeg" | "image/webp" | "image/gif";
+  readonly mime_type: AllowedRasterMime;
   readonly base64_data: string;
   readonly size_bytes: number;
 }
 
 export type ThinkingLevel = "off" | "minimal" | "low" | "medium" | "high" | "xhigh";
 
+export function isThinkingLevel(raw: string | null): raw is ThinkingLevel {
+  return (
+    raw === "off" ||
+    raw === "minimal" ||
+    raw === "low" ||
+    raw === "medium" ||
+    raw === "high" ||
+    raw === "xhigh"
+  );
+}
+
 export interface ModelOption {
   readonly provider: string;
   readonly modelId: string;
   readonly label: string;
+}
+
+export function modelKey(model: Pick<ModelOption, "provider" | "modelId">): string {
+  return `${model.provider}::${model.modelId}`;
 }
 
 export type PiCommandSource = "skill" | "prompt" | "extension" | "builtin" | string;
@@ -200,35 +241,11 @@ export type PiUiEvent =
   | { readonly type: "agent_start" }
   | { readonly type: "turn_start" }
   | { readonly type: "turn_end"; readonly summary: string | null }
-  | {
-      readonly type: "tool_execution_start";
-      readonly tool_call_id: string | null;
-      readonly tool_name: string | null;
-    }
-  | {
-      readonly type: "tool_execution_update";
-      readonly tool_call_id: string | null;
-      readonly tool_name: string | null;
-      readonly partial_output: string | null;
-    }
-  | {
-      readonly type: "tool_execution_end";
-      readonly tool_call_id: string | null;
-      readonly tool_name: string | null;
-      readonly is_error: boolean;
-      readonly result?: string | null;
-    }
-  | {
-      readonly type: "compaction_start";
-      readonly reason: string | null;
-    }
-  | {
-      readonly type: "compaction_end";
-      readonly aborted: boolean;
-      readonly will_retry: boolean;
-      readonly error_message: string | null;
-      readonly summary: string | null;
-    }
+  | { readonly type: "tool_execution_start"; readonly tool_call_id: string | null; readonly tool_name: string | null }
+  | { readonly type: "tool_execution_update"; readonly tool_call_id: string | null; readonly tool_name: string | null; readonly partial_output: string | null }
+  | { readonly type: "tool_execution_end"; readonly tool_call_id: string | null; readonly tool_name: string | null; readonly is_error: boolean; readonly result?: string | null }
+  | { readonly type: "compaction_start"; readonly reason: string | null }
+  | { readonly type: "compaction_end"; readonly aborted: boolean; readonly will_retry: boolean; readonly error_message: string | null; readonly summary: string | null }
   | {
       readonly type: "bash_execution_update";
       readonly command?: string | null;
@@ -238,109 +255,28 @@ export type PiUiEvent =
       readonly done: boolean;
       readonly exit_code: number | null;
     }
-  | {
-      readonly type: "session_info_changed";
-      readonly session_id: string | null;
-      readonly name: string | null;
-    }
-  | {
-      readonly type: "thinking_level_changed";
-      readonly level: ThinkingLevel;
-    }
+  | { readonly type: "session_info_changed"; readonly session_id: string | null; readonly name: string | null }
+  | { readonly type: "thinking_level_changed"; readonly level: ThinkingLevel }
   | { readonly type: "queue_update"; readonly pending_count: number | null }
-  | {
-      readonly type: "auto_retry_start";
-      readonly attempt: number | null;
-      readonly max_attempts: number | null;
-      readonly delay_ms: number | null;
-      readonly error_message?: string | null;
-    }
-  | {
-      readonly type: "auto_retry_end";
-      readonly attempt: number | null;
-      readonly success: boolean | null;
-      readonly final_error?: string | null;
-    }
+  | { readonly type: "auto_retry_start"; readonly attempt: number | null; readonly max_attempts: number | null; readonly delay_ms: number | null; readonly error_message?: string | null }
+  | { readonly type: "auto_retry_end"; readonly attempt: number | null; readonly success: boolean | null; readonly final_error?: string | null }
   | { readonly type: "error"; readonly message: string }
-  | {
-      readonly type: "process_exited";
-      readonly exit_code: number | null;
-      readonly stderr_tail: string | null;
-    }
-  | {
-      readonly type: "extension_ui_request";
-      readonly id: string;
-      readonly kind: DialogKind;
-      readonly title: string | null;
-      readonly options: readonly string[];
-      readonly timeout_ms: number | null;
-    }
-  | {
-      readonly type: "extension_snackbar";
-      readonly id: string;
-      readonly message: string;
-      readonly tone: "info" | "error";
-    }
-  | {
-      readonly type: "extension_widget";
-      readonly id: string;
-      readonly title: string;
-      readonly body: string;
-      readonly dismissed?: boolean;
-    }
+  | { readonly type: "process_exited"; readonly exit_code: number | null; readonly stderr_tail: string | null }
+  | { readonly type: "extension_ui_request"; readonly id: string; readonly kind: DialogKind; readonly title: string | null; readonly options: readonly string[]; readonly timeout_ms: number | null }
+  | { readonly type: "extension_snackbar"; readonly id: string; readonly message: string; readonly tone: "info" | "error" }
+  | { readonly type: "extension_widget"; readonly id: string; readonly title: string; readonly body: string; readonly dismissed?: boolean }
   | {
       readonly type: "extension_ui_effect";
       readonly method: string;
       readonly message?: string | null;
       readonly notifyType?: string | null;
-      readonly notify_type?: string | null;
       readonly statusKey?: string | null;
-      readonly status_key?: string | null;
       readonly statusText?: string | null;
-      readonly status_text?: string | null;
       readonly widgetKey?: string | null;
-      readonly widget_key?: string | null;
       readonly widgetLines?: readonly string[] | null;
-      readonly widget_lines?: readonly string[] | null;
       readonly title?: string | null;
       readonly text?: string | null;
     };
-
-// Verity Orchestration Types (matching desktop/src-tauri/src/verity_bridge.rs)
-export interface HygieneViolationView {
-  readonly rule: string;
-  readonly path: string;
-  readonly line: number;
-  readonly detail: string;
-}
-
-export interface VerdictView {
-  readonly status: string;
-  readonly reason: string;
-  readonly checks_passed: number;
-  readonly probes_satisfied: number;
-}
-
-export interface HandoffView {
-  readonly task_id: string;
-  readonly base_commit: string;
-  readonly verifier: string;
-  readonly candidate_commit: string;
-  readonly changed_paths: readonly string[];
-  readonly extracted_spec: string;
-  readonly back_translation: string | null;
-  readonly hygiene_clean: boolean;
-  readonly hygiene_violations: readonly HygieneViolationView[];
-  readonly verdict: VerdictView;
-  readonly spec_digest: string;
-}
-
-export interface MergeResponse {
-  readonly status: string;
-  readonly commit: string | null;
-  readonly already_merged: boolean;
-  readonly conflicts: readonly string[];
-}
 
 export interface PiBootstrapData {
   readonly projects: readonly PiProject[];
@@ -365,9 +301,7 @@ export type PiWorkspaceEvent =
     } }
   | { readonly kind: "pi"; readonly generation: string; readonly payload: PiUiEvent }
   | { readonly kind: "bash_started"; readonly generation: string; readonly payload: string }
-  | { readonly kind: "bash_finished"; readonly generation: string; readonly payload: {
-      readonly command: string; readonly response: PiBashResult;
-    } }
+  | { readonly kind: "bash_finished"; readonly generation: string; readonly payload: { readonly command: string; readonly response: PiBashResult } }
   | { readonly kind: "bash_aborted"; readonly generation: string }
   | { readonly kind: "turn_reverted"; readonly generation: string; readonly payload: RevertTurnResult }
   | { readonly kind: "revert_redone"; readonly generation: string };
@@ -425,19 +359,55 @@ export function isTauriRuntime(): boolean {
   );
 }
 
-function isRecord(val: unknown): val is Record<string, unknown> {
-  return typeof val === "object" && val !== null && !Array.isArray(val);
-}
-
-function readString(obj: Record<string, unknown>, key: string): string | null {
-  const v = obj[key];
-  return typeof v === "string" ? v : null;
+function readFirstString(obj: Record<string, unknown>, ...keys: string[]): string | null {
+  for (const key of keys) {
+    const v = obj[key];
+    if (typeof v === "string") return v;
+  }
+  return null;
 }
 
 /** Preserves whitespace-only strings (e.g. " " and "\n") while treating "" as absent. */
-function readNonEmptyRawString(obj: Record<string, unknown>, key: string): string | null {
-  const v = obj[key];
-  return typeof v === "string" && v.length > 0 ? v : null;
+function readFirstNonEmpty(obj: Record<string, unknown>, ...keys: string[]): string | null {
+  for (const key of keys) {
+    const v = obj[key];
+    if (typeof v === "string" && v.length > 0) return v;
+  }
+  return null;
+}
+
+function readFirstNumber(obj: Record<string, unknown>, ...keys: string[]): number | null {
+  for (const key of keys) {
+    const v = obj[key];
+    if (typeof v === "number" && Number.isFinite(v)) return v;
+  }
+  return null;
+}
+
+function readFirstBool(obj: Record<string, unknown>, ...keys: string[]): boolean | null {
+  for (const key of keys) {
+    const v = obj[key];
+    if (typeof v === "boolean") return v;
+  }
+  return null;
+}
+
+function readStringArray(obj: Record<string, unknown>, ...keys: string[]): readonly string[] | null {
+  for (const key of keys) {
+    const v = obj[key];
+    if (Array.isArray(v)) return v.filter((item): item is string => typeof item === "string");
+  }
+  return null;
+}
+
+function readToolMeta(raw: Record<string, unknown>): {
+  readonly tool_call_id: string | null;
+  readonly tool_name: string | null;
+} {
+  return {
+    tool_call_id: readFirstString(raw, "tool_call_id", "toolCallId", "id"),
+    tool_name: readFirstString(raw, "tool_name", "toolName", "name"),
+  };
 }
 
 type ThinkingPhase = "start" | "delta" | "end";
@@ -459,147 +429,59 @@ const EMPTY_STREAMING_DELTA: ExtractedStreamingDelta = {
 };
 
 function readThinkingPhase(obj: Record<string, unknown>): ThinkingPhase | null {
-  const raw = readString(obj, "thinking_phase") ?? readString(obj, "thinkingPhase");
+  const raw = readFirstString(obj, "thinking_phase", "thinkingPhase");
   return raw === "start" || raw === "delta" || raw === "end" ? raw : null;
 }
 
-function extractDeltaFromNestedEvent(
-  ev: Record<string, unknown> | null
-): ExtractedStreamingDelta {
+function extractDeltaFromNestedEvent(ev: Record<string, unknown> | null): ExtractedStreamingDelta {
   if (!ev) return EMPTY_STREAMING_DELTA;
-  const evType = readString(ev, "type");
+  const evType = readFirstString(ev, "type");
   if (evType === "thinking_start") {
-    const initialThinking =
-      readNonEmptyRawString(ev, "delta") ??
-      readNonEmptyRawString(ev, "thinking") ??
-      readNonEmptyRawString(ev, "reasoning") ??
-      readNonEmptyRawString(ev, "reasoning_content");
     return {
-      delta: null,
-      thinkingDelta: initialThinking,
-      content: null,
-      thinkingContent: null,
+      ...EMPTY_STREAMING_DELTA,
+      thinkingDelta: readFirstNonEmpty(ev, "delta", "thinking", "reasoning", "reasoning_content"),
       thinkingPhase: "start",
     };
   }
   if (evType === "thinking_end") {
     return {
-      delta: null,
-      thinkingDelta: null,
-      content: null,
-      thinkingContent:
-        readNonEmptyRawString(ev, "content") ??
-        readNonEmptyRawString(ev, "thinking") ??
-        readNonEmptyRawString(ev, "reasoning") ??
-        readNonEmptyRawString(ev, "reasoning_content") ??
-        readNonEmptyRawString(ev, "text"),
+      ...EMPTY_STREAMING_DELTA,
+      thinkingContent: readFirstNonEmpty(ev, "content", "thinking", "reasoning", "reasoning_content", "text"),
       thinkingPhase: "end",
     };
   }
   if (evType === "thinking_delta" || evType === "reasoning_delta") {
     return {
-      delta: null,
-      thinkingDelta:
-        readNonEmptyRawString(ev, "delta") ??
-        readNonEmptyRawString(ev, "thinking") ??
-        readNonEmptyRawString(ev, "reasoning") ??
-        readNonEmptyRawString(ev, "reasoning_content") ??
-        readNonEmptyRawString(ev, "text"),
-      content: null,
-      thinkingContent: null,
+      ...EMPTY_STREAMING_DELTA,
+      thinkingDelta: readFirstNonEmpty(ev, "delta", "thinking", "reasoning", "reasoning_content", "text"),
       thinkingPhase: "delta",
     };
   }
   if (evType === "text_delta") {
-    return {
-      delta: readNonEmptyRawString(ev, "delta") ?? readNonEmptyRawString(ev, "text"),
-      thinkingDelta: null,
-      content: null,
-      thinkingContent: null,
-      thinkingPhase: null,
-    };
+    return { ...EMPTY_STREAMING_DELTA, delta: readFirstNonEmpty(ev, "delta", "text") };
   }
   if (evType === "text_end") {
-    return {
-      delta: null,
-      thinkingDelta: null,
-      content: readNonEmptyRawString(ev, "content") ?? readNonEmptyRawString(ev, "text"),
-      thinkingContent: null,
-      thinkingPhase: null,
-    };
+    return { ...EMPTY_STREAMING_DELTA, content: readFirstNonEmpty(ev, "content", "text") };
   }
-  if (evType === "content_block_delta") {
-    const innerDelta = ev["delta"];
-    if (isRecord(innerDelta)) {
-      return extractDeltaFromNestedEvent(innerDelta);
-    }
-    const thinkingDelta =
-      readNonEmptyRawString(ev, "thinking_delta") ??
-      readNonEmptyRawString(ev, "thinkingDelta") ??
-      readNonEmptyRawString(ev, "thinking") ??
-      readNonEmptyRawString(ev, "reasoning") ??
-      readNonEmptyRawString(ev, "reasoning_content");
-    return {
-      delta: readNonEmptyRawString(ev, "delta") ?? readNonEmptyRawString(ev, "text"),
-      thinkingDelta,
-      content: null,
-      thinkingContent: null,
-      thinkingPhase: thinkingDelta !== null ? "delta" : null,
-    };
-  }
-  // Guard: never let non-prose nested event types (e.g. toolcall_delta, input_json_delta)
-  // fall through and leak into prose `delta` or `thinkingDelta`.
-  if (evType !== null) {
+  // Guard: never let non-prose nested event types (e.g. toolcall_delta, input_json_delta) leak into prose.
+  if (evType !== null && evType !== "content_block_delta") {
     return EMPTY_STREAMING_DELTA;
   }
-  const nestedDelta = ev["delta"];
-  if (isRecord(nestedDelta)) {
-    return extractDeltaFromNestedEvent(nestedDelta);
+  const innerDelta = ev["delta"];
+  if (isRecord(innerDelta)) {
+    return extractDeltaFromNestedEvent(innerDelta);
   }
-  const thinkingDelta =
-    readNonEmptyRawString(ev, "thinking_delta") ??
-    readNonEmptyRawString(ev, "thinkingDelta") ??
-    readNonEmptyRawString(ev, "thinking") ??
-    readNonEmptyRawString(ev, "reasoning") ??
-    readNonEmptyRawString(ev, "reasoning_content");
+  const thinkingDelta = readFirstNonEmpty(ev, "thinking_delta", "thinkingDelta", "thinking", "reasoning", "reasoning_content");
   return {
-    delta: readNonEmptyRawString(ev, "delta") ?? readNonEmptyRawString(ev, "text"),
+    ...EMPTY_STREAMING_DELTA,
+    delta: readFirstNonEmpty(ev, "delta", "text"),
     thinkingDelta,
-    content: null,
-    thinkingContent: null,
     thinkingPhase: thinkingDelta !== null ? "delta" : null,
   };
 }
 
-function readNumber(obj: Record<string, unknown>, key: string): number | null {
-  const v = obj[key];
-  return typeof v === "number" && Number.isFinite(v) ? v : null;
-}
-
-function readBool(obj: Record<string, unknown>, key: string): boolean | null {
-  const v = obj[key];
-  return typeof v === "boolean" ? v : null;
-}
-
 function isDialogKind(raw: string | null): raw is DialogKind {
   return raw === "select" || raw === "confirm" || raw === "input" || raw === "editor";
-}
-
-function isThinkingLevel(raw: string | null): raw is ThinkingLevel {
-  return (
-    raw === "off" ||
-    raw === "minimal" ||
-    raw === "low" ||
-    raw === "medium" ||
-    raw === "high" ||
-    raw === "xhigh"
-  );
-}
-
-function readStringArray(obj: Record<string, unknown>, key: string): readonly string[] | null {
-  const v = obj[key];
-  if (!Array.isArray(v)) return null;
-  return v.filter((item): item is string => typeof item === "string");
 }
 
 function unwrapToolOutputString(rawStr: string): string {
@@ -610,8 +492,7 @@ function unwrapToolOutputString(rawStr: string): string {
       if (isRecord(parsed)) {
         const extracted = extractMessageContentParts(parsed);
         if (extracted.text !== null) return extracted.text;
-        const fallback =
-          readString(parsed, "output") ?? readString(parsed, "text");
+        const fallback = readFirstString(parsed, "output", "text");
         if (fallback !== null) return fallback;
       }
     } catch {
@@ -621,46 +502,25 @@ function unwrapToolOutputString(rawStr: string): string {
   return rawStr;
 }
 
-function unwrapToolOutputValue(value: unknown): string | null {
-  if (typeof value === "string") {
-    return unwrapToolOutputString(value);
-  }
-  if (isRecord(value)) {
-    const extracted = extractMessageContentParts(value);
+function extractPartialToolOutput(raw: Record<string, unknown>): string | null {
+  const direct = readFirstString(raw, "partial_output", "partialOutput", "output", "delta", "text", "result");
+  if (direct !== null) return unwrapToolOutputString(direct);
+
+  const partialResult = raw["partialResult"] ?? raw["partial_result"] ?? raw["result"];
+  if (typeof partialResult === "string") return unwrapToolOutputString(partialResult);
+  if (isRecord(partialResult)) {
+    const extracted = extractMessageContentParts(partialResult);
     if (extracted.text !== null) return extracted.text;
-    const resultText =
-      readString(value, "output") ?? readString(value, "text");
+    const resultText = readFirstString(partialResult, "output", "text");
     if (resultText !== null) return unwrapToolOutputString(resultText);
   }
   return null;
 }
 
-function extractPartialToolOutput(raw: Record<string, unknown>): string | null {
-  const direct =
-    readString(raw, "partial_output") ??
-    readString(raw, "partialOutput") ??
-    readString(raw, "output") ??
-    readString(raw, "delta") ??
-    readString(raw, "text") ??
-    readString(raw, "result");
-  if (direct !== null) return unwrapToolOutputString(direct);
-
-  const partialResult = raw["partialResult"] ?? raw["partial_result"] ?? raw["result"];
-  return unwrapToolOutputValue(partialResult);
-}
-
-function readMessageId(
-  raw: Record<string, unknown>,
-  directMsg: Record<string, unknown> | null
-): string | null {
+function readMessageId(raw: Record<string, unknown>, directMsg: Record<string, unknown> | null): string | null {
   return (
-    readString(raw, "message_id") ??
-    readString(raw, "messageId") ??
-    (directMsg
-      ? readString(directMsg, "id") ??
-        readString(directMsg, "messageId") ??
-        readString(directMsg, "message_id")
-      : null)
+    readFirstString(raw, "message_id", "messageId") ??
+    (directMsg ? readFirstString(directMsg, "id", "messageId", "message_id") : null)
   );
 }
 
@@ -668,10 +528,7 @@ function extractMessageContentParts(
   messageObj: Record<string, unknown> | null
 ): { readonly text: string | null; readonly thinking: string | null } {
   if (!messageObj) return { text: null, thinking: null };
-  const fallbackThinking =
-    readString(messageObj, "thinking") ??
-    readString(messageObj, "reasoning") ??
-    readString(messageObj, "reasoning_content");
+  const fallbackThinking = readFirstString(messageObj, "thinking", "reasoning", "reasoning_content");
   const rawContent = messageObj["content"];
   if (typeof rawContent === "string") {
     return { text: rawContent || null, thinking: fallbackThinking || null };
@@ -683,25 +540,16 @@ function extractMessageContentParts(
   const thinkingParts: string[] = [];
   for (const item of rawContent) {
     if (!isRecord(item)) continue;
-    const blockType = readString(item, "type");
+    const blockType = readFirstString(item, "type");
     if (blockType === "text" || blockType === null) {
-      const t = readString(item, "text");
+      const t = readFirstString(item, "text");
       if (t) textParts.push(t);
-    } else if (
-      blockType === "thinking" ||
-      blockType === "reasoning" ||
-      blockType === "reasoning_content"
-    ) {
-      const th =
-        readString(item, "thinking") ??
-        readString(item, "reasoning") ??
-        readString(item, "reasoning_content") ??
-        readString(item, "text");
+    } else if (blockType === "thinking" || blockType === "reasoning" || blockType === "reasoning_content") {
+      const th = readFirstString(item, "thinking", "reasoning", "reasoning_content", "text");
       if (th) thinkingParts.push(th);
     }
   }
-  const combinedThinking =
-    thinkingParts.length > 0 ? thinkingParts.join("\n") : fallbackThinking;
+  const combinedThinking = thinkingParts.length > 0 ? thinkingParts.join("\n") : fallbackThinking;
   return {
     text: textParts.length > 0 ? textParts.join("\n") : null,
     thinking: combinedThinking || null,
@@ -713,61 +561,45 @@ function extractMessageContentParts(
  */
 export function parsePiUiEventPayload(raw: unknown): PiUiEvent | null {
   if (!isRecord(raw)) return null;
-  const type = readString(raw, "type");
+  const type = readFirstString(raw, "type");
   switch (type) {
     case "agent_start":
       return { type: "agent_start" };
     case "turn_start":
       return { type: "turn_start" };
     case "turn_end":
-      return { type: "turn_end", summary: readString(raw, "summary") };
+      return { type: "turn_end", summary: readFirstString(raw, "summary") };
     case "agent_settled":
     case "agent_end":
-      return { type: "agent_settled", summary: readString(raw, "summary") };
+      return { type: "agent_settled", summary: readFirstString(raw, "summary") };
     case "message_start": {
       const directMsg = isRecord(raw["message"]) ? raw["message"] : null;
       return {
         type,
         message_id: readMessageId(raw, directMsg),
-        role: readString(raw, "role") ?? (directMsg ? readString(directMsg, "role") : null),
+        role: readFirstString(raw, "role") ?? (directMsg ? readFirstString(directMsg, "role") : null),
       };
     }
     case "message_update":
     case "content_block_delta": {
       const directMsg = isRecord(raw["message"]) ? raw["message"] : null;
-      const messageId = readMessageId(raw, directMsg);
-      let delta = readNonEmptyRawString(raw, "delta");
-      let thinkingDelta =
-        readNonEmptyRawString(raw, "thinking_delta") ??
-        readNonEmptyRawString(raw, "thinkingDelta") ??
-        readNonEmptyRawString(raw, "reasoning_delta") ??
-        readNonEmptyRawString(raw, "reasoningDelta") ??
-        readNonEmptyRawString(raw, "reasoning") ??
-        readNonEmptyRawString(raw, "reasoning_content");
+      let delta = readFirstNonEmpty(raw, "delta");
+      let thinkingDelta = readFirstNonEmpty(raw, "thinking_delta", "thinkingDelta", "reasoning_delta", "reasoningDelta", "reasoning", "reasoning_content");
       let content: string | null = null;
-      let thinkingContent: string | null =
-        readNonEmptyRawString(raw, "thinking_content") ??
-        readNonEmptyRawString(raw, "thinkingContent");
-      let thinkingPhase: ThinkingPhase | null = readThinkingPhase(raw);
+      let thinkingContent = readFirstNonEmpty(raw, "thinking_content", "thinkingContent");
+      let thinkingPhase = readThinkingPhase(raw);
 
       if (!delta && !thinkingDelta && !thinkingContent && !thinkingPhase) {
-        const nestedEvent =
-          (isRecord(raw["delta"]) ? raw["delta"] : null) ??
-          (isRecord(raw["assistantMessageEvent"]) ? raw["assistantMessageEvent"] : null) ??
-          (isRecord(raw["assistant_message_event"]) ? raw["assistant_message_event"] : null) ??
-          (isRecord(raw["content_block_delta"]) ? raw["content_block_delta"] : null);
-        if (nestedEvent) {
-          const extracted = extractDeltaFromNestedEvent(nestedEvent);
-          delta = extracted.delta;
-          thinkingDelta = extracted.thinkingDelta;
-          content = extracted.content;
-          thinkingContent = extracted.thinkingContent;
-          thinkingPhase = extracted.thinkingPhase;
+        const nested = ["delta", "assistantMessageEvent", "assistant_message_event", "content_block_delta"]
+          .map((k) => raw[k])
+          .find(isRecord) ?? null;
+        if (nested) {
+          ({ delta, thinkingDelta, content, thinkingContent, thinkingPhase } = extractDeltaFromNestedEvent(nested));
         }
       }
       return {
         type: "message_update",
-        message_id: messageId,
+        message_id: readMessageId(raw, directMsg),
         delta,
         thinking_delta: thinkingDelta,
         ...(content !== null ? { content } : {}),
@@ -782,232 +614,129 @@ export function parsePiUiEventPayload(raw: unknown): PiUiEvent | null {
         type,
         message_id: readMessageId(raw, directMsg),
         stop_reason:
-          readString(raw, "stop_reason") ??
-          readString(raw, "stopReason") ??
-          (directMsg
-            ? readString(directMsg, "stopReason") ?? readString(directMsg, "stop_reason")
-            : null),
-        role: readString(raw, "role") ?? (directMsg ? readString(directMsg, "role") : null),
-        text: readString(raw, "text") ?? directExtracted.text,
-        thinking: readString(raw, "thinking") ?? directExtracted.thinking,
+          readFirstString(raw, "stop_reason", "stopReason") ??
+          (directMsg ? readFirstString(directMsg, "stopReason", "stop_reason") : null),
+        role: readFirstString(raw, "role") ?? (directMsg ? readFirstString(directMsg, "role") : null),
+        text: readFirstString(raw, "text") ?? directExtracted.text,
+        thinking: readFirstString(raw, "thinking") ?? directExtracted.thinking,
         error_message:
-          readString(raw, "error_message") ??
-          readString(raw, "errorMessage") ??
-          (directMsg
-            ? readString(directMsg, "errorMessage") ??
-              readString(directMsg, "error_message") ??
-              readString(directMsg, "error")
-            : null),
+          readFirstString(raw, "error_message", "errorMessage") ??
+          (directMsg ? readFirstString(directMsg, "errorMessage", "error_message", "error") : null),
       };
     }
     case "tool_execution_start":
-      return {
-        type,
-        tool_call_id:
-          readString(raw, "tool_call_id") ??
-          readString(raw, "toolCallId") ??
-          readString(raw, "id"),
-        tool_name:
-          readString(raw, "tool_name") ??
-          readString(raw, "toolName") ??
-          readString(raw, "name"),
-      };
+      return { type, ...readToolMeta(raw) };
     case "tool_execution_update":
-      return {
-        type,
-        tool_call_id:
-          readString(raw, "tool_call_id") ??
-          readString(raw, "toolCallId") ??
-          readString(raw, "id"),
-        tool_name:
-          readString(raw, "tool_name") ??
-          readString(raw, "toolName") ??
-          readString(raw, "name"),
-        partial_output: extractPartialToolOutput(raw),
-      };
+      return { type, ...readToolMeta(raw), partial_output: extractPartialToolOutput(raw) };
     case "tool_execution_end": {
       const result = extractPartialToolOutput(raw);
       return {
         type,
-        tool_call_id:
-          readString(raw, "tool_call_id") ??
-          readString(raw, "toolCallId") ??
-          readString(raw, "id"),
-        tool_name:
-          readString(raw, "tool_name") ??
-          readString(raw, "toolName") ??
-          readString(raw, "name"),
-        is_error: readBool(raw, "is_error") ?? readBool(raw, "isError") ?? false,
+        ...readToolMeta(raw),
+        is_error: readFirstBool(raw, "is_error", "isError") ?? false,
         ...(result !== null ? { result } : {}),
       };
     }
     case "queue_update":
-      return {
-        type,
-        pending_count:
-          readNumber(raw, "pending_count") ??
-          readNumber(raw, "pendingCount") ??
-          readNumber(raw, "count"),
-      };
+      return { type, pending_count: readFirstNumber(raw, "pending_count", "pendingCount", "count") };
     case "auto_retry_start":
       return {
         type,
-        attempt: readNumber(raw, "attempt"),
-        max_attempts: readNumber(raw, "max_attempts") ?? readNumber(raw, "maxAttempts"),
-        delay_ms: readNumber(raw, "delay_ms") ?? readNumber(raw, "delayMs"),
-        error_message:
-          readString(raw, "error_message") ??
-          readString(raw, "errorMessage") ??
-          readString(raw, "error") ??
-          readString(raw, "reason"),
+        attempt: readFirstNumber(raw, "attempt"),
+        max_attempts: readFirstNumber(raw, "max_attempts", "maxAttempts"),
+        delay_ms: readFirstNumber(raw, "delay_ms", "delayMs"),
+        error_message: readFirstString(raw, "error_message", "errorMessage", "error", "reason"),
       };
     case "auto_retry_end":
       return {
         type,
-        attempt: readNumber(raw, "attempt"),
-        success: readBool(raw, "success"),
-        final_error:
-          readString(raw, "final_error") ??
-          readString(raw, "finalError") ??
-          readString(raw, "errorMessage") ??
-          readString(raw, "error_message") ??
-          readString(raw, "error"),
+        attempt: readFirstNumber(raw, "attempt"),
+        success: readFirstBool(raw, "success"),
+        final_error: readFirstString(raw, "final_error", "finalError", "errorMessage", "error_message", "error"),
       };
     case "error":
     case "extension_error": {
-      const message =
-        readString(raw, "message") ??
-        readString(raw, "error") ??
-        readString(raw, "errorMessage") ??
-        readString(raw, "error_message") ??
-        readString(raw, "detail") ??
-        readString(raw, "reason");
-      return {
-        type: "error",
-        message: message && message.trim().length > 0 ? message : "Unknown error",
-      };
+      const message = readFirstString(raw, "message", "error", "errorMessage", "error_message", "detail", "reason");
+      return { type: "error", message: message && message.trim().length > 0 ? message : "Unknown error" };
     }
     case "process_exited":
       return {
         type,
-        exit_code: readNumber(raw, "exit_code") ?? readNumber(raw, "exitCode"),
-        stderr_tail: readString(raw, "stderr_tail") ?? readString(raw, "stderrTail"),
+        exit_code: readFirstNumber(raw, "exit_code", "exitCode"),
+        stderr_tail: readFirstString(raw, "stderr_tail", "stderrTail"),
       };
     case "extension_ui_request": {
-      const id = readString(raw, "id");
-      const kind = readString(raw, "kind");
+      const id = readFirstString(raw, "id");
+      const kind = readFirstString(raw, "kind");
       if (!id || !isDialogKind(kind)) return null;
-      const rawOpts = raw["options"];
-      const options = Array.isArray(rawOpts)
-        ? rawOpts.filter((item): item is string => typeof item === "string")
-        : [];
       return {
         type,
         id,
         kind,
-        title: readString(raw, "title"),
-        options,
-        timeout_ms: readNumber(raw, "timeout_ms"),
+        title: readFirstString(raw, "title"),
+        options: readStringArray(raw, "options") ?? [],
+        timeout_ms: readFirstNumber(raw, "timeout_ms"),
       };
     }
     case "extension_snackbar": {
-      const id = readString(raw, "id");
-      const message = readString(raw, "message");
+      const id = readFirstString(raw, "id");
+      const message = readFirstString(raw, "message");
       if (!id || !message) return null;
-      const tone = readString(raw, "tone") === "error" ? "error" : "info";
-      return { type, id, message, tone };
+      return { type, id, message, tone: readFirstString(raw, "tone") === "error" ? "error" : "info" };
     }
     case "extension_widget": {
-      const id = readString(raw, "id");
-      const title = readString(raw, "title");
-      const body = readString(raw, "body");
+      const id = readFirstString(raw, "id");
+      const title = readFirstString(raw, "title");
+      const body = readFirstString(raw, "body");
       if (!id || !title || !body) return null;
-      return {
-        type,
-        id,
-        title,
-        body,
-        dismissed: readBool(raw, "dismissed") ?? false,
-      };
+      return { type, id, title, body, dismissed: readFirstBool(raw, "dismissed") ?? false };
     }
     case "compaction_start":
-      return {
-        type,
-        reason: readString(raw, "reason"),
-      };
+      return { type, reason: readFirstString(raw, "reason") };
     case "compaction_end":
       return {
         type,
-        aborted: readBool(raw, "aborted") ?? false,
-        will_retry: readBool(raw, "will_retry") ?? readBool(raw, "willRetry") ?? false,
-        error_message:
-          readString(raw, "error_message") ?? readString(raw, "errorMessage"),
-        summary: readString(raw, "result") ?? readString(raw, "summary"),
+        aborted: readFirstBool(raw, "aborted") ?? false,
+        will_retry: readFirstBool(raw, "will_retry", "willRetry") ?? false,
+        error_message: readFirstString(raw, "error_message", "errorMessage"),
+        summary: readFirstString(raw, "result", "summary"),
       };
     case "bash_execution_update": {
-      const output =
-        readString(raw, "output") ??
-        readString(raw, "chunk") ??
-        readString(raw, "delta");
+      const output = readFirstString(raw, "output", "chunk", "delta");
       return {
         type,
-        command: readString(raw, "command"),
+        command: readFirstString(raw, "command"),
         output,
-        is_error: readBool(raw, "is_error") ?? readBool(raw, "isError") ?? false,
+        is_error: readFirstBool(raw, "is_error", "isError") ?? false,
         chunk: output,
-        done: readBool(raw, "done") ?? false,
-        exit_code: readNumber(raw, "exit_code") ?? readNumber(raw, "exitCode"),
+        done: readFirstBool(raw, "done") ?? false,
+        exit_code: readFirstNumber(raw, "exit_code", "exitCode"),
       };
     }
     case "session_info_changed":
       return {
         type,
-        session_id: readString(raw, "session_id") ?? readString(raw, "sessionId"),
-        name:
-          readString(raw, "name") ??
-          readString(raw, "sessionName") ??
-          readString(raw, "session_name"),
+        session_id: readFirstString(raw, "session_id", "sessionId"),
+        name: readFirstString(raw, "name", "sessionName", "session_name"),
       };
     case "thinking_level_changed": {
-      const rawLevel =
-        readString(raw, "level") ??
-        readString(raw, "thinkingLevel") ??
-        readString(raw, "thinking_level");
-      if (!isThinkingLevel(rawLevel)) return null;
-      return {
-        type,
-        level: rawLevel,
-      };
+      const rawLevel = readFirstString(raw, "level", "thinkingLevel", "thinking_level");
+      return isThinkingLevel(rawLevel) ? { type, level: rawLevel } : null;
     }
     case "extension_ui_effect": {
-      const method = readString(raw, "method");
+      const method = readFirstString(raw, "method");
       if (!method) return null;
-      const notifyType =
-        readString(raw, "notifyType") ?? readString(raw, "notify_type");
-      const statusKey =
-        readString(raw, "statusKey") ?? readString(raw, "status_key");
-      const statusText =
-        readString(raw, "statusText") ?? readString(raw, "status_text");
-      const widgetKey =
-        readString(raw, "widgetKey") ?? readString(raw, "widget_key");
-      const widgetLines =
-        readStringArray(raw, "widgetLines") ?? readStringArray(raw, "widget_lines");
       return {
         type,
         method,
-        message: readString(raw, "message"),
-        notifyType,
-        notify_type: notifyType,
-        statusKey,
-        status_key: statusKey,
-        statusText,
-        status_text: statusText,
-        widgetKey,
-        widget_key: widgetKey,
-        widgetLines,
-        widget_lines: widgetLines,
-        title: readString(raw, "title"),
-        text: readString(raw, "text"),
+        message: readFirstString(raw, "message"),
+        notifyType: readFirstString(raw, "notifyType", "notify_type"),
+        statusKey: readFirstString(raw, "statusKey", "status_key"),
+        statusText: readFirstString(raw, "statusText", "status_text"),
+        widgetKey: readFirstString(raw, "widgetKey", "widget_key"),
+        widgetLines: readStringArray(raw, "widgetLines", "widget_lines"),
+        title: readFirstString(raw, "title"),
+        text: readFirstString(raw, "text"),
       };
     }
     default:
@@ -1018,11 +747,11 @@ export function parsePiUiEventPayload(raw: unknown): PiUiEvent | null {
 export function parsePiBashResult(raw: unknown): PiBashResult {
   const data = isRecord(raw) ? raw : {};
   return {
-    output: readString(data, "output") ?? "",
-    exitCode: readNumber(data, "exitCode"),
+    output: readFirstString(data, "output") ?? "",
+    exitCode: readFirstNumber(data, "exitCode"),
     cancelled: data.cancelled === true,
     truncated: data.truncated === true,
-    fullOutputPath: readString(data, "fullOutputPath"),
+    fullOutputPath: readFirstString(data, "fullOutputPath"),
   };
 }
 
@@ -1035,12 +764,8 @@ export function validateProviderBaseUrl(url: string): string | null {
     if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
       return "Base URL must start with https:// or http://.";
     }
-    if (parsed.username || parsed.password) {
-      return "Base URL must not embed credentials.";
-    }
-    if (parsed.search || parsed.hash) {
-      return "Base URL must not contain query parameters or fragments.";
-    }
+    if (parsed.username || parsed.password) return "Base URL must not embed credentials.";
+    if (parsed.search || parsed.hash) return "Base URL must not contain query parameters or fragments.";
     return null;
   } catch {
     return "Base URL is not a valid URL.";
@@ -1051,17 +776,30 @@ export function validateExternalSignInUrl(url: string): string | null {
   const trimmed = url.trim();
   if (!trimmed) return null;
   try {
-    const parsed = new URL(trimmed);
-    if (parsed.protocol !== "https:") {
-      return "External sign-in URL must use https://.";
-    }
-    return null;
+    return new URL(trimmed).protocol === "https:" ? null : "External sign-in URL must use https://.";
   } catch {
     return "External sign-in URL is not a valid URL.";
   }
 }
 
 const previewRuntime = new BrowserPreviewRuntime();
+
+function ipc<T>(cmd: string, args: Record<string, unknown> | undefined, previewFallback: () => T): Promise<T> {
+  if (!isTauriRuntime()) return Promise.resolve().then(previewFallback);
+  return args === undefined ? invoke<T>(cmd) : invoke<T>(cmd, args);
+}
+
+async function ipcAsyncNull<T>(
+  cmd: string,
+  args: Record<string, unknown>,
+  previewFallback: () => T
+): Promise<T | null> {
+  if (!isTauriRuntime()) return previewFallback();
+  await invoke<void>(cmd, args);
+  return null;
+}
+
+const noop = () => undefined;
 
 // ============================================================
 // Typed Tauri IPC Client (with Seamless Browser Preview Mode)
@@ -1071,10 +809,8 @@ export const tauriApi = {
   isDesktop: isTauriRuntime,
 
   async listenPiEvents(handler: (event: PiUiEvent) => void): Promise<UnlistenFn> {
-    if (!isTauriRuntime()) {
-      return previewRuntime.subscribe(handler);
-    }
-    return tauriApi.listenWorkspaceEvents(event => {
+    if (!isTauriRuntime()) return previewRuntime.subscribe(handler);
+    return tauriApi.listenWorkspaceEvents((event) => {
       if (event.kind === "pi") handler(event.payload);
     });
   },
@@ -1093,411 +829,188 @@ export const tauriApi = {
     });
   },
 
-  async bootstrapPiWorkspace(expectedGeneration = "0"): Promise<PiBootstrapData | null> {
-    if (!isTauriRuntime()) {
-      return previewRuntime.bootstrap();
-    }
-    await invoke<void>("pi_bootstrap", { expectedGeneration });
-    return null;
-  },
+  bootstrapPiWorkspace: (expectedGeneration = "0"): Promise<PiBootstrapData | null> =>
+    ipcAsyncNull("pi_bootstrap", { expectedGeneration }, () => previewRuntime.bootstrap()),
 
-  async switchSession(session: PiSessionSummary, expectedGeneration = "0"): Promise<SessionWithMessages | null> {
-    if (!isTauriRuntime()) {
-      return previewRuntime.switchSession(session.id);
-    }
-    await invoke<void>("pi_switch_session", { expectedGeneration,
-      sessionId: session.id,
-      projectId: session.projectId,
-    });
-    return null;
-  },
+  switchSession: (session: PiSessionSummary, expectedGeneration = "0"): Promise<SessionWithMessages | null> =>
+    ipcAsyncNull("pi_switch_session", { expectedGeneration, sessionId: session.id, projectId: session.projectId }, () => previewRuntime.switchSession(session.id)),
 
-  async newSession(projectId: string, parentSession?: string, expectedGeneration = "0"): Promise<SessionWithMessages | null> {
-    if (!isTauriRuntime()) {
-      return { session: previewRuntime.newSession(projectId, parentSession), messages: [] };
-    }
-    await invoke<void>("pi_new_session", { expectedGeneration,
-      projectId,
-      parentSession: parentSession ?? null,
-    });
-    return null;
-  },
+  newSession: (projectId: string, parentSession?: string, expectedGeneration = "0"): Promise<SessionWithMessages | null> =>
+    ipcAsyncNull("pi_new_session", { expectedGeneration, projectId, parentSession: parentSession ?? null }, () => ({ session: previewRuntime.newSession(projectId, parentSession), messages: [] })),
 
-  async renameSession(
-    session: PiSessionSummary,
-    name: string, expectedGeneration = "0"): Promise<PiSessionSummary | null> {
-    if (!isTauriRuntime()) {
-      return previewRuntime.renameSession(session.id, name);
-    }
-    await invoke<void>("pi_set_session_name", { expectedGeneration,
-      projectId: session.projectId,
-      sessionId: session.id,
-      name,
-    });
-    return null;
-  },
+  renameSession: (session: PiSessionSummary, name: string, expectedGeneration = "0"): Promise<PiSessionSummary | null> =>
+    ipcAsyncNull("pi_set_session_name", { expectedGeneration, projectId: session.projectId, sessionId: session.id, name }, () => previewRuntime.renameSession(session.id, name)),
 
-  async piArchiveSession(sessionId: string, archived: boolean, expectedGeneration = "0"): Promise<PiBootstrapData | null> {
-    if (!isTauriRuntime()) {
-      return previewRuntime.archiveSession(sessionId, archived);
-    }
-    await invoke<void>("pi_archive_session", { expectedGeneration, sessionId, archived });
-    return null;
-  },
+  piArchiveSession: (sessionId: string, archived: boolean, expectedGeneration = "0"): Promise<PiBootstrapData | null> =>
+    ipcAsyncNull("pi_archive_session", { expectedGeneration, sessionId, archived }, () => previewRuntime.archiveSession(sessionId, archived)),
 
-  async piDeleteSession(sessionId: string, expectedGeneration = "0"): Promise<PiBootstrapData | null> {
-    if (!isTauriRuntime()) {
-      return previewRuntime.deleteSession(sessionId);
-    }
-    await invoke<void>("pi_delete_session", { expectedGeneration, sessionId });
-    return null;
-  },
+  piDeleteSession: (sessionId: string, expectedGeneration = "0"): Promise<PiBootstrapData | null> =>
+    ipcAsyncNull("pi_delete_session", { expectedGeneration, sessionId }, () => previewRuntime.deleteSession(sessionId)),
 
-  async getHistoryTree(expectedGeneration = "0"): Promise<readonly HistoryTreeNode[]> {
-    if (!isTauriRuntime()) {
-      return previewRuntime.getHistoryTree();
-    }
-    return invoke<HistoryTreeNode[]>("pi_get_tree", { expectedGeneration });
-  },
+  getHistoryTree: (expectedGeneration = "0"): Promise<readonly HistoryTreeNode[]> =>
+    ipc("pi_get_tree", { expectedGeneration }, () => previewRuntime.getHistoryTree()),
 
-  async getForkCandidates(expectedGeneration = "0"): Promise<readonly ForkCandidate[]> {
-    if (!isTauriRuntime()) {
-      return previewRuntime.getForkCandidates();
-    }
-    return invoke<ForkCandidate[]>("pi_get_fork_messages", { expectedGeneration });
-  },
+  getForkCandidates: (expectedGeneration = "0"): Promise<readonly ForkCandidate[]> =>
+    ipc("pi_get_fork_messages", { expectedGeneration }, () => previewRuntime.getForkCandidates()),
 
-  async forkSession(
-    entryId: string, expectedGeneration = "0"): Promise<SessionWithMessages | null> {
-    if (!isTauriRuntime()) {
-      return previewRuntime.forkAt(entryId);
-    }
-    await invoke<void>("pi_fork", { expectedGeneration,
-      entryId,
-    });
-    return null;
-  },
+  forkSession: (entryId: string, expectedGeneration = "0"): Promise<SessionWithMessages | null> =>
+    ipcAsyncNull("pi_fork", { expectedGeneration, entryId }, () => previewRuntime.forkAt(entryId)),
 
-  async cloneSession(
-    entryId?: string, expectedGeneration = "0"): Promise<SessionWithMessages | null> {
-    if (!isTauriRuntime()) {
-      return previewRuntime.cloneSession();
-    }
-    await invoke<void>("pi_clone", { expectedGeneration,
-      entryId: entryId ?? null,
-    });
-    return null;
-  },
+  cloneSession: (entryId?: string, expectedGeneration = "0"): Promise<SessionWithMessages | null> =>
+    ipcAsyncNull("pi_clone", { expectedGeneration, entryId: entryId ?? null }, () => previewRuntime.cloneSession()),
 
-  async exportSessionHtml(outputPath?: string, expectedGeneration = "0"): Promise<ExportHtmlResult> {
-    if (!isTauriRuntime()) {
-      return previewRuntime.exportHtml();
-    }
-    return invoke<ExportHtmlResult>("pi_export_html", { expectedGeneration,
-      outputPath: outputPath ?? null,
-    });
-  },
+  exportSessionHtml: (outputPath?: string, expectedGeneration = "0"): Promise<ExportHtmlResult> =>
+    ipc("pi_export_html", { expectedGeneration, outputPath: outputPath ?? null }, () => previewRuntime.exportHtml()),
 
-  async setModel(provider: string, modelId: string, expectedGeneration = "0"): Promise<ModelOption> {
-    if (!isTauriRuntime()) {
-      return previewRuntime.setModel(provider, modelId);
-    }
-    return invoke<ModelOption>("pi_set_model", { expectedGeneration, provider, modelId });
-  },
+  setModel: (provider: string, modelId: string, expectedGeneration = "0"): Promise<ModelOption> =>
+    ipc("pi_set_model", { expectedGeneration, provider, modelId }, () => previewRuntime.setModel(provider, modelId)),
 
-  async setThinkingLevel(level: ThinkingLevel, expectedGeneration = "0"): Promise<ThinkingLevel> {
-    if (!isTauriRuntime()) {
-      return previewRuntime.setThinkingLevel(level);
-    }
-    return invoke<ThinkingLevel>("pi_set_thinking_level", { expectedGeneration, level });
-  },
+  setThinkingLevel: (level: ThinkingLevel, expectedGeneration = "0"): Promise<ThinkingLevel> =>
+    ipc("pi_set_thinking_level", { expectedGeneration, level }, () => previewRuntime.setThinkingLevel(level)),
 
-  async sendPrompt(
-    message: string,
-    images: readonly PendingAttachment[],
-    target: { readonly projectId: string; readonly sessionId: string }, expectedGeneration = "0"): Promise<void> {
-    if (!isTauriRuntime()) {
-      previewRuntime.sendPrompt(message, images);
-      return;
-    }
-    await invoke<void>("pi_prompt", { expectedGeneration, message, images, ...target });
-  },
+  sendPrompt: (message: string, images: readonly PendingAttachment[], target: { readonly projectId: string; readonly sessionId: string }, expectedGeneration = "0"): Promise<void> =>
+    ipc("pi_prompt", { expectedGeneration, message, images, ...target }, () => previewRuntime.sendPrompt(message, images)),
 
-  async steer(message: string, images: readonly PendingAttachment[], expectedGeneration = "0"): Promise<void> {
-    if (!isTauriRuntime()) {
-      previewRuntime.steer(message);
-      return;
-    }
-    await invoke<void>("pi_steer", { expectedGeneration, message, images });
-  },
+  steer: (message: string, images: readonly PendingAttachment[], expectedGeneration = "0"): Promise<void> =>
+    ipc("pi_steer", { expectedGeneration, message, images }, () => previewRuntime.steer(message)),
 
-  async followUp(message: string, images: readonly PendingAttachment[], expectedGeneration = "0"): Promise<void> {
-    if (!isTauriRuntime()) {
-      previewRuntime.followUp(message);
-      return;
-    }
-    await invoke<void>("pi_follow_up", { expectedGeneration, message, images });
-  },
+  followUp: (message: string, images: readonly PendingAttachment[], expectedGeneration = "0"): Promise<void> =>
+    ipc("pi_follow_up", { expectedGeneration, message, images }, () => previewRuntime.followUp(message)),
 
-  async clearQueue(expectedGeneration = "0"): Promise<void> {
-    if (!isTauriRuntime()) {
-      previewRuntime.clearQueue();
-      return;
-    }
-    await invoke<void>("pi_clear_queue", { expectedGeneration });
-  },
+  clearQueue: (expectedGeneration = "0"): Promise<void> =>
+    ipc("pi_clear_queue", { expectedGeneration }, () => previewRuntime.clearQueue()),
 
-  async abort(expectedGeneration = "0"): Promise<void> {
-    if (!isTauriRuntime()) {
-      previewRuntime.abort();
-      return;
-    }
-    await invoke<void>("pi_abort", { expectedGeneration });
-  },
+  abort: (expectedGeneration = "0"): Promise<void> =>
+    ipc("pi_abort", { expectedGeneration }, () => previewRuntime.abort()),
 
-  async abortRetry(expectedGeneration = "0"): Promise<void> {
-    if (!isTauriRuntime()) {
-      previewRuntime.abortRetry();
-      return;
-    }
-    await invoke<void>("pi_abort_retry", { expectedGeneration });
-  },
+  abortRetry: (expectedGeneration = "0"): Promise<void> =>
+    ipc("pi_abort_retry", { expectedGeneration }, () => previewRuntime.abortRetry()),
 
-  async compactSession(customInstructions?: string, expectedGeneration = "0"): Promise<void> {
-    if (!isTauriRuntime()) {
-      previewRuntime.compactSession(customInstructions);
-      return;
-    }
-    await invoke<void>("pi_compact", { expectedGeneration,
-      customInstructions: customInstructions ?? null,
-    });
-  },
+  compactSession: (customInstructions?: string, expectedGeneration = "0"): Promise<void> =>
+    ipc("pi_compact", { expectedGeneration, customInstructions: customInstructions ?? null }, () => previewRuntime.compactSession(customInstructions)),
 
-  async piPickProjectFolder(): Promise<string | null> {
-    if (!isTauriRuntime()) {
-      return previewRuntime.pickProjectFolder();
-    }
-    return invoke<string | null>("pi_pick_project_folder");
-  },
+  piPickProjectFolder: (): Promise<string | null> =>
+    ipc("pi_pick_project_folder", undefined, () => previewRuntime.pickProjectFolder()),
 
-  async piAddProject(path: string, expectedGeneration = "0"): Promise<PiBootstrapData | null> {
-    if (!isTauriRuntime()) {
-      return previewRuntime.addProject(path);
-    }
-    await invoke<void>("pi_add_project", { expectedGeneration, path });
-    return null;
-  },
+  piAddProject: (path: string, expectedGeneration = "0"): Promise<PiBootstrapData | null> =>
+    ipcAsyncNull("pi_add_project", { expectedGeneration, path }, () => previewRuntime.addProject(path)),
 
-  async piRemoveProject(path: string, expectedGeneration = "0"): Promise<PiBootstrapData | null> {
-    if (!isTauriRuntime()) {
-      return previewRuntime.removeProject(path);
-    }
-    await invoke<void>("pi_remove_project", { expectedGeneration, path });
-    return null;
-  },
+  piRemoveProject: (path: string, expectedGeneration = "0"): Promise<PiBootstrapData | null> =>
+    ipcAsyncNull("pi_remove_project", { expectedGeneration, path }, () => previewRuntime.removeProject(path)),
 
-  async piSwitchProject(path: string, expectedGeneration = "0"): Promise<PiBootstrapData | null> {
-    if (!isTauriRuntime()) {
-      return previewRuntime.switchProject(path);
-    }
-    await invoke<void>("pi_switch_project", { expectedGeneration, path });
-    return null;
-  },
+  piSwitchProject: (path: string, expectedGeneration = "0"): Promise<PiBootstrapData | null> =>
+    ipcAsyncNull("pi_switch_project", { expectedGeneration, path }, () => previewRuntime.switchProject(path)),
 
-  async piBash(command: string, excludeFromContext = false, expectedGeneration = "0"): Promise<PiBashResult | null> {
-    if (!isTauriRuntime()) {
-      return previewRuntime.runBash(command);
-    }
-    await invoke<void>("pi_bash", { command, excludeFromContext, expectedGeneration });
-    return null;
-  },
+  piBash: (command: string, excludeFromContext = false, expectedGeneration = "0"): Promise<PiBashResult | null> =>
+    ipcAsyncNull("pi_bash", { command, excludeFromContext, expectedGeneration }, () => previewRuntime.runBash(command)),
 
-  async piAbortBash(expectedGeneration = "0"): Promise<void> {
-    if (!isTauriRuntime()) {
-      previewRuntime.abortBash();
-      return;
-    }
-    await invoke<void>("pi_abort_bash", { expectedGeneration });
-  },
+  piAbortBash: (expectedGeneration = "0"): Promise<void> =>
+    ipc("pi_abort_bash", { expectedGeneration }, () => previewRuntime.abortBash()),
 
-  async piGetSessionStats(expectedGeneration = "0"): Promise<PiSessionStats> {
-    if (!isTauriRuntime()) {
-      return previewRuntime.getSessionStats();
-    }
-    return invoke<PiSessionStats>("pi_get_session_stats", { expectedGeneration });
-  },
+  piGetSessionStats: (expectedGeneration = "0"): Promise<PiSessionStats> =>
+    ipc("pi_get_session_stats", { expectedGeneration }, () => previewRuntime.getSessionStats()),
 
-  async piGetLastAssistantText(expectedGeneration = "0"): Promise<string | null> {
-    if (!isTauriRuntime()) {
-      return previewRuntime.getLastAssistantText();
-    }
-    return invoke<string | null>("pi_get_last_assistant_text", { expectedGeneration });
-  },
+  piGetLastAssistantText: (expectedGeneration = "0"): Promise<string | null> =>
+    ipc("pi_get_last_assistant_text", { expectedGeneration }, () => previewRuntime.getLastAssistantText()),
 
-  async piSetAutoCompaction(enabled: boolean, expectedGeneration = "0"): Promise<void> {
-    if (!isTauriRuntime()) {
-      return;
-    }
-    await invoke<void>("pi_set_auto_compaction", { expectedGeneration, enabled });
-  },
+  piSetAutoCompaction: (enabled: boolean, expectedGeneration = "0"): Promise<void> =>
+    ipc("pi_set_auto_compaction", { expectedGeneration, enabled }, noop),
 
-  async piSetAutoRetry(enabled: boolean, expectedGeneration = "0"): Promise<void> {
-    if (!isTauriRuntime()) {
-      return;
-    }
-    await invoke<void>("pi_set_auto_retry", { expectedGeneration, enabled });
-  },
+  piSetAutoRetry: (enabled: boolean, expectedGeneration = "0"): Promise<void> =>
+    ipc("pi_set_auto_retry", { expectedGeneration, enabled }, noop),
 
-  async piSetSteeringMode(mode: PiQueueMode, expectedGeneration = "0"): Promise<void> {
-    if (!isTauriRuntime()) {
-      return;
-    }
-    await invoke<void>("pi_set_steering_mode", { expectedGeneration, mode });
-  },
+  piSetSteeringMode: (mode: PiQueueMode, expectedGeneration = "0"): Promise<void> =>
+    ipc("pi_set_steering_mode", { expectedGeneration, mode }, noop),
 
-  async piSetFollowUpMode(mode: PiQueueMode, expectedGeneration = "0"): Promise<void> {
-    if (!isTauriRuntime()) {
-      return;
-    }
-    await invoke<void>("pi_set_follow_up_mode", { expectedGeneration, mode });
-  },
+  piSetFollowUpMode: (mode: PiQueueMode, expectedGeneration = "0"): Promise<void> =>
+    ipc("pi_set_follow_up_mode", { expectedGeneration, mode }, noop),
 
-  async piCycleModel(expectedGeneration = "0"): Promise<PiCycleModelPayload | null> {
-    if (!isTauriRuntime()) {
-      return previewRuntime.cycleModel();
-    }
-    return invoke<PiCycleModelPayload | null>("pi_cycle_model", { expectedGeneration });
-  },
+  piCycleModel: (expectedGeneration = "0"): Promise<PiCycleModelPayload | null> =>
+    ipc("pi_cycle_model", { expectedGeneration }, () => previewRuntime.cycleModel()),
 
-  async piCycleThinkingLevel(expectedGeneration = "0"): Promise<PiCycleThinkingPayload | null> {
-    if (!isTauriRuntime()) {
-      return previewRuntime.cycleThinkingLevel();
-    }
-    return invoke<PiCycleThinkingPayload | null>("pi_cycle_thinking_level", { expectedGeneration });
-  },
+  piCycleThinkingLevel: (expectedGeneration = "0"): Promise<PiCycleThinkingPayload | null> =>
+    ipc("pi_cycle_thinking_level", { expectedGeneration }, () => previewRuntime.cycleThinkingLevel()),
 
-  async piRevertTurn(
+  piRevertTurn: (
     entryId: string,
     revertCode: boolean,
     userTurnIndex?: number,
-    promptText?: string, expectedGeneration = "0"): Promise<RevertTurnResult | RevertTurnReport> {
-    if (!isTauriRuntime()) {
-      return previewRuntime.revertTurn(entryId, revertCode, userTurnIndex, promptText);
-    }
-    return invoke<RevertTurnReport>("pi_revert_turn", { expectedGeneration,
-      entryId,
-      revertCode,
-      userTurnIndex: userTurnIndex ?? null,
-      promptText: promptText ?? null,
-    });
-  },
+    promptText?: string,
+    expectedGeneration = "0"
+  ): Promise<RevertTurnResult | RevertTurnReport> =>
+    ipc<RevertTurnResult | RevertTurnReport>(
+      "pi_revert_turn",
+      { expectedGeneration, entryId, revertCode, userTurnIndex: userTurnIndex ?? null, promptText: promptText ?? null },
+      () => previewRuntime.revertTurn(entryId, revertCode, userTurnIndex, promptText)
+    ),
 
-  async piRedoRevert(expectedGeneration = "0"): Promise<RedoRevertResult> {
-    if (!isTauriRuntime()) {
-      return previewRuntime.redoRevert();
-    }
-    return invoke<RedoRevertResult>("pi_redo_revert", { expectedGeneration });
-  },
+  piRedoRevert: (expectedGeneration = "0"): Promise<RedoRevertResult> =>
+    ipc("pi_redo_revert", { expectedGeneration }, () => previewRuntime.redoRevert()),
 
-  async openExternalUrl(url: string): Promise<void> {
-    if (!isTauriRuntime()) {
-      if (typeof window !== "undefined") {
-        window.open(url, "_blank", "noopener,noreferrer");
-      }
-      return;
-    }
-    await invoke<void>("pi_open_external_url", { url });
-  },
+  openExternalUrl: (url: string): Promise<void> =>
+    ipc("pi_open_external_url", { url }, () => {
+      if (typeof window !== "undefined") window.open(url, "_blank", "noopener,noreferrer");
+    }),
 
-  async respondExtensionUi(dialogId: string, answer: ExtensionUiAnswer, expectedGeneration = "0"): Promise<void> {
-    if (!isTauriRuntime()) {
-      previewRuntime.respondExtensionUi(dialogId, answer);
-      return;
-    }
-    await invoke<void>("pi_extension_ui_response", { expectedGeneration, dialogId, answer });
-  },
+  respondExtensionUi: (dialogId: string, answer: ExtensionUiAnswer, expectedGeneration = "0"): Promise<void> =>
+    ipc("pi_extension_ui_response", { expectedGeneration, dialogId, answer }, () => previewRuntime.respondExtensionUi(dialogId, answer)),
 
   // --- Provider CRUD (exact Rust commands in desktop/src-tauri/src/providers.rs) ---
-  async scanProviderModels(input: ProviderModelScanInput): Promise<readonly string[]> {
-    if (!isTauriRuntime()) {
+  scanProviderModels: (input: ProviderModelScanInput): Promise<readonly string[]> =>
+    ipc("scan_provider_models", { input }, () => {
       throw new Error("Model scanning requires the desktop app. Add model IDs manually in browser preview.");
-    }
-    return invoke<string[]>("scan_provider_models", { input });
-  },
+    }),
 
-  async listProviders(): Promise<readonly PublicProviderProfile[]> {
-    if (!isTauriRuntime()) {
-      return previewRuntime.listProviders();
-    }
-    return invoke<PublicProviderProfile[]>("list_providers");
-  },
+  listProviders: (): Promise<readonly PublicProviderProfile[]> =>
+    ipc("list_providers", undefined, () => previewRuntime.listProviders()),
 
-  async upsertProvider(input: ProviderProfileInput): Promise<PublicProviderProfile> {
-    if (!isTauriRuntime()) {
-      return previewRuntime.upsertProvider(input);
-    }
-    return invoke<PublicProviderProfile>("upsert_provider", { input });
-  },
+  upsertProvider: (input: ProviderProfileInput): Promise<PublicProviderProfile> =>
+    ipc("upsert_provider", { input }, () => previewRuntime.upsertProvider(input)),
 
-  async deleteProvider(id: string): Promise<boolean> {
-    if (!isTauriRuntime()) {
-      return previewRuntime.deleteProvider(id);
-    }
-    return invoke<boolean>("delete_provider", { id });
-  },
+  deleteProvider: (id: string): Promise<boolean> =>
+    ipc("delete_provider", { id }, () => previewRuntime.deleteProvider(id)),
 
   // --- Verity Orchestration Commands (exact Rust commands in verity_bridge.rs) ---
-  async listRunLog(repoPath: string): Promise<readonly string[]> {
-    if (!isTauriRuntime()) {
-      return [];
-    }
-    return invoke<string[]>("list_run_log", { repoPath });
-  },
+  listRunLog: (repoPath: string): Promise<readonly string[]> =>
+    ipc("list_run_log", { repoPath }, () => []),
 
   async delegate(input: DelegationRequest): Promise<DelegationResult> {
-    if (!isTauriRuntime()) throw new Error("Native delegation is unavailable in browser preview. No worker or checker ran.");
-    return parseDelegationResult(await invoke<unknown>("delegate_subagent", { input }));
+    return parseDelegationResult(await ipc<unknown>("delegate_subagent", { input }, () => {
+      throw new Error("Native delegation is unavailable in browser preview. No worker or checker ran.");
+    }));
   },
 
   async listDelegationResults(repoPath: string): Promise<DelegationResult[]> {
-    if (!isTauriRuntime()) return [];
-    const results = await invoke<unknown>("list_delegation_results", { repoPath });
+    const results = await ipc<unknown>("list_delegation_results", { repoPath }, () => []);
     if (!Array.isArray(results)) throw new Error("Invalid delegation result list");
     return results.map(parseDelegationResult);
   },
 
-  async cancelDelegation(repoPath: string, taskId: string): Promise<void> {
-    if (!isTauriRuntime()) throw new Error("Cancellation requires the native runtime");
-    await invoke<void>("cancel_delegation", { repoPath, taskId });
-  },
+  cancelDelegation: (repoPath: string, taskId: string): Promise<void> =>
+    ipc("cancel_delegation", { repoPath, taskId }, () => {
+      throw new Error("Cancellation requires the native runtime");
+    }),
 
   async cleanupDelegation(repoPath: string, taskId: string, expectedCandidate: string): Promise<DelegationResult> {
-    if (!isTauriRuntime()) throw new Error("Cleanup requires the native runtime");
-    const result = parseDelegationResult(await invoke<unknown>("cleanup_delegation", { repoPath, taskId, expectedCandidate }));
-    if (!result.cleaned_up || result.task_id !== taskId || result.candidate_commit !== expectedCandidate) throw new Error("Runtime did not confirm cleanup of the expected candidate");
+    const result = parseDelegationResult(await ipc<unknown>("cleanup_delegation", { repoPath, taskId, expectedCandidate }, () => {
+      throw new Error("Cleanup requires the native runtime");
+    }));
+    if (!result.cleaned_up || result.task_id !== taskId || result.candidate_commit !== expectedCandidate) {
+      throw new Error("Runtime did not confirm cleanup of the expected candidate");
+    }
     return result;
   },
 
-  async listHandoffs(repoPath: string): Promise<readonly HandoffView[]> {
-    if (!isTauriRuntime()) {
-      return [];
-    }
-    return invoke<HandoffView[]>("list_handoffs", { repoPath });
-  },
+  listHandoffs: (repoPath: string): Promise<readonly HandoffView[]> =>
+    ipc("list_handoffs", { repoPath }, () => []),
 
-  async approveAndMergeHandoff(args: {
+  approveAndMergeHandoff: (args: {
     repoPath: string;
     taskId: string;
     targetRef: string;
     approvedDigest: string;
-  }): Promise<MergeResponse> {
-    if (!isTauriRuntime()) throw new Error("Merge approval requires the native runtime");
-    return invoke<MergeResponse>("approve_and_merge_handoff", {
-      repoPath: args.repoPath,
-      taskId: args.taskId,
-      targetRef: args.targetRef,
-      approvedDigest: args.approvedDigest,
-    });
-  },
+  }): Promise<MergeResponse> =>
+    ipc("approve_and_merge_handoff", { ...args }, () => {
+      throw new Error("Merge approval requires the native runtime");
+    }),
 };
-
