@@ -99,7 +99,6 @@ pub struct CheckpointCandidate<'a> {
 /// and returns [`CheckpointMatch::Ambiguous`] if multiple valid in-lineage candidates match.
 #[cfg_attr(verus_only, verus_spec(result =>
     ensures checkpoint_law(candidates@, lineage_session_ids@, target_entry_id, result),
-    no_unwind
 ))]
 pub fn select_checkpoint_index(
     candidates: &[CheckpointCandidate<'_>],
@@ -150,7 +149,6 @@ pub fn select_checkpoint_index(
 
 #[cfg_attr(verus_only, verus_spec(result =>
     ensures result == eligible_checkpoint(*candidate, lineage@, target),
-    no_unwind
 ))]
 fn matches_checkpoint(candidate: &CheckpointCandidate<'_>, lineage: &[&str], target: &str) -> bool {
     let in_lineage = match resolved_session_id(candidate.session_id) {

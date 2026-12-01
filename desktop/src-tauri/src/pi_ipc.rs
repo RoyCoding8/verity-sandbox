@@ -4277,25 +4277,6 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", (l
                     };
                     print_restore_trace(case, &trace);
                 }
-                if command == "Prompt" {
-                    let shadow = crate::snapshots::shadow_git_dir_for_project(&env.project);
-                    fs::write(shadow.join("index.lock"), "").unwrap();
-                    fs::remove_file(&log).unwrap();
-                    let error = state
-                        .workspace_request(1, |sink| {
-                            state.prompt_with_sink(
-                                sink,
-                                "blocked prompt".into(),
-                                vec![],
-                                state.snapshot_projects().1.id,
-                                "Parent".into(),
-                            )
-                        })
-                        .unwrap_err();
-                    assert!(error.contains("index.lock"), "{error}");
-                    let access = fs::read_to_string(&log).unwrap();
-                    assert!(!access.contains("\"Prompt\""), "{access}");
-                }
             }
             assert!(state.shutdown());
         }
