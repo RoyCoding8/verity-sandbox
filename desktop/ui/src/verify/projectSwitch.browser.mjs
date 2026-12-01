@@ -12,6 +12,7 @@ const selectedModel = { provider: "fixture", modelId: "model", label: "Fixture m
 const mergeTask = "shared-task";
 const digest = project => (project === alpha ? "a" : "b").repeat(64);
 const commit = project => (project === alpha ? "c" : "d").repeat(40);
+const shortCommit = project => commit(project).slice(0, 12);
 const mergeResponse = project => ({ status: "merged", commit: commit(project), already_merged: false, conflicts: [] });
 const rejection = "Alpha operation failed";
 
@@ -49,7 +50,13 @@ const click = async target => {
   await act(async () => target.click());
 };
 const settle = (op, response, error) => act(async () => (error ? op.reject(new Error(error)) : op.resolve(response)));
+const settleAudit = (pending, project, taskId, error = null) => settle(pending[project.path].spawn, auditResult(project, taskId), error);
+const settleMerge = (pending, project, error = null) => settle(pending[project.path].merge, mergeResponse(project), error);
 const emitSettled = (generation = "1") => act(async () => emit("pi:event", { kind: "pi", generation, payload: { type: "agent_settled" } }));
+const runLogText = () => element('[aria-label="Run log drawer"]').textContent;
+const dialogText = () => element('[role="dialog"]').textContent;
+const spawnInProgress = () => element('[aria-label="Verification workspace"] form button[type=submit]').disabled;
+const activeDelegation = () => document.querySelector('[aria-label="Active delegation"]')?.textContent ?? "";
 
 function fill(input, value) {
   Object.getOwnPropertyDescriptor(Object.getPrototypeOf(input), "value").set.call(input, value);
@@ -64,15 +71,8 @@ async function selectProject(project) {
   expect(element(selector).getAttribute("aria-current"), "true");
 }
 
-async function openRunLog() {
-  if (button("Show run log")) await click(button("Show run log"));
-  return element('[aria-label="Run log drawer"]').textContent;
-}
-
-async function showVerification() {
-  const show = document.querySelector('button[title="Show verification panel"]');
-  if (show) await click(show);
-}
+const openRunLog = async () => { if (button("Show run log")) await click(button("Show run log")); return runLogText(); };
+const showVerification = async () => { const show = document.querySelector('button[title="Show verification panel"]'); if (show) await click(show); };
 
 async function prepareSpawn(taskId) {
   await showVerification();
@@ -84,8 +84,7 @@ async function prepareSpawn(taskId) {
   });
 }
 
-const spawnInProgress = () => element('[aria-label="Verification workspace"] form button[type=submit]').disabled;
-const activeDelegation = () => document.querySelector('[aria-label="Active delegation"]')?.textContent ?? "";
+const runAudit = async taskId => { await prepareSpawn(taskId); await click(button("Run Audit")); };
 
 async function startMerge() {
   await showVerification();
@@ -102,11 +101,9 @@ async function withApp(run, commands = {}) {
     id: `${p.id}-${i}`, name, projectId: p.id, path: `${p.path}/${p.id}-${i}`, messageCount: 0, updatedAt: "2026-01-01T00:00:00Z",
   })));
   const connect = (project, sessionId = project.id + "-0") => emit("pi:event", {
-    kind: "workspace",
-    generation: String(++generation),
+    kind: "workspace", generation: String(++generation),
     payload: {
-      phase: "connected",
-      streaming: false,
+      phase: "connected", streaming: false,
       data: {
         projects, activeProjectId: project.id, sessions, activeSessionId: sessionId,
         messages: [], models: [selectedModel], selectedModel, thinkingLevels: ["high"],
@@ -146,15 +143,14 @@ async function withApp(run, commands = {}) {
 
 async function spawnAcrossProjects(reject) {
   await withApp(async (pending, requests) => {
-    await prepareSpawn("alpha-audit");
-    await click(button("Run Audit"));
+    await runAudit("alpha-audit");
     expect(activeDelegation().includes("alpha-audit"), true);
     await selectProject(beta);
     await prepareSpawn("beta-audit");
 
     const betaCouldStart = !spawnInProgress();
     if (betaCouldStart) await click(button("Run Audit"));
-    await settle(pending[alpha.path].spawn, auditResult(alpha, "alpha-audit"), reject ? rejection : null);
+    await settleAudit(pending, alpha, "alpha-audit", reject ? rejection : null);
     const log = await openRunLog();
     expect({
       betaCouldStart,
@@ -166,22 +162,21 @@ async function spawnAcrossProjects(reject) {
     }, { betaCouldStart: true, betaStillPending: true, betaStillCancellable: true, alphaResultVisible: false, alphaReceiptVisible: false, alphaErrorVisible: false });
 
     expect(requests, [{ path: alpha.path, taskId: "alpha-audit" }, { path: beta.path, taskId: "beta-audit" }]);
-    await settle(pending[beta.path].spawn, auditResult(beta, "beta-audit"), false);
+    await settleAudit(pending, beta, "beta-audit");
     expect({
       betaStillPending: spawnInProgress(),
       betaResultVisible: bodyHas("beta audit result"),
-      betaReceiptVisible: element('[aria-label="Run log drawer"]').textContent.includes("beta-audit"),
+      betaReceiptVisible: runLogText().includes("beta-audit"),
     }, { betaStillPending: false, betaResultVisible: true, betaReceiptVisible: true });
   });
 }
 
 async function spawnAfterReturn() {
   await withApp(async (pending) => {
-    await prepareSpawn("alpha-audit");
-    await click(button("Run Audit"));
+    await runAudit("alpha-audit");
     await selectProject(beta);
     await selectProject(alpha);
-    await settle(pending[alpha.path].spawn, auditResult(alpha, "alpha-audit"), false);
+    await settleAudit(pending, alpha, "alpha-audit");
     await showVerification();
     const log = await openRunLog();
     expect({ oldDelegationShown: bodyHas("Inspect alpha-audit"), oldReceiptShown: log.includes("alpha-audit") }, { oldDelegationShown: false, oldReceiptShown: false });
@@ -196,24 +191,23 @@ async function mergeAcrossProjects(reject) {
     await startMerge();
     expect(requests, projects.map(p => ({ path: p.path, taskId: mergeTask, digest: digest(p) })));
 
-    await settle(pending[alpha.path].merge, mergeResponse(alpha), reject ? rejection : null);
-    const dialog = element('[role="dialog"]');
+    await settleMerge(pending, alpha, reject ? rejection : null);
     expect({
       betaStillMerging: button("Merging...")?.disabled === true,
-      alphaCommitVisible: dialog.textContent.includes(commit(alpha).slice(0, 12)),
-      alphaErrorVisible: dialog.textContent.includes(rejection),
+      alphaCommitVisible: dialogText().includes(shortCommit(alpha)),
+      alphaErrorVisible: dialogText().includes(rejection),
     }, { betaStillMerging: true, alphaCommitVisible: false, alphaErrorVisible: false });
 
     const betaError = "Beta merge failed";
-    await settle(pending[beta.path].merge, mergeResponse(beta), reject ? null : betaError);
-    if (reject) expect(dialog.textContent.includes(commit(beta).slice(0, 12)), true);
-    else expect({ betaErrorVisible: dialog.textContent.includes(betaError), canRetry: button("CAS Merge")?.disabled === false }, { betaErrorVisible: true, canRetry: true });
+    await settleMerge(pending, beta, reject ? null : betaError);
+    if (reject) expect(dialogText().includes(shortCommit(beta)), true);
+    else expect({ betaErrorVisible: dialogText().includes(betaError), canRetry: button("CAS Merge")?.disabled === false }, { betaErrorVisible: true, canRetry: true });
 
     await click(button("Close merge queue"));
     const receipts = await openRunLog();
     expect({
-      alphaReceiptVisible: receipts.includes(commit(alpha).slice(0, 12)),
-      betaReceiptVisible: receipts.includes(commit(beta).slice(0, 12)),
+      alphaReceiptVisible: receipts.includes(shortCommit(alpha)),
+      betaReceiptVisible: receipts.includes(shortCommit(beta)),
     }, { alphaReceiptVisible: false, betaReceiptVisible: reject });
   });
 }
@@ -258,7 +252,7 @@ async function historyAcrossWorkspaces(switchWorkspace) {
     const currentPreview = "Current chat history";
     await click(button("Open history tree"));
     await settle(requests[3], tree(currentPreview), false);
-    expect(element('[role="dialog"]').textContent.includes(currentPreview), true);
+    expect(dialogText().includes(currentPreview), true);
     expect(requests.map(r => r.generation), ["1", "1", "2", "2"]);
   }, {
     pi_get_tree: ({ expectedGeneration }) => {
@@ -331,12 +325,8 @@ const cases = [
 async function main() {
   const results = [];
   for (const [name, run] of cases) {
-    try {
-      await run();
-      results.push({ name });
-    } catch (error) {
-      results.push({ name, error: error instanceof Error ? error.stack ?? error.message : String(error) });
-    }
+    try { await run(); results.push({ name }); }
+    catch (error) { results.push({ name, error: error instanceof Error ? error.stack ?? error.message : String(error) }); }
   }
   return results;
 }
