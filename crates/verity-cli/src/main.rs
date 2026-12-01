@@ -1,9 +1,8 @@
 mod mcp;
 
 use std::env;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process;
-use verity_core::json::escape_json_string;
 use verity_core::TaskId;
 use verity_runtime::handoff::RunLog;
 use verity_runtime::orchestrator::{approve_and_merge, handoff_to_json, load_handoff, MergeResult};
@@ -15,6 +14,76 @@ fn usage() {
 fn fail(error: &str) -> ! {
     eprintln!("{error}");
     process::exit(1)
+}
+
+pub(crate) fn cmd_results(repo: &Path) -> Result<String, String> {
+    let results = verity_runtime::delegation::list_results(repo)?;
+    Ok(format!(
+        "[{}]",
+        results
+            .iter()
+            .map(|result| result.to_json())
+            .collect::<Vec<_>>()
+            .join(",")
+    ))
+}
+
+pub(crate) fn cmd_review(repo: &Path, task: &str) -> Result<String, String> {
+    if let Some(result) = verity_runtime::delegation::try_load_result(repo, task)? {
+        return Ok(result.to_json());
+    }
+    let id = TaskId::parse(task).map_err(|e| e.to_string())?;
+    load_handoff(repo, &id)
+        .map(|record| handoff_to_json(&record))
+        .map_err(|e| e.to_string())
+}
+
+pub(crate) fn cmd_cleanup(
+    repo: &Path,
+    task: &str,
+    expected_candidate: &str,
+) -> Result<String, String> {
+    verity_runtime::delegation::cleanup(repo, task, expected_candidate)
+        .map(|result| result.to_json())
+}
+
+pub(crate) fn cmd_cancel(repo: &Path, task: &str) -> Result<String, String> {
+    verity_runtime::delegation::cancel(repo, task)?;
+    Ok(serde_json::json!({"status": "cancellation_requested", "task_id": task}).to_string())
+}
+
+pub(crate) fn cmd_merge_approved(
+    repo: &Path,
+    task_id: &TaskId,
+    target_ref: &str,
+    approved_digest: &str,
+) -> Result<(String, bool), String> {
+    match approve_and_merge(repo, task_id, target_ref, approved_digest) {
+        Ok(MergeResult::Merged {
+            commit,
+            already_merged,
+        }) => Ok((
+            serde_json::json!({
+                "status": "merged",
+                "commit": commit.as_str(),
+                "already_merged": already_merged,
+            })
+            .to_string(),
+            false,
+        )),
+        Ok(MergeResult::Conflict { conflicted_paths }) => {
+            let paths: Vec<&str> = conflicted_paths.iter().map(|p| p.as_str()).collect();
+            Ok((
+                serde_json::json!({
+                    "status": "conflict",
+                    "paths": paths,
+                })
+                .to_string(),
+                true,
+            ))
+        }
+        Err(e) => Err(e.to_string()),
+    }
 }
 
 fn main() {
@@ -67,41 +136,26 @@ fn main() {
                 usage();
                 process::exit(2);
             }
-            let results = verity_runtime::delegation::list_results(std::path::Path::new(&args[1]))
-                .unwrap_or_else(|error| fail(&error));
-            println!(
-                "[{}]",
-                results
-                    .iter()
-                    .map(|result| result.to_json())
-                    .collect::<Vec<_>>()
-                    .join(",")
-            );
+            let json = cmd_results(Path::new(&args[1])).unwrap_or_else(|error| fail(&error));
+            println!("{json}");
         }
         "cleanup" | "delegation-cleanup" => {
             if args.len() != 4 {
                 usage();
                 process::exit(2);
             }
-            let result = verity_runtime::delegation::cleanup(
-                std::path::Path::new(&args[1]),
-                &args[2],
-                &args[3],
-            )
-            .unwrap_or_else(|error| fail(&error));
-            println!("{}", result.to_json());
+            let json = cmd_cleanup(Path::new(&args[1]), &args[2], &args[3])
+                .unwrap_or_else(|error| fail(&error));
+            println!("{json}");
         }
         "cancel" | "delegation-cancel" => {
             if args.len() != 3 {
                 usage();
                 process::exit(2);
             }
-            verity_runtime::delegation::cancel(std::path::Path::new(&args[1]), &args[2])
+            let json = cmd_cancel(Path::new(&args[1]), &args[2])
                 .unwrap_or_else(|error| fail(&error));
-            println!(
-                "{{\"status\":\"cancellation_requested\",\"task_id\":{}}}",
-                escape_json_string(&args[2])
-            );
+            println!("{json}");
         }
         "spawn" | "run-readonly" => fail("legacy execution command retired; use verity delegate with an explicit provider, model and four-mode request"),
         "review" => {
@@ -110,25 +164,12 @@ fn main() {
                 process::exit(2);
             }
             let repo_dir = PathBuf::from(&args[1]);
-            let task_id = TaskId::parse(&args[2]).unwrap_or_else(|e| {
+            TaskId::parse(&args[2]).unwrap_or_else(|e| {
                 eprintln!("invalid task id: {}", e);
                 process::exit(2);
             });
-            match verity_runtime::delegation::try_load_result(&repo_dir, &args[2]) {
-                Ok(Some(result)) => {
-                    println!("{}", result.to_json());
-                    return;
-                }
-                Ok(None) => {}
-                Err(e) => {
-                    eprintln!("review failed: {}", e);
-                    process::exit(1);
-                }
-            }
-            match load_handoff(&repo_dir, &task_id) {
-                Ok(record) => {
-                    println!("{}", handoff_to_json(&record));
-                }
+            match cmd_review(&repo_dir, &args[2]) {
+                Ok(json) => println!("{json}"),
                 Err(e) => {
                     eprintln!("review failed: {}", e);
                     process::exit(1);
@@ -142,29 +183,12 @@ fn main() {
                     eprintln!("invalid task id: {}", e);
                     process::exit(2);
                 });
-                let target_ref = &args[3];
-                let approved_digest = &args[4];
-                match approve_and_merge(&repo, &task_id, target_ref, approved_digest) {
-                    Ok(MergeResult::Merged {
-                        commit,
-                        already_merged,
-                    }) => {
-                        println!(
-                            "{{\"status\":\"merged\",\"commit\":{},\"already_merged\":{}}}",
-                            escape_json_string(commit.as_str()),
-                            already_merged
-                        );
-                    }
-                    Ok(MergeResult::Conflict { conflicted_paths }) => {
-                        let paths: Vec<String> = conflicted_paths
-                            .iter()
-                            .map(|p| escape_json_string(p.as_str()))
-                            .collect();
-                        println!(
-                            "{{\"status\":\"conflict\",\"paths\":[{}]}}",
-                            paths.join(",")
-                        );
-                        process::exit(1);
+                match cmd_merge_approved(&repo, &task_id, &args[3], &args[4]) {
+                    Ok((json, is_conflict)) => {
+                        println!("{json}");
+                        if is_conflict {
+                            process::exit(1);
+                        }
                     }
                     Err(e) => {
                         eprintln!("merge failed: {}", e);
