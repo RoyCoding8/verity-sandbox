@@ -62,16 +62,32 @@ fn non_empty_env(var: &str) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-fn store_key(path: &Path) -> PathBuf {
+fn store_keys(path: &Path) -> Vec<PathBuf> {
+    let raw_abs = if path.is_relative() {
+        env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    } else {
+        path.to_path_buf()
+    };
+    let mut keys = vec![raw_abs.clone()];
     if let (Some(parent), Some(name)) = (
-        path.parent().filter(|p| !p.as_os_str().is_empty()),
-        path.file_name(),
+        raw_abs.parent().filter(|p| !p.as_os_str().is_empty()),
+        raw_abs.file_name(),
     ) {
         if let Ok(canon_parent) = fs::canonicalize(parent) {
-            return canon_parent.join(name);
+            let joined = canon_parent.join(name);
+            if !keys.contains(&joined) {
+                keys.push(joined);
+            }
         }
     }
-    normalize_project_path(path)
+    if let Ok(canon) = fs::canonicalize(&raw_abs) {
+        if !keys.contains(&canon) {
+            keys.push(canon);
+        }
+    }
+    keys
 }
 
 fn degraded_stores() -> &'static Mutex<HashSet<PathBuf>> {
@@ -80,19 +96,18 @@ fn degraded_stores() -> &'static Mutex<HashSet<PathBuf>> {
 
 fn set_store_degraded(store_path: &Path, degraded: bool) {
     let mut set = degraded_stores().lock().unwrap_or_else(|p| p.into_inner());
-    let key = store_key(store_path);
-    if degraded {
-        set.insert(key);
-    } else {
-        set.remove(&key);
+    for key in store_keys(store_path) {
+        if degraded {
+            set.insert(key);
+        } else {
+            set.remove(&key);
+        }
     }
 }
 
 fn is_store_degraded(store_path: &Path) -> bool {
-    degraded_stores()
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .contains(&store_key(store_path))
+    let set = degraded_stores().lock().unwrap_or_else(|p| p.into_inner());
+    store_keys(store_path).iter().any(|k| set.contains(k))
 }
 
 /// Default path for the persistent project registry (`~/.verity/projects.json` or `$VERITY_HOME/projects.json`).
@@ -344,7 +359,9 @@ impl ProjectRegistry {
             ));
         }
         Self::load(store_path)?;
-        self.save_atomic_unlocked(store_path)
+        self.save_atomic_unlocked(store_path)?;
+        set_store_degraded(store_path, false);
+        Ok(())
     }
 
     fn save_atomic_unlocked(&self, store_path: &Path) -> Result<(), String> {
@@ -582,11 +599,10 @@ fn scan_sessions_in_dir(
     archived_ids: &HashSet<String>,
     seen_files: &mut HashSet<PathBuf>,
     sessions: &mut Vec<PiSessionSummary>,
-) -> usize {
+) {
     let Ok(entries) = fs::read_dir(dir) else {
-        return 0;
+        return;
     };
-    let mut added = 0;
     for entry in entries.flatten() {
         let file_path = entry.path();
         if !file_path.is_file() {
@@ -604,10 +620,8 @@ fn scan_sessions_in_dir(
         {
             summary.archived = archived_ids.contains(&summary.id);
             sessions.push(summary);
-            added += 1;
         }
     }
-    added
 }
 
 /// Scans Pi `.jsonl` session files with explicit global sessions root and archived session IDs.
@@ -623,7 +637,7 @@ pub fn scan_project_sessions_with_root_and_archived(
     let mut sessions = Vec::new();
 
     let project_local = canonical_cwd.join(".pi").join("sessions");
-    if project_local.is_dir() && seen_dirs.insert(project_local.clone()) {
+    if project_local.is_dir() && seen_dirs.insert(normalize_project_path(&project_local)) {
         scan_sessions_in_dir(
             &project_local,
             project_id,
@@ -636,11 +650,10 @@ pub fn scan_project_sessions_with_root_and_archived(
     }
 
     if let Some(root) = pi_sessions_root.filter(|r| r.is_dir()) {
-        let mut found_in_encoded = 0usize;
         for cwd in [canonical_cwd.as_path(), project_cwd] {
             let encoded_dir = root.join(encode_pi_session_dir_name(cwd));
-            if encoded_dir.is_dir() && seen_dirs.insert(encoded_dir.clone()) {
-                found_in_encoded += scan_sessions_in_dir(
+            if encoded_dir.is_dir() && seen_dirs.insert(normalize_project_path(&encoded_dir)) {
+                scan_sessions_in_dir(
                     &encoded_dir,
                     project_id,
                     &canonical_cwd,
@@ -651,23 +664,19 @@ pub fn scan_project_sessions_with_root_and_archived(
                 );
             }
         }
-        // Only fall back to scanning sibling directories if the direct encoded dir(s) had no
-        // matching sessions (e.g. sessions created under a symlink alias of the project path).
-        if found_in_encoded == 0 {
-            if let Ok(entries) = fs::read_dir(root) {
-                for entry in entries.flatten() {
-                    let path = entry.path();
-                    if path.is_dir() && seen_dirs.insert(path.clone()) {
-                        scan_sessions_in_dir(
-                            &path,
-                            project_id,
-                            &canonical_cwd,
-                            true,
-                            archived_ids,
-                            &mut seen_files,
-                            &mut sessions,
-                        );
-                    }
+        if let Ok(entries) = fs::read_dir(root) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() && seen_dirs.insert(normalize_project_path(&path)) {
+                    scan_sessions_in_dir(
+                        &path,
+                        project_id,
+                        &canonical_cwd,
+                        true,
+                        archived_ids,
+                        &mut seen_files,
+                        &mut sessions,
+                    );
                 }
             }
         }
@@ -813,21 +822,7 @@ pub fn merge_live_and_disk_sessions(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn unique_temp_dir(label: &str) -> PathBuf {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = env::temp_dir().join(format!(
-            "verity-projects-{}-{}-{}",
-            label,
-            std::process::id(),
-            nanos
-        ));
-        fs::create_dir_all(&dir).unwrap();
-        dir
-    }
+    use crate::fs_util::unique_temp_dir;
 
     #[test]
     fn startup_preserves_malformed_projects_and_initializes_missing_projects() {
@@ -908,7 +903,13 @@ mod tests {
             assert!(err.contains("degraded startup read"), "{err}");
             assert_eq!(fs::read(&store_path).unwrap(), saved_bytes);
 
-            // A clean reload clears degraded state and restores both saved projects.
+            // Deleting a degraded store and recreating via save_atomic clears the degraded flag.
+            fs::remove_file(&store_path).unwrap();
+            degraded.save_atomic(&store_path).unwrap();
+            degraded.save_atomic(&store_path).unwrap();
+
+            // Restore original store bytes and verify a clean reload recovers both projects.
+            fs::write(&store_path, &saved_bytes).unwrap();
             let reloaded = load_or_init_projects(&store_path, &default_proj);
             assert_eq!(reloaded.projects.len(), 2);
             degraded.projects = reloaded.projects.clone();
@@ -1105,18 +1106,31 @@ mod tests {
         )
         .unwrap();
 
+        // 4. Sibling dir (e.g. symlink alias) must still be scanned even when encoded_dir has sessions.
+        let alias_dir = pi_sessions_root.join("--alias-my-repo--");
+        fs::create_dir_all(&alias_dir).unwrap();
+        fs::write(
+            alias_dir.join("alias-3.jsonl"),
+            format!(
+                r#"{{"type":"session","id":"sess-alias","name":"Alias Session","timestamp":"2026-11-19T08:00:00Z","cwd":{}}}"#,
+                verity_core::json::escape_json_string(&canon_proj.to_string_lossy())
+            ),
+        )
+        .unwrap();
+
         let scanned = scan_project_sessions_with_root_and_archived(
             "proj-1",
             &canon_proj,
             Some(&pi_sessions_root),
             &HashSet::new(),
         );
-        assert_eq!(scanned.len(), 2);
+        assert_eq!(scanned.len(), 3);
         assert_eq!(scanned[0].id, "sess-2");
         assert_eq!(scanned[0].name, "Local Scratch");
         assert_eq!(scanned[1].id, "sess-1");
         assert_eq!(scanned[1].name, "Auth Refactor");
         assert_eq!(scanned[1].message_count, 1);
+        assert_eq!(scanned[2].id, "sess-alias");
 
         // Merging live session deduplicates by ID/path and puts live session first.
         let live = PiSessionSummary {
@@ -1130,10 +1144,11 @@ mod tests {
             archived: false,
         };
         let merged = merge_live_and_disk_sessions(scanned, Some(live));
-        assert_eq!(merged.len(), 2);
+        assert_eq!(merged.len(), 3);
         assert_eq!(merged[0].id, "sess-1");
         assert_eq!(merged[0].name, "Auth Refactor (Live)");
         assert_eq!(merged[1].id, "sess-2");
+        assert_eq!(merged[2].id, "sess-alias");
 
         let _ = fs::remove_dir_all(&root);
     }

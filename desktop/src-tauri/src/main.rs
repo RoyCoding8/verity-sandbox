@@ -61,6 +61,7 @@ fn main() {
             pi_ipc::pi_cycle_thinking_level,
             pi_ipc::pi_revert_turn,
             pi_ipc::pi_redo_revert,
+            pi_ipc::pi_discard_interrupted_restore,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Verity desktop");

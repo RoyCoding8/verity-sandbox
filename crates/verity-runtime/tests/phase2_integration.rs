@@ -1,57 +1,26 @@
+mod common;
+
+use common::{git_ok, init_git_repo, TempDir};
 use std::fs;
-use std::path::PathBuf;
-use std::process::Command;
+use std::path::Path;
 use verity_core::{CommitOid, RelPath, TaskId};
 use verity_runtime::git::{
     changed_paths, commit_tree, commit_worktree_changes, create_worktree, merge_tree, read_ref,
     remove_worktree, update_ref_cas, GitError, MergeOutcome,
 };
 
-fn temp_dir(label: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("verity_test_{}_{}", label, std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
-    dir
-}
-
-fn init_test_repo(dir: &PathBuf) {
-    let status = Command::new("git")
-        .current_dir(dir)
-        .args(["init", "-b", "main"])
-        .status()
-        .unwrap();
-    assert!(status.success());
-    Command::new("git")
-        .current_dir(dir)
-        .args(["config", "user.name", "Test"])
-        .status()
-        .unwrap();
-    Command::new("git")
-        .current_dir(dir)
-        .args(["config", "user.email", "test@local"])
-        .status()
-        .unwrap();
-    fs::write(
-        dir.join("lib.rs"),
-        "pub fn add(a: u32, b: u32) -> u32 { a + b }\n",
-    )
-    .unwrap();
-    Command::new("git")
-        .current_dir(dir)
-        .args(["add", "-A"])
-        .status()
-        .unwrap();
-    Command::new("git")
-        .current_dir(dir)
-        .args(["commit", "-m", "initial"])
-        .status()
-        .unwrap();
+fn init_test_repo(dir: &Path) {
+    init_git_repo(
+        dir,
+        &[("lib.rs", "pub fn add(a: u32, b: u32) -> u32 { a + b }\n")],
+        "initial",
+    );
 }
 
 #[test]
 fn git_worktree_merge_tree_and_cas_ref_lifecycle() {
-    let root = temp_dir("git_lifecycle");
-    let repo = root.join("repo");
+    let root = TempDir::new("verity-git-lifecycle");
+    let repo = root.path().join("repo");
     fs::create_dir_all(&repo).unwrap();
     init_test_repo(&repo);
 
@@ -59,7 +28,7 @@ fn git_worktree_merge_tree_and_cas_ref_lifecycle() {
     fs::rename(repo.join("lib.rs"), repo.join(file)).unwrap();
     commit_worktree_changes(&repo, "rename fixture").unwrap();
     let base = read_ref(&repo, "refs/heads/main").unwrap().unwrap();
-    let wt_path = root.join("worktrees/task-1");
+    let wt_path = root.path().join("worktrees/task-1");
     let task_id = TaskId::parse("task-1").unwrap();
 
     create_worktree(&repo, &wt_path, &task_id, &base).unwrap();
@@ -84,7 +53,7 @@ fn git_worktree_merge_tree_and_cas_ref_lifecycle() {
     assert!(update_ref_cas(&repo, "refs/heads/main", &cand, Some(&base)).is_err());
 
     // Conflict detection test: edit same line from base in a second worktree.
-    let wt2 = root.join("worktrees/task-2");
+    let wt2 = root.path().join("worktrees/task-2");
     create_worktree(&repo, &wt2, &TaskId::parse("task-2").unwrap(), &base).unwrap();
     fs::write(
         wt2.join(file),
@@ -101,62 +70,56 @@ fn git_worktree_merge_tree_and_cas_ref_lifecycle() {
 
     remove_worktree(&repo, &wt_path).unwrap();
     remove_worktree(&repo, &wt2).unwrap();
-    let _ = fs::remove_dir_all(&root);
 }
 
 #[test]
 fn git_reports_execution_failures_separately_from_missing_refs_and_conflicts() {
-    let root = temp_dir("git_failures");
+    let root = TempDir::new("verity-git-failures");
     assert!(matches!(
-        read_ref(&root, "refs/heads/main"),
+        read_ref(root.path(), "refs/heads/main"),
         Err(GitError::CommandFailed {
             code: Some(128),
             ..
         })
     ));
-    init_test_repo(&root);
-    assert_eq!(read_ref(&root, "refs/heads/missing").unwrap(), None);
+    init_test_repo(root.path());
+    assert_eq!(read_ref(root.path(), "refs/heads/missing").unwrap(), None);
 
-    let base = read_ref(&root, "HEAD").unwrap().unwrap();
+    let base = read_ref(root.path(), "HEAD").unwrap().unwrap();
     let missing = CommitOid::parse(&"1".repeat(40)).unwrap();
-    let error = merge_tree(&root, &base, &missing).unwrap_err();
+    let error = merge_tree(root.path(), &base, &missing).unwrap_err();
     assert!(matches!(error, GitError::CommandFailed { .. }), "{error}");
-    assert_eq!(read_ref(&root, "HEAD").unwrap(), Some(base));
-
-    fs::remove_dir_all(&root).unwrap();
+    assert_eq!(read_ref(root.path(), "HEAD").unwrap(), Some(base));
 }
 
 #[test]
 fn committed_scope_input_rejects_symlink_and_submodule_changes_on_either_side() {
-    let repo = temp_dir("scope_entry_modes");
-    init_test_repo(&repo);
-    let base = read_ref(&repo, "HEAD").unwrap().unwrap();
-    let git = |args: &[&str]| {
-        let output = verity_runtime::git::run_git(&repo, args).unwrap();
-        assert!(output.status.success(), "{args:?}: {:?}", output.stderr);
-        String::from_utf8(output.stdout).unwrap().trim().to_owned()
-    };
-    let blob = git(&["rev-parse", "HEAD:lib.rs"]);
+    let repo = TempDir::new("verity-scope-entry-modes");
+    init_test_repo(repo.path());
+    let base = read_ref(repo.path(), "HEAD").unwrap().unwrap();
+    let blob = git_ok(repo.path(), &["rev-parse", "HEAD:lib.rs"]);
 
     for (mode, object, path) in [
         ("120000", blob.as_str(), "file-link"),
         ("160000", base.as_str(), "nested-module"),
     ] {
-        git(&[
-            "update-index",
-            "--add",
-            "--cacheinfo",
-            &format!("{mode},{object},{path}"),
-        ]);
-        let tree = CommitOid::parse(&git(&["write-tree"])).unwrap();
-        let changed = commit_tree(&repo, &tree, &[&base], "fixture entry").unwrap();
+        git_ok(
+            repo.path(),
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("{mode},{object},{path}"),
+            ],
+        );
+        let tree = CommitOid::parse(&git_ok(repo.path(), &["write-tree"])).unwrap();
+        let changed = commit_tree(repo.path(), &tree, &[&base], "fixture entry").unwrap();
         for (from, to) in [(&base, &changed), (&changed, &base)] {
             assert!(
-                matches!(changed_paths(&repo, from, to), Err(GitError::InvalidOutput(message))
+                matches!(changed_paths(repo.path(), from, to), Err(GitError::InvalidOutput(message))
                     if message == format!("non-regular file in committed diff: {path}"))
             );
         }
-        git(&["update-index", "--force-remove", "--", path]);
+        git_ok(repo.path(), &["update-index", "--force-remove", "--", path]);
     }
-    fs::remove_dir_all(&repo).unwrap();
 }

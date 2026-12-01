@@ -5,6 +5,8 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { createServer } from "vite";
 
+const render = (component, props) => renderToStaticMarkup(createElement(component, props));
+const noopAsync = async () => {};
 const result = {
   schema_version: 1, task_id: "fixture", mode: "tested", lifecycle: "completed", checking: "passed",
   reason: "Independent checker completed", provider: "fixture-provider", model: "chosen-model", thinking: "high",
@@ -27,8 +29,10 @@ test("four-mode desktop boundaries and review preserve runtime evidence", async 
   const { tauriApi } = await server.ssrLoadModule("/src/api/tauri.ts");
   const workspace = { base_ref: "HEAD", write_scope: ["src"], forbidden: ["secrets"] };
   const check = { id: "node-check", language: "javascript", adapter: "node", project_dir: ".", targets: ["test/required.test.js"], protected_paths: ["package.json"] };
+  const testedMode = (checks, acceptance = "Behavior") => ({ kind: "tested", ...workspace, acceptance, checks });
+  const patchCheck = patch => ({ checks: [{ ...result.checks[0], ...patch }] });
   assert.deepEqual(parseDelegationMode({ kind: "audit" }), { kind: "audit" });
-  assert.equal(parseDelegationMode({ kind: "tested", ...workspace, acceptance: "Required behavior", checks: [check] }).kind, "tested");
+  assert.equal(parseDelegationMode(testedMode([check], "Required behavior")).kind, "tested");
   assert.equal(parseDelegationMode({ kind: "formal", ...workspace, contract: { identity: "contract-v1", checks: [{
     id: "proof", adapter: "lean", project_dir: ".", targets: ["Proof.lean"], obligations: [{ name: "safe", statement: "True" }],
     artifacts: [{ path: "Proof.lean", content: "theorem safe : True := by trivial" }], scope: "model", assumptions: [], bounds: [], allowed_axioms: [],
@@ -36,20 +40,16 @@ test("four-mode desktop boundaries and review preserve runtime evidence", async 
   assert.equal(parseDelegationMode({ kind: "unchecked", ...workspace, exception_reason: "Unsupported runner" }).kind, "unchecked");
   for (const mode of [
     { kind: "future" }, { kind: "unchecked", ...workspace, exception_reason: " " },
-    { kind: "tested", ...workspace, acceptance: "Behavior", checks: [] },
-    { kind: "tested", ...workspace, acceptance: "Behavior", checks: [{ ...check, language: "typescript", adapter: "node" }] },
-    { kind: "tested", ...workspace, acceptance: "Behavior", checks: [{ ...check, adapter: "echo success" }] },
+    testedMode([]), testedMode([{ ...check, language: "typescript", adapter: "node" }]),
+    testedMode([{ ...check, adapter: "echo success" }]), testedMode([{ ...check, command: "echo pass" }]),
     { kind: "formal", ...workspace, contract: { identity: "x", checks: [] } },
-    { kind: "tested", ...workspace, acceptance: "Behavior", checks: [{ ...check, command: "echo pass" }] },
   ]) assert.throws(() => parseDelegationMode(mode));
 
   assert.deepEqual(parseDelegationResult(result), result);
   for (const patch of [
     { mode: "unknown" }, { mode: "unchecked" }, { mode: "audit" }, { schema_version: 9 },
     { lifecycle: "unknown" }, { checking: "pass" }, { checking: "not_checked" }, { checked_commit: "d".repeat(40) }, { checks: [] },
-    { checks: [{ ...result.checks[0], case_ids: [42] }] }, { checks: [{ ...result.checks[0], case_ids: undefined }] },
-    { checks: [{ ...result.checks[0], executed: 0 }] }, { checks: [{ ...result.checks[0], skipped: 1 }] },
-    { checks: [{ ...result.checks[0], unavailable: true }] }, { checks: [{ ...result.checks[0], outcome: "failed" }] },
+    ...[ { case_ids: [42] }, { case_ids: undefined }, { executed: 0 }, { skipped: 1 }, { unavailable: true }, { outcome: "failed" } ].map(patchCheck),
     { elapsed_ms: -1 }, { tool_calls: "7" }, { request_digest: "fake" }, { candidate_commit: "not-a-sha" }, { cleaned_up: "true" },
   ]) assert.throws(() => parseDelegationResult({ ...result, ...patch }), JSON.stringify(patch));
 
@@ -61,12 +61,11 @@ test("four-mode desktop boundaries and review preserve runtime evidence", async 
   assert.equal(delegationTask({ ...result, checking: "failed" }).status, "failed");
   assert.equal(delegationTask({ ...result, checking: "not_checked" }).status, "failed");
   for (const mode of ["audit", "tested", "formal", "unchecked"]) {
-    const sample = parseDelegationResult({ ...result, mode,
-      checking: mode === "audit" || mode === "unchecked" ? "not_checked" : "passed",
+    const unchecked = mode === "audit" || mode === "unchecked";
+    const sample = parseDelegationResult({ ...result, mode, checking: unchecked ? "not_checked" : "passed",
       worktree_path: mode === "audit" ? null : result.worktree_path,
-      checked_commit: mode === "audit" || mode === "unchecked" ? null : result.checked_commit,
-      checks: mode === "audit" || mode === "unchecked" ? [] : result.checks });
-    const html = renderToStaticMarkup(createElement(DelegationReview, { result: sample, onCleanup: async () => {} }));
+      checked_commit: unchecked ? null : result.checked_commit, checks: unchecked ? [] : result.checks });
+    const html = render(DelegationReview, { result: sample, onCleanup: noopAsync });
     assert.ok(html.includes(result.reason));
     if (sample.checked_commit) assert.ok(html.includes(result.checked_commit));
     assert.ok(html.includes(result.request_digest));
@@ -78,17 +77,14 @@ test("four-mode desktop boundaries and review preserve runtime evidence", async 
     assert.ok(html.includes("Tests do not prove complete task coverage"));
     assert.equal(html.includes("Approve Spec for Merge"), false);
     if (mode === "audit") assert.ok(html.includes("No worktree (audit)"));
-    else {
-      assert.ok(html.includes(result.worktree_path));
-      assert.match(html, /<button[^>]*disabled=""[^>]*>Remove reviewed worker worktree/);
-    }
+    else { assert.ok(html.includes(result.worktree_path)); assert.match(html, /<button[^>]*disabled=""[^>]*>Remove reviewed worker worktree/); }
   }
-  const cleaned = renderToStaticMarkup(createElement(DelegationReview, { result: { ...result, cleaned_up: true }, onCleanup: async () => {} }));
+  const cleaned = render(DelegationReview, { result: { ...result, cleaned_up: true }, onCleanup: noopAsync });
   assert.ok(cleaned.includes("(cleaned up)"));
   assert.match(cleaned, /<button[^>]*disabled=""[^>]*>Worker cleaned up/);
   const active = parseDelegationResult({ ...result, lifecycle: "running", checking: "not_checked", checked_commit: null, checks: [] });
   assert.equal(delegationTask(active).status, "running");
-  const activeHtml = renderToStaticMarkup(createElement(DelegationReview, { result: active, onCleanup: async () => {}, onCancel: async () => {} }));
+  const activeHtml = render(DelegationReview, { result: active, onCleanup: noopAsync, onCancel: noopAsync });
   assert.ok(activeHtml.includes(result.task_id));
   assert.ok(activeHtml.includes(result.worktree_path));
   assert.match(activeHtml, /<button[^>]*>Cancel task/);
@@ -103,16 +99,12 @@ test("four-mode desktop boundaries and review preserve runtime evidence", async 
       { ...task, result: undefined, goal: "Stale handoff", status: "awaiting_spec_review" },
       { ...task, result: undefined, taskId: "older", goal: "Older handoff", status: "awaiting_spec_review" },
     ]);
-    assert.deepEqual(tasks.map(({ taskId, status }) => [taskId, status]), [
-      ["fixture", "completed"], ["older", "awaiting_spec_review"],
-    ]);
-    const markup = renderToStaticMarkup(createElement(SubagentRail, {
-      tasks, selectedTaskId: task.taskId, onSelectTask() {},
-    }));
+    assert.deepEqual(tasks.map(({ taskId, status }) => [taskId, status]), [["fixture", "completed"], ["older", "awaiting_spec_review"]]);
+    const markup = render(SubagentRail, { tasks, selectedTaskId: task.taskId, onSelectTask() {} });
     assert.match(markup, /Older handoff/);
     assert.doesNotMatch(markup, /Stale handoff/);
   });
-  const rail = renderToStaticMarkup(createElement(SubagentRail, { tasks: [task], selectedTaskId: task.taskId, onSelectTask() {} }));
+  const rail = render(SubagentRail, { tasks: [task], selectedTaskId: task.taskId, onSelectTask() {} });
   assert.ok(rail.includes("7 tools"));
   await assert.rejects(tauriApi.delegate({}), /No worker or checker ran/);
   await assert.rejects(tauriApi.cleanupDelegation("repo", "task", result.candidate_commit), /native runtime/);

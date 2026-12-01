@@ -3797,84 +3797,33 @@ pub async fn pi_redo_revert(
     .await
 }
 
+#[tauri::command]
+pub async fn pi_discard_interrupted_restore(
+    state: tauri::State<'_, PiAppState>,
+    project_dir: String,
+) -> Result<bool, String> {
+    let _ = state;
+    run_blocking(move || crate::snapshots::discard_interrupted_restore(Path::new(&project_dir)))
+        .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fs_util::unique_temp_dir;
+    use crate::pi_session::FakePiHarness;
     use crate::providers::ProviderProfileInput;
     use std::sync::mpsc;
-    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+    use std::time::Duration;
 
-    fn unique_temp_dir(label: &str) -> PathBuf {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = env::temp_dir().join(format!(
-            "verity-pi-ipc-{}-{}-{}",
-            label,
-            std::process::id(),
-            nanos
-        ));
-        fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
-    fn mock_sh_config(cwd: PathBuf, script: &str) -> PiSessionConfig {
+    fn missing_pi_config(cwd: PathBuf) -> PiSessionConfig {
         PiSessionConfig {
-            program: "sh".to_string(),
-            args: vec!["-c".to_string(), script.to_string()],
+            program: "/nonexistent/verity-missing-pi-binary".to_string(),
+            args: vec![],
             cwd,
             env: Vec::new(),
-            command_timeout: Duration::from_secs(5),
+            command_timeout: Duration::from_secs(1),
             no_session: false,
-        }
-    }
-
-    struct FakePiHarness {
-        preamble: String,
-        cases: Vec<(String, String)>,
-        default_body: String,
-    }
-
-    impl FakePiHarness {
-        fn new() -> Self {
-            Self {
-                preamble: String::new(),
-                cases: Vec::new(),
-                default_body:
-                    r#"printf '{"type":"response","id":"%s","command":"%s","success":true,"data":{}}\n' "$id" "$typ""#
-                        .to_string(),
-            }
-        }
-
-        fn preamble(mut self, line: impl Into<String>) -> Self {
-            self.preamble.push_str(&line.into());
-            self.preamble.push('\n');
-            self
-        }
-
-        fn on(mut self, cmd: impl Into<String>, body: impl Into<String>) -> Self {
-            self.cases.push((cmd.into(), body.into()));
-            self
-        }
-
-        fn build_config(self, cwd: PathBuf) -> PiSessionConfig {
-            let mut script = self.preamble;
-            script.push_str(
-                r#"while IFS= read -r line; do
-  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
-  typ=$(printf '%s\n' "$line" | sed -n 's/.*"type":"\([^"]*\)".*/\1/p')
-  case "$typ" in
-"#,
-            );
-            for (cmd, body) in self.cases {
-                script.push_str(&format!("    {cmd})\n      {body}\n      ;;\n"));
-            }
-            script.push_str(&format!(
-                "    *)\n      {}\n      ;;\n  esac\ndone\n",
-                self.default_body
-            ));
-            mock_sh_config(cwd, &script)
         }
     }
 
@@ -5088,11 +5037,11 @@ lines.on("line", (line) => {
     }
 
     #[test]
-    fn cli_resolver_honors_explicit_overrides_without_fallback() {
+    fn cli_resolver_honors_overrides_sibling_and_path_precedence() {
         let root = env::temp_dir();
         let explicit = root.join("custom-verity");
         let missing = root.join("missing-verity");
-        let desktop = root.join("verity-desktop");
+        let desktop = root.join("app").join("verity-desktop");
         let relative = Path::new("repo/verity");
         for (input, expected) in [
             (explicit.as_path(), Ok(Some(explicit.clone()))),
@@ -5116,12 +5065,7 @@ lines.on("line", (line) => {
                 assert!(error.to_string().contains(&input.display().to_string()));
             }
         }
-    }
 
-    #[test]
-    fn cli_resolver_uses_absolute_sibling_then_absolute_path_entries() {
-        let root = env::temp_dir();
-        let desktop = root.join("app").join("verity-desktop");
         let name = if cfg!(windows) {
             "verity.exe"
         } else {
@@ -5150,28 +5094,20 @@ lines.on("line", (line) => {
                 Ok(None)
             );
         }
-    }
 
-    #[test]
-    fn cli_resolver_discovers_a_real_sibling_file() {
-        let root = unique_temp_dir("cli-sibling");
-        let name = if cfg!(windows) {
-            "verity.exe"
-        } else {
-            "verity"
-        };
-        let sibling = root.join(name);
-        fs::write(&sibling, b"sidecar fixture").unwrap();
+        let real_root = unique_temp_dir("cli-sibling");
+        let real_sibling = real_root.join(name);
+        fs::write(&real_sibling, b"sidecar fixture").unwrap();
         assert_eq!(
             resolve_verity_mcp_bin_from(
                 None,
-                Some(&root.join("verity-desktop")),
+                Some(&real_root.join("verity-desktop")),
                 [],
                 Path::is_file
             ),
-            Ok(Some(sibling))
+            Ok(Some(real_sibling))
         );
-        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(real_root).unwrap();
     }
 
     #[test]
@@ -5240,6 +5176,42 @@ lines.on("line", (line) => {
         let cmds = parse_commands_list(&cmds_val);
         assert_eq!(cmds.len(), 1);
         assert_eq!(cmds[0].insert_text, "/compact ");
+
+        let meta_cmds_val = parse_json(
+            r#"{"commands":[{"trigger":"/","name":"review","description":"Code review","source":"skill","location":"/home/user/.pi/skills/review/SKILL.md"},{"trigger":"/","name":"plan","description":"Plan task","source":"prompt","location":"/repo/.pi/prompts/plan.md"},{"trigger":"/","name":"deploy","description":"Deploy ext","source":"extension"}]}"#,
+        )
+        .unwrap();
+        let meta_cmds = parse_commands_list(&meta_cmds_val);
+        assert_eq!(meta_cmds.len(), 3);
+        assert_eq!(meta_cmds[0].source.as_deref(), Some("skill"));
+        assert_eq!(
+            meta_cmds[0].location.as_deref(),
+            Some("/home/user/.pi/skills/review/SKILL.md")
+        );
+        assert_eq!(meta_cmds[1].source.as_deref(), Some("prompt"));
+        assert_eq!(
+            meta_cmds[1].location.as_deref(),
+            Some("/repo/.pi/prompts/plan.md")
+        );
+        assert_eq!(meta_cmds[2].source.as_deref(), Some("extension"));
+        assert_eq!(meta_cmds[2].location, None);
+
+        let nested_tree = parse_json(
+            r#"{"tree":[{"entry":{"id":"e1","parentId":null,"type":"message","timestamp":"2026-11-24T10:00:00Z","message":{"role":"user","content":"Hello"}},"children":[{"entry":{"id":"e2","parentId":"e1","type":"message","timestamp":"2026-11-24T10:00:05Z","message":{"role":"assistant","content":[{"type":"text","text":"Hi there"}]}},"children":[]}]}]}"#,
+        )
+        .unwrap();
+        let flat_nodes = parse_history_tree(&nested_tree);
+        assert_eq!(flat_nodes.len(), 2);
+        assert_eq!(flat_nodes[0].id, "e1");
+        assert_eq!(flat_nodes[0].parent_id, None);
+        assert_eq!(flat_nodes[0].role, "user");
+        assert_eq!(flat_nodes[0].preview, "Hello");
+        assert_eq!(flat_nodes[0].depth, 0);
+        assert_eq!(flat_nodes[1].id, "e2");
+        assert_eq!(flat_nodes[1].parent_id.as_deref(), Some("e1"));
+        assert_eq!(flat_nodes[1].role, "assistant");
+        assert_eq!(flat_nodes[1].preview, "Hi there");
+        assert_eq!(flat_nodes[1].depth, 1);
 
         let export_val =
             parse_json(r#"{"path":"/tmp/export.html","html":"<html>ok</html>"}"#).unwrap();
@@ -5335,56 +5307,6 @@ lines.on("line", (line) => {
     }
 
     #[test]
-    fn validates_external_open_url_schemes_strictly() {
-        assert_eq!(
-            validate_external_open_url("https://example.com/auth?code=1#ok").unwrap(),
-            "https://example.com/auth?code=1#ok"
-        );
-        assert_eq!(
-            validate_external_open_url("http://localhost:3000/login").unwrap(),
-            "http://localhost:3000/login"
-        );
-        assert_eq!(
-            validate_external_open_url("http://127.0.0.1:8080/callback?code=1#ok").unwrap(),
-            "http://127.0.0.1:8080/callback?code=1#ok"
-        );
-        assert_eq!(
-            validate_external_open_url("http://[::1]:3000/callback").unwrap(),
-            "http://[::1]:3000/callback"
-        );
-        assert_eq!(
-            validate_external_open_url("https://example.com/@verity/docs?email=a@b.test#top")
-                .unwrap(),
-            "https://example.com/@verity/docs?email=a@b.test#top"
-        );
-        assert!(validate_external_open_url("file:///etc/passwd").is_err());
-        assert!(validate_external_open_url("javascript:alert(1)").is_err());
-        assert!(validate_external_open_url("https://").is_err());
-        assert!(validate_external_open_url("https://example.com/a b").is_err());
-        for rejected in [
-            "https://:443/path",
-            "https://[broken]/",
-            "https://example.com:bad/",
-            "https://a%00b/",
-            "http://example.com/login",
-            "http://192.168.1.10:8080/",
-            "http://localhost.evil.test/",
-            "https://user:pass@example.com/",
-            "https://user@example.com/path",
-            "https://@example.com/path",
-            "http://user:pass@localhost:3000/",
-        ] {
-            assert!(validate_external_open_url(rejected).is_err(), "{rejected}");
-        }
-        let query = "https://example.test/auth?a=1&echo(VERITY_SHELL_MARKER&b=%22ok%22#done";
-        assert_eq!(validate_external_open_url(query).unwrap(), query);
-        assert_eq!(
-            validate_external_open_url("https://[::1]:3000/path?x=1&y=2").unwrap(),
-            "https://[::1]:3000/path?x=1&y=2"
-        );
-    }
-
-    #[test]
     fn delegation_selection_rejects_stale_settings_and_only_supplies_selected_provider() {
         let dir = unique_temp_dir("delegation-selection");
         let store_path = dir.join("providers.json");
@@ -5403,18 +5325,8 @@ lines.on("line", (line) => {
                 .unwrap();
         }
         store.save_atomic(&store_path).unwrap();
-        let state = PiAppState::with_config(
-            dir.clone(),
-            store_path,
-            PiSessionConfig {
-                program: "/nonexistent/verity-missing-pi-binary".into(),
-                args: vec![],
-                cwd: dir.clone(),
-                env: vec![],
-                command_timeout: Duration::from_secs(1),
-                no_session: false,
-            },
-        );
+        let state =
+            PiAppState::with_config(dir.clone(), store_path, missing_pi_config(dir.clone()));
         let expected = verity_core::delegation::Execution {
             provider: "selected".into(),
             model: "fixture-model".into(),
@@ -5469,15 +5381,8 @@ lines.on("line", (line) => {
     fn abort_without_live_supervisor_does_not_spawn_and_emits_agent_settled() {
         let dir = unique_temp_dir("abort-no-spawn");
         let store_path = dir.join("providers.json");
-        let missing_cfg = PiSessionConfig {
-            program: "/nonexistent/verity-missing-pi-binary".to_string(),
-            args: vec![],
-            cwd: dir.clone(),
-            env: Vec::new(),
-            command_timeout: Duration::from_secs(1),
-            no_session: false,
-        };
-        let state = PiAppState::with_config(dir.clone(), store_path, missing_cfg);
+        let state =
+            PiAppState::with_config(dir.clone(), store_path, missing_pi_config(dir.clone()));
 
         let events: Arc<Mutex<Vec<PiUiEvent>>> = Arc::new(Mutex::new(Vec::new()));
         let events_clone = Arc::clone(&events);
@@ -5502,8 +5407,54 @@ lines.on("line", (line) => {
     }
 
     #[test]
-    fn degraded_bootstrap_succeeds_cleanly_when_pi_cli_is_missing() {
-        let dir = unique_temp_dir("degraded");
+    fn degraded_mode_bootstraps_and_persists_model_and_thinking_without_pi_cli() {
+        // 1. Empty provider store returns selectable catalog models and persists model/thinking edits.
+        let empty_dir = unique_temp_dir("degraded-empty");
+        let empty_state = PiAppState::with_config(
+            empty_dir.clone(),
+            empty_dir.join("providers.json"),
+            missing_pi_config(empty_dir.clone()),
+        );
+        let sink: EventSink = Arc::new(|_| {});
+        let boot = empty_state.bootstrap_with_sink(Arc::clone(&sink)).unwrap();
+        assert!(!empty_state.has_live_supervisor());
+        assert!(boot.models.len() >= 4);
+        assert_ne!(boot.selected_model.provider, "default");
+        assert_ne!(boot.selected_model.model_id, "default");
+        assert!(boot
+            .models
+            .iter()
+            .any(|m| m.provider == "anthropic" && m.model_id == "claude-sonnet-5-5"));
+        assert!(boot
+            .models
+            .iter()
+            .any(|m| m.provider == "openai" && m.model_id == "gpt-6.1-sol"));
+
+        assert_eq!(
+            empty_state
+                .set_thinking_level_with_sink(Arc::clone(&sink), ThinkingLevel::High)
+                .unwrap(),
+            ThinkingLevel::High
+        );
+        let updated_model = empty_state
+            .set_model_with_sink(
+                Arc::clone(&sink),
+                "openai".to_string(),
+                "gpt-6.1-sol".to_string(),
+            )
+            .unwrap();
+        assert_eq!(updated_model.provider, "openai");
+        assert_eq!(updated_model.model_id, "gpt-6.1-sol");
+
+        let reloaded = empty_state.bootstrap_with_sink(Arc::clone(&sink)).unwrap();
+        assert_eq!(reloaded.thinking_level, ThinkingLevel::High);
+        assert_eq!(reloaded.selected_model.provider, "openai");
+        assert_eq!(reloaded.selected_model.model_id, "gpt-6.1-sol");
+        empty_state.shutdown();
+        let _ = fs::remove_dir_all(&empty_dir);
+
+        // 2. Saved custom provider store surfaces its models cleanly when Pi CLI is absent.
+        let dir = unique_temp_dir("degraded-provider");
         let store_path = dir.join("providers.json");
         let mut store = ProviderStore::default();
         store
@@ -5519,17 +5470,8 @@ lines.on("line", (line) => {
             .unwrap();
         store.save_atomic(&store_path).unwrap();
 
-        let missing_cfg = PiSessionConfig {
-            program: "/nonexistent/verity-missing-pi-binary".to_string(),
-            args: vec![],
-            cwd: dir.clone(),
-            env: Vec::new(),
-            command_timeout: Duration::from_secs(1),
-            no_session: false,
-        };
-        let state = PiAppState::with_config(dir.clone(), store_path, missing_cfg);
-        let sink: EventSink = Arc::new(|_| {});
-
+        let state =
+            PiAppState::with_config(dir.clone(), store_path, missing_pi_config(dir.clone()));
         let data = state.bootstrap_with_sink(sink).unwrap();
         assert!(!state.has_live_supervisor());
         assert_eq!(data.projects.len(), 1);
@@ -5580,97 +5522,93 @@ lines.on("line", (line) => {
             .unwrap();
         store.save_atomic(&store_path).unwrap();
 
-        let script = format!(
-            r#"
-printf 'KEY=%s\nMCP=%s\nARGS=%s\n' "$VERITY_DESKTOP_KEY_OPENAI_DEV" "$VERITY_MCP_BIN" "$VERITY_MCP_ARGS" > "{env_dump}"
-ACTIVE=sess-live
-TITLE="Live Session"
-CONTENT=hi
-while IFS= read -r line; do
-  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
-  typ=$(printf '%s\n' "$line" | sed -n 's/.*"type":"\([^"]*\)".*/\1/p')
-  case "$typ" in
-    get_state)
-      printf '{{"type":"response","id":"%s","command":"get_state","success":true,"data":{{"sessionId":"%s","sessionName":"%s","sessionFile":"/tmp/%s.jsonl","thinkingLevel":"high","model":{{"provider":"openai-dev","modelId":"gpt-6.1-sol","label":"GPT-6.1 Sol"}}}}}}\n' "$id" "$ACTIVE" "$TITLE" "$ACTIVE"
-      ;;
-    get_messages)
-      printf '{{"type":"response","id":"%s","command":"get_messages","success":true,"data":{{"messages":[{{"id":"m1","role":"user","content":"%s","timestamp":"10:00"}}]}}}}\n' "$id" "$CONTENT"
-      ;;
-    get_available_models)
-      printf '{{"type":"response","id":"%s","command":"get_available_models","success":true,"data":{{"models":[{{"provider":"openai-dev","modelId":"gpt-6.1-sol","label":"GPT-6.1 Sol"}}]}}}}\n' "$id"
-      ;;
-    get_available_thinking_levels)
-      printf '{{"type":"response","id":"%s","command":"get_available_thinking_levels","success":true,"data":{{"levels":["off","low","medium","high"]}}}}\n' "$id"
-      ;;
-    get_commands)
-      printf '{{"type":"response","id":"%s","command":"get_commands","success":true,"data":{{"commands":[{{"trigger":"/","name":"compact","description":"Compact context"}}]}}}}\n' "$id"
-      ;;
-    switch_session)
-      ACTIVE=sess-2
-      CONTENT=switched
-      printf '{{"type":"response","id":"%s","command":"switch_session","success":true,"data":{{"cancelled":false}}}}\n' "$id"
-      ;;
-    new_session)
-      ACTIVE=sess-new
-      CONTENT=fresh
-      printf '{{"type":"response","id":"%s","command":"new_session","success":true,"data":{{"cancelled":false}}}}\n' "$id"
-      ;;
-    set_session_name)
-      TITLE="Renamed Session"
-      printf '{{"type":"response","id":"%s","command":"set_session_name","success":true}}\n' "$id"
-      ;;
-    get_tree)
-      printf '{{"type":"response","id":"%s","command":"get_tree","success":true,"data":{{"nodes":[{{"id":"n1","parentId":null,"role":"user","preview":"root","timestamp":"10:00","depth":0,"isActiveBranch":true}}]}}}}\n' "$id"
-      ;;
-    get_fork_messages)
-      printf '{{"type":"response","id":"%s","command":"get_fork_messages","success":true,"data":{{"messages":[{{"entryId":"e1","role":"user","preview":"branch here","timestamp":"10:00"}}]}}}}\n' "$id"
-      ;;
-    fork)
-      printf '{{"type":"response","id":"%s","command":"fork","success":true,"data":{{"session":{{"id":"sess-fork","name":"Forked","path":"/tmp/fork.jsonl"}},"messages":[{{"id":"fm1","role":"user","content":"forked msg","timestamp":"10:03"}}]}}}}\n' "$id"
-      ;;
-    clone)
-      printf '{{"type":"response","id":"%s","command":"clone","success":true,"data":{{"session":{{"id":"sess-clone","name":"Cloned","path":"/tmp/clone.jsonl"}},"messages":[{{"id":"cm1","role":"user","content":"cloned msg","timestamp":"10:04"}}]}}}}\n' "$id"
-      ;;
-    export_html)
-      printf '{{"type":"response","id":"%s","command":"export_html","success":true,"data":{{"path":"/tmp/out.html","html":"<html>exported</html>"}}}}\n' "$id"
-      ;;
-    set_model)
-      printf '{{"type":"response","id":"%s","command":"set_model","success":true,"data":{{"provider":"openai-dev","modelId":"gpt-6.1-sol","label":"GPT-6.1 Sol"}}}}\n' "$id"
-      ;;
-    set_thinking_level)
-      printf '{{"type":"response","id":"%s","command":"set_thinking_level","success":true,"data":{{"level":"xhigh"}}}}\n' "$id"
-      ;;
-    prompt)
-      printf '{{"type":"response","id":"%s","command":"prompt","success":true}}\n' "$id"
-      printf '{{"type":"message_start","messageId":"m2","role":"assistant"}}\n'
-      printf '{{"type":"extension_ui_request","id":"dlg-1","method":"confirm","title":"Approve?"}}\n'
-      ;;
-    steer)
-      printf '{{"type":"response","id":"%s","command":"steer","success":true}}\n' "$id"
-      ;;
-    follow_up)
-      printf '{{"type":"response","id":"%s","command":"follow_up","success":true}}\n' "$id"
-      printf '{{"type":"agent_settled","summary":"done"}}\n'
-      ;;
-    clear_queue|abort|abort_retry|compact)
-      printf '{{"type":"response","id":"%s","command":"%s","success":true}}\n' "$id" "$typ"
-      ;;
-    extension_ui_response)
-      ;;
-    *)
-      printf '{{"type":"response","id":"%s","command":"%s","success":true}}\n' "$id" "$typ"
-      ;;
-  esac
-done
-"#,
-            env_dump = env_dump_path.display()
-        );
+        let config = FakePiHarness::new()
+            .preamble(format!(
+                concat!(
+                    r#"printf 'KEY=%s\nMCP=%s\nARGS=%s\n' "$VERITY_DESKTOP_KEY_OPENAI_DEV" "$VERITY_MCP_BIN" "$VERITY_MCP_ARGS" > "{env_dump}""#,
+                    "\nACTIVE=sess-live\nTITLE=\"Live Session\"\nCONTENT=hi",
+                ),
+                env_dump = env_dump_path.display()
+            ))
+            .on(
+                "get_state",
+                r#"printf '{"type":"response","id":"%s","command":"get_state","success":true,"data":{"sessionId":"%s","sessionName":"%s","sessionFile":"/tmp/%s.jsonl","thinkingLevel":"high","model":{"provider":"openai-dev","modelId":"gpt-6.1-sol","label":"GPT-6.1 Sol"}}}\n' "$id" "$ACTIVE" "$TITLE" "$ACTIVE""#,
+            )
+            .on(
+                "get_messages",
+                r#"printf '{"type":"response","id":"%s","command":"get_messages","success":true,"data":{"messages":[{"id":"m1","role":"user","content":"%s","timestamp":"10:00"}]}}\n' "$id" "$CONTENT""#,
+            )
+            .reply(
+                "get_available_models",
+                r#"{"models":[{"provider":"openai-dev","modelId":"gpt-6.1-sol","label":"GPT-6.1 Sol"}]}"#,
+            )
+            .reply(
+                "get_available_thinking_levels",
+                r#"{"levels":["off","low","medium","high"]}"#,
+            )
+            .reply(
+                "get_commands",
+                r#"{"commands":[{"trigger":"/","name":"compact","description":"Compact context"}]}"#,
+            )
+            .on(
+                "switch_session",
+                "ACTIVE=sess-2; CONTENT=switched\nprintf '{\"type\":\"response\",\"id\":\"%s\",\"command\":\"switch_session\",\"success\":true,\"data\":{\"cancelled\":false}}\\n' \"$id\"",
+            )
+            .on(
+                "new_session",
+                "ACTIVE=sess-new; CONTENT=fresh\nprintf '{\"type\":\"response\",\"id\":\"%s\",\"command\":\"new_session\",\"success\":true,\"data\":{\"cancelled\":false}}\\n' \"$id\"",
+            )
+            .on(
+                "set_session_name",
+                "TITLE=\"Renamed Session\"\nprintf '{\"type\":\"response\",\"id\":\"%s\",\"command\":\"set_session_name\",\"success\":true}\\n' \"$id\"",
+            )
+            .reply(
+                "get_tree",
+                r#"{"nodes":[{"id":"n1","parentId":null,"role":"user","preview":"root","timestamp":"10:00","depth":0,"isActiveBranch":true}]}"#,
+            )
+            .reply(
+                "get_fork_messages",
+                r#"{"messages":[{"entryId":"e1","role":"user","preview":"branch here","timestamp":"10:00"}]}"#,
+            )
+            .reply(
+                "fork",
+                r#"{"session":{"id":"sess-fork","name":"Forked","path":"/tmp/fork.jsonl"},"messages":[{"id":"fm1","role":"user","content":"forked msg","timestamp":"10:03"}]}"#,
+            )
+            .reply(
+                "clone",
+                r#"{"session":{"id":"sess-clone","name":"Cloned","path":"/tmp/clone.jsonl"},"messages":[{"id":"cm1","role":"user","content":"cloned msg","timestamp":"10:04"}]}"#,
+            )
+            .reply(
+                "export_html",
+                r#"{"path":"/tmp/out.html","html":"<html>exported</html>"}"#,
+            )
+            .reply(
+                "set_model",
+                r#"{"provider":"openai-dev","modelId":"gpt-6.1-sol","label":"GPT-6.1 Sol"}"#,
+            )
+            .reply("set_thinking_level", r#"{"level":"xhigh"}"#)
+            .on(
+                "prompt",
+                concat!(
+                    r#"printf '{"type":"response","id":"%s","command":"prompt","success":true}\n' "$id""#,
+                    "\n",
+                    r#"printf '{"type":"message_start","messageId":"m2","role":"assistant"}\n'"#,
+                    "\n",
+                    r#"printf '{"type":"extension_ui_request","id":"dlg-1","method":"confirm","title":"Approve?"}\n'"#,
+                ),
+            )
+            .on(
+                "follow_up",
+                concat!(
+                    r#"printf '{"type":"response","id":"%s","command":"follow_up","success":true}\n' "$id""#,
+                    "\n",
+                    r#"printf '{"type":"agent_settled","summary":"done"}\n'"#,
+                ),
+            )
+            .on("extension_ui_response", ":")
+            .build_config(dir.clone());
 
-        let state = PiAppState::with_config(
-            dir.clone(),
-            store_path,
-            mock_sh_config(dir.clone(), &script),
-        );
+        let state = PiAppState::with_config(dir.clone(), store_path, config);
 
         let events: Arc<Mutex<Vec<PiUiEvent>>> = Arc::new(Mutex::new(Vec::new()));
         let (dlg_tx, dlg_rx) = mpsc::channel();
@@ -5941,100 +5879,6 @@ done
     }
 
     #[test]
-    fn degraded_bootstrap_with_empty_provider_store_returns_selectable_catalog_models() {
-        let dir = unique_temp_dir("degraded-empty-providers");
-        let store_path = dir.join("providers.json");
-        let missing_cfg = PiSessionConfig {
-            program: "/nonexistent/verity-missing-pi-binary".to_string(),
-            args: vec![],
-            cwd: dir.clone(),
-            env: Vec::new(),
-            command_timeout: Duration::from_secs(1),
-            no_session: false,
-        };
-        let state = PiAppState::with_config(dir.clone(), store_path, missing_cfg);
-        let sink: EventSink = Arc::new(|_| {});
-
-        let data = state.bootstrap_with_sink(sink).unwrap();
-        assert!(!state.has_live_supervisor());
-        assert!(!data.models.is_empty());
-        assert!(data.models.len() >= 4);
-        assert_ne!(data.selected_model.provider, "default");
-        assert_ne!(data.selected_model.model_id, "default");
-        assert!(data
-            .models
-            .iter()
-            .any(|m| m.provider == "anthropic" && m.model_id == "claude-sonnet-5-5"));
-        assert!(data
-            .models
-            .iter()
-            .any(|m| m.provider == "openai" && m.model_id == "gpt-6.1-sol"));
-
-        state.shutdown();
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn degraded_set_thinking_level_succeeds_and_persists_across_bootstrap() {
-        let dir = unique_temp_dir("degraded-thinking");
-        let store_path = dir.join("providers.json");
-        let missing_cfg = PiSessionConfig {
-            program: "/nonexistent/verity-missing-pi-binary".to_string(),
-            args: vec![],
-            cwd: dir.clone(),
-            env: Vec::new(),
-            command_timeout: Duration::from_secs(1),
-            no_session: false,
-        };
-        let state = PiAppState::with_config(dir.clone(), store_path, missing_cfg);
-        let sink: EventSink = Arc::new(|_| {});
-
-        let updated = state
-            .set_thinking_level_with_sink(Arc::clone(&sink), ThinkingLevel::High)
-            .expect("degraded set_thinking_level should succeed");
-        assert_eq!(updated, ThinkingLevel::High);
-
-        let boot = state.bootstrap_with_sink(sink).unwrap();
-        assert_eq!(boot.thinking_level, ThinkingLevel::High);
-
-        state.shutdown();
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn degraded_set_model_succeeds_and_persists_across_bootstrap() {
-        let dir = unique_temp_dir("degraded-model");
-        let store_path = dir.join("providers.json");
-        let missing_cfg = PiSessionConfig {
-            program: "/nonexistent/verity-missing-pi-binary".to_string(),
-            args: vec![],
-            cwd: dir.clone(),
-            env: Vec::new(),
-            command_timeout: Duration::from_secs(1),
-            no_session: false,
-        };
-        let state = PiAppState::with_config(dir.clone(), store_path, missing_cfg);
-        let sink: EventSink = Arc::new(|_| {});
-
-        let updated = state
-            .set_model_with_sink(
-                Arc::clone(&sink),
-                "openai".to_string(),
-                "gpt-6.1-sol".to_string(),
-            )
-            .expect("degraded set_model should succeed");
-        assert_eq!(updated.provider, "openai");
-        assert_eq!(updated.model_id, "gpt-6.1-sol");
-
-        let boot = state.bootstrap_with_sink(sink).unwrap();
-        assert_eq!(boot.selected_model.provider, "openai");
-        assert_eq!(boot.selected_model.model_id, "gpt-6.1-sol");
-
-        state.shutdown();
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
     fn parses_pi_agent_models_and_merges_deduplicated_sources() {
         let dir = unique_temp_dir("agent-models");
         let models_json = dir.join("models.json");
@@ -6220,29 +6064,6 @@ done
     }
 
     #[test]
-    fn preserves_command_source_and_location_metadata() {
-        let cmds_val = parse_json(
-            r#"{"commands":[{"trigger":"/","name":"review","description":"Code review","source":"skill","location":"/home/user/.pi/skills/review/SKILL.md"},{"trigger":"/","name":"plan","description":"Plan task","source":"prompt","location":"/repo/.pi/prompts/plan.md"},{"trigger":"/","name":"deploy","description":"Deploy ext","source":"extension"}]}"#,
-        )
-        .unwrap();
-
-        let cmds = parse_commands_list(&cmds_val);
-        assert_eq!(cmds.len(), 3);
-        assert_eq!(cmds[0].source.as_deref(), Some("skill"));
-        assert_eq!(
-            cmds[0].location.as_deref(),
-            Some("/home/user/.pi/skills/review/SKILL.md")
-        );
-        assert_eq!(cmds[1].source.as_deref(), Some("prompt"));
-        assert_eq!(
-            cmds[1].location.as_deref(),
-            Some("/repo/.pi/prompts/plan.md")
-        );
-        assert_eq!(cmds[2].source.as_deref(), Some("extension"));
-        assert_eq!(cmds[2].location, None);
-    }
-
-    #[test]
     fn multi_project_add_switch_remove_respawns_pi_in_new_cwd() {
         let root = unique_temp_dir("multi-proj");
         let proj_a = root.join("proj-a");
@@ -6252,30 +6073,18 @@ done
         let store_path = root.join("providers.json");
         let cwd_log = root.join("cwd.log");
 
-        let script = format!(
-            r#"
-(pwd -W 2>/dev/null || pwd) >> "{cwd_log}"
-while IFS= read -r line; do
-  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
-  typ=$(printf '%s\n' "$line" | sed -n 's/.*"type":"\([^"]*\)".*/\1/p')
-  case "$typ" in
-    get_state)
-      printf '{{"type":"response","id":"%s","command":"get_state","success":true,"data":{{"id":"sess-live","name":"Active","path":"/tmp/live.jsonl"}}}}\n' "$id"
-      ;;
-    *)
-      printf '{{"type":"response","id":"%s","command":"%s","success":true}}\n' "$id" "$typ"
-      ;;
-  esac
-done
-"#,
-            cwd_log = cwd_log.display()
-        );
+        let config = FakePiHarness::new()
+            .preamble(format!(
+                r#"(pwd -W 2>/dev/null || pwd) >> "{}""#,
+                cwd_log.display()
+            ))
+            .reply(
+                "get_state",
+                r#"{"id":"sess-live","name":"Active","path":"/tmp/live.jsonl"}"#,
+            )
+            .build_config(proj_a.clone());
 
-        let state = PiAppState::with_config(
-            proj_a.clone(),
-            store_path,
-            mock_sh_config(proj_a.clone(), &script),
-        );
+        let state = PiAppState::with_config(proj_a.clone(), store_path, config);
         let sink: EventSink = Arc::new(|_| {});
 
         let boot_a = state.bootstrap_with_sink(Arc::clone(&sink)).unwrap();
@@ -6335,41 +6144,23 @@ done
         let dir = unique_temp_dir("new-rpcs");
         let store_path = dir.join("providers.json");
 
-        let script = r#"
-while IFS= read -r line; do
-  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
-  typ=$(printf '%s\n' "$line" | sed -n 's/.*"type":"\([^"]*\)".*/\1/p')
-  case "$typ" in
-    get_state)
-      printf '{"type":"response","id":"%s","command":"get_state","success":true,"data":{"id":"s-cur","path":"/tmp/current.jsonl"}}\n' "$id"
-      ;;
-    bash)
-      printf '{"type":"response","id":"%s","command":"bash","success":true,"data":{"output":"hello","exitCode":0}}\n' "$id"
-      ;;
-    get_session_stats)
-      printf '{"type":"response","id":"%s","command":"get_session_stats","success":true,"data":{"totalTokens":1234,"cost":0.02}}\n' "$id"
-      ;;
-    get_last_assistant_text)
-      printf '{"type":"response","id":"%s","command":"get_last_assistant_text","success":true,"data":{"text":"Last reply"}}\n' "$id"
-      ;;
-    cycle_model)
-      printf '{"type":"response","id":"%s","command":"cycle_model","success":true,"data":{"model":{"provider":"anthropic","modelId":"claude-opus-5","label":"Claude Opus 5"}}}\n' "$id"
-      ;;
-    cycle_thinking_level)
-      printf '{"type":"response","id":"%s","command":"cycle_thinking_level","success":true,"data":{"level":"high"}}\n' "$id"
-      ;;
-    get_commands)
-      printf '{"type":"response","id":"%s","command":"get_commands","success":true,"data":{"commands":[{"name":"review","description":"Review code","source":"skill","location":"/skills/review.md"}]}}\n' "$id"
-      ;;
-    *)
-      printf '{"type":"response","id":"%s","command":"%s","success":true}\n' "$id" "$typ"
-      ;;
-  esac
-done
-"#;
+        let config = FakePiHarness::new()
+            .reply("get_state", r#"{"id":"s-cur","path":"/tmp/current.jsonl"}"#)
+            .reply("bash", r#"{"output":"hello","exitCode":0}"#)
+            .reply("get_session_stats", r#"{"totalTokens":1234,"cost":0.02}"#)
+            .reply("get_last_assistant_text", r#"{"text":"Last reply"}"#)
+            .reply(
+                "cycle_model",
+                r#"{"model":{"provider":"anthropic","modelId":"claude-opus-5","label":"Claude Opus 5"}}"#,
+            )
+            .reply("cycle_thinking_level", r#"{"level":"high"}"#)
+            .reply(
+                "get_commands",
+                r#"{"commands":[{"name":"review","description":"Review code","source":"skill","location":"/skills/review.md"}]}"#,
+            )
+            .build_config(dir.clone());
 
-        let state =
-            PiAppState::with_config(dir.clone(), store_path, mock_sh_config(dir.clone(), script));
+        let state = PiAppState::with_config(dir.clone(), store_path, config);
         let sink: EventSink = Arc::new(|_| {});
 
         let bash_res = state
@@ -6444,38 +6235,31 @@ done
             .unwrap();
         store.save_atomic(&store_path).unwrap();
 
-        let script = r#"
-while IFS= read -r line; do
-  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
-  typ=$(printf '%s\n' "$line" | sed -n 's/.*"type":"\([^"]*\)".*/\1/p')
-  case "$typ" in
-    get_available_models)
-      printf '{"type":"response","id":"%s","command":"get_available_models","success":true,"data":{"models":[]}}\n' "$id"
-      ;;
-    cycle_model)
-      printf '{"type":"response","id":"%s","command":"cycle_model","success":true,"data":null}\n' "$id"
-      ;;
-    set_model)
-      model_id=$(printf '%s\n' "$line" | sed -n 's/.*"modelId":"\([^"]*\)".*/\1/p')
-      provider=$(printf '%s\n' "$line" | sed -n 's/.*"provider":"\([^"]*\)".*/\1/p')
-      printf '{"type":"response","id":"%s","command":"set_model","success":true,"data":{"provider":"%s","modelId":"%s","label":"%s"}}\n' "$id" "$provider" "$model_id" "$model_id"
-      ;;
-    cycle_thinking_level)
-      printf '{"type":"response","id":"%s","command":"cycle_thinking_level","success":true,"data":null}\n' "$id"
-      ;;
-    set_thinking_level)
-      lvl=$(printf '%s\n' "$line" | sed -n 's/.*"level":"\([^"]*\)".*/\1/p')
-      printf '{"type":"response","id":"%s","command":"set_thinking_level","success":true,"data":{"level":"%s"}}\n' "$id" "$lvl"
-      ;;
-    *)
-      printf '{"type":"response","id":"%s","command":"%s","success":true}\n' "$id" "$typ"
-      ;;
-  esac
-done
-"#;
+        let config = FakePiHarness::new()
+            .reply("get_available_models", r#"{"models":[]}"#)
+            .reply("cycle_model", "null")
+            .on(
+                "set_model",
+                concat!(
+                    r#"model_id=$(printf '%s\n' "$line" | sed -n 's/.*"modelId":"\([^"]*\)".*/\1/p')"#,
+                    "\n",
+                    r#"provider=$(printf '%s\n' "$line" | sed -n 's/.*"provider":"\([^"]*\)".*/\1/p')"#,
+                    "\n",
+                    r#"printf '{"type":"response","id":"%s","command":"set_model","success":true,"data":{"provider":"%s","modelId":"%s","label":"%s"}}\n' "$id" "$provider" "$model_id" "$model_id""#,
+                ),
+            )
+            .reply("cycle_thinking_level", "null")
+            .on(
+                "set_thinking_level",
+                concat!(
+                    r#"lvl=$(printf '%s\n' "$line" | sed -n 's/.*"level":"\([^"]*\)".*/\1/p')"#,
+                    "\n",
+                    r#"printf '{"type":"response","id":"%s","command":"set_thinking_level","success":true,"data":{"level":"%s"}}\n' "$id" "$lvl""#,
+                ),
+            )
+            .build_config(dir.clone());
 
-        let state =
-            PiAppState::with_config(dir.clone(), store_path, mock_sh_config(dir.clone(), script));
+        let state = PiAppState::with_config(dir.clone(), store_path, config);
         let sink: EventSink = Arc::new(|_| {});
 
         state
@@ -6528,68 +6312,52 @@ done
         fs::write(&code_file, "fn main() { /* v1 */ }\n").unwrap();
 
         let store_path = dir.join("providers.json");
-        let script = r#"
-PROMPTED=0
-FRESH=0
-SESSION=sess-rev
-while IFS= read -r line; do
-  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
-  typ=$(printf '%s\n' "$line" | sed -n 's/.*"type":"\([^"]*\)".*/\1/p')
-  case "$typ" in
-    get_state)
-      printf '{"type":"response","id":"%s","command":"get_state","success":true,"data":{"id":"%s","name":"Rev Session"}}\n' "$id" "$SESSION"
-      ;;
-    get_tree)
-      printf '{"type":"response","id":"%s","command":"get_tree","success":true,"data":{"nodes":[{"id":"u-1","parentId":null,"role":"user","preview":"Refactor main","timestamp":"t1","depth":0,"isActiveBranch":true},{"id":"a-1","parentId":"u-1","role":"assistant","preview":"Done","timestamp":"t2","depth":1,"isActiveBranch":true},{"id":"u-2","parentId":"a-1","role":"user","preview":"Unrecorded turn","timestamp":"t3","depth":2,"isActiveBranch":true}]}}\n' "$id"
-      ;;
-    get_fork_messages)
-      turns=''
-      if [ "$PROMPTED" = 1 ]; then
-        turns='{"entryId":"u-1","role":"user","text":"Refactor main"}'
-      fi
-      if [ "$FRESH" = 1 ]; then
-        turns='{"entryId":"u-2","role":"user","text":"Unrecorded turn"}'
-      fi
-      printf '{"type":"response","id":"%s","command":"get_fork_messages","success":true,"data":{"messages":[%s]}}\n' "$id" "$turns"
-      ;;
-    get_messages)
-      if [ "$FRESH" = 1 ]; then
-        printf '{"type":"response","id":"%s","command":"get_messages","success":true,"data":{"messages":[]}}\n' "$id"
-      else
-        printf '{"type":"response","id":"%s","command":"get_messages","success":true,"data":{"messages":[{"id":"u-1","role":"user","content":"Refactor main","timestamp":"t1"},{"id":"u-2","role":"user","content":"Unrecorded turn","timestamp":"t3"}]}}\n' "$id"
-      fi
-      ;;
-    fork)
-      eid=$(printf '%s\n' "$line" | sed -n 's/.*"entryId":"\([^"]*\)".*/\1/p')
-      if [ "$eid" = "u-1" ] && [ "$FRESH" = 0 ]; then
-        printf '{"type":"response","id":"%s","command":"fork","success":false,"error":"cannot fork first turn"}\n' "$id"
-      else
-        SESSION=sess-forked
-        printf '{"type":"response","id":"%s","command":"fork","success":true,"data":{"id":"sess-forked","name":"Forked","messages":[{"id":"u-1","role":"user","content":"Refactor main","timestamp":"t1"}]}}\n' "$id"
-      fi
-      ;;
-    prompt)
-      PROMPTED=1
-      printf '{"type":"response","id":"%s","command":"prompt","success":true}\n' "$id"
-      printf '{"type":"agent_end"}\n'
-      ;;
-    new_session)
-      FRESH=1
-      SESSION=sess-fresh
-      printf '{"type":"response","id":"%s","command":"new_session","success":true,"data":{"id":"sess-fresh","name":"New session"}}\n' "$id"
-      ;;
-    *)
-      printf '{"type":"response","id":"%s","command":"%s","success":true}\n' "$id" "$typ"
-      ;;
-  esac
-done
-"#;
+        let config = FakePiHarness::new()
+            .preamble("PROMPTED=0\nFRESH=0\nSESSION=sess-rev")
+            .on(
+                "get_state",
+                r#"printf '{"type":"response","id":"%s","command":"get_state","success":true,"data":{"id":"%s","name":"Rev Session"}}\n' "$id" "$SESSION""#,
+            )
+            .reply(
+                "get_tree",
+                r#"{"nodes":[{"id":"u-1","parentId":null,"role":"user","preview":"Refactor main","timestamp":"t1","depth":0,"isActiveBranch":true},{"id":"a-1","parentId":"u-1","role":"assistant","preview":"Done","timestamp":"t2","depth":1,"isActiveBranch":true},{"id":"u-2","parentId":"a-1","role":"user","preview":"Unrecorded turn","timestamp":"t3","depth":2,"isActiveBranch":true}]}"#,
+            )
+            .on(
+                "get_fork_messages",
+                r#"turns=''
+if [ "$PROMPTED" = 1 ]; then turns='{"entryId":"u-1","role":"user","text":"Refactor main"}'; fi
+if [ "$FRESH" = 1 ]; then turns='{"entryId":"u-2","role":"user","text":"Unrecorded turn"}'; fi
+printf '{"type":"response","id":"%s","command":"get_fork_messages","success":true,"data":{"messages":[%s]}}\n' "$id" "$turns""#,
+            )
+            .on(
+                "get_messages",
+                r#"if [ "$FRESH" = 1 ]; then
+  printf '{"type":"response","id":"%s","command":"get_messages","success":true,"data":{"messages":[]}}\n' "$id"
+else
+  printf '{"type":"response","id":"%s","command":"get_messages","success":true,"data":{"messages":[{"id":"u-1","role":"user","content":"Refactor main","timestamp":"t1"},{"id":"u-2","role":"user","content":"Unrecorded turn","timestamp":"t3"}]}}\n' "$id"
+fi"#,
+            )
+            .on(
+                "fork",
+                r#"eid=$(printf '%s\n' "$line" | sed -n 's/.*"entryId":"\([^"]*\)".*/\1/p')
+if [ "$eid" = "u-1" ] && [ "$FRESH" = 0 ]; then
+  printf '{"type":"response","id":"%s","command":"fork","success":false,"error":"cannot fork first turn"}\n' "$id"
+else
+  SESSION=sess-forked
+  printf '{"type":"response","id":"%s","command":"fork","success":true,"data":{"id":"sess-forked","name":"Forked","messages":[{"id":"u-1","role":"user","content":"Refactor main","timestamp":"t1"}]}}\n' "$id"
+fi"#,
+            )
+            .on(
+                "prompt",
+                "PROMPTED=1\nprintf '{\"type\":\"response\",\"id\":\"%s\",\"command\":\"prompt\",\"success\":true}\\n' \"$id\"\nprintf '{\"type\":\"agent_end\"}\\n'",
+            )
+            .on(
+                "new_session",
+                "FRESH=1; SESSION=sess-fresh\nprintf '{\"type\":\"response\",\"id\":\"%s\",\"command\":\"new_session\",\"success\":true,\"data\":{\"id\":\"sess-fresh\",\"name\":\"New session\"}}\\n' \"$id\"",
+            )
+            .build_config(project_dir.clone());
 
-        let state = PiAppState::with_config(
-            project_dir.clone(),
-            store_path,
-            mock_sh_config(project_dir.clone(), script),
-        );
+        let state = PiAppState::with_config(project_dir.clone(), store_path, config);
         let (settled_tx, settled_rx) = mpsc::channel();
         let sink: EventSink = Arc::new(move |ev| {
             if matches!(ev, PiUiEvent::AgentSettled { .. }) {
@@ -6704,59 +6472,34 @@ done
         )
         .unwrap();
 
-        // Mock Pi script tracks current session id/path across switch_session and new_session.
-        let script = format!(
-            r#"
-CUR_ID="sess-a1"
-CUR_PATH="{a1}"
-while IFS= read -r line; do
-  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
-  typ=$(printf '%s\n' "$line" | sed -n 's/.*"type":"\([^"]*\)".*/\1/p')
-  case "$typ" in
-    get_state)
-      printf '{{"type":"response","id":"%s","command":"get_state","success":true,"data":{{"id":"%s","name":"Live","path":"%s","model":{{"provider":"anthropic","modelId":"claude-sonnet-5-5","label":"Claude Sonnet 5.5"}},"thinkingLevel":"medium"}}}}\n' "$id" "$CUR_ID" "$CUR_PATH"
-      ;;
-    get_messages)
-      printf '{{"type":"response","id":"%s","command":"get_messages","success":true,"data":{{"messages":[]}}}}\n' "$id"
-      ;;
-    get_available_models)
-      printf '{{"type":"response","id":"%s","command":"get_available_models","success":true,"data":{{"models":[]}}}}\n' "$id"
-      ;;
-    get_available_thinking_levels)
-      printf '{{"type":"response","id":"%s","command":"get_available_thinking_levels","success":true,"data":{{"levels":["medium"]}}}}\n' "$id"
-      ;;
-    get_commands)
-      printf '{{"type":"response","id":"%s","command":"get_commands","success":true,"data":{{"commands":[]}}}}\n' "$id"
-      ;;
-    switch_session)
-      CUR_PATH=$(printf '%s\n' "$line" | sed -n 's/.*"sessionPath":"\([^"]*\)".*/\1/p')
-      case "$CUR_PATH" in
-        *a2.jsonl) CUR_ID="sess-a2" ;;
-        *b1.jsonl) CUR_ID="sess-b1" ;;
-        *) CUR_ID="sess-switched" ;;
-      esac
-      printf '{{"type":"response","id":"%s","command":"switch_session","success":true,"data":{{"messages":[]}}}}\n' "$id"
-      ;;
-    new_session)
-      CUR_ID="sess-fresh"
-      CUR_PATH=""
-      printf '{{"type":"response","id":"%s","command":"new_session","success":true,"data":{{"id":"sess-fresh","name":"New session"}}}}\n' "$id"
-      ;;
-    *)
-      printf '{{"type":"response","id":"%s","command":"%s","success":true}}\n' "$id" "$typ"
-      ;;
-  esac
-done
-"#,
-            a1 = a1_path.to_string_lossy().replace('\\', "/")
-        );
+        // Mock Pi tracks current session id/path across switch_session and new_session.
+        let config = FakePiHarness::new()
+            .preamble(format!(
+                "CUR_ID=\"sess-a1\"\nCUR_PATH=\"{}\"",
+                a1_path.to_string_lossy().replace('\\', "/")
+            ))
+            .on(
+                "get_state",
+                r#"printf '{"type":"response","id":"%s","command":"get_state","success":true,"data":{"id":"%s","name":"Live","path":"%s","model":{"provider":"anthropic","modelId":"claude-sonnet-5-5","label":"Claude Sonnet 5.5"},"thinkingLevel":"medium"}}\n' "$id" "$CUR_ID" "$CUR_PATH""#,
+            )
+            .reply("get_messages", r#"{"messages":[]}"#)
+            .reply("get_available_models", r#"{"models":[]}"#)
+            .reply("get_available_thinking_levels", r#"{"levels":["medium"]}"#)
+            .reply("get_commands", r#"{"commands":[]}"#)
+            .on(
+                "switch_session",
+                r#"CUR_PATH=$(printf '%s\n' "$line" | sed -n 's/.*"sessionPath":"\([^"]*\)".*/\1/p')
+case "$CUR_PATH" in *a2.jsonl) CUR_ID="sess-a2" ;; *b1.jsonl) CUR_ID="sess-b1" ;; *) CUR_ID="sess-switched" ;; esac
+printf '{"type":"response","id":"%s","command":"switch_session","success":true,"data":{"messages":[]}}\n' "$id""#,
+            )
+            .on(
+                "new_session",
+                "CUR_ID=\"sess-fresh\"; CUR_PATH=\"\"\nprintf '{\"type\":\"response\",\"id\":\"%s\",\"command\":\"new_session\",\"success\":true,\"data\":{\"id\":\"sess-fresh\",\"name\":\"New session\"}}\\n' \"$id\"",
+            )
+            .build_config(canon_a.clone());
 
         let store_path = dir.join("providers.json");
-        let state = PiAppState::with_config(
-            canon_a.clone(),
-            store_path,
-            mock_sh_config(canon_a.clone(), &script),
-        );
+        let state = PiAppState::with_config(canon_a.clone(), store_path, config);
         let sink: EventSink = Arc::new(|_| {});
 
         // Register project B, then switch back to project A as active.
@@ -6848,60 +6591,41 @@ done
 
         // Fake Pi that strictly rejects any synthetic local-*/stream-*/msg-* ID on `fork`,
         // and returns real Pi-shaped `{ text, cancelled }` without `{ session, messages }`.
-        let script = r#"
-FORK_COUNT=0
-while IFS= read -r line; do
-  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
-  typ=$(printf '%s\n' "$line" | sed -n 's/.*"type":"\([^"]*\)".*/\1/p')
-  case "$typ" in
-    get_state)
-      if [ "$FORK_COUNT" -eq 0 ]; then
-        printf '{"type":"response","id":"%s","command":"get_state","success":true,"data":{"id":"sess-live-1","name":"Live Session"}}\n' "$id"
-      else
-        printf '{"type":"response","id":"%s","command":"get_state","success":true,"data":{"id":"sess-forked-%s","name":"Forked Real Session"}}\n' "$id" "$FORK_COUNT"
-      fi
-      ;;
-    get_fork_messages)
-      printf '{"type":"response","id":"%s","command":"get_fork_messages","success":true,"data":{"messages":[{"entryId":"srv-u1","role":"user","preview":"First real prompt","timestamp":"t1"},{"entryId":"srv-u2","role":"user","preview":"Second real prompt","timestamp":"t2"}]}}\n' "$id"
-      ;;
-    get_messages)
-      if [ "$FORK_COUNT" -eq 1 ]; then
-        printf '{"type":"response","id":"%s","command":"get_messages","success":true,"data":{"messages":[{"id":"srv-u1","role":"user","content":"First real prompt","timestamp":"t1"}]}}\n' "$id"
-      else
-        printf '{"type":"response","id":"%s","command":"get_messages","success":true,"data":{"messages":[]}}\n' "$id"
-      fi
-      ;;
-    fork)
-      eid=$(printf '%s\n' "$line" | sed -n 's/.*"entryId":"\([^"]*\)".*/\1/p')
-      case "$eid" in
-        local-*|stream-*|msg-*)
-          printf '{"type":"response","id":"%s","command":"fork","success":false,"error":"Invalid entry ID for forking"}\n' "$id"
-          ;;
-        srv-u2)
-          FORK_COUNT=1
-          printf '{"type":"response","id":"%s","command":"fork","success":true,"data":{"text":"Second real prompt","cancelled":false}}\n' "$id"
-          ;;
-        srv-u1)
-          FORK_COUNT=2
-          printf '{"type":"response","id":"%s","command":"fork","success":true,"data":{"text":"First real prompt","cancelled":false}}\n' "$id"
-          ;;
-        *)
-          printf '{"type":"response","id":"%s","command":"fork","success":false,"error":"Unknown entry ID"}\n' "$id"
-          ;;
-      esac
-      ;;
-    *)
-      printf '{"type":"response","id":"%s","command":"%s","success":true}\n' "$id" "$typ"
-      ;;
-  esac
-done
-"#;
+        let config = FakePiHarness::new()
+            .preamble("FORK_COUNT=0")
+            .on(
+                "get_state",
+                r#"if [ "$FORK_COUNT" -eq 0 ]; then
+  printf '{"type":"response","id":"%s","command":"get_state","success":true,"data":{"id":"sess-live-1","name":"Live Session"}}\n' "$id"
+else
+  printf '{"type":"response","id":"%s","command":"get_state","success":true,"data":{"id":"sess-forked-%s","name":"Forked Real Session"}}\n' "$id" "$FORK_COUNT"
+fi"#,
+            )
+            .reply(
+                "get_fork_messages",
+                r#"{"messages":[{"entryId":"srv-u1","role":"user","preview":"First real prompt","timestamp":"t1"},{"entryId":"srv-u2","role":"user","preview":"Second real prompt","timestamp":"t2"}]}"#,
+            )
+            .on(
+                "get_messages",
+                r#"if [ "$FORK_COUNT" -eq 1 ]; then
+  printf '{"type":"response","id":"%s","command":"get_messages","success":true,"data":{"messages":[{"id":"srv-u1","role":"user","content":"First real prompt","timestamp":"t1"}]}}\n' "$id"
+else
+  printf '{"type":"response","id":"%s","command":"get_messages","success":true,"data":{"messages":[]}}\n' "$id"
+fi"#,
+            )
+            .on(
+                "fork",
+                r#"eid=$(printf '%s\n' "$line" | sed -n 's/.*"entryId":"\([^"]*\)".*/\1/p')
+case "$eid" in
+  local-*|stream-*|msg-*) printf '{"type":"response","id":"%s","command":"fork","success":false,"error":"Invalid entry ID for forking"}\n' "$id" ;;
+  srv-u2) FORK_COUNT=1; printf '{"type":"response","id":"%s","command":"fork","success":true,"data":{"text":"Second real prompt","cancelled":false}}\n' "$id" ;;
+  srv-u1) FORK_COUNT=2; printf '{"type":"response","id":"%s","command":"fork","success":true,"data":{"text":"First real prompt","cancelled":false}}\n' "$id" ;;
+  *) printf '{"type":"response","id":"%s","command":"fork","success":false,"error":"Unknown entry ID"}\n' "$id" ;;
+esac"#,
+            )
+            .build_config(project_dir.clone());
 
-        let state = PiAppState::with_config(
-            project_dir.clone(),
-            store_path,
-            mock_sh_config(project_dir.clone(), script),
-        );
+        let state = PiAppState::with_config(project_dir.clone(), store_path, config);
         let sink: EventSink = Arc::new(|_| {});
 
         // 1. Revert "local-2" resolved via user_turn_index = Some(1) -> forks "srv-u2" directly,
@@ -6981,86 +6705,54 @@ done
         fs::write(&secret_file, "initial-secret\n").unwrap();
 
         let store_path = dir.join("providers.json");
-        let script = r#"
-CUR_ID="sess-root"
-FORK_SEQ=0
-ROOT_TURNS=0
-CHILD_TURNS=0
-CHILD_VISIBLE=0
-while IFS= read -r line; do
-  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
-  typ=$(printf '%s\n' "$line" | sed -n 's/.*"type":"\([^"]*\)".*/\1/p')
-  case "$typ" in
-    get_state)
-      printf '{"type":"response","id":"%s","command":"get_state","success":true,"data":{"id":"%s","name":"Live"}}\n' "$id" "$CUR_ID"
-      ;;
-    get_messages)
-      printf '{"type":"response","id":"%s","command":"get_messages","success":true,"data":{"messages":[]}}\n' "$id"
-      ;;
-    get_available_models)
-      printf '{"type":"response","id":"%s","command":"get_available_models","success":true,"data":{"models":[]}}\n' "$id"
-      ;;
-    get_available_thinking_levels)
-      printf '{"type":"response","id":"%s","command":"get_available_thinking_levels","success":true,"data":{"levels":["medium"]}}\n' "$id"
-      ;;
-    get_commands)
-      printf '{"type":"response","id":"%s","command":"get_commands","success":true,"data":{"commands":[]}}\n' "$id"
-      ;;
-    prompt)
-      if printf '%s' "$line" | grep -q 'FAIL_THIS_PROMPT'; then
-        printf '{"type":"response","id":"%s","command":"prompt","success":false,"error":"prompt rejected"}\n' "$id"
-      else
-        if [ "$CUR_ID" = "sess-root" ]; then
-          ROOT_TURNS=$((ROOT_TURNS + 1))
-        else
-          CHILD_TURNS=$((CHILD_TURNS + 1))
-        fi
-        printf '{"type":"response","id":"%s","command":"prompt","success":true}\n' "$id"
-        printf '{"type":"agent_end","summary":"done"}\n'
-      fi
-      ;;
-    get_fork_messages)
-      turns=''
-      if [ "$ROOT_TURNS" -ge 1 ]; then
-        turns='{"entryId":"u-1","role":"user","preview":"Turn one"}'
-      fi
-      if [ "$CUR_ID" = "sess-root" ] && [ "$ROOT_TURNS" -ge 2 ]; then
-        turns="$turns,{\"entryId\":\"u-2\",\"role\":\"user\",\"preview\":\"Turn two\"}"
-      fi
-      if [ "$CUR_ID" = "sess-fork-1" ] && [ "$CHILD_VISIBLE" = 1 ]; then
-        turns="$turns,{\"entryId\":\"u-child\",\"role\":\"user\",\"preview\":\"Turn one\"}"
-      fi
-      printf '{"type":"response","id":"%s","command":"get_fork_messages","success":true,"data":{"messages":[%s]}}\n' "$id" "$turns"
-      if [ "$CHILD_TURNS" -ge 1 ]; then CHILD_VISIBLE=1; fi
-      ;;
-    fork)
-      eid=$(printf '%s\n' "$line" | sed -n 's/.*"entryId":"\([^"]*\)".*/\1/p')
-      if [ -f ../reject-fork ]; then
-        cat app.rs > ../observed-during-fork
-        if [ -f ../conflict-during-fork ]; then printf 'changed during fork\n' > app.rs; fi
-        printf '{"type":"response","id":"%s","command":"fork","success":false,"error":"Pi rejected fork"}\n' "$id"
-        continue
-      fi
-      FORK_SEQ=$((FORK_SEQ + 1))
-      CUR_ID="sess-fork-$FORK_SEQ"
-      if [ "$eid" = "u-2" ]; then
-        printf '{"type":"response","id":"%s","command":"fork","success":true,"data":{"text":"Turn two","cancelled":false}}\n' "$id"
-      else
-        printf '{"type":"response","id":"%s","command":"fork","success":true,"data":{"text":"Turn one","cancelled":false}}\n' "$id"
-      fi
-      ;;
-    *)
-      printf '{"type":"response","id":"%s","command":"%s","success":true}\n' "$id" "$typ"
-      ;;
-  esac
-done
-"#;
+        let config = FakePiHarness::new()
+            .preamble("CUR_ID=\"sess-root\"\nFORK_SEQ=0\nROOT_TURNS=0\nCHILD_TURNS=0\nCHILD_VISIBLE=0")
+            .on(
+                "get_state",
+                r#"printf '{"type":"response","id":"%s","command":"get_state","success":true,"data":{"id":"%s","name":"Live"}}\n' "$id" "$CUR_ID""#,
+            )
+            .reply("get_messages", r#"{"messages":[]}"#)
+            .reply("get_available_models", r#"{"models":[]}"#)
+            .reply("get_available_thinking_levels", r#"{"levels":["medium"]}"#)
+            .reply("get_commands", r#"{"commands":[]}"#)
+            .on(
+                "prompt",
+                r#"if printf '%s' "$line" | grep -q 'FAIL_THIS_PROMPT'; then
+  printf '{"type":"response","id":"%s","command":"prompt","success":false,"error":"prompt rejected"}\n' "$id"
+else
+  if [ "$CUR_ID" = "sess-root" ]; then ROOT_TURNS=$((ROOT_TURNS + 1)); else CHILD_TURNS=$((CHILD_TURNS + 1)); fi
+  printf '{"type":"response","id":"%s","command":"prompt","success":true}\n' "$id"
+  printf '{"type":"agent_end","summary":"done"}\n'
+fi"#,
+            )
+            .on(
+                "get_fork_messages",
+                r#"turns=''
+if [ "$ROOT_TURNS" -ge 1 ]; then turns='{"entryId":"u-1","role":"user","preview":"Turn one"}'; fi
+if [ "$CUR_ID" = "sess-root" ] && [ "$ROOT_TURNS" -ge 2 ]; then turns="$turns,{\"entryId\":\"u-2\",\"role\":\"user\",\"preview\":\"Turn two\"}"; fi
+if [ "$CUR_ID" = "sess-fork-1" ] && [ "$CHILD_VISIBLE" = 1 ]; then turns="$turns,{\"entryId\":\"u-child\",\"role\":\"user\",\"preview\":\"Turn one\"}"; fi
+printf '{"type":"response","id":"%s","command":"get_fork_messages","success":true,"data":{"messages":[%s]}}\n' "$id" "$turns"
+if [ "$CHILD_TURNS" -ge 1 ]; then CHILD_VISIBLE=1; fi"#,
+            )
+            .on(
+                "fork",
+                r#"eid=$(printf '%s\n' "$line" | sed -n 's/.*"entryId":"\([^"]*\)".*/\1/p')
+if [ -f ../reject-fork ]; then
+  cat app.rs > ../observed-during-fork
+  if [ -f ../conflict-during-fork ]; then printf 'changed during fork\n' > app.rs; fi
+  printf '{"type":"response","id":"%s","command":"fork","success":false,"error":"Pi rejected fork"}\n' "$id"
+  continue
+fi
+FORK_SEQ=$((FORK_SEQ + 1)); CUR_ID="sess-fork-$FORK_SEQ"
+if [ "$eid" = "u-2" ]; then
+  printf '{"type":"response","id":"%s","command":"fork","success":true,"data":{"text":"Turn two","cancelled":false}}\n' "$id"
+else
+  printf '{"type":"response","id":"%s","command":"fork","success":true,"data":{"text":"Turn one","cancelled":false}}\n' "$id"
+fi"#,
+            )
+            .build_config(project_dir.clone());
 
-        let state = PiAppState::with_config(
-            project_dir.clone(),
-            store_path,
-            mock_sh_config(project_dir.clone(), script),
-        );
+        let state = PiAppState::with_config(project_dir.clone(), store_path, config);
         let (settled_tx, settled_rx) = mpsc::channel();
         let sink: EventSink = Arc::new(move |ev| {
             if matches!(ev, PiUiEvent::AgentSettled { .. }) {
@@ -7250,64 +6942,14 @@ done
     }
 
     #[test]
-    fn parse_history_tree_flattens_nested_pi_tree_entries() {
-        let nested = parse_json(
-            r#"{
-                "tree": [
-                    {
-                        "entry": {
-                            "id": "e1",
-                            "parentId": null,
-                            "type": "message",
-                            "timestamp": "2026-11-24T10:00:00Z",
-                            "message": { "role": "user", "content": "Hello" }
-                        },
-                        "children": [
-                            {
-                                "entry": {
-                                    "id": "e2",
-                                    "parentId": "e1",
-                                    "type": "message",
-                                    "timestamp": "2026-11-24T10:00:05Z",
-                                    "message": { "role": "assistant", "content": [{ "type": "text", "text": "Hi there" }] }
-                                },
-                                "children": []
-                            }
-                        ]
-                    }
-                ]
-            }"#,
-        )
-        .unwrap();
-
-        let nodes = parse_history_tree(&nested);
-        assert_eq!(nodes.len(), 2);
-        assert_eq!(nodes[0].id, "e1");
-        assert_eq!(nodes[0].parent_id, None);
-        assert_eq!(nodes[0].role, "user");
-        assert_eq!(nodes[0].preview, "Hello");
-        assert_eq!(nodes[0].depth, 0);
-
-        assert_eq!(nodes[1].id, "e2");
-        assert_eq!(nodes[1].parent_id.as_deref(), Some("e1"));
-        assert_eq!(nodes[1].role, "assistant");
-        assert_eq!(nodes[1].preview, "Hi there");
-        assert_eq!(nodes[1].depth, 1);
-    }
-
-    #[test]
     fn redo_revert_rejects_while_supervisor_is_streaming() {
         let dir = unique_temp_dir("redo-revert-streaming");
         let store_path = dir.join("providers.json");
-        let script = r#"
-while IFS= read -r line; do
-  id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
-  typ=$(printf '%s' "$line" | sed -n 's/.*"type":"\([^"]*\)".*/\1/p')
-  printf '{"type":"response","id":"%s","command":"%s","success":true}\n' "$id" "$typ"
-done
-"#;
-        let state =
-            PiAppState::with_config(dir.clone(), store_path, mock_sh_config(dir.clone(), script));
+        let state = PiAppState::with_config(
+            dir.clone(),
+            store_path,
+            FakePiHarness::new().build_config(dir.clone()),
+        );
         let sink: EventSink = Arc::new(|_| {});
         let sup = state.ensure_supervisor_with_sink(sink).unwrap();
         sup.rpc(PiRpcCommand::Prompt {
@@ -7401,39 +7043,19 @@ done
 
         let store_path = dir.join("providers.json");
         let victim_escaped = victim_file.to_string_lossy().replace('\\', "/");
-        let script = format!(
-            r#"
-cur_id="victim-sess"
-cur_file="{victim}"
-while IFS= read -r line; do
-  id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
-  typ=$(printf '%s' "$line" | sed -n 's/.*"type":"\([^"]*\)".*/\1/p')
-  case "$typ" in
-    get_state)
-      printf '{{"type":"response","id":"%s","command":"get_state","success":true,"data":{{"sessionId":"%s","sessionFile":"%s","sessionName":"Test"}}}}
-' "$id" "$cur_id" "$cur_file"
-      ;;
-    new_session)
-      cur_id="fresh-sess"
-      cur_file=""
-      printf '{{"type":"response","id":"%s","command":"new_session","success":true,"data":{{"cancelled":false}}}}
-' "$id"
-      ;;
-    *)
-      printf '{{"type":"response","id":"%s","command":"%s","success":true,"data":{{}}}}
-' "$id" "$typ"
-      ;;
-  esac
-done
-"#,
-            victim = victim_escaped
-        );
+        let config = FakePiHarness::new()
+            .preamble(format!("cur_id=\"victim-sess\"\ncur_file=\"{victim_escaped}\""))
+            .on(
+                "get_state",
+                r#"printf '{"type":"response","id":"%s","command":"get_state","success":true,"data":{"sessionId":"%s","sessionFile":"%s","sessionName":"Test"}}\n' "$id" "$cur_id" "$cur_file""#,
+            )
+            .on(
+                "new_session",
+                "cur_id=\"fresh-sess\"; cur_file=\"\"\nprintf '{\"type\":\"response\",\"id\":\"%s\",\"command\":\"new_session\",\"success\":true,\"data\":{\"cancelled\":false}}\\n' \"$id\"",
+            )
+            .build_config(registered_proj.clone());
 
-        let state = PiAppState::with_config(
-            registered_proj.clone(),
-            store_path,
-            mock_sh_config(registered_proj.clone(), &script),
-        );
+        let state = PiAppState::with_config(registered_proj.clone(), store_path, config);
         let sink: EventSink = Arc::new(|_| {});
         let err = state
             .delete_session_with_sink(sink, "victim-sess".to_string())
@@ -7462,18 +7084,9 @@ done
                 r#"printf '%s\n' "$VERITY_DESKTOP_PROVIDERS" >> "{}""#,
                 providers_dump.display()
             ))
-            .on(
-                "get_state",
-                r#"printf '{"type":"response","id":"%s","command":"get_state","success":true,"data":{"sessionId":"s-1","sessionName":"Main"}}\n' "$id""#,
-            )
-            .on(
-                "get_messages",
-                r#"printf '{"type":"response","id":"%s","command":"get_messages","success":true,"data":{"messages":[]}}\n' "$id""#,
-            )
-            .on(
-                "get_session_stats",
-                r#"printf '{"type":"response","id":"%s","command":"get_session_stats","success":true,"data":{"ok":true}}\n' "$id""#,
-            )
+            .reply("get_state", r#"{"sessionId":"s-1","sessionName":"Main"}"#)
+            .reply("get_messages", r#"{"messages":[]}"#)
+            .reply("get_session_stats", r#"{"ok":true}"#)
             .build_config(dir.clone());
 
         let state = PiAppState::with_config(dir.clone(), store_path.clone(), config);
@@ -7534,14 +7147,8 @@ done
         let store_path = dir.join("providers.json");
 
         let config = FakePiHarness::new()
-            .on(
-                "get_state",
-                r#"printf '{"type":"response","id":"%s","command":"get_state","success":true,"data":{"sessionId":"s-dlg","sessionName":"Dlg"}}\n' "$id""#,
-            )
-            .on(
-                "get_messages",
-                r#"printf '{"type":"response","id":"%s","command":"get_messages","success":true,"data":{"messages":[]}}\n' "$id""#,
-            )
+            .reply("get_state", r#"{"sessionId":"s-dlg","sessionName":"Dlg"}"#)
+            .reply("get_messages", r#"{"messages":[]}"#)
             .on(
                 "get_session_stats",
                 r#"printf '{"type":"extension_ui_request","id":"dlg-drain","method":"confirm","title":"Cancel?"}\n'
@@ -7611,14 +7218,11 @@ done
         );
 
         let config = FakePiHarness::new()
-            .on(
+            .reply(
                 "get_state",
-                r#"printf '{"type":"response","id":"%s","command":"get_state","success":true,"data":{"sessionId":"s-snap","sessionName":"Snap"}}\n' "$id""#,
+                r#"{"sessionId":"s-snap","sessionName":"Snap"}"#,
             )
-            .on(
-                "prompt",
-                r#"printf '{"type":"response","id":"%s","command":"prompt","success":true,"data":{}}\n' "$id""#,
-            )
+            .reply("prompt", "{}")
             .build_config(proj.clone());
 
         let state = PiAppState::with_config(proj.clone(), store_path, config);

@@ -511,6 +511,27 @@ pub(crate) fn output(
     })
 }
 
+pub(crate) fn output_with_stdin(
+    command: &mut Command,
+    stdin_data: Vec<u8>,
+    deadline: &Deadline,
+    cancelled: &AtomicBool,
+) -> Result<Output, String> {
+    let (status, stdout, stderr) = run_with_stdin(
+        command,
+        Some(stdin_data),
+        deadline,
+        cancelled,
+        Vec::new(),
+        Vec::new(),
+    )?;
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
 fn drain<W: Write + Send + 'static>(
     mut pipe: impl Read + Send + 'static,
     mut output: W,
@@ -528,20 +549,46 @@ fn run<W: Write + Send + 'static>(
     stdout: W,
     stderr: W,
 ) -> Result<(ExitStatus, W, W), String> {
+    run_with_stdin(command, None, deadline, cancelled, stdout, stderr)
+}
+
+fn run_with_stdin<W: Write + Send + 'static>(
+    command: &mut Command,
+    stdin_data: Option<Vec<u8>>,
+    deadline: &Deadline,
+    cancelled: &AtomicBool,
+    stdout: W,
+    stderr: W,
+) -> Result<(ExitStatus, W, W), String> {
     deadline.remaining(cancelled)?;
     command
-        .stdin(Stdio::null())
+        .stdin(if stdin_data.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let mut tree = ProcessTree::spawn(command).map_err(|e| format!("unavailable: {e}"))?;
+    let writer = stdin_data.map(|data| {
+        let mut stdin = tree.child().stdin.take().expect("piped stdin");
+        thread::Builder::new().spawn(move || {
+            let _ = stdin.write_all(&data);
+        })
+    });
     let stdout = drain(tree.child().stdout.take().expect("piped stdout"), stdout);
     let stderr = drain(tree.child().stderr.take().expect("piped stderr"), stderr);
-    let status = match (&stdout, &stderr) {
-        (Err(error), _) | (_, Err(error)) => Err(error.to_string()),
+    let status = match (&writer, &stdout, &stderr) {
+        (Some(Err(error)), _, _) | (_, Err(error), _) | (_, _, Err(error)) => {
+            Err(error.to_string())
+        }
         _ => tree.wait(deadline, cancelled),
     };
     let until = cleanup_deadline();
     let stopped = tree.stop(until);
+    if let Some(Ok(handle)) = writer {
+        let _ = join_until(handle, until);
+    }
     let stdout = stdout
         .and_then(|handle| join_until(handle, until))
         .and_then(|result| result);

@@ -3,7 +3,6 @@ import {
   AlertIcon,
   CloseIcon,
   InfoIcon,
-  SparklesIcon,
   XCircleIcon,
 } from "./Icons";
 import "./ExtensionToastLayer.css";
@@ -13,7 +12,6 @@ export type { ExtensionToastItem };
 export interface ExtensionToastLayerProps {
   toasts: readonly ExtensionToastItem[];
   onDismissToast: (id: string) => void;
-  widgets?: Readonly<Record<string, readonly string[]>>;
 }
 
 function ToastLevelIcon({ level }: { readonly level: ExtensionToastItem["notifyType"] }) {
@@ -34,68 +32,37 @@ function ToastLevelIcon({ level }: { readonly level: ExtensionToastItem["notifyT
 export function ExtensionToastLayer({
   toasts,
   onDismissToast,
-  widgets = {},
 }: ExtensionToastLayerProps) {
-  const widgetEntries = Object.entries(widgets);
-
-  if (toasts.length === 0 && widgetEntries.length === 0) {
+  if (toasts.length === 0) {
     return null;
   }
 
   return (
-    <>
-      {widgetEntries.length > 0 && (
-        <aside className="etl-widget-stack" aria-label="Extension widgets">
-          {widgetEntries.map(([widgetKey, lines]) => (
-            <section key={widgetKey} className="etl-widget-card" aria-label={widgetKey}>
-              <div className="etl-widget-header">
-                <SparklesIcon size={13} />
-                <span className="etl-widget-key" title={widgetKey}>
-                  {widgetKey}
-                </span>
-              </div>
-              {lines.length > 0 && (
-                <div className="etl-widget-lines">
-                  {lines.map((line, index) => (
-                    <p key={`${widgetKey}-${index}`} className="etl-widget-line">
-                      {line}
-                    </p>
-                  ))}
-                </div>
-              )}
-            </section>
-          ))}
-        </aside>
-      )}
-
-      {toasts.length > 0 && (
+    <div
+      className="etl-toast-stack"
+      aria-live="polite"
+      aria-relevant="additions removals"
+    >
+      {toasts.map((toast) => (
         <div
-          className="etl-toast-stack"
-          aria-live="polite"
-          aria-relevant="additions removals"
+          key={toast.id}
+          className={`etl-toast etl-toast--${toast.notifyType}`}
+          role={toast.notifyType === "error" ? "alert" : "status"}
         >
-          {toasts.map((toast) => (
-            <div
-              key={toast.id}
-              className={`etl-toast etl-toast--${toast.notifyType}`}
-              role={toast.notifyType === "error" ? "alert" : "status"}
-            >
-              <div className="etl-toast-body">
-                <ToastLevelIcon level={toast.notifyType} />
-                <span className="etl-toast-message">{toast.message}</span>
-              </div>
-              <button
-                type="button"
-                className="etl-toast-dismiss"
-                aria-label="Dismiss notification"
-                onClick={() => onDismissToast(toast.id)}
-              >
-                <CloseIcon size={14} />
-              </button>
-            </div>
-          ))}
+          <div className="etl-toast-body">
+            <ToastLevelIcon level={toast.notifyType} />
+            <span className="etl-toast-message">{toast.message}</span>
+          </div>
+          <button
+            type="button"
+            className="etl-toast-dismiss"
+            aria-label="Dismiss notification"
+            onClick={() => onDismissToast(toast.id)}
+          >
+            <CloseIcon size={14} />
+          </button>
         </div>
-      )}
-    </>
+      ))}
+    </div>
   );
 }

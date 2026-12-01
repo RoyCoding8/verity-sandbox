@@ -7,8 +7,8 @@ use std::process::Command;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 use verity_core::check_policy::{
-    accept_counts, baseline_file, relevant_config, tlc_distinct_states, tlc_help_version,
-    validate_tlc_obligations, validate_verus_typed,
+    accept_counts, baseline_file, relevant_config, runner_config, tlc_distinct_states,
+    tlc_help_version, validate_tlc_obligations, validate_verus_typed,
 };
 pub use verity_core::check_policy::{
     parse_libtest, validate_lean_axioms, validate_tlc, validate_verus,
@@ -16,7 +16,8 @@ pub use verity_core::check_policy::{
 use verity_core::delegation::*;
 use verity_core::hygiene::{
     extract_rust_include_paths, hygiene_lint_lean, hygiene_lint_rust, hygiene_lint_tlc,
-    hygiene_lint_verus, rust_tokens_from_stripped, strip_rust_source,
+    hygiene_lint_verus, is_ident_byte, parse_rust_string_literal, rust_tokens_from_stripped,
+    skip_rust_literal, skip_ws, starts_with_ident, strip_rust_source,
     validate_lean_elaboration_boundary,
 };
 use verity_core::{CommitOid, RelPath, VerdictStatus};
@@ -132,8 +133,11 @@ pub fn freeze_baseline(
                 frozen.insert(path.clone(), oid.clone());
                 continue;
             }
-            // Do not freeze production modules under src/ when a Cargo task specifies "lib" unit tests.
-            if has_cargo_lib && verity_core::scope::within_str(local, "src") {
+            // Do not freeze Rust lib sources under src/ when a Cargo check in this project specifies "lib" unit tests.
+            if has_cargo_lib
+                && verity_core::scope::within_str(local, "src")
+                && local.ends_with(".rs")
+            {
                 continue;
             }
             if baseline_file(local, "") {
@@ -155,7 +159,290 @@ pub fn freeze_baseline(
             }
         }
     }
+    let project_prefixes: Vec<String> = checks
+        .iter()
+        .map(|check| check.project_dir.trim_end_matches('/'))
+        .filter(|project| *project != ".")
+        .map(|project| format!("{project}/"))
+        .collect();
+    let seeds: Vec<String> = frozen.keys().cloned().collect();
+    freeze_external_test_deps(repo, &blobs, &project_prefixes, seeds, &mut frozen)?;
     Ok(frozen)
+}
+
+fn is_under_src(path: &str, project_prefixes: &[String]) -> bool {
+    verity_core::scope::within_str(path, "src")
+        || project_prefixes.iter().any(|prefix| {
+            path.strip_prefix(prefix)
+                .is_some_and(|local| verity_core::scope::within_str(local, "src"))
+        })
+}
+
+fn is_scannable_test_source(path: &str, project_prefixes: &[String]) -> bool {
+    !is_under_src(path, project_prefixes)
+        && !runner_config(path)
+        && matches!(
+            Path::new(path).extension().and_then(|e| e.to_str()),
+            Some("rs" | "py" | "js" | "mjs" | "cjs" | "ts" | "mts")
+        )
+}
+
+fn resolve_rel_path(base_file: &str, rel: &str) -> Option<String> {
+    if rel.is_empty() || rel.starts_with('/') {
+        return None;
+    }
+    let mut parts: Vec<&str> = base_file
+        .rsplit_once('/')
+        .map(|(dir, _)| dir.split('/').filter(|s| !s.is_empty()).collect())
+        .unwrap_or_default();
+    for seg in rel.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            other => parts.push(other),
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join("/"))
+}
+
+fn extract_rust_deps(file_path: &str, source: &str) -> Vec<String> {
+    let stripped = strip_rust_source(source, false);
+    let bytes = stripped.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if let Some(next) = skip_rust_literal(bytes, i) {
+            i = next;
+            continue;
+        }
+        if bytes[i] == b'#' {
+            let mut j = skip_ws(bytes, i + 1);
+            if bytes.get(j) == Some(&b'[') {
+                j = skip_ws(bytes, j + 1);
+                if starts_with_ident(bytes, j, b"path") {
+                    j = skip_ws(bytes, j + 4);
+                    if bytes.get(j) == Some(&b'=') {
+                        j = skip_ws(bytes, j + 1);
+                        if let Some((rel, next)) = parse_rust_string_literal(&stripped, j) {
+                            if let Some(p) = resolve_rel_path(file_path, &rel) {
+                                out.push(p);
+                            }
+                            i = next;
+                            continue;
+                        }
+                    }
+                }
+            }
+        } else if let Some(kw_len) = [b"include_bytes".as_slice(), b"include_str", b"include"]
+            .into_iter()
+            .find(|kw| starts_with_ident(bytes, i, kw))
+            .map(<[u8]>::len)
+        {
+            let mut j = skip_ws(bytes, i + kw_len);
+            if bytes.get(j) == Some(&b'!') {
+                j = skip_ws(bytes, j + 1);
+                if matches!(bytes.get(j), Some(b'(' | b'[' | b'{')) {
+                    j = skip_ws(bytes, j + 1);
+                    if let Some((rel, next)) = parse_rust_string_literal(&stripped, j) {
+                        if let Some(p) = resolve_rel_path(file_path, &rel) {
+                            out.push(p);
+                        }
+                        i = next;
+                        continue;
+                    }
+                }
+            }
+        } else if starts_with_ident(bytes, i, b"mod") {
+            let j = skip_ws(bytes, i + 3);
+            let mut end = j;
+            while end < bytes.len() && is_ident_byte(bytes[end]) {
+                end += 1;
+            }
+            let after = skip_ws(bytes, end);
+            if end > j && bytes.get(after) == Some(&b';') {
+                let ident = &stripped[j..end];
+                for rel in [format!("{ident}.rs"), format!("{ident}/mod.rs")] {
+                    if let Some(p) = resolve_rel_path(file_path, &rel) {
+                        out.push(p);
+                    }
+                }
+                i = after + 1;
+                continue;
+            }
+        }
+        i += stripped[i..].chars().next().map_or(1, char::len_utf8);
+    }
+    out
+}
+
+fn extract_python_deps(file_path: &str, source: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in source.lines() {
+        let line = line.split('#').next().unwrap_or("").trim();
+        let Some(rest) = line.strip_prefix("from ") else {
+            continue;
+        };
+        let rest = rest.trim_start();
+        let dots = rest.bytes().take_while(|&b| b == b'.').count();
+        if dots == 0 {
+            continue;
+        }
+        let after = &rest[dots..];
+        let Some((mod_part, imported)) = after
+            .split_once(" import ")
+            .or_else(|| after.strip_prefix("import ").map(|imp| ("", imp)))
+        else {
+            continue;
+        };
+        let mod_part = mod_part.trim();
+        if !mod_part.is_empty()
+            && !mod_part
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.')
+        {
+            continue;
+        }
+        let up = "../".repeat(dots - 1);
+        let rel_mod = mod_part.replace('.', "/");
+        if !rel_mod.is_empty() {
+            for suffix in [".py", "/__init__.py"] {
+                if let Some(p) = resolve_rel_path(file_path, &format!("{up}{rel_mod}{suffix}")) {
+                    out.push(p);
+                }
+            }
+        }
+        for item in imported.trim_matches(|c| c == '(' || c == ')').split(',') {
+            if let Some(name) = item.split_whitespace().next() {
+                if !name.is_empty() && name.bytes().all(is_ident_byte) {
+                    let sub = if rel_mod.is_empty() {
+                        format!("{up}{name}")
+                    } else {
+                        format!("{up}{rel_mod}/{name}")
+                    };
+                    for suffix in [".py", "/__init__.py"] {
+                        if let Some(p) = resolve_rel_path(file_path, &format!("{sub}{suffix}")) {
+                            out.push(p);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn extract_js_deps(file_path: &str, source: &str) -> Vec<String> {
+    const EXTS: &[&str] = &[
+        "",
+        ".js",
+        ".mjs",
+        ".cjs",
+        ".ts",
+        ".mts",
+        "/index.js",
+        "/index.mjs",
+        "/index.cjs",
+        "/index.ts",
+        "/index.mts",
+    ];
+    let mut out = Vec::new();
+    for line in source.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("//") || trimmed.starts_with('*') {
+            continue;
+        }
+        let bytes = trimmed.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            let kw = if starts_with_ident(bytes, i, b"from") {
+                Some((4, false))
+            } else if starts_with_ident(bytes, i, b"import") {
+                Some((6, true))
+            } else if starts_with_ident(bytes, i, b"require") {
+                Some((7, true))
+            } else {
+                None
+            };
+            if let Some((len, allow_paren)) = kw {
+                let mut j = skip_ws(bytes, i + len);
+                if allow_paren && bytes.get(j) == Some(&b'(') {
+                    j = skip_ws(bytes, j + 1);
+                }
+                if let Some(&quote @ (b'\'' | b'"')) = bytes.get(j) {
+                    let start = j + 1;
+                    if let Some(rel_end) = bytes[start..].iter().position(|&b| b == quote) {
+                        let spec = &trimmed[start..start + rel_end];
+                        if spec.starts_with("./") || spec.starts_with("../") {
+                            if let Some(base) = resolve_rel_path(file_path, spec) {
+                                for ext in EXTS {
+                                    out.push(format!("{base}{ext}"));
+                                }
+                            }
+                        }
+                        i = start + rel_end + 1;
+                        continue;
+                    }
+                }
+            }
+            i += 1;
+        }
+    }
+    out
+}
+
+fn freeze_external_test_deps(
+    repo: &Path,
+    blobs: &BTreeMap<String, String>,
+    project_prefixes: &[String],
+    seeds: Vec<String>,
+    frozen: &mut BTreeMap<String, String>,
+) -> Result<(), String> {
+    let mut visited = BTreeSet::new();
+    let mut queue: Vec<String> = seeds
+        .into_iter()
+        .filter(|path| is_scannable_test_source(path, project_prefixes))
+        .collect();
+    while !queue.is_empty() {
+        let mut wave: Vec<(String, &str)> = Vec::new();
+        for path in std::mem::take(&mut queue) {
+            if visited.insert(path.clone()) {
+                if let Some(oid) = blobs.get(&path) {
+                    wave.push((path, oid.as_str()));
+                }
+            }
+        }
+        if wave.is_empty() {
+            break;
+        }
+        let oids: Vec<&str> = wave.iter().map(|(_, oid)| *oid).collect();
+        let contents = crate::git::cat_file_batch(repo, &oids).map_err(|e| e.to_string())?;
+        for (path, oid) in wave {
+            let Some(bytes) = contents.get(oid) else {
+                continue;
+            };
+            let source = String::from_utf8_lossy(bytes);
+            let deps = match Path::new(&path).extension().and_then(|e| e.to_str()) {
+                Some("rs") => extract_rust_deps(&path, &source),
+                Some("py") => extract_python_deps(&path, &source),
+                Some("js" | "mjs" | "cjs" | "ts" | "mts") => extract_js_deps(&path, &source),
+                _ => continue,
+            };
+            for dep in deps {
+                if is_under_src(&dep, project_prefixes) {
+                    continue;
+                }
+                if let Some(dep_oid) = blobs.get(&dep) {
+                    frozen.insert(dep.clone(), dep_oid.clone());
+                    if !visited.contains(&dep) && is_scannable_test_source(&dep, project_prefixes) {
+                        queue.push(dep);
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn freeze_cargo_targets(
@@ -176,12 +463,21 @@ pub(crate) fn freeze_cargo_targets(
         return Ok(());
     }
     let blobs = tracked_blobs(repo, base)?;
+    let mut seeds = Vec::new();
     for path in external {
         let oid = blobs
             .get(path.as_str())
             .ok_or_else(|| format!("baseline test input is not a tracked file: {path}"))?;
         frozen.insert(path.clone(), oid.clone());
+        seeds.push(path.clone());
     }
+    let project = check.project_dir.trim_end_matches('/');
+    let prefixes = if project == "." {
+        vec![]
+    } else {
+        vec![format!("{project}/")]
+    };
+    freeze_external_test_deps(repo, &blobs, &prefixes, seeds, frozen)?;
     Ok(())
 }
 
@@ -1866,7 +2162,7 @@ mod tests {
 
         let mut output = Capture {
             status: std::process::ExitStatus::from_raw(0),
-            stdout: "Model checking completed. No error has been found.\n2 distinct states found"
+            stdout: "Model checking completed. No error has been found.\n4 states generated, 2 distinct states found"
                 .into(),
             stderr: String::new(),
         };
