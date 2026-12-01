@@ -2,7 +2,7 @@ mod common;
 
 use common::{init_git_repo, TempDir};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use verity_core::{CheckerVerdict, CommitOid, RelPath, TaskId, VerdictStatus, VerifierKind};
 use verity_runtime::git::{
     commit_tree, commit_worktree_changes, create_worktree, read_ref, remove_worktree, run_git,
@@ -14,15 +14,86 @@ use verity_runtime::orchestrator::{
     OrchestratorError, PersistedHandoff,
 };
 
-fn init_demo_repo(dir: &Path) {
-    init_git_repo(
-        dir,
-        &[
-            ("src/lib.rs", "pub fn base() -> u32 { 0 }\n"),
-            ("Cargo.toml", "[package]\nname = \"demo\"\n"),
-        ],
-        "initial",
-    );
+struct DemoRepo {
+    dir: TempDir,
+    base: CommitOid,
+}
+
+impl DemoRepo {
+    fn new(prefix: &str) -> Self {
+        let dir = TempDir::new(prefix);
+        init_git_repo(
+            dir.path(),
+            &[
+                ("src/lib.rs", "pub fn base() -> u32 { 0 }\n"),
+                ("Cargo.toml", "[package]\nname = \"demo\"\n"),
+            ],
+            "initial",
+        );
+        let base = read_ref(dir.path(), "refs/heads/main").unwrap().unwrap();
+        Self { dir, base }
+    }
+
+    fn path(&self) -> &Path {
+        self.dir.path()
+    }
+
+    fn commit_candidate(&self, task_id: &TaskId, rel_path: &str, source: &str) -> CommitOid {
+        let worktree = worktree_path_for(self.path(), task_id);
+        create_worktree(self.path(), &worktree, task_id, &self.base).unwrap();
+        fs::write(worktree.join(rel_path), source).unwrap();
+        let candidate = commit_worktree_changes(&worktree, "candidate").unwrap();
+        remove_worktree(self.path(), &worktree).unwrap();
+        candidate
+    }
+
+    fn handoff(
+        &self,
+        task_id: &TaskId,
+        candidate: CommitOid,
+        rel_path: &str,
+        source: &str,
+        status: VerdictStatus,
+    ) -> (PersistedHandoff, PathBuf) {
+        let verifier = VerifierKind::RustKani;
+        let handoff = build_spec_handoff(
+            candidate,
+            &[(RelPath::parse(rel_path).unwrap(), source.to_string())],
+            verifier,
+            CheckerVerdict {
+                status,
+                reason: "fixture verdict".to_string(),
+                checks_passed: usize::from(status == VerdictStatus::Pass),
+                probes_satisfied: 0,
+            },
+            None,
+        );
+        let path = handoff_path_for(self.path(), task_id);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let persisted = PersistedHandoff {
+            task_id: task_id.clone(),
+            base_commit: self.base.clone(),
+            verifier,
+            handoff,
+        };
+        (persisted, path)
+    }
+
+    fn assert_corrupt_rejected(&self, task_id: &TaskId, digest: &str) {
+        let err = approve_and_merge(self.path(), task_id, "refs/heads/main", digest).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                OrchestratorError::CorruptHandoff(ref msg)
+                    if msg.contains("spec_digest integrity check failed")
+            ),
+            "expected CorruptHandoff integrity error, got: {err:?}"
+        );
+        assert_eq!(
+            read_ref(self.path(), "refs/heads/main").unwrap().as_ref(),
+            Some(&self.base)
+        );
+    }
 }
 
 #[test]
@@ -93,53 +164,26 @@ fn verify_safe_sub() {
 
 #[test]
 fn approval_rejects_changed_candidate_and_advances_clean_checkout_once() {
-    let repo = TempDir::new("verity-p3-approve");
-    init_demo_repo(repo.path());
+    let repo = DemoRepo::new("verity-p3-approve");
     let task_id = TaskId::parse("approve").unwrap();
-    let base_oid = read_ref(repo.path(), "HEAD").unwrap().unwrap();
-    let worktree = worktree_path_for(repo.path(), &task_id);
-    create_worktree(repo.path(), &worktree, &task_id, &base_oid).unwrap();
     let source = "pub fn safe_add(a: u32, b: u32) -> u32 { a.saturating_add(b) }\n";
-    fs::write(worktree.join("src/math.rs"), source).unwrap();
-    let candidate = commit_worktree_changes(&worktree, "verified candidate").unwrap();
-    remove_worktree(repo.path(), &worktree).unwrap();
-    let verifier = VerifierKind::RustKani;
-    let handoff = build_spec_handoff(
+    let candidate = repo.commit_candidate(&task_id, "src/math.rs", source);
+    let (mut verified, handoff_path) = repo.handoff(
+        &task_id,
         candidate,
-        &[(RelPath::parse("src/math.rs").unwrap(), source.to_string())],
-        verifier,
-        CheckerVerdict {
-            status: VerdictStatus::Pass,
-            reason: "simulated controller verdict".to_string(),
-            checks_passed: 1,
-            probes_satisfied: 0,
-        },
-        None,
+        "src/math.rs",
+        source,
+        VerdictStatus::Pass,
     );
-    let digest_hex = handoff.spec_digest.to_hex();
-    let mut verified = PersistedHandoff {
-        task_id: task_id.clone(),
-        base_commit: base_oid.clone(),
-        verifier,
-        handoff,
-    };
-    let handoff_path = handoff_path_for(repo.path(), &task_id);
-    fs::create_dir_all(handoff_path.parent().unwrap()).unwrap();
+    let digest_hex = verified.handoff.spec_digest.to_hex();
     let verified_json = handoff_to_json(&verified);
-    verified.handoff.candidate_commit = base_oid.clone();
+    verified.handoff.candidate_commit = repo.base.clone();
     fs::write(&handoff_path, handoff_to_json(&verified)).unwrap();
-    assert!(matches!(
-        approve_and_merge(repo.path(), &task_id, "refs/heads/main", &digest_hex),
-        Err(OrchestratorError::CorruptHandoff(ref msg)) if msg.contains("spec_digest integrity check failed")
-    ));
-    assert_eq!(
-        read_ref(repo.path(), "refs/heads/main").unwrap().as_ref(),
-        Some(&base_oid)
-    );
+    repo.assert_corrupt_rejected(&task_id, &digest_hex);
 
     fs::write(&handoff_path, verified_json).unwrap();
     let base_tree = read_ref(repo.path(), "HEAD^{tree}").unwrap().unwrap();
-    let advanced = commit_tree(repo.path(), &base_tree, &[&base_oid], "advanced target").unwrap();
+    let advanced = commit_tree(repo.path(), &base_tree, &[&repo.base], "advanced target").unwrap();
     update_ref_cas(repo.path(), "refs/heads/advanced", &advanced, None).unwrap();
     assert!(matches!(
         approve_and_merge(repo.path(), &task_id, "advanced", &digest_hex),
@@ -178,82 +222,38 @@ fn approval_rejects_changed_candidate_and_advances_clean_checkout_once() {
 
 #[test]
 fn approve_and_merge_rejects_tampered_verdict_and_hygiene_on_disk() {
-    let repo = TempDir::new("verity-p3-tamper-handoff");
-    init_demo_repo(repo.path());
-    let base_oid = read_ref(repo.path(), "refs/heads/main").unwrap().unwrap();
+    let repo = DemoRepo::new("verity-p3-tamper-handoff");
 
     // 1. Write a handoff with VerdictStatus::Counterexample, tamper on disk to flip status -> "pass".
     let task_id = TaskId::parse("tampered-verdict").unwrap();
-    let worktree = worktree_path_for(repo.path(), &task_id);
-    create_worktree(repo.path(), &worktree, &task_id, &base_oid).unwrap();
     let source = "pub fn safe_add(a: u32, b: u32) -> u32 { a.saturating_add(b) }\n";
-    fs::write(worktree.join("src/math.rs"), source).unwrap();
-    let candidate = commit_worktree_changes(&worktree, "candidate with counterexample").unwrap();
-    remove_worktree(repo.path(), &worktree).unwrap();
-
-    let handoff = build_spec_handoff(
+    let candidate = repo.commit_candidate(&task_id, "src/math.rs", source);
+    let (persisted, handoff_path) = repo.handoff(
+        &task_id,
         candidate.clone(),
-        &[(RelPath::parse("src/math.rs").unwrap(), source.to_string())],
-        VerifierKind::RustKani,
-        CheckerVerdict {
-            status: VerdictStatus::Counterexample,
-            reason: "assertion failed".to_string(),
-            checks_passed: 0,
-            probes_satisfied: 0,
-        },
-        None,
+        "src/math.rs",
+        source,
+        VerdictStatus::Counterexample,
     );
-    let digest_hex = handoff.spec_digest.to_hex();
-    let persisted = PersistedHandoff {
-        task_id: task_id.clone(),
-        base_commit: base_oid.clone(),
-        verifier: VerifierKind::RustKani,
-        handoff,
-    };
-    let handoff_path = handoff_path_for(repo.path(), &task_id);
-    fs::create_dir_all(handoff_path.parent().unwrap()).unwrap();
+    let digest_hex = persisted.handoff.spec_digest.to_hex();
     let raw_json = handoff_to_json(&persisted);
     let tampered_json = raw_json.replacen(r#""status":"counterexample""#, r#""status":"pass""#, 1);
     assert_ne!(raw_json, tampered_json);
     fs::write(&handoff_path, tampered_json).unwrap();
-
-    let err = approve_and_merge(repo.path(), &task_id, "refs/heads/main", &digest_hex).unwrap_err();
-    assert!(
-        matches!(err, OrchestratorError::CorruptHandoff(ref msg) if msg.contains("spec_digest integrity check failed")),
-        "expected CorruptHandoff integrity error, got: {err:?}"
-    );
-    assert_eq!(
-        read_ref(repo.path(), "refs/heads/main").unwrap().as_ref(),
-        Some(&base_oid)
-    );
+    repo.assert_corrupt_rejected(&task_id, &digest_hex);
 
     // 2. Write a handoff with a hygiene violation, tamper on disk to clear violations & set clean=true.
     let hygiene_task = TaskId::parse("tampered-hygiene").unwrap();
     let dirty_source = "pub fn cheat(x: u32) -> u32 { kani::assume(false); x }\n";
-    let dirty_handoff = build_spec_handoff(
+    let (dirty_persisted, dirty_path) = repo.handoff(
+        &hygiene_task,
         candidate,
-        &[(
-            RelPath::parse("src/cheat.rs").unwrap(),
-            dirty_source.to_string(),
-        )],
-        VerifierKind::RustKani,
-        CheckerVerdict {
-            status: VerdictStatus::Pass,
-            reason: "passed".to_string(),
-            checks_passed: 1,
-            probes_satisfied: 0,
-        },
-        None,
+        "src/cheat.rs",
+        dirty_source,
+        VerdictStatus::Pass,
     );
-    assert!(!dirty_handoff.hygiene.is_clean());
-    let dirty_digest = dirty_handoff.spec_digest.to_hex();
-    let dirty_persisted = PersistedHandoff {
-        task_id: hygiene_task.clone(),
-        base_commit: base_oid.clone(),
-        verifier: VerifierKind::RustKani,
-        handoff: dirty_handoff,
-    };
-    let dirty_path = handoff_path_for(repo.path(), &hygiene_task);
+    assert!(!dirty_persisted.handoff.hygiene.is_clean());
+    let dirty_digest = dirty_persisted.handoff.spec_digest.to_hex();
     let dirty_json = handoff_to_json(&dirty_persisted);
     let start = dirty_json.find(r#""hygiene":{"clean":false,"#).unwrap();
     let end = dirty_json[start..].find(r#","verdict":"#).unwrap() + start;
@@ -264,15 +264,5 @@ fn approve_and_merge_rejects_tampered_verdict_and_hygiene_on_disk() {
         &dirty_json[end..]
     );
     fs::write(&dirty_path, tampered_hygiene).unwrap();
-
-    let err = approve_and_merge(repo.path(), &hygiene_task, "refs/heads/main", &dirty_digest)
-        .unwrap_err();
-    assert!(
-        matches!(err, OrchestratorError::CorruptHandoff(ref msg) if msg.contains("spec_digest integrity check failed")),
-        "expected CorruptHandoff integrity error, got: {err:?}"
-    );
-    assert_eq!(
-        read_ref(repo.path(), "refs/heads/main").unwrap().as_ref(),
-        Some(&base_oid)
-    );
+    repo.assert_corrupt_rejected(&hygiene_task, &dirty_digest);
 }

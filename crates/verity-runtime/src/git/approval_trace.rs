@@ -588,146 +588,176 @@ fn contents(affected: &str, unrelated: &str) -> (&'static str, &'static str) {
     }
 }
 
+fn scenario(
+    name: &'static str,
+    mode: &'static str,
+    place: &'static str,
+    run: impl FnOnce(&Rc<Fixture>),
+    checks: &[(&str, &[&str], &[&str])],
+) -> Trace {
+    let fixture = Fixture::new(name, mode, place);
+    run(&fixture);
+    for &(attempt, result, snapshot) in checks {
+        fixture.check(attempt, result, snapshot);
+    }
+    fixture.trace.borrow().clone()
+}
+
+fn single(
+    name: &'static str,
+    place: &'static str,
+    intervention: Option<Intervention>,
+    result: &[&str],
+    snapshot: &[&str],
+) -> Trace {
+    scenario(
+        name,
+        "compete",
+        place,
+        |f| {
+            f.publish("A", VerdictStatus::Pass);
+            f.approval("A", "A", intervention);
+        },
+        &[("A", result, snapshot)],
+    )
+}
+
 fn production_traces() -> Vec<Trace> {
     const CLEAN_TARGET: [&str; 7] = ["base", "base", "target", "base", "clean", "base", "clean"];
     const CLEAN_OTHER: [&str; 7] = ["base", "base", "other", "base", "clean", "base", "clean"];
-
-    let local = Fixture::new("local-repeat", "repeat", "target");
-    local.publish("A", VerdictStatus::Pass);
-    local.approval("A", "A", None);
-    local.approval("B", "A", None);
-    let merged = [
+    const MERGED_LOCAL: [&str; 7] = [
         "mergeA", "base", "target", "mergeA", "clean", "mergeA", "clean",
     ];
-    local.check("A", &["new", "mergeA", "logged"], &merged);
-    local.check("B", &["already", "mergeA", "unlogged"], &merged);
+    const MERGED_COMPETING: [&str; 7] =
+        ["mergeB", "base", "other", "base", "clean", "base", "clean"];
+    const EXTERNAL_OTHER: [&str; 7] = [
+        "external", "base", "other", "base", "clean", "base", "clean",
+    ];
+    const GIT_ERR: [&str; 3] = ["gitError", "none", "unlogged"];
+    const PASS: VerdictStatus = VerdictStatus::Pass;
 
-    let competing = Fixture::new("competing", "compete", "other");
-    competing.publish("A", VerdictStatus::Pass);
-    competing.publish("B", VerdictStatus::Pass);
-    competing.approval("A", "A", Some(Intervention::CompetingApproval));
-    let merged = ["mergeB", "base", "other", "base", "clean", "base", "clean"];
-    competing.check("B", &["new", "mergeB", "logged"], &merged);
-    competing.check("A", &["gitError", "none", "unlogged"], &merged);
-
-    let external = Fixture::new("external-update", "compete", "other");
-    external.publish("A", VerdictStatus::Pass);
-    external.approval("A", "A", Some(Intervention::AdvanceTarget));
-    external.check(
-        "A",
-        &["gitError", "none", "unlogged"],
-        &[
-            "external", "base", "other", "base", "clean", "base", "clean",
-        ],
-    );
-    external.approval("B", "B", None);
-    external.check(
-        "B",
-        &["missing", "none", "unlogged"],
-        &[
-            "external", "base", "other", "base", "clean", "base", "clean",
-        ],
-    );
-
-    let stale = Fixture::new("stale-target", "compete", "other");
-    stale.publish("A", VerdictStatus::Pass);
-    stale.intervene(Intervention::AdvanceTarget);
-    stale.approval("A", "A", None);
-    stale.check(
-        "A",
-        &["moved", "none", "unlogged"],
-        &[
-            "external", "base", "other", "base", "clean", "base", "clean",
-        ],
-    );
-
-    let repeat = Fixture::new("new-handoff", "repeat", "target");
-    repeat.publish("A", VerdictStatus::Pass);
-    repeat.publish("B", VerdictStatus::Pass);
-    repeat.approval("A", "A", None);
-    repeat.check("A", &["digest", "none", "unlogged"], &CLEAN_TARGET);
-
-    let gate = Fixture::new("refused-evidence", "compete", "target");
-    gate.publish("A", VerdictStatus::Inconclusive);
-    gate.publish("B", VerdictStatus::Counterexample);
-    gate.approval("A", "A", None);
-    gate.approval("B", "B", None);
-    gate.check("A", &["gate", "none", "unlogged"], &CLEAN_TARGET);
-    gate.check("B", &["gate", "none", "unlogged"], &CLEAN_TARGET);
-
-    let switched = Fixture::new("switched-checkout", "compete", "target");
-    switched.publish("A", VerdictStatus::Pass);
-    switched.approval("A", "A", Some(Intervention::SwitchCheckout));
-    switched.check("A", &["gitError", "none", "unlogged"], &CLEAN_OTHER);
-
-    let elsewhere = Fixture::new("other-worktree", "compete", "elsewhere");
-    elsewhere.publish("A", VerdictStatus::Pass);
-    elsewhere.approval("A", "A", None);
-    elsewhere.check("A", &["gitError", "none", "unlogged"], &CLEAN_OTHER);
-
-    let dirty = Fixture::new("dirty-checkout", "compete", "target");
-    dirty.publish("A", VerdictStatus::Pass);
-    dirty.approval("A", "A", Some(Intervention::EditBeforeStatus));
-    dirty.check(
-        "A",
-        &["gitError", "none", "unlogged"],
-        &[
-            "base", "base", "target", "base", "affected", "base", "affected",
-        ],
-    );
-
-    let untouched = Fixture::new("unrelated-edit", "compete", "target");
-    untouched.publish("A", VerdictStatus::Pass);
-    untouched.approval(
-        "A",
-        "A",
-        Some(Intervention::EditAfterStatus { affected: false }),
-    );
-    untouched.check(
-        "A",
-        &["new", "mergeA", "logged"],
-        &[
-            "mergeA",
-            "base",
+    vec![
+        scenario(
+            "local-repeat",
+            "repeat",
             "target",
-            "mergeA",
-            "clean",
-            "mergeA",
-            "unrelated",
-        ],
-    );
-
-    let overlapping = Fixture::new("overlapping-edit", "compete", "target");
-    overlapping.publish("A", VerdictStatus::Pass);
-    overlapping.approval(
-        "A",
-        "A",
-        Some(Intervention::EditAfterStatus { affected: true }),
-    );
-    overlapping.check(
-        "A",
-        &["gitError", "none", "unlogged"],
-        &[
-            "base", "base", "target", "base", "clean", "base", "affected",
-        ],
-    );
-
-    [
-        local,
-        competing,
-        external,
-        stale,
-        repeat,
-        gate,
-        switched,
-        elsewhere,
-        dirty,
-        untouched,
-        overlapping,
+            |f| {
+                f.publish("A", PASS);
+                f.approval("A", "A", None);
+                f.approval("B", "A", None);
+            },
+            &[
+                ("A", &["new", "mergeA", "logged"], &MERGED_LOCAL),
+                ("B", &["already", "mergeA", "unlogged"], &MERGED_LOCAL),
+            ],
+        ),
+        scenario(
+            "competing",
+            "compete",
+            "other",
+            |f| {
+                f.publish("A", PASS);
+                f.publish("B", PASS);
+                f.approval("A", "A", Some(Intervention::CompetingApproval));
+            },
+            &[
+                ("B", &["new", "mergeB", "logged"], &MERGED_COMPETING),
+                ("A", &GIT_ERR, &MERGED_COMPETING),
+            ],
+        ),
+        scenario(
+            "external-update",
+            "compete",
+            "other",
+            |f| {
+                f.publish("A", PASS);
+                f.approval("A", "A", Some(Intervention::AdvanceTarget));
+                f.approval("B", "B", None);
+            },
+            &[
+                ("A", &GIT_ERR, &EXTERNAL_OTHER),
+                ("B", &["missing", "none", "unlogged"], &EXTERNAL_OTHER),
+            ],
+        ),
+        scenario(
+            "stale-target",
+            "compete",
+            "other",
+            |f| {
+                f.publish("A", PASS);
+                f.intervene(Intervention::AdvanceTarget);
+                f.approval("A", "A", None);
+            },
+            &[("A", &["moved", "none", "unlogged"], &EXTERNAL_OTHER)],
+        ),
+        scenario(
+            "new-handoff",
+            "repeat",
+            "target",
+            |f| {
+                f.publish("A", PASS);
+                f.publish("B", PASS);
+                f.approval("A", "A", None);
+            },
+            &[("A", &["digest", "none", "unlogged"], &CLEAN_TARGET)],
+        ),
+        scenario(
+            "refused-evidence",
+            "compete",
+            "target",
+            |f| {
+                f.publish("A", VerdictStatus::Inconclusive);
+                f.publish("B", VerdictStatus::Counterexample);
+                f.approval("A", "A", None);
+                f.approval("B", "B", None);
+            },
+            &[
+                ("A", &["gate", "none", "unlogged"], &CLEAN_TARGET),
+                ("B", &["gate", "none", "unlogged"], &CLEAN_TARGET),
+            ],
+        ),
+        single(
+            "switched-checkout",
+            "target",
+            Some(Intervention::SwitchCheckout),
+            &GIT_ERR,
+            &CLEAN_OTHER,
+        ),
+        single("other-worktree", "elsewhere", None, &GIT_ERR, &CLEAN_OTHER),
+        single(
+            "dirty-checkout",
+            "target",
+            Some(Intervention::EditBeforeStatus),
+            &GIT_ERR,
+            &[
+                "base", "base", "target", "base", "affected", "base", "affected",
+            ],
+        ),
+        single(
+            "unrelated-edit",
+            "target",
+            Some(Intervention::EditAfterStatus { affected: false }),
+            &["new", "mergeA", "logged"],
+            &[
+                "mergeA",
+                "base",
+                "target",
+                "mergeA",
+                "clean",
+                "mergeA",
+                "unrelated",
+            ],
+        ),
+        single(
+            "overlapping-edit",
+            "target",
+            Some(Intervention::EditAfterStatus { affected: true }),
+            &GIT_ERR,
+            &[
+                "base", "base", "target", "base", "clean", "base", "affected",
+            ],
+        ),
     ]
-    .iter()
-    .map(|fixture| fixture.trace.borrow().clone())
-    .collect()
 }
 
 fn tla_tuple(values: &[&str]) -> String {
