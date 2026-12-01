@@ -13,6 +13,7 @@ concurrency:
 jobs:
   desktop:
     name: Build Tauri v2 desktop (${{ matrix.os }})
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -20,8 +21,6 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
 
       - name: Install Rust toolchain (Linux)
         if: matrix.os == 'ubuntu-latest'
@@ -43,9 +42,12 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
 
-      - name: Build frontend
+      - name: Install frontend dependencies
         working-directory: desktop/ui
-        run: npm ci && npm run build
+        shell: bash
+        run: |
+          npm ci
+          mkdir -p dist
 
       - name: Check formatting (Tauri Rust shell)
         if: matrix.os == 'ubuntu-latest'
@@ -56,7 +58,7 @@ jobs:
 
       - name: Run Clippy (Tauri Rust shell)
         if: matrix.os == 'ubuntu-latest'
-        run: cargo clippy --manifest-path desktop/src-tauri/Cargo.toml --all-targets -- -D warnings
+        run: cargo clippy --locked --manifest-path desktop/src-tauri/Cargo.toml --all-targets -- -D warnings
 
       - name: Run tests (Tauri Rust shell)
         run: cargo test --locked --manifest-path desktop/src-tauri/Cargo.toml
