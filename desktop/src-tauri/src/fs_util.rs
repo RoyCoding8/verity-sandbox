@@ -83,8 +83,8 @@ pub fn default_verity_home() -> PathBuf {
     )
 }
 
-/// Atomically writes `bytes` to `path` via an explicit unique temp path (`create_new` + `sync_all`
-/// + `rename`), enforcing `0o600` permissions on Unix when `owner_only_unix` is `true` and
+/// Atomically writes `bytes` to `path` via an explicit unique temp path (`create_new`, `sync_all`,
+/// and `rename`), enforcing `0o600` permissions on Unix when `owner_only_unix` is `true` and
 /// cleaning up the temp file on any write/rename error.
 pub fn atomic_write_bytes_with_tmp(
     path: &Path,
