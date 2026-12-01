@@ -9,7 +9,6 @@
     "build": "tsc --noEmit && vite build"
   },
   "dependencies": {
-    "@material/material-color-utilities": "^0.3.0",
     "@tauri-apps/api": "^2.2.0",
     "react": "^19.0.0",
     "react-dom": "^19.0.0"

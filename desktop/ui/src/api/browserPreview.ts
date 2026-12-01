@@ -225,7 +225,19 @@ export class BrowserPreviewRuntime {
   }
 
   exportHtml(): ExportHtmlResult {
-    return { path: `/tmp/${this.activeSessionId}.html`, html: `<!doctype html><title>${this.activeSessionId}</title>` };
+    const title = this.sessions.find((s) => s.id === this.activeSessionId)?.name ?? "Pi Session";
+    const esc = (s: string) =>
+      s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+    const body = this.activeMessages()
+      .map((m) => {
+        const thinking = m.thinking ? `<details><summary>Thinking</summary><pre>${esc(m.thinking)}</pre></details>` : "";
+        return `<article><strong>${esc(m.role)}</strong> <small>${esc(m.timestamp)}</small>${thinking}<pre>${esc(m.content)}</pre></article>`;
+      })
+      .join("\n");
+    return {
+      path: `/tmp/${this.activeSessionId}.html`,
+      html: `<!doctype html><html><head><meta charset="utf-8"><title>${esc(title)}</title></head><body><h1>${esc(title)}</h1>${body}</body></html>`,
+    };
   }
 
   setModel(provider: string, modelId: string): ModelOption {
