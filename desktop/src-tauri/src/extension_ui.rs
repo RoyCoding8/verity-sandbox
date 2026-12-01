@@ -232,16 +232,24 @@ pub fn parse_extension_ui_request(val: &JsonValue) -> Result<PendingDialog, Exte
 }
 
 /// Fire-and-forget Extension UI effect (`notify`, `setStatus`, `setWidget`, `setTitle`, `set_editor_text`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExtensionUiEffectPayload {
     pub method: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub notify_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub status_key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub status_text: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub widget_key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub widget_lines: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
 }
 
@@ -264,23 +272,14 @@ pub fn parse_extension_ui_effect(val: &JsonValue) -> Option<ExtensionUiEffectPay
             method: "notify".to_string(),
             message: opt_str_field(val, &["message", "text"]),
             notify_type: opt_str_field(val, &["notifyType", "notify_type", "level"]),
-            status_key: None,
-            status_text: None,
-            widget_key: None,
-            widget_lines: None,
             title: opt_str_field(val, &["title"]),
-            text: None,
+            ..Default::default()
         }),
         "setStatus" | "set_status" => Some(ExtensionUiEffectPayload {
             method: raw_method.to_string(),
-            message: None,
-            notify_type: None,
             status_key: opt_str_field(val, &["statusKey", "status_key", "key"]),
             status_text: opt_str_field(val, &["statusText", "status_text", "text", "value"]),
-            widget_key: None,
-            widget_lines: None,
-            title: None,
-            text: None,
+            ..Default::default()
         }),
         "setWidget" | "set_widget" => {
             let widget_lines = val
@@ -295,37 +294,20 @@ pub fn parse_extension_ui_effect(val: &JsonValue) -> Option<ExtensionUiEffectPay
                 });
             Some(ExtensionUiEffectPayload {
                 method: raw_method.to_string(),
-                message: None,
-                notify_type: None,
-                status_key: None,
-                status_text: None,
                 widget_key: opt_str_field(val, &["widgetKey", "widget_key", "key"]),
                 widget_lines,
-                title: None,
-                text: None,
+                ..Default::default()
             })
         }
         "setTitle" | "set_title" => Some(ExtensionUiEffectPayload {
             method: raw_method.to_string(),
-            message: None,
-            notify_type: None,
-            status_key: None,
-            status_text: None,
-            widget_key: None,
-            widget_lines: None,
             title: opt_str_field(val, &["title", "value"]),
-            text: None,
+            ..Default::default()
         }),
         "set_editor_text" | "setEditorText" => Some(ExtensionUiEffectPayload {
             method: raw_method.to_string(),
-            message: None,
-            notify_type: None,
-            status_key: None,
-            status_text: None,
-            widget_key: None,
-            widget_lines: None,
-            title: None,
             text: opt_str_field(val, &["text", "value"]),
+            ..Default::default()
         }),
         _ => None,
     }
@@ -433,15 +415,6 @@ impl ExtensionUiTracker {
         })
     }
 
-    /// Validates an answer against the tracked dialog, removes it, and returns the response payload.
-    pub fn resolve(
-        &mut self,
-        id: &DialogId,
-        answer: ExtensionUiAnswer,
-    ) -> Result<ExtensionUiResponse, ExtensionUiError> {
-        self.resolve_at(id, answer, Instant::now())
-    }
-
     /// Validates and resolves an open dialog at an explicit timestamp.
     pub fn resolve_at(
         &mut self,
@@ -452,12 +425,6 @@ impl ExtensionUiTracker {
         let resp = self.validate_resolve_at(id, answer, now)?;
         self.open.remove(id);
         Ok(resp)
-    }
-
-    /// Purges all expired dialogs using `Instant::now()`, returning cancellation responses.
-    /// Idempotent: calling twice in succession returns an empty list on the second call.
-    pub fn purge_expired(&mut self) -> Vec<ExtensionUiResponse> {
-        self.purge_expired_at(Instant::now())
     }
 
     /// Purges all dialogs whose deadline has elapsed at `now`, returning cancellation responses.
@@ -482,18 +449,6 @@ impl ExtensionUiTracker {
                     id: entry.dialog.id,
                     answer: ExtensionUiAnswer::Cancelled,
                 })
-            })
-            .collect()
-    }
-
-    /// Cancels and removes all currently open dialogs (idempotent).
-    pub fn cancel_all(&mut self) -> Vec<ExtensionUiResponse> {
-        let dialogs = std::mem::take(&mut self.open);
-        dialogs
-            .into_keys()
-            .map(|id| ExtensionUiResponse {
-                id,
-                answer: ExtensionUiAnswer::Cancelled,
             })
             .collect()
     }

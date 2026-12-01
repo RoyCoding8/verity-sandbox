@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use tauri::State;
 use verity_core::delegation::{DelegationRequest, DelegationResult};
 use verity_core::{TaskId, VerdictStatus};
-use verity_desktop::pi_ipc::PiAppState;
+use verity_desktop::pi_ipc::{run_blocking, PiAppState};
 use verity_desktop::projects::normalize_project_path;
 use verity_runtime::delegation::{self, DelegateOptions};
 use verity_runtime::handoff::RunLog;
@@ -251,12 +251,11 @@ pub fn approve_and_merge_view(
 
 #[tauri::command]
 pub async fn list_run_log(repo_path: String) -> Result<Vec<String>, String> {
-    tauri::async_runtime::spawn_blocking(move || {
+    run_blocking(move || {
         let log = RunLog::open(&PathBuf::from(repo_path)).map_err(|e| e.to_string())?;
         log.read_lines().map_err(|e| e.to_string())
     })
     .await
-    .map_err(|e| format!("blocking task failed: {}", e))?
 }
 
 #[tauri::command]
@@ -283,7 +282,7 @@ pub async fn delegate_subagent(
         tasks.insert(key.clone(), cancelled.clone());
     }
     let guard = ActiveDelegation { active, key };
-    tauri::async_runtime::spawn_blocking(move || {
+    run_blocking(move || {
         let _guard = guard;
         let selected_env = app_state.delegation_selection(&input.execution)?;
         let mut options = DelegateOptions::from_environment();
@@ -299,7 +298,6 @@ pub async fn delegate_subagent(
         delegation::delegate_with_options(input, options)
     })
     .await
-    .map_err(|e| format!("blocking task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -318,21 +316,18 @@ pub async fn cancel_delegation(
     if let Some(token) = &token {
         token.store(true, Ordering::Release);
     }
-    tauri::async_runtime::spawn_blocking(move || {
-        match delegation::cancel(Path::new(&repo_path), &task_id) {
+    run_blocking(
+        move || match delegation::cancel(Path::new(&repo_path), &task_id) {
             Err(error) if token.is_some() && error == "task is not active" => Ok(()),
             result => result,
-        }
-    })
+        },
+    )
     .await
-    .map_err(|e| format!("blocking task failed: {e}"))?
 }
 
 #[tauri::command]
 pub async fn list_delegation_results(repo_path: String) -> Result<Vec<DelegationResult>, String> {
-    tauri::async_runtime::spawn_blocking(move || delegation::list_results(Path::new(&repo_path)))
-        .await
-        .map_err(|e| format!("blocking task failed: {e}"))?
+    run_blocking(move || delegation::list_results(Path::new(&repo_path))).await
 }
 
 #[tauri::command]
@@ -341,18 +336,13 @@ pub async fn cleanup_delegation(
     task_id: String,
     expected_candidate: String,
 ) -> Result<DelegationResult, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        delegation::cleanup(Path::new(&repo_path), &task_id, &expected_candidate)
-    })
-    .await
-    .map_err(|e| format!("blocking task failed: {e}"))?
+    run_blocking(move || delegation::cleanup(Path::new(&repo_path), &task_id, &expected_candidate))
+        .await
 }
 
 #[tauri::command]
 pub async fn list_handoffs(repo_path: String) -> Result<Vec<HandoffView>, String> {
-    tauri::async_runtime::spawn_blocking(move || list_persisted_handoffs(&PathBuf::from(repo_path)))
-        .await
-        .map_err(|e| format!("blocking task failed: {}", e))?
+    run_blocking(move || list_persisted_handoffs(&PathBuf::from(repo_path))).await
 }
 
 #[tauri::command]
@@ -362,7 +352,7 @@ pub async fn approve_and_merge_handoff(
     target_ref: String,
     approved_digest: String,
 ) -> Result<MergeResponse, String> {
-    tauri::async_runtime::spawn_blocking(move || {
+    run_blocking(move || {
         approve_and_merge_view(
             &PathBuf::from(repo_path),
             &task_id,
@@ -371,7 +361,6 @@ pub async fn approve_and_merge_handoff(
         )
     })
     .await
-    .map_err(|e| format!("blocking task failed: {}", e))?
 }
 
 #[cfg(test)]
