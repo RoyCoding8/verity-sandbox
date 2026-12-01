@@ -3797,6 +3797,16 @@ pub async fn pi_redo_revert(
     .await
 }
 
+#[tauri::command]
+pub async fn pi_discard_interrupted_restore(
+    state: tauri::State<'_, PiAppState>,
+    project_dir: String,
+) -> Result<bool, String> {
+    let _ = state;
+    run_blocking(move || crate::snapshots::discard_interrupted_restore(Path::new(&project_dir)))
+        .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
