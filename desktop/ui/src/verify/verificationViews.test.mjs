@@ -6,6 +6,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { createServer } from "vite";
 
 const noop = () => {};
+const render = (component, props) => renderToStaticMarkup(createElement(component, props));
 const digest = "a1".repeat(32);
 const cleanHandoff = {
   task_id: "example",
@@ -22,8 +23,7 @@ const cleanHandoff = {
 };
 
 function enabledButton(markup, label) {
-  const buttons = [...markup.matchAll(/<button\b([^>]*)>(.*?)<\/button>/gs)];
-  const match = buttons.find(([, , content]) => content.endsWith(label));
+  const match = [...markup.matchAll(/<button\b([^>]*)>(.*?)<\/button>/gs)].find(([, , content]) => content.endsWith(label));
   assert.ok(match, `Missing button ${label}`);
   return !/\bdisabled(?:=|\s|$)/.test(match[1]);
 }
@@ -72,37 +72,21 @@ test("verification views display decisions made from persisted handoff and merge
   const reviewCases = [
     { label: "passing handoff", expected: true },
     { label: "failed hygiene flag", handoff: { hygiene_clean: false } },
-    {
-      label: "reported hygiene violation",
-      handoff: {
-        hygiene_violations: [{ rule: "example", path: "src/lib.rs", line: 2, detail: "Review required" }],
-      },
-    },
+    { label: "reported hygiene violation", handoff: { hygiene_violations: [{ rule: "example", path: "src/lib.rs", line: 2, detail: "Review required" }] } },
     ...["counterexample", "inconclusive", "invalid_report"].map((status) => ({
-      label: status,
-      handoff: { verdict: { ...cleanHandoff.verdict, status } },
+      label: status, handoff: { verdict: { ...cleanHandoff.verdict, status } },
     })),
     { label: "approval in progress", props: { submitting: true }, button: "Approving…" },
     { label: "already approved", props: { approved: true }, button: "Approved for Merge" },
   ];
   for (const { label, handoff, props, expected = false, button = "Approve Spec for Merge" } of reviewCases) {
-    const html = renderToStaticMarkup(createElement(SpecReviewDrawer, {
-      handoff: { ...cleanHandoff, ...handoff },
-      onApprove: noop,
-      onReject: noop,
-      ...props,
-    }));
+    const html = render(SpecReviewDrawer, { handoff: { ...cleanHandoff, ...handoff }, onApprove: noop, onReject: noop, ...props });
     assert.equal(enabledButton(html, button), expected, label);
   }
 
   const mergeEntry = {
-    taskId: cleanHandoff.task_id,
-    targetRef: "refs/heads/main",
-    worktreePath: ".verity/worktrees/example",
-    handoff: cleanHandoff,
-    approvedDigest: digest,
-    mergeTree: { kind: "unchecked" },
-    mergeState: "ready",
+    taskId: cleanHandoff.task_id, targetRef: "refs/heads/main", worktreePath: ".verity/worktrees/example",
+    handoff: cleanHandoff, approvedDigest: digest, mergeTree: { kind: "unchecked" }, mergeState: "ready",
   };
   const mergeCases = [
     { label: "ready", expected: true },
@@ -116,22 +100,14 @@ test("verification views display decisions made from persisted handoff and merge
     { label: "retryable error", entry: { mergeState: "error", errorMessage: "Retry" }, expected: true },
   ];
   for (const { label, entry, expected = false, button = "CAS Merge" } of mergeCases) {
-    const html = renderToStaticMarkup(createElement(MergeQueueModal, {
-      open: true,
-      entries: [{ ...mergeEntry, ...entry }],
-      onTriggerMerge: noop,
-      onClose: noop,
-    }));
+    const html = render(MergeQueueModal, { open: true, entries: [{ ...mergeEntry, ...entry }], onTriggerMerge: noop, onClose: noop });
     assert.equal(enabledButton(html, button), expected, label);
     if (entry?.targetRef === "HEAD") assert.match(html, /Current checked-out branch \(HEAD\)/);
   }
 
-  const log = renderToStaticMarkup(createElement(RunLogDrawer, {
-    rawLines: [
-      JSON.stringify({ task_id: "example", kind: "merged", detail: "Merge completed" }),
-      "Unparseable line from a prior run",
-    ],
-  }));
+  const log = render(RunLogDrawer, {
+    rawLines: [JSON.stringify({ task_id: "example", kind: "merged", detail: "Merge completed" }), "Unparseable line from a prior run"],
+  });
   assert.match(log, /Merge completed/);
   assert.match(log, /Unparseable line from a prior run/);
 });
