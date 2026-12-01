@@ -24,6 +24,7 @@ pub const UNRESOLVED_SESSION_IDS: &[&str] = &UNRESOLVED_IDS;
         Some(id) => resolved_session(session_id@) == Some(id@),
         None => resolved_session(session_id@) is None,
     },
+    no_unwind
 ))]
 pub fn resolved_session_id(session_id: &str) -> Option<&str> {
     let trimmed = session_id.trim_ascii();
@@ -99,6 +100,7 @@ pub struct CheckpointCandidate<'a> {
 /// and returns [`CheckpointMatch::Ambiguous`] if multiple valid in-lineage candidates match.
 #[cfg_attr(verus_only, verus_spec(result =>
     ensures checkpoint_law(candidates@, lineage_session_ids@, target_entry_id, result),
+    no_unwind
 ))]
 pub fn select_checkpoint_index(
     candidates: &[CheckpointCandidate<'_>],
@@ -149,6 +151,7 @@ pub fn select_checkpoint_index(
 
 #[cfg_attr(verus_only, verus_spec(result =>
     ensures result == eligible_checkpoint(*candidate, lineage@, target),
+    no_unwind
 ))]
 fn matches_checkpoint(candidate: &CheckpointCandidate<'_>, lineage: &[&str], target: &str) -> bool {
     let in_lineage = match resolved_session_id(candidate.session_id) {
@@ -249,6 +252,7 @@ pub fn paths_overlap_bytes(a: &[u8], b: &[u8]) -> bool {
 /// Returns `true` iff `entry_id` uses the legacy ordinal format `turn-<digits>`.
 #[cfg_attr(verus_only, verus_spec(result =>
     ensures result == legacy_checkpoint(entry_id.spec_bytes()),
+    no_unwind
 ))]
 pub fn is_legacy_checkpoint(entry_id: &str) -> bool {
     let bytes = entry_id.as_bytes();

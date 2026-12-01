@@ -1,12 +1,9 @@
 #[cfg(verus_only)]
 use self::proof::approval_law;
 use crate::hygiene::{hygiene_lint_lean, hygiene_lint_rust};
-use crate::json::{escape_json_string, parse_json, JsonValue};
-use crate::mcp::MAX_SAFE_JSONRPC_ID;
 use crate::types::{CommitOid, RelPath, SpecDigest, TaskId, VerifierKind};
 use crate::verdict::{
-    can_approve_gate_core, CheckerVerdict, GateError, HygieneReport, HygieneViolation,
-    VerdictStatus,
+    can_approve_gate_core, CheckerVerdict, GateError, HygieneReport, VerdictStatus,
 };
 #[cfg(verus_only)]
 use vstd::prelude::*;
@@ -44,6 +41,7 @@ pub enum HandoffApprovalError {
     ensures approval_law(
         expected_digest, approved_digest, hygiene_violations as nat, verdict_status, result,
     ),
+    no_unwind
 ))]
 pub fn can_approve_with_digest_core(
     expected_digest: SpecDigest,
@@ -65,6 +63,7 @@ pub fn can_approve_with_digest_core(
         handoff.spec_digest, *approved_digest, handoff.hygiene.violations@.len(),
         handoff.verdict.status, result,
     ),
+    no_unwind
 ))]
 pub fn can_approve_with_digest(
     handoff: &SpecHandoff,
@@ -226,167 +225,174 @@ pub fn parse_verdict_status(raw: &str) -> Result<VerdictStatus, String> {
     }
 }
 
-/// Serializes a `PersistedHandoff` to deterministic JSON without external deps.
-pub fn handoff_to_json(record: &PersistedHandoff) -> String {
-    let h = &record.handoff;
-    let paths_json: Vec<String> = h
-        .changed_paths
-        .iter()
-        .map(|p| escape_json_string(p.as_str()))
-        .collect();
-    let violations_json: Vec<String> = h
-        .hygiene
-        .violations
-        .iter()
-        .map(|v| {
-            format!(
-                "{{\"rule\":{},\"path\":{},\"line\":{},\"detail\":{}}}",
-                escape_json_string(&v.rule),
-                escape_json_string(&v.path),
-                v.line,
-                escape_json_string(&v.detail)
-            )
-        })
-        .collect();
-    let back_translation_json = match &h.back_translation {
-        Some(text) => escape_json_string(text),
-        None => "null".to_string(),
+#[cfg(not(verus_only))]
+mod json_codec {
+    use super::{
+        candidate_spec_digest, parse_verdict_status, parse_verifier_kind, verdict_status_str,
+        verifier_kind_str, PersistedHandoff, SpecHandoff,
     };
+    use crate::mcp::MAX_SAFE_JSONRPC_ID;
+    use crate::types::{CommitOid, RelPath, SpecDigest, TaskId};
+    use crate::verdict::{CheckerVerdict, HygieneReport, HygieneViolation};
+    use serde::{Deserialize, Serialize};
 
-    format!(
-        "{{\"task_id\":{},\"base_commit\":{},\"verifier\":{},\"candidate_commit\":{},\
-         \"changed_paths\":[{}],\"extracted_spec\":{},\"back_translation\":{},\
-         \"hygiene\":{{\"clean\":{},\"violations\":[{}]}},\
-         \"verdict\":{{\"status\":{},\"reason\":{},\"checks_passed\":{},\"probes_satisfied\":{}}},\
-         \"spec_digest\":{}}}",
-        escape_json_string(record.task_id.as_str()),
-        escape_json_string(record.base_commit.as_str()),
-        escape_json_string(verifier_kind_str(record.verifier)),
-        escape_json_string(h.candidate_commit.as_str()),
-        paths_json.join(","),
-        escape_json_string(&h.extracted_spec),
-        back_translation_json,
-        h.hygiene.is_clean(),
-        violations_json.join(","),
-        escape_json_string(verdict_status_str(h.verdict.status)),
-        escape_json_string(&h.verdict.reason),
-        h.verdict.checks_passed,
-        h.verdict.probes_satisfied,
-        escape_json_string(&h.spec_digest.to_hex()),
-    )
-}
+    #[derive(Serialize, Deserialize)]
+    struct ViolationDto {
+        rule: String,
+        path: String,
+        line: usize,
+        detail: String,
+    }
 
-fn require_str<'a>(obj: &'a JsonValue, key: &str) -> Result<&'a str, String> {
-    obj.get(key)
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| format!("missing string field '{}'", key))
-}
+    #[derive(Serialize, Deserialize)]
+    struct HygieneDto {
+        #[serde(default)]
+        clean: Option<bool>,
+        violations: Vec<ViolationDto>,
+    }
 
-fn require_usize(obj: &JsonValue, key: &str) -> Result<usize, String> {
-    match obj.get(key) {
-        Some(JsonValue::Number(n))
-            if n.is_finite()
-                && *n >= 0.0
-                && n.fract() == 0.0
-                && *n <= MAX_SAFE_JSONRPC_ID
-                && (*n as u64) <= (usize::MAX as u64) =>
+    #[derive(Serialize, Deserialize)]
+    struct VerdictDto {
+        status: String,
+        reason: String,
+        checks_passed: usize,
+        probes_satisfied: usize,
+    }
+
+    #[derive(Serialize, Deserialize)]
+    struct PersistedHandoffDto {
+        task_id: String,
+        base_commit: String,
+        verifier: String,
+        candidate_commit: String,
+        changed_paths: Vec<String>,
+        extracted_spec: String,
+        #[serde(default)]
+        back_translation: Option<String>,
+        hygiene: HygieneDto,
+        verdict: VerdictDto,
+        spec_digest: String,
+    }
+
+    fn check_safe_usize(value: usize, field: &str) -> Result<usize, String> {
+        if (value as u64) > MAX_SAFE_JSONRPC_ID as u64 {
+            return Err(format!("out-of-range integer field '{field}'"));
+        }
+        Ok(value)
+    }
+
+    /// Serializes a `PersistedHandoff` to deterministic JSON.
+    pub fn handoff_to_json(record: &PersistedHandoff) -> String {
+        let h = &record.handoff;
+        let dto = PersistedHandoffDto {
+            task_id: record.task_id.as_str().to_string(),
+            base_commit: record.base_commit.as_str().to_string(),
+            verifier: verifier_kind_str(record.verifier).to_string(),
+            candidate_commit: h.candidate_commit.as_str().to_string(),
+            changed_paths: h
+                .changed_paths
+                .iter()
+                .map(|p| p.as_str().to_string())
+                .collect(),
+            extracted_spec: h.extracted_spec.clone(),
+            back_translation: h.back_translation.clone(),
+            hygiene: HygieneDto {
+                clean: Some(h.hygiene.is_clean()),
+                violations: h
+                    .hygiene
+                    .violations
+                    .iter()
+                    .map(|v| ViolationDto {
+                        rule: v.rule.clone(),
+                        path: v.path.clone(),
+                        line: v.line,
+                        detail: v.detail.clone(),
+                    })
+                    .collect(),
+            },
+            verdict: VerdictDto {
+                status: verdict_status_str(h.verdict.status).to_string(),
+                reason: h.verdict.reason.clone(),
+                checks_passed: h.verdict.checks_passed,
+                probes_satisfied: h.verdict.probes_satisfied,
+            },
+            spec_digest: h.spec_digest.to_hex(),
+        };
+        serde_json::to_string(&dto).expect("serializable handoff")
+    }
+
+    pub fn parse_handoff_json(raw: &str) -> Result<PersistedHandoff, String> {
+        let dto: PersistedHandoffDto = serde_json::from_str(raw).map_err(|e| e.to_string())?;
+        let task_id = TaskId::parse(&dto.task_id).map_err(|e| e.to_string())?;
+        let base_commit = CommitOid::parse(&dto.base_commit).map_err(|e| e.to_string())?;
+        let verifier = parse_verifier_kind(&dto.verifier)?;
+        let candidate_commit =
+            CommitOid::parse(&dto.candidate_commit).map_err(|e| e.to_string())?;
+
+        let changed_paths = dto
+            .changed_paths
+            .iter()
+            .map(|p| RelPath::parse(p).map_err(|e| e.to_string()))
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let violations = dto
+            .hygiene
+            .violations
+            .into_iter()
+            .map(|v| {
+                Ok(HygieneViolation {
+                    rule: v.rule,
+                    path: v.path,
+                    line: check_safe_usize(v.line, "line")?,
+                    detail: v.detail,
+                })
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        let hygiene = HygieneReport { violations };
+        if let Some(clean_val) = dto.hygiene.clean {
+            if clean_val != hygiene.is_clean() {
+                return Err("handoff hygiene.clean disagrees with hygiene.violations".into());
+            }
+        }
+
+        let verdict = CheckerVerdict {
+            status: parse_verdict_status(&dto.verdict.status)?,
+            reason: dto.verdict.reason,
+            checks_passed: check_safe_usize(dto.verdict.checks_passed, "checks_passed")?,
+            probes_satisfied: check_safe_usize(dto.verdict.probes_satisfied, "probes_satisfied")?,
+        };
+
+        let spec_digest = SpecDigest::parse_hex(&dto.spec_digest).map_err(|e| e.to_string())?;
+        if candidate_spec_digest(
+            &candidate_commit,
+            verifier,
+            &verdict,
+            &hygiene,
+            &dto.extracted_spec,
+        ) != spec_digest
         {
-            Ok(*n as usize)
+            return Err("handoff spec_digest integrity check failed".into());
         }
-        _ => Err(format!("missing or invalid integer field '{}'", key)),
+
+        Ok(PersistedHandoff {
+            task_id,
+            base_commit,
+            verifier,
+            handoff: SpecHandoff {
+                candidate_commit,
+                changed_paths,
+                extracted_spec: dto.extracted_spec,
+                back_translation: dto.back_translation,
+                hygiene,
+                verdict,
+                spec_digest,
+            },
+        })
     }
 }
 
-pub fn parse_handoff_json(raw: &str) -> Result<PersistedHandoff, String> {
-    let root = parse_json(raw).map_err(|e| e.to_string())?;
-    let task_id = TaskId::parse(require_str(&root, "task_id")?).map_err(|e| e.to_string())?;
-    let base_commit =
-        CommitOid::parse(require_str(&root, "base_commit")?).map_err(|e| e.to_string())?;
-    let verifier = parse_verifier_kind(require_str(&root, "verifier")?)?;
-    let candidate_commit =
-        CommitOid::parse(require_str(&root, "candidate_commit")?).map_err(|e| e.to_string())?;
-
-    let paths_arr = root
-        .get("changed_paths")
-        .and_then(|v| v.as_array())
-        .ok_or_else(|| "missing changed_paths array".to_string())?;
-    let mut changed_paths = Vec::with_capacity(paths_arr.len());
-    for item in paths_arr {
-        let s = item
-            .as_str()
-            .ok_or_else(|| "non-string entry in changed_paths".to_string())?;
-        changed_paths.push(RelPath::parse(s).map_err(|e| e.to_string())?);
-    }
-
-    let extracted_spec = require_str(&root, "extracted_spec")?.to_string();
-    let back_translation = match root.get("back_translation") {
-        Some(JsonValue::String(s)) => Some(s.clone()),
-        Some(JsonValue::Null) | None => None,
-        _ => return Err("invalid back_translation field".into()),
-    };
-
-    let hygiene_obj = root
-        .get("hygiene")
-        .ok_or_else(|| "missing hygiene object".to_string())?;
-    let viol_arr = hygiene_obj
-        .get("violations")
-        .and_then(|v| v.as_array())
-        .ok_or_else(|| "missing hygiene.violations array".to_string())?;
-    let mut violations = Vec::with_capacity(viol_arr.len());
-    for v in viol_arr {
-        violations.push(HygieneViolation {
-            rule: require_str(v, "rule")?.to_string(),
-            path: require_str(v, "path")?.to_string(),
-            line: require_usize(v, "line")?,
-            detail: require_str(v, "detail")?.to_string(),
-        });
-    }
-    let hygiene = HygieneReport { violations };
-    if let Some(clean_val) = hygiene_obj.get("clean").and_then(JsonValue::as_bool) {
-        if clean_val != hygiene.is_clean() {
-            return Err("handoff hygiene.clean disagrees with hygiene.violations".into());
-        }
-    }
-
-    let verdict_obj = root
-        .get("verdict")
-        .ok_or_else(|| "missing verdict object".to_string())?;
-    let verdict = CheckerVerdict {
-        status: parse_verdict_status(require_str(verdict_obj, "status")?)?,
-        reason: require_str(verdict_obj, "reason")?.to_string(),
-        checks_passed: require_usize(verdict_obj, "checks_passed")?,
-        probes_satisfied: require_usize(verdict_obj, "probes_satisfied")?,
-    };
-
-    let spec_digest =
-        SpecDigest::parse_hex(require_str(&root, "spec_digest")?).map_err(|e| e.to_string())?;
-
-    if candidate_spec_digest(
-        &candidate_commit,
-        verifier,
-        &verdict,
-        &hygiene,
-        &extracted_spec,
-    ) != spec_digest
-    {
-        return Err("handoff spec_digest integrity check failed".into());
-    }
-
-    Ok(PersistedHandoff {
-        task_id,
-        base_commit,
-        verifier,
-        handoff: SpecHandoff {
-            candidate_commit,
-            changed_paths,
-            extracted_spec,
-            back_translation,
-            hygiene,
-            verdict,
-            spec_digest,
-        },
-    })
-}
+#[cfg(not(verus_only))]
+pub use json_codec::{handoff_to_json, parse_handoff_json};
 
 #[cfg(test)]
 mod tests {

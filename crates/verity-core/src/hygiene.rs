@@ -102,11 +102,17 @@ pub fn find_rust_string_end(bytes: &[u8], pos: usize) -> usize {
     len
 }
 
-/// Checks whether `bytes[pos..]` starts a Rust char literal (as opposed to a
-/// lifetime like `'a` or `'static`) and returns the byte index right after the
-/// closing `'`.
-pub fn match_rust_char_literal(bytes: &[u8], pos: usize) -> Option<usize> {
+fn match_char_literal(
+    bytes: &[u8],
+    pos: usize,
+    reject_ident_prefix: bool,
+    max_escape_span: usize,
+) -> Option<usize> {
     if bytes.get(pos) != Some(&b'\'') {
+        return None;
+    }
+    if reject_ident_prefix && pos > 0 && (is_ident_byte(bytes[pos - 1]) || bytes[pos - 1] == b'\'')
+    {
         return None;
     }
     let next = *bytes.get(pos + 1)?;
@@ -122,7 +128,7 @@ pub fn match_rust_char_literal(bytes: &[u8], pos: usize) -> Option<usize> {
             return Some(pos + 4);
         }
         let mut i = pos + 3;
-        let limit = (pos + 14).min(bytes.len());
+        let limit = (pos + max_escape_span).min(bytes.len());
         while i < limit {
             if bytes[i] == b'\'' {
                 return Some(i + 1);
@@ -139,6 +145,37 @@ pub fn match_rust_char_literal(bytes: &[u8], pos: usize) -> Option<usize> {
         Some(after_ch + 1)
     } else {
         None
+    }
+}
+
+/// Checks whether `bytes[pos..]` starts a Rust char literal (as opposed to a
+/// lifetime like `'a` or `'static`) and returns the byte index right after the
+/// closing `'`.
+pub fn match_rust_char_literal(bytes: &[u8], pos: usize) -> Option<usize> {
+    match_char_literal(bytes, pos, false, 14)
+}
+
+/// If `bytes[pos..]` starts a Rust raw string, normal string, or char literal,
+/// returns the byte index immediately after that literal.
+pub fn skip_rust_literal(bytes: &[u8], pos: usize) -> Option<usize> {
+    if let Some((content_start, hashes)) = match_rust_raw_string_start(bytes, pos) {
+        return Some(find_rust_raw_string_end(bytes, content_start, hashes).unwrap_or(bytes.len()));
+    }
+    if bytes.get(pos) == Some(&b'"') {
+        return Some(find_rust_string_end(bytes, pos));
+    }
+    match_rust_char_literal(bytes, pos)
+}
+
+fn push_char_at(source: &str, i: usize, out: &mut String) -> usize {
+    let b = source.as_bytes()[i];
+    if b < 0x80 {
+        out.push(b as char);
+        i + 1
+    } else {
+        let ch = source[i..].chars().next().unwrap();
+        out.push(ch);
+        i + ch.len_utf8()
     }
 }
 
@@ -189,25 +226,12 @@ pub fn parse_rust_string_literal(source: &str, pos: usize) -> Option<(String, us
                     out.push('\'');
                     i += 1;
                 }
-                b if b < 0x80 => {
-                    out.push(b as char);
-                    i += 1;
-                }
-                _ => {
-                    let ch = source[i..].chars().next()?;
-                    out.push(ch);
-                    i += ch.len_utf8();
-                }
+                _ => i = push_char_at(source, i, &mut out),
             }
         } else if bytes[i] == b'"' {
             return Some((out, i + 1));
-        } else if bytes[i] < 0x80 {
-            out.push(bytes[i] as char);
-            i += 1;
         } else {
-            let ch = source[i..].chars().next()?;
-            out.push(ch);
-            i += ch.len_utf8();
+            i = push_char_at(source, i, &mut out);
         }
     }
     None
@@ -270,23 +294,14 @@ pub fn strip_rust_source(source: &str, strip_literals: bool) -> String {
                         if bytes[i] == b'\n' {
                             out.push('\n');
                             i += 1;
-                        } else if !strip_literals && bytes[i] < 0x80 {
-                            out.push(bytes[i] as char);
-                            i += 1;
                         } else if !strip_literals {
-                            let ch = source[i..].chars().next().unwrap();
-                            out.push(ch);
-                            i += ch.len_utf8();
+                            i = push_char_at(source, i, &mut out);
                         } else {
                             i += 1;
                         }
                     }
                 } else if bytes[i] == b'"' {
-                    if strip_literals {
-                        out.push(' ');
-                    } else {
-                        out.push('"');
-                    }
+                    out.push(if strip_literals { ' ' } else { '"' });
                     state = RustScanState::Code;
                     i += 1;
                 } else if bytes[i] == b'\n' {
@@ -294,13 +309,8 @@ pub fn strip_rust_source(source: &str, strip_literals: bool) -> String {
                     i += 1;
                 } else if strip_literals {
                     i += 1;
-                } else if bytes[i] < 0x80 {
-                    out.push(bytes[i] as char);
-                    i += 1;
                 } else {
-                    let ch = source[i..].chars().next().unwrap();
-                    out.push(ch);
-                    i += ch.len_utf8();
+                    i = push_char_at(source, i, &mut out);
                 }
             }
             RustScanState::RawStringLit(hashes) => {
@@ -325,13 +335,8 @@ pub fn strip_rust_source(source: &str, strip_literals: bool) -> String {
                     i += 1;
                 } else if strip_literals {
                     i += 1;
-                } else if bytes[i] < 0x80 {
-                    out.push(bytes[i] as char);
-                    i += 1;
                 } else {
-                    let ch = source[i..].chars().next().unwrap();
-                    out.push(ch);
-                    i += ch.len_utf8();
+                    i = push_char_at(source, i, &mut out);
                 }
             }
             RustScanState::Code => {
@@ -367,48 +372,14 @@ pub fn strip_rust_source(source: &str, strip_literals: bool) -> String {
                         out.push_str(&source[i..after_char]);
                     }
                     i = after_char;
-                } else if bytes[i] < 0x80 {
-                    out.push(bytes[i] as char);
-                    i += 1;
                 } else {
-                    let ch = source[i..].chars().next().unwrap();
-                    out.push(ch);
-                    i += ch.len_utf8();
+                    i = push_char_at(source, i, &mut out);
                 }
             }
         }
     }
 
     out
-}
-
-fn split_lines_nonempty(text: &str) -> Vec<String> {
-    let bytes = text.as_bytes();
-    let len = bytes.len();
-    let mut lines = Vec::new();
-    let mut start = 0usize;
-    let mut i = 0usize;
-    while i < len {
-        if bytes[i] == b'\n' {
-            let end = if i > start && bytes[i - 1] == b'\r' {
-                i - 1
-            } else {
-                i
-            };
-            lines.push(text[start..end].to_string());
-            start = i + 1;
-        }
-        i += 1;
-    }
-    if start < len || lines.is_empty() {
-        let end = if len > start && bytes[len - 1] == b'\r' {
-            len - 1
-        } else {
-            len
-        };
-        lines.push(text[start..end].to_string());
-    }
-    lines
 }
 
 /// Visits each token and its 1-based line number in comment- and literal-stripped
@@ -494,16 +465,8 @@ pub fn extract_rust_include_paths(source: &str) -> Vec<String> {
     let mut paths = Vec::new();
 
     while i < len {
-        if let Some((content_start, hashes)) = match_rust_raw_string_start(bytes, i) {
-            i = find_rust_raw_string_end(bytes, content_start, hashes).unwrap_or(len);
-            continue;
-        }
-        if bytes[i] == b'"' {
-            i = find_rust_string_end(bytes, i);
-            continue;
-        }
-        if let Some(after_char) = match_rust_char_literal(bytes, i) {
-            i = after_char;
+        if let Some(next_i) = skip_rust_literal(bytes, i) {
+            i = next_i;
             continue;
         }
         if starts_with_ident(bytes, i, b"include") {
@@ -604,7 +567,6 @@ fn kani_assumption_lines(tokens: &[(&str, usize)]) -> (BTreeSet<usize>, BTreeSet
 pub fn hygiene_lint_rust(rel_path: &str, source: &str) -> HygieneReport {
     let mut violations = Vec::new();
     let stripped = strip_rust_source(source, true);
-    let scanned_lines = split_lines_nonempty(&stripped);
     let tokens = rust_tokens_from_stripped(&stripped);
     let namespaces = kani_namespaces(&tokens);
     let (assumption_lines, assumption_imports) = kani_assumption_lines(&tokens);
@@ -633,7 +595,7 @@ pub fn hygiene_lint_rust(rel_path: &str, source: &str) -> HygieneReport {
     };
     let stub_lines = attribute_lines("stub");
     let panic_lines = attribute_lines("should_panic");
-    for (idx, code) in scanned_lines.into_iter().enumerate() {
+    for (idx, code) in stripped.lines().enumerate() {
         let line_no = idx + 1;
         if assumption_imports.contains(&line_no) {
             violations.push(HygieneViolation {
@@ -745,49 +707,6 @@ pub fn hygiene_lint_verus(rel_path: &str, source: &str) -> HygieneReport {
     HygieneReport { violations }
 }
 
-/// Checks whether `bytes[pos..]` starts a Lean 4 `Char` literal (`'c'`, `'\n'`,
-/// `'"'`, `'\''`, `'\xNN'`, `'\uNNNN'`) without misclassifying identifier primes
-/// like `x'`.
-fn match_lean_char_literal(bytes: &[u8], pos: usize) -> Option<usize> {
-    if bytes.get(pos) != Some(&b'\'') {
-        return None;
-    }
-    if pos > 0 && (is_ident_byte(bytes[pos - 1]) || bytes[pos - 1] == b'\'') {
-        return None;
-    }
-    let next = *bytes.get(pos + 1)?;
-    if next == b'\'' || next == b'\n' || next == b'\r' {
-        return None;
-    }
-    if next == b'\\' {
-        let escaped = *bytes.get(pos + 2)?;
-        if escaped == b'\n' || escaped == b'\r' {
-            return None;
-        }
-        if bytes.get(pos + 3) == Some(&b'\'') {
-            return Some(pos + 4);
-        }
-        let mut i = pos + 3;
-        let limit = (pos + 10).min(bytes.len());
-        while i < limit {
-            if bytes[i] == b'\'' {
-                return Some(i + 1);
-            }
-            if bytes[i] == b'\n' || bytes[i] == b'\r' {
-                return None;
-            }
-            i += 1;
-        }
-        return None;
-    }
-    let after_ch = pos + 1 + utf8_char_width(next);
-    if bytes.get(after_ch) == Some(&b'\'') {
-        Some(after_ch + 1)
-    } else {
-        None
-    }
-}
-
 #[derive(Clone, Copy)]
 enum LeanScanState {
     Code,
@@ -863,20 +782,15 @@ fn strip_lean_source(source: &str) -> String {
                     out.push(' ');
                     state = LeanScanState::BlockComment(1);
                     i += 2;
-                } else if let Some(after_char) = match_lean_char_literal(bytes, i) {
+                } else if let Some(after_char) = match_char_literal(bytes, i, true, 10) {
                     out.push(' ');
                     i = after_char;
                 } else if bytes[i] == b'"' {
                     out.push(' ');
                     state = LeanScanState::StringLit;
                     i += 1;
-                } else if bytes[i] < 0x80 {
-                    out.push(bytes[i] as char);
-                    i += 1;
                 } else {
-                    let ch = source[i..].chars().next().unwrap();
-                    out.push(ch);
-                    i += ch.len_utf8();
+                    i = push_char_at(source, i, &mut out);
                 }
             }
         }
@@ -904,6 +818,45 @@ fn check_lean_banned_token(token: &str) -> Option<(&'static str, &'static str)> 
     }
 }
 
+fn for_each_ident_token<'a>(
+    stripped: &'a str,
+    allow_prime: bool,
+    mut emit: impl FnMut(&'a str, usize),
+) {
+    let bytes = stripped.as_bytes();
+    let len = bytes.len();
+    let mut line_no = 1usize;
+    let mut tok_start: Option<usize> = None;
+    let mut i = 0usize;
+
+    while i < len {
+        let b = bytes[i];
+        if b < 0x80 {
+            if is_ident_byte(b) || (allow_prime && b == b'\'') {
+                if tok_start.is_none() {
+                    tok_start = Some(i);
+                }
+            } else {
+                if let Some(start) = tok_start.take() {
+                    emit(&stripped[start..i], line_no);
+                }
+                if b == b'\n' {
+                    line_no += 1;
+                }
+            }
+            i += 1;
+        } else {
+            if tok_start.is_none() {
+                tok_start = Some(i);
+            }
+            i += utf8_char_width(b).min(len - i);
+        }
+    }
+    if let Some(start) = tok_start.take() {
+        emit(&stripped[start..len], line_no);
+    }
+}
+
 /// Layer 1 Lean 4 escape-hatch lint. Blocks sorry, custom axioms, and
 /// compiler-divergence constructs (`partial`, `unsafe`, `@[implemented_by]`,
 /// `@[extern]`, `@[csimp]`, `native_decide`) using a comment-, char-, and
@@ -911,51 +864,16 @@ fn check_lean_banned_token(token: &str) -> Option<(&'static str, &'static str)> 
 pub fn hygiene_lint_lean(rel_path: &str, source: &str) -> HygieneReport {
     let mut violations = Vec::new();
     let stripped = strip_lean_source(source);
-    let bytes = stripped.as_bytes();
-    let len = bytes.len();
-    let mut line_no = 1usize;
-    let mut tok_start: Option<usize> = None;
-    let mut i = 0usize;
-
-    let flush = |violations: &mut Vec<HygieneViolation>,
-                 tok_start: &mut Option<usize>,
-                 end: usize,
-                 line_no: usize| {
-        if let Some(start) = tok_start.take() {
-            if let Some((rule, detail)) = check_lean_banned_token(&stripped[start..end]) {
-                violations.push(HygieneViolation {
-                    rule: rule.to_string(),
-                    path: rel_path.to_string(),
-                    line: line_no,
-                    detail: detail.to_string(),
-                });
-            }
+    for_each_ident_token(&stripped, true, |token, line_no| {
+        if let Some((rule, detail)) = check_lean_banned_token(token) {
+            violations.push(HygieneViolation {
+                rule: rule.to_string(),
+                path: rel_path.to_string(),
+                line: line_no,
+                detail: detail.to_string(),
+            });
         }
-    };
-
-    while i < len {
-        let b = bytes[i];
-        if b < 0x80 {
-            if is_ident_byte(b) || b == b'\'' {
-                if tok_start.is_none() {
-                    tok_start = Some(i);
-                }
-            } else {
-                flush(&mut violations, &mut tok_start, i, line_no);
-                if b == b'\n' {
-                    line_no += 1;
-                }
-            }
-            i += 1;
-        } else {
-            let w = utf8_char_width(b).min(len - i);
-            if tok_start.is_none() {
-                tok_start = Some(i);
-            }
-            i += w;
-        }
-    }
-    flush(&mut violations, &mut tok_start, len, line_no);
+    });
     HygieneReport { violations }
 }
 
@@ -1050,14 +968,7 @@ pub fn tla_code(source: &str) -> String {
             code.push(' ');
             i += 1;
         } else if !string {
-            if b < 0x80 {
-                code.push(b as char);
-                i += 1;
-            } else {
-                let ch = source[i..].chars().next().unwrap();
-                code.push(ch);
-                i += ch.len_utf8();
-            }
+            i = push_char_at(source, i, &mut code);
         } else {
             i += 1;
         }
@@ -1070,53 +981,16 @@ pub fn tla_code(source: &str) -> String {
 pub fn hygiene_lint_tlc(rel_path: &str, source: &str) -> HygieneReport {
     let mut violations = Vec::new();
     let stripped = tla_code(source);
-    let bytes = stripped.as_bytes();
-    let len = bytes.len();
-    let mut line_no = 1usize;
-    let mut tok_start: Option<usize> = None;
-    let mut i = 0usize;
-
-    let flush = |violations: &mut Vec<HygieneViolation>,
-                 tok_start: &mut Option<usize>,
-                 end: usize,
-                 line_no: usize| {
-        if let Some(start) = tok_start.take() {
-            let token = &stripped[start..end];
-            if matches!(token, "ASSUME" | "ASSUMPTION" | "AXIOM") {
-                violations.push(HygieneViolation {
-                    rule: "no-tlc-assumption".to_string(),
-                    path: rel_path.to_string(),
-                    line: line_no,
-                    detail: "TLC module assumption requires a separately qualified policy"
-                        .to_string(),
-                });
-            }
+    for_each_ident_token(&stripped, false, |token, line_no| {
+        if matches!(token, "ASSUME" | "ASSUMPTION" | "AXIOM") {
+            violations.push(HygieneViolation {
+                rule: "no-tlc-assumption".to_string(),
+                path: rel_path.to_string(),
+                line: line_no,
+                detail: "TLC module assumption requires a separately qualified policy".to_string(),
+            });
         }
-    };
-
-    while i < len {
-        let b = bytes[i];
-        if b < 0x80 {
-            if is_ident_byte(b) {
-                if tok_start.is_none() {
-                    tok_start = Some(i);
-                }
-            } else {
-                flush(&mut violations, &mut tok_start, i, line_no);
-                if b == b'\n' {
-                    line_no += 1;
-                }
-            }
-            i += 1;
-        } else {
-            let w = utf8_char_width(b).min(len - i);
-            if tok_start.is_none() {
-                tok_start = Some(i);
-            }
-            i += w;
-        }
-    }
-    flush(&mut violations, &mut tok_start, len, line_no);
+    });
     HygieneReport { violations }
 }
 

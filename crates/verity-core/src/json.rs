@@ -626,6 +626,21 @@ mod tests {
             "null"
         );
         assert_eq!(to_json_string(&JsonValue::Number(-0.0)), "0");
+        for (value, expected) in [
+            (
+                JsonValue::String("\"\\\n\r\t\u{001f}é".into()),
+                r#""\"\\\n\r\t\u001fé""#,
+            ),
+            (JsonValue::Number(12.5), "12.5"),
+            (
+                JsonValue::Array(vec![JsonValue::Bool(true), JsonValue::Null]),
+                "[true,null]",
+            ),
+        ] {
+            let serialized = to_json_string(&value);
+            assert_eq!(serialized, expected);
+            assert_eq!(parse_json(&serialized).unwrap(), value);
+        }
 
         let arr = JsonValue::Array(vec![
             JsonValue::Number(1.0),
