@@ -1,39 +1,44 @@
+use crate::{cmd_cancel, cmd_cleanup, cmd_merge_approved, cmd_results, cmd_review};
+use serde_json::{json, Value};
 use std::collections::{btree_map::Entry, BTreeMap};
 use std::io::{self, BufRead, Write};
-use std::path::PathBuf;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
-use verity_core::json::{escape_json_string, parse_json, to_json_string, JsonValue};
+use verity_core::json::{parse_json, to_json_string, JsonValue};
 use verity_core::mcp::{parse_mcp_envelope, validate_jsonrpc_id, McpEnvelope};
 use verity_core::TaskId;
-use verity_runtime::orchestrator::{approve_and_merge, handoff_to_json, load_handoff, MergeResult};
 use verity_runtime::process::join_until;
 
-fn jsonrpc_result(id_str: &str, result_json: &str) -> String {
+fn parse_id(id_str: &str) -> Value {
+    serde_json::from_str(id_str).unwrap_or(Value::Null)
+}
+
+fn jsonrpc_result(id_str: &str, result: Value) -> String {
     format!(
-        "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{}}}\n",
-        id_str, result_json
+        "{}\n",
+        json!({"jsonrpc": "2.0", "id": parse_id(id_str), "result": result})
     )
 }
 
 fn jsonrpc_error(id_str: &str, code: i32, message: &str) -> String {
     format!(
-        "{{\"jsonrpc\":\"2.0\",\"id\":{},\"error\":{{\"code\":{},\"message\":{}}}}}\n",
-        id_str,
-        code,
-        escape_json_string(message)
+        "{}\n",
+        json!({
+            "jsonrpc": "2.0",
+            "id": parse_id(id_str),
+            "error": {"code": code, "message": message}
+        })
     )
 }
 
 fn tool_text_response(id_str: &str, text: &str, is_error: bool) -> String {
-    let result = format!(
-        "{{\"content\":[{{\"type\":\"text\",\"text\":{}}}],\"isError\":{}}}",
-        escape_json_string(text),
-        is_error
-    );
-    jsonrpc_result(id_str, &result)
+    jsonrpc_result(
+        id_str,
+        json!({"content": [{"type": "text", "text": text}], "isError": is_error}),
+    )
 }
 
 fn arg_str<'a>(args: &'a JsonValue, key: &str) -> Result<&'a str, String> {
@@ -52,101 +57,32 @@ fn exec_delegate(args: &JsonValue, cancelled: Option<Arc<AtomicBool>>) -> Result
         .map(|result| result.to_json())
 }
 
-fn exec_results(args: &JsonValue) -> Result<String, String> {
-    let results = verity_runtime::delegation::list_results(std::path::Path::new(arg_str(
-        args,
-        "repo_path",
-    )?))?;
-    Ok(format!(
-        "[{}]",
-        results
-            .iter()
-            .map(|result| result.to_json())
-            .collect::<Vec<_>>()
-            .join(",")
-    ))
-}
-
-fn exec_review(args: &JsonValue) -> Result<String, String> {
-    let repo = std::path::Path::new(arg_str(args, "repo_path")?);
-    let task = arg_str(args, "task_id")?;
-    if let Some(result) = verity_runtime::delegation::try_load_result(repo, task)? {
-        return Ok(result.to_json());
-    }
-    let id = TaskId::parse(task).map_err(|e| e.to_string())?;
-    load_handoff(repo, &id)
-        .map(|record| handoff_to_json(&record))
-        .map_err(|e| e.to_string())
-}
-
-fn exec_cleanup(args: &JsonValue) -> Result<String, String> {
-    verity_runtime::delegation::cleanup(
-        std::path::Path::new(arg_str(args, "repo_path")?),
-        arg_str(args, "task_id")?,
-        arg_str(args, "expected_candidate")?,
-    )
-    .map(|result| result.to_json())
-}
-
-fn exec_cancel(args: &JsonValue) -> Result<String, String> {
-    let task = arg_str(args, "task_id")?;
-    verity_runtime::delegation::cancel(std::path::Path::new(arg_str(args, "repo_path")?), task)?;
-    Ok(serde_json::json!({"status":"cancellation_requested","task_id":task}).to_string())
-}
-
-fn tool_catalog() -> String {
-    use serde_json::json;
-    let text = json!({"type":"string"});
-    let repo = json!({"type":"object","additionalProperties":false,"required":["repo_path"],"properties":{"repo_path":text}});
-    let review = json!({"type":"object","additionalProperties":false,"required":["repo_path","task_id"],"properties":{"repo_path":text,"task_id":text}});
-    let cleanup = json!({"type":"object","additionalProperties":false,"required":["repo_path","task_id","expected_candidate"],"properties":{"repo_path":text,"task_id":text,"expected_candidate":text}});
-    json!({"tools":[
-        {"name":"verity_delegate","description":"Delegate audit, tested, formal, or explicitly unchecked native Pi work. Every writable worker receives a retained worktree. No automatic merge.","inputSchema":verity_core::delegation::request_schema()},
-        {"name":"verity_results","description":"Read four-mode results with exact candidate identities and evidence.","inputSchema":repo},
-        {"name":"verity_review","description":"Read a delegation result or legacy formal handoff without upgrading its claims.","inputSchema":review},
-        {"name":"verity_cleanup","description":"Explicitly remove the matching clean inactive worker and candidate ref, retaining a tombstone.","inputSchema":cleanup},
-        {"name":"verity_cancel","description":"Request cooperative controller cancellation; the running controller stops its worker/checker process tree and persists the outcome.","inputSchema":review},
-        {"name":"verity_capabilities","description":"Describe supported adapters and their limits.","inputSchema":{"type":"object","additionalProperties":false}},
-        {"name":"verity_merge_approved","description":"Strict legacy formal approval with digest and compare-and-swap merge gate. Four-mode results do not authorize this operation.","inputSchema":{"type":"object","required":["repo","task_id","target_ref","approved_digest"],"properties":{"repo":text,"task_id":text,"target_ref":text,"approved_digest":text}}}
-    ]}).to_string()
+fn tool_catalog() -> Value {
+    let text = json!({"type": "string"});
+    let repo = json!({"type": "object", "additionalProperties": false, "required": ["repo_path"], "properties": {"repo_path": text}});
+    let review = json!({"type": "object", "additionalProperties": false, "required": ["repo_path", "task_id"], "properties": {"repo_path": text, "task_id": text}});
+    let cleanup = json!({"type": "object", "additionalProperties": false, "required": ["repo_path", "task_id", "expected_candidate"], "properties": {"repo_path": text, "task_id": text, "expected_candidate": text}});
+    json!({"tools": [
+        {"name": "verity_delegate", "description": "Delegate audit, tested, formal, or explicitly unchecked native Pi work. Every writable worker receives a retained worktree. No automatic merge.", "inputSchema": verity_core::delegation::request_schema()},
+        {"name": "verity_results", "description": "Read four-mode results with exact candidate identities and evidence.", "inputSchema": repo},
+        {"name": "verity_review", "description": "Read a delegation result or legacy formal handoff without upgrading its claims.", "inputSchema": review},
+        {"name": "verity_cleanup", "description": "Explicitly remove the matching clean inactive worker and candidate ref, retaining a tombstone.", "inputSchema": cleanup},
+        {"name": "verity_cancel", "description": "Request cooperative controller cancellation; the running controller stops its worker/checker process tree and persists the outcome.", "inputSchema": review},
+        {"name": "verity_capabilities", "description": "Describe supported adapters and their limits.", "inputSchema": {"type": "object", "additionalProperties": false}},
+        {"name": "verity_merge_approved", "description": "Strict legacy formal approval with digest and compare-and-swap merge gate. Four-mode results do not authorize this operation.", "inputSchema": {"type": "object", "required": ["repo", "task_id", "target_ref", "approved_digest"], "properties": {"repo": text, "task_id": text, "target_ref": text, "approved_digest": text}}}
+    ]})
 }
 
 fn exec_merge_approved(args: &JsonValue) -> Result<(String, bool), String> {
-    let repo = PathBuf::from(arg_str(args, "repo")?);
+    let repo = Path::new(arg_str(args, "repo")?);
     let approved_digest = arg_str(args, "approved_digest")?;
-
     let task_id = TaskId::parse(arg_str(args, "task_id")?).map_err(|e| e.to_string())?;
     let target_ref = args
         .get("target_ref")
         .or_else(|| args.get("ref_name"))
         .and_then(JsonValue::as_str)
         .ok_or_else(|| "missing required string argument 'target_ref'".to_string())?;
-    match approve_and_merge(&repo, &task_id, target_ref, approved_digest) {
-        Ok(MergeResult::Merged {
-            commit,
-            already_merged,
-        }) => Ok((
-            format!(
-                "{{\"status\":\"merged\",\"commit\":{},\"already_merged\":{already_merged}}}",
-                escape_json_string(commit.as_str()),
-            ),
-            false,
-        )),
-        Ok(MergeResult::Conflict { conflicted_paths }) => {
-            let paths: Vec<String> = conflicted_paths
-                .iter()
-                .map(|p| escape_json_string(p.as_str()))
-                .collect();
-            Ok((
-                format!(
-                    "{{\"status\":\"conflict\",\"paths\":[{}]}}",
-                    paths.join(",")
-                ),
-                true,
-            ))
-        }
-        Err(e) => Err(e.to_string()),
-    }
+    cmd_merge_approved(repo, &task_id, target_ref, approved_digest)
 }
 
 fn handle_mcp_envelope(
@@ -157,15 +93,16 @@ fn handle_mcp_envelope(
     let id_str = envelope.id?;
 
     match envelope.method {
-        "initialize" => {
-            let info = format!(
-                "{{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{{\"tools\":{{}}}},\"serverInfo\":{{\"name\":\"verity-mcp\",\"version\":{}}}}}",
-                escape_json_string(env!("CARGO_PKG_VERSION"))
-            );
-            Some(jsonrpc_result(&id_str, &info))
-        }
-        "ping" => Some(jsonrpc_result(&id_str, "{}")),
-        "tools/list" => Some(jsonrpc_result(&id_str, &tool_catalog())),
+        "initialize" => Some(jsonrpc_result(
+            &id_str,
+            json!({
+                "protocolVersion": "2025-03-26",
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "verity-mcp", "version": env!("CARGO_PKG_VERSION")}
+            }),
+        )),
+        "ping" => Some(jsonrpc_result(&id_str, json!({}))),
+        "tools/list" => Some(jsonrpc_result(&id_str, tool_catalog())),
         "tools/call" => {
             let Some(params) = req.get("params") else {
                 return Some(jsonrpc_error(&id_str, -32602, "missing params"));
@@ -183,40 +120,48 @@ fn handle_mcp_envelope(
                 ));
             }
 
-            match tool_name {
-                "verity_delegate"
-                | "verity_results"
-                | "verity_review"
-                | "verity_cleanup"
-                | "verity_cancel"
-                | "verity_capabilities" => {
-                    let result = match tool_name {
-                        "verity_delegate" => exec_delegate(tool_args, cancelled),
-                        "verity_results" => exec_results(tool_args),
-                        "verity_review" => exec_review(tool_args),
-                        "verity_cleanup" => exec_cleanup(tool_args),
-                        "verity_cancel" => exec_cancel(tool_args),
-                        _ => Ok(verity_core::delegation::capabilities().to_string()),
-                    };
-                    match result {
-                        Ok(payload) => Some(tool_text_response(&id_str, &payload, false)),
-                        Err(error) => Some(tool_text_response(&id_str, &error, true)),
-                    }
+            let outcome = match tool_name {
+                "verity_delegate" => exec_delegate(tool_args, cancelled).map(|p| (p, false)),
+                "verity_results" => arg_str(tool_args, "repo_path")
+                    .and_then(|repo| cmd_results(Path::new(repo)))
+                    .map(|p| (p, false)),
+                "verity_review" => arg_str(tool_args, "repo_path")
+                    .and_then(|repo| Ok((repo, arg_str(tool_args, "task_id")?)))
+                    .and_then(|(repo, task)| cmd_review(Path::new(repo), task))
+                    .map(|p| (p, false)),
+                "verity_cleanup" => arg_str(tool_args, "repo_path")
+                    .and_then(|repo| {
+                        Ok((
+                            repo,
+                            arg_str(tool_args, "task_id")?,
+                            arg_str(tool_args, "expected_candidate")?,
+                        ))
+                    })
+                    .and_then(|(repo, task, expected)| cmd_cleanup(Path::new(repo), task, expected))
+                    .map(|p| (p, false)),
+                "verity_cancel" => arg_str(tool_args, "repo_path")
+                    .and_then(|repo| Ok((repo, arg_str(tool_args, "task_id")?)))
+                    .and_then(|(repo, task)| cmd_cancel(Path::new(repo), task))
+                    .map(|p| (p, false)),
+                "verity_capabilities" => {
+                    Ok((verity_core::delegation::capabilities().to_string(), false))
                 }
-                "verity_run_readonly" | "verity_spawn_write" => Some(tool_text_response(
-                    &id_str,
-                    "legacy execution tool retired; use verity_delegate with explicit execution and mode",
-                    true,
-                )),
-                "verity_merge_approved" => match exec_merge_approved(tool_args) {
-                    Ok((payload, is_err)) => Some(tool_text_response(&id_str, &payload, is_err)),
-                    Err(e) => Some(tool_text_response(&id_str, &e, true)),
-                },
-                _ => Some(jsonrpc_error(
-                    &id_str,
-                    -32602,
-                    &format!("unknown tool '{}'", tool_name),
-                )),
+                "verity_run_readonly" | "verity_spawn_write" => Err(
+                    "legacy execution tool retired; use verity_delegate with explicit execution and mode"
+                        .to_string(),
+                ),
+                "verity_merge_approved" => exec_merge_approved(tool_args),
+                _ => {
+                    return Some(jsonrpc_error(
+                        &id_str,
+                        -32602,
+                        &format!("unknown tool '{}'", tool_name),
+                    ));
+                }
+            };
+            match outcome {
+                Ok((payload, is_err)) => Some(tool_text_response(&id_str, &payload, is_err)),
+                Err(error) => Some(tool_text_response(&id_str, &error, true)),
             }
         }
         "notifications/initialized" => None,
@@ -238,6 +183,21 @@ fn prune_finished_delegates(delegates: &mut Vec<JoinHandle<()>>) {
 
 type ActiveTasks = Arc<Mutex<BTreeMap<String, Arc<AtomicBool>>>>;
 
+struct ActiveTaskGuard {
+    tasks: ActiveTasks,
+    id: String,
+}
+
+impl Drop for ActiveTaskGuard {
+    fn drop(&mut self) {
+        let mut tasks = self
+            .tasks
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        tasks.remove(&self.id);
+    }
+}
+
 fn cancel_active(tasks: &ActiveTasks) {
     let tasks = tasks.lock().unwrap_or_else(|error| error.into_inner());
     for token in tasks.values() {
@@ -248,6 +208,7 @@ fn cancel_active(tasks: &ActiveTasks) {
 enum StdioEvent {
     Input(io::Result<String>),
     Eof,
+    Shutdown,
     OutputError(io::Error),
 }
 
@@ -256,8 +217,17 @@ enum StdioEvent {
 pub fn run_mcp_stdio() -> io::Result<()> {
     let stdout = Arc::new(Mutex::new(io::stdout()));
     let active = ActiveTasks::default();
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let (events, incoming) = mpsc::sync_channel(4);
     let signal_tasks = active.clone();
-    ctrlc::set_handler(move || cancel_active(&signal_tasks)).map_err(io::Error::other)?;
+    let signal_events = events.clone();
+    let signal_shutdown = shutdown.clone();
+    ctrlc::set_handler(move || {
+        signal_shutdown.store(true, Ordering::Relaxed);
+        cancel_active(&signal_tasks);
+        let _ = signal_events.try_send(StdioEvent::Shutdown);
+    })
+    .map_err(io::Error::other)?;
     let write = move |response: &str| -> io::Result<()> {
         let mut output = stdout
             .lock()
@@ -265,7 +235,6 @@ pub fn run_mcp_stdio() -> io::Result<()> {
         output.write_all(response.as_bytes())?;
         output.flush()
     };
-    let (events, incoming) = mpsc::sync_channel(1);
     let input = events.clone();
     std::thread::Builder::new().spawn(move || {
         for line in io::stdin().lock().lines() {
@@ -276,13 +245,21 @@ pub fn run_mcp_stdio() -> io::Result<()> {
         }
         let _ = input.send(StdioEvent::Eof);
     })?;
-    serve_mcp(incoming, events, &active, write, handle_mcp_envelope)
+    serve_mcp(
+        incoming,
+        events,
+        &active,
+        &shutdown,
+        write,
+        handle_mcp_envelope,
+    )
 }
 
 fn serve_mcp(
     incoming: mpsc::Receiver<StdioEvent>,
     events: mpsc::SyncSender<StdioEvent>,
     active: &ActiveTasks,
+    shutdown: &AtomicBool,
     write: impl Fn(&str) -> io::Result<()> + Clone + Send + 'static,
     handle: impl Fn(&JsonValue, McpEnvelope<'_>, Option<Arc<AtomicBool>>) -> Option<String>
         + Clone
@@ -290,7 +267,15 @@ fn serve_mcp(
         + 'static,
 ) -> io::Result<()> {
     let mut delegates: Vec<JoinHandle<()>> = vec![];
-    let result = monitor_mcp(&incoming, &events, active, &write, &handle, &mut delegates);
+    let result = monitor_mcp(
+        &incoming,
+        &events,
+        active,
+        shutdown,
+        &write,
+        &handle,
+        &mut delegates,
+    );
     drop(incoming);
     cancel_active(active);
     let until = Instant::now() + Duration::from_secs(5);
@@ -305,6 +290,7 @@ fn monitor_mcp(
     incoming: &mpsc::Receiver<StdioEvent>,
     events: &mpsc::SyncSender<StdioEvent>,
     active: &ActiveTasks,
+    shutdown: &AtomicBool,
     write: &(impl Fn(&str) -> io::Result<()> + Clone + Send + 'static),
     handle: &(impl Fn(&JsonValue, McpEnvelope<'_>, Option<Arc<AtomicBool>>) -> Option<String>
           + Clone
@@ -314,8 +300,13 @@ fn monitor_mcp(
 ) -> io::Result<()> {
     while let Ok(event) = incoming.recv() {
         let line = match event {
-            StdioEvent::Input(line) => line?,
-            StdioEvent::Eof => break,
+            StdioEvent::Input(line) => {
+                if shutdown.load(Ordering::Relaxed) {
+                    break;
+                }
+                line?
+            }
+            StdioEvent::Eof | StdioEvent::Shutdown => break,
             StdioEvent::OutputError(error) => return Err(error),
         };
         prune_finished_delegates(delegates);
@@ -387,15 +378,17 @@ fn monitor_mcp(
                 let events = events.clone();
                 let tasks = active.clone();
                 delegates.push(std::thread::spawn(move || {
+                    let _guard = ActiveTaskGuard {
+                        tasks: tasks.clone(),
+                        id: id.clone(),
+                    };
                     let delegate_envelope = McpEnvelope {
                         method: "tools/call",
-                        id: Some(id.clone()),
+                        id: Some(id),
                     };
                     let result = handle(&req, delegate_envelope, Some(token))
                         .map_or(Ok(()), |response| write(&response));
-                    if let Ok(mut tasks) = tasks.lock() {
-                        tasks.remove(&id);
-                    }
+                    drop(_guard);
                     if let Err(error) = result {
                         cancel_active(&tasks);
                         let _ = events.send(StdioEvent::OutputError(error));
@@ -423,7 +416,7 @@ mod tests {
     }
 
     fn stdio_failure_cancels_delegate(error_from_input: bool) {
-        let (events, incoming) = mpsc::sync_channel(1);
+        let (events, incoming) = mpsc::sync_channel(4);
         let worker_events = events.clone();
         let (started, started_rx) = mpsc::channel();
         let (finished, finished_rx) = mpsc::channel();
@@ -433,6 +426,7 @@ mod tests {
                 incoming,
                 worker_events,
                 &ActiveTasks::default(),
+                &AtomicBool::new(false),
                 |_| Err(io::Error::new(io::ErrorKind::BrokenPipe, "stdout failed")),
                 move |_, envelope, token| {
                     if envelope.id.as_deref() != Some("1") {
@@ -485,5 +479,74 @@ mod tests {
     #[test]
     fn worker_stdout_failure_cancels_active_delegate_with_stdin_open() {
         stdio_failure_cancels_delegate(false);
+    }
+
+    #[test]
+    fn shutdown_event_cancels_active_delegate_and_exits_cleanly() {
+        let (events, incoming) = mpsc::sync_channel(4);
+        let worker_events = events.clone();
+        let (started, started_rx) = mpsc::channel();
+        let (finished, finished_rx) = mpsc::channel();
+        let (done, done_rx) = mpsc::channel();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let server_shutdown = shutdown.clone();
+        std::thread::spawn(move || {
+            let result = serve_mcp(
+                incoming,
+                worker_events,
+                &ActiveTasks::default(),
+                &server_shutdown,
+                |_| Ok(()),
+                move |_, _, token| {
+                    started.send(()).unwrap();
+                    let until = Instant::now() + Duration::from_secs(8);
+                    let token = token.unwrap();
+                    while !token.load(Ordering::Relaxed) {
+                        if Instant::now() >= until {
+                            return None;
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    finished.send(()).unwrap();
+                    None
+                },
+            );
+            let _ = done.send(result);
+        });
+        events.send(delegate_request(1)).unwrap();
+        started_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        shutdown.store(true, Ordering::Relaxed);
+        events.send(StdioEvent::Shutdown).unwrap();
+        done_rx
+            .recv_timeout(Duration::from_secs(4))
+            .unwrap()
+            .expect("shutdown should exit cleanly");
+        finished_rx
+            .try_recv()
+            .expect("active delegate should have stopped before exit");
+    }
+
+    #[test]
+    fn panicking_delegate_releases_active_request_id() {
+        let active = ActiveTasks::default();
+        let (events, incoming) = mpsc::sync_channel(4);
+        let worker_events = events.clone();
+        let server_active = active.clone();
+        let (done, done_rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let result = serve_mcp(
+                incoming,
+                worker_events,
+                &server_active,
+                &AtomicBool::new(false),
+                |_| Ok(()),
+                |_, _, _| panic!("simulated worker panic"),
+            );
+            let _ = done.send(result);
+        });
+        events.send(delegate_request(7)).unwrap();
+        events.send(StdioEvent::Eof).unwrap();
+        let _ = done_rx.recv_timeout(Duration::from_secs(4)).unwrap();
+        assert!(active.lock().unwrap().is_empty());
     }
 }

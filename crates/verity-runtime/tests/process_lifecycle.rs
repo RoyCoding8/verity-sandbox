@@ -1,42 +1,16 @@
+mod common;
+
+use common::{wait_for, TempDir};
 use std::fs;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, Instant};
 use verity_runtime::{git, process};
-
-struct Scratch(PathBuf);
-
-impl Scratch {
-    fn new() -> Self {
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let path = std::env::temp_dir().join(format!(
-            "verity-process-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir(&path).unwrap();
-        Self(path)
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
-fn wait_for(mut ready: impl FnMut() -> bool, timeout: Duration) {
-    let until = Instant::now() + timeout;
-    while !ready() {
-        assert!(Instant::now() < until, "fixture did not become ready");
-        thread::sleep(Duration::from_millis(20));
-    }
-}
 
 fn fixture(mode: &str) -> Command {
     let mut command = Command::new(std::env::current_exe().unwrap());
@@ -65,7 +39,11 @@ fn checker_fixture() {
         }
         "middle" => {
             fixture("leaf").spawn().unwrap();
-            wait_for(|| scratch.join("ready").is_file(), Duration::from_secs(8));
+            wait_for(
+                || scratch.join("ready").is_file(),
+                Duration::from_secs(8),
+                "leaf ready",
+            );
         }
         "success" | "cancel" => {
             let mut middle = fixture("middle").spawn().unwrap();
@@ -80,7 +58,7 @@ fn checker_fixture() {
 }
 
 fn checker_tree(mode: &'static str) {
-    let scratch = Scratch::new();
+    let scratch = TempDir::new("verity-process");
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let mut command = fixture(mode);
@@ -89,8 +67,8 @@ fn checker_tree(mode: &'static str) {
             "VERITY_TEST_PROCESS_ADDR",
             listener.local_addr().unwrap().to_string(),
         )
-        .env("VERITY_TEST_PROCESS_DIR", &scratch.0);
-    let evidence = scratch.0.join("checker");
+        .env("VERITY_TEST_PROCESS_DIR", scratch.path());
+    let evidence = scratch.path().join("checker");
     let cancelled = Arc::new(AtomicBool::new(false));
     let token = cancelled.clone();
     let (tx, rx) = mpsc::channel();
@@ -110,6 +88,7 @@ fn checker_tree(mode: &'static str) {
             Err(error) => panic!("{error}"),
         },
         Duration::from_secs(8),
+        "leaf tcp connection",
     );
     let mut connection = connection.unwrap();
     connection
@@ -120,8 +99,9 @@ fn checker_tree(mode: &'static str) {
     assert_eq!(&byte, b"R");
     if mode == "cancel" {
         wait_for(
-            || scratch.0.join("checker-live").is_file(),
+            || scratch.path().join("checker-live").is_file(),
             Duration::from_secs(3),
+            "checker-live",
         );
         assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
         cancelled.store(true, Ordering::Relaxed);
@@ -160,14 +140,14 @@ fn live_checker_cancellation_stops_grandchild() {
 #[test]
 fn git_honors_a_shared_deadline_and_live_cancellation() {
     for cancel_live in [false, true] {
-        let scratch = Scratch::new();
-        assert!(git::run_git(&scratch.0, &["init"])
+        let scratch = TempDir::new("verity-process");
+        assert!(git::run_git(scratch.path(), &["init"])
             .unwrap()
             .status
             .success());
         let token = Arc::new(AtomicBool::new(false));
         let cancelled = token.clone();
-        let repo = scratch.0.clone();
+        let repo = scratch.path().to_path_buf();
         let (tx, rx) = mpsc::channel();
         thread::spawn(move || {
             let started = if cancel_live {
@@ -189,8 +169,9 @@ fn git_honors_a_shared_deadline_and_live_cancellation() {
             let _ = tx.send((result, unscoped));
         });
         wait_for(
-            || scratch.0.join("git-ready").is_file(),
+            || scratch.path().join("git-ready").is_file(),
             Duration::from_secs(4),
+            "git-ready",
         );
         if cancel_live {
             token.store(true, Ordering::Relaxed);

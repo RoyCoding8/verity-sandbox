@@ -3,7 +3,7 @@ use crate::git::{self, GitError};
 use crate::pi_rpc::{run_selected_pi_prompt, PiRpcConfig, PiRpcError};
 use crate::process::Deadline;
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, OpenOptions, TryLockError};
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -70,9 +70,13 @@ fn storage(repo: &Path) -> Result<PathBuf, String> {
     Ok(checks::external_native_path(&common).join("verity-delegations"))
 }
 
+fn task_dir(repo: &Path, task: &TaskId) -> Result<PathBuf, String> {
+    Ok(storage(repo)?.join(task.as_str()))
+}
+
 fn task_directory(repo: &Path, task: &str) -> Result<PathBuf, String> {
-    TaskId::parse(task).map_err(|e| e.to_string())?;
-    Ok(storage(repo)?.join(task))
+    let task = TaskId::parse(task).map_err(|e| e.to_string())?;
+    task_dir(repo, &task)
 }
 
 fn private_directory(path: &Path) -> Result<(), String> {
@@ -107,10 +111,58 @@ fn atomic_write(path: &Path, text: &str) -> Result<(), String> {
     write_result
 }
 
-struct ActiveTask(PathBuf);
+struct ActiveTask {
+    file: Option<File>,
+    path: PathBuf,
+}
+
+impl ActiveTask {
+    fn acquire_new(path: PathBuf) -> Result<Self, String> {
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .map_err(io)?;
+        let mut guard = Self {
+            file: Some(file),
+            path,
+        };
+        let file = guard.file.as_mut().unwrap();
+        file.lock().map_err(io)?;
+        file.write_all(b"locked\n").map_err(io)?;
+        file.sync_all().map_err(io)?;
+        Ok(guard)
+    }
+
+    fn try_acquire(path: PathBuf) -> Result<Self, String> {
+        let mut file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)
+            .map_err(|e| format!("cleanup already active or unknown: {e}"))?;
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => {
+                return Err("cleanup already active or unknown: lock held".into());
+            }
+            Err(TryLockError::Error(error)) => {
+                return Err(format!("cleanup already active or unknown: {error}"));
+            }
+        }
+        let _ = file.set_len(0);
+        let _ = file.write_all(b"locked\n");
+        Ok(Self {
+            file: Some(file),
+            path,
+        })
+    }
+}
+
 impl Drop for ActiveTask {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
+        drop(self.file.take());
+        let _ = fs::remove_file(&self.path);
     }
 }
 
@@ -127,10 +179,10 @@ fn controller_active(marker: &Path) -> Result<bool, String> {
     }
     let mut owner = String::new();
     file.read_to_string(&mut owner).map_err(io)?;
-    if owner == "locked\n" {
+    if owner.is_empty() || owner == "locked\n" {
         return Ok(false);
     }
-    match owner.parse::<u32>() {
+    match owner.trim().parse::<u32>() {
         Ok(pid) if pid != 0 => legacy_controller_alive(pid),
         _ => Ok(true),
     }
@@ -210,7 +262,7 @@ impl Drop for CancellationMonitor {
 fn with_cleanup_git<T>(run: impl FnOnce() -> T) -> T {
     git::with_deadline(
         Instant::now(),
-        Duration::from_secs(2),
+        Duration::from_secs(15),
         &Arc::new(AtomicBool::new(false)),
         run,
     )
@@ -239,9 +291,29 @@ impl Drop for CheckerTree {
     }
 }
 
+fn candidate_ref_for(task: &TaskId) -> String {
+    format!("refs/verity/candidates/{}", task.as_str())
+}
+
 pub fn candidate_ref(task_id: &str) -> Result<String, String> {
-    TaskId::parse(task_id).map_err(|e| e.to_string())?;
-    Ok(format!("refs/verity/candidates/{task_id}"))
+    let task = TaskId::parse(task_id).map_err(|e| e.to_string())?;
+    Ok(candidate_ref_for(&task))
+}
+
+fn check_context<'a>(
+    repo: &'a Path,
+    checkout: &'a Path,
+    evidence: &'a Path,
+    deadline: &Deadline,
+    cancelled: &'a AtomicBool,
+) -> Result<CheckContext<'a>, String> {
+    Ok(CheckContext {
+        repo,
+        checkout,
+        evidence,
+        timeout: deadline.remaining(cancelled)?,
+        cancelled,
+    })
 }
 
 pub fn delegate_with_options(
@@ -249,12 +321,14 @@ pub fn delegate_with_options(
     options: DelegateOptions,
 ) -> Result<DelegationResult, String> {
     request.validate()?;
+    let task = TaskId::parse(&request.task_id).map_err(|e| e.to_string())?;
+    let candidate_reference = candidate_ref_for(&task);
     let started = Instant::now();
     let timeout = Duration::from_secs(request.execution.timeout_secs);
     let deadline = Deadline::new(started, timeout);
     let locate = || {
         let repo = repository(Path::new(&request.repo_path))?;
-        let directory = task_directory(&repo, &request.task_id)?;
+        let directory = task_dir(&repo, &task)?;
         Ok::<_, String>((repo, directory))
     };
     let (repo, directory) = match git::with_deadline(started, timeout, &options.cancelled, locate) {
@@ -264,12 +338,7 @@ pub fn delegate_with_options(
         }
         located => located?,
     };
-    if crate::orchestrator::handoff_path_for(
-        &repo,
-        &TaskId::parse(&request.task_id).map_err(|e| e.to_string())?,
-    )
-    .exists()
-    {
+    if crate::orchestrator::handoff_path_for(&repo, &task).exists() {
         return Err("task_id belongs to a legacy formal handoff; retry with a new task_id".into());
     }
     private_directory(directory.parent().ok_or("missing controller directory")?)?;
@@ -277,16 +346,7 @@ pub fn delegate_with_options(
         format!("task_id already reserved or unavailable; retry with a new task_id: {e}")
     })?;
     private_directory(&directory)?;
-    let active_path = directory.join("active");
-    let _active = ActiveTask(active_path.clone());
-    let mut ownership = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&active_path)
-        .map_err(io)?;
-    ownership.lock().map_err(io)?;
-    ownership.write_all(b"locked\n").map_err(io)?;
-    ownership.sync_all().map_err(io)?;
+    let _active = ActiveTask::acquire_new(directory.join("active"))?;
     let cancellation = CancellationMonitor::start(&directory, options.cancelled.clone());
     atomic_write(&directory.join("request.json"), &request.to_json())?;
     let mut result = DelegationResult {
@@ -302,6 +362,8 @@ pub fn delegate_with_options(
         deadline.remaining(&options.cancelled)?;
         execute(
             &request,
+            &task,
+            &candidate_reference,
             &options,
             &repo,
             &directory,
@@ -312,11 +374,12 @@ pub fn delegate_with_options(
     });
     if result.checked_commit.is_none() {
         if let Some(worktree) = &result.worktree_path {
-            let reference = candidate_ref(&request.task_id)?;
             with_cleanup_git(|| {
                 if let Ok(Some(candidate)) = git::read_ref(Path::new(worktree), "HEAD") {
-                    if let Ok(Some(old)) = git::read_ref(&repo, &reference) {
-                        if git::update_ref_cas(&repo, &reference, &candidate, Some(&old)).is_ok() {
+                    if let Ok(Some(old)) = git::read_ref(&repo, &candidate_reference) {
+                        if git::update_ref_cas(&repo, &candidate_reference, &candidate, Some(&old))
+                            .is_ok()
+                        {
                             result.candidate_commit = Some(candidate.as_str().into());
                         }
                     }
@@ -476,8 +539,11 @@ fn verify_checker_checkout(worktree: &Path, expected: &CommitOid) -> Result<(), 
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn execute(
     request: &DelegationRequest,
+    task: &TaskId,
+    candidate_reference: &str,
     options: &DelegateOptions,
     repo: &Path,
     directory: &Path,
@@ -485,7 +551,6 @@ fn execute(
     result: &mut DelegationResult,
     worker_timed_out: &mut bool,
 ) -> Result<(), String> {
-    let task = TaskId::parse(&request.task_id).map_err(|e| e.to_string())?;
     let mut frozen = BTreeMap::new();
     let formal_projects: Vec<_> = match &request.mode {
         DelegationMode::Formal { contract, .. } => contract
@@ -526,12 +591,12 @@ fn execute(
             frozen = checks::freeze_runner_configs(repo, &base, &formal_projects)?;
             frozen.retain(|path, _| !authoritative.contains(path));
         }
-        let worktree = repo.join(".verity/worktrees").join(&request.task_id);
-        create_delegation_worktree(repo, &worktree, &task, &base)?;
+        let worktree = repo.join(".verity/worktrees").join(task.as_str());
+        create_delegation_worktree(repo, &worktree, task, &base)?;
         let worktree = checks::external_native_path(&worktree.canonicalize().map_err(io)?);
         result.worktree_path = Some(worktree.to_string_lossy().into_owned());
         result.base_commit = Some(base.as_str().into());
-        git::update_ref_cas(repo, &candidate_ref(&request.task_id)?, &base, None).map_err(ge)?;
+        git::update_ref_cas(repo, candidate_reference, &base, None).map_err(ge)?;
         result.candidate_commit = Some(base.as_str().into());
         atomic_write(&directory.join("result.json"), &result.to_json())?;
         worktree
@@ -551,8 +616,8 @@ fn execute(
         .map_err(|e| e.to_string())?;
         let path = repo
             .join(".verity/checker-worktrees")
-            .join(format!("{}-baseline", request.task_id));
-        create_delegation_worktree(repo, &path, &task, &base)?;
+            .join(format!("{}-baseline", task.as_str()));
+        create_delegation_worktree(repo, &path, task, &base)?;
         let baseline = CheckerTree {
             repo: repo.to_path_buf(),
             path,
@@ -564,13 +629,13 @@ fn execute(
             let mut identities = vec![];
             let project = baseline.path.join(check.project_dir.trim_end_matches('/'));
             let cargo_targets = if check.adapter == TestAdapter::Cargo {
-                let context = CheckContext {
+                let context = check_context(
                     repo,
-                    checkout: &baseline.path,
-                    evidence: &evidence,
-                    timeout: deadline.remaining(&options.cancelled)?,
-                    cancelled: &options.cancelled,
-                };
+                    &baseline.path,
+                    &evidence,
+                    deadline,
+                    &options.cancelled,
+                )?;
                 let paths = checks::baseline_cargo_targets(&context, check)?;
                 checks::freeze_cargo_targets(repo, &base, check, &paths, &mut frozen)?;
                 paths
@@ -588,13 +653,13 @@ fn execute(
                 }
                 let mut single = check.clone();
                 single.targets = vec![target.clone()];
-                let context = CheckContext {
+                let context = check_context(
                     repo,
-                    checkout: &baseline.path,
-                    evidence: &evidence,
-                    timeout: deadline.remaining(&options.cancelled)?,
-                    cancelled: &options.cancelled,
-                };
+                    &baseline.path,
+                    &evidence,
+                    deadline,
+                    &options.cancelled,
+                )?;
                 let discovery = checks::run_test(&context, &single, number);
                 deadline.remaining(&options.cancelled)?;
                 verify_checker_checkout(&baseline.path, &base)?;
@@ -692,22 +757,11 @@ fn execute(
     })?;
     result.tool_calls = worker.tool_calls;
     result.summary = worker.final_text.clone();
-    result.evidence.extend([
-        directory
-            .join("worker.jsonl")
-            .to_string_lossy()
-            .into_owned(),
-        directory
-            .join("worker.stderr")
-            .to_string_lossy()
-            .into_owned(),
-    ]);
     deadline.remaining(&options.cancelled)?;
     if !worker.settled {
         return Err("worker did not settle".into());
     }
     if matches!(request.mode, DelegationMode::Audit) {
-        result.lifecycle = Lifecycle::Completed;
         result.reason = "audit completed without a worker worktree or checking operation".into();
         return Ok(());
     }
@@ -744,7 +798,7 @@ fn execute(
     if !git::is_ancestor(repo, &base, &head).map_err(ge)? {
         return Err("candidate is not descended from the assigned base".into());
     }
-    git::update_ref_cas(repo, &candidate_ref(&request.task_id)?, &head, Some(&base)).map_err(ge)?;
+    git::update_ref_cas(repo, candidate_reference, &head, Some(&base)).map_err(ge)?;
     result.candidate_commit = Some(head.as_str().into());
     atomic_write(&directory.join("result.json"), &result.to_json())?;
     let changed = git::changed_paths(repo, &base, &head).map_err(ge)?;
@@ -763,15 +817,12 @@ fn execute(
         checks::validate_added_configs(repo, &base, &head, &formal_projects, &authoritative)?;
     }
     if matches!(request.mode, DelegationMode::Unchecked { .. }) {
-        result.lifecycle = Lifecycle::Completed;
         result.reason =
             "unchecked candidate retained; no tests or formal obligations were run".into();
         return Ok(());
     }
-    let checker_path = repo
-        .join(".verity/checker-worktrees")
-        .join(&request.task_id);
-    create_delegation_worktree(repo, &checker_path, &task, &head)?;
+    let checker_path = repo.join(".verity/checker-worktrees").join(task.as_str());
+    create_delegation_worktree(repo, &checker_path, task, &head)?;
     let checker = CheckerTree {
         repo: repo.to_path_buf(),
         path: checker_path,
@@ -793,13 +844,13 @@ fn execute(
     match &request.mode {
         DelegationMode::Tested { checks, .. } => {
             for (index, check) in checks.iter().enumerate() {
-                let context = CheckContext {
+                let context = check_context(
                     repo,
-                    checkout: &checker.path,
-                    evidence: directory,
-                    timeout: deadline.remaining(&options.cancelled)?,
-                    cancelled: &options.cancelled,
-                };
+                    &checker.path,
+                    directory,
+                    deadline,
+                    &options.cancelled,
+                )?;
                 let mut checked = checks::run_test(&context, check, index);
                 if let Some(required) = baseline_cases.get(&check.id) {
                     if let Some(missing) = required
@@ -816,20 +867,20 @@ fn execute(
         }
         DelegationMode::Formal { contract, .. } => {
             for (index, check) in contract.checks.iter().enumerate() {
-                let context = CheckContext {
+                let context = check_context(
                     repo,
-                    checkout: &checker.path,
-                    evidence: directory,
-                    timeout: deadline.remaining(&options.cancelled)?,
-                    cancelled: &options.cancelled,
-                };
+                    &checker.path,
+                    directory,
+                    deadline,
+                    &options.cancelled,
+                )?;
                 record(checks::run_formal(&context, check, index))?;
             }
         }
         _ => unreachable!(),
     }
     if git::read_ref(&cwd, "HEAD").map_err(ge)?.as_ref() != Some(&head)
-        || git::read_ref(repo, &candidate_ref(&request.task_id)?)
+        || git::read_ref(repo, candidate_reference)
             .map_err(ge)?
             .as_ref()
             != Some(&head)
@@ -839,17 +890,14 @@ fn execute(
     clean_candidate(&cwd)?;
     result.checked_commit = Some(head.as_str().into());
     deadline.remaining(&options.cancelled)?;
-    result.lifecycle = Lifecycle::Completed;
     if !result.checks.is_empty()
         && result
             .checks
             .iter()
             .all(|check| check.outcome == CheckingOutcome::Passed)
     {
-        result.checking = CheckingOutcome::Passed;
         result.reason = "every required check passed on the exact candidate commit".into();
     } else {
-        result.checking = CheckingOutcome::Failed;
         result.reason = result
             .checks
             .iter()
@@ -928,20 +976,16 @@ pub fn cleanup(
     expected_candidate: &str,
 ) -> Result<DelegationResult, String> {
     let repo = repository(repo)?;
+    let task = TaskId::parse(task_id).map_err(|e| e.to_string())?;
+    let candidate_reference = candidate_ref_for(&task);
     let expected = CommitOid::parse(expected_candidate).map_err(|e| e.to_string())?;
-    let directory = task_directory(&repo, task_id)?;
+    let directory = task_dir(&repo, &task)?;
     let active = directory.join("active");
     if controller_active(&active)? {
         return Err("refusing cleanup of active or interrupted-unknown worker".into());
     }
-    let lock = directory.join("cleanup.lock");
-    let _file = OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .open(&lock)
-        .map_err(|e| format!("cleanup already active or unknown: {e}"))?;
-    let _guard = ActiveTask(lock);
-    let mut result = load_result(&repo, task_id)?;
+    let _guard = ActiveTask::try_acquire(directory.join("cleanup.lock"))?;
+    let mut result = load_result(&repo, task.as_str())?;
     if result.candidate_commit.as_deref() != Some(expected_candidate) {
         return Err("cleanup candidate identity mismatch".into());
     }
@@ -954,7 +998,7 @@ pub fn cleanup(
             .as_ref()
             .ok_or("audit has no worker worktree to clean")?,
     );
-    let expected_path = repo.join(".verity/worktrees").join(task_id);
+    let expected_path = repo.join(".verity/worktrees").join(task.as_str());
     if worktree != expected_path
         || checks::external_native_path(&worktree.canonicalize().map_err(io)?) != expected_path
     {
@@ -974,7 +1018,7 @@ pub fn cleanup(
         return Err("worker belongs to a different repository".into());
     }
     if git::read_ref(&worktree, "HEAD").map_err(ge)?.as_ref() != Some(&expected)
-        || git::read_ref(&repo, &candidate_ref(task_id)?)
+        || git::read_ref(&repo, &candidate_reference)
             .map_err(ge)?
             .as_ref()
             != Some(&expected)
@@ -1000,7 +1044,7 @@ pub fn cleanup(
         &[
             "update-ref",
             "-d",
-            &candidate_ref(task_id)?,
+            &candidate_reference,
             expected_candidate,
         ],
     )

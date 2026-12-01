@@ -1,8 +1,9 @@
-use crate::process::{cleanup_deadline, join_until, ProcessTree};
+use crate::process::{cleanup_deadline, join_until, Deadline, ProcessTree};
 use std::fmt;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
 use verity_core::json::{parse_json, JsonValue};
@@ -106,22 +107,42 @@ pub struct PiPromptResult {
     pub settled: bool,
 }
 
+fn remaining_budget(deadline: &Deadline, cancelled: &AtomicBool) -> Result<Duration, PiRpcError> {
+    deadline.remaining(cancelled).map_err(|_| {
+        if cancelled.load(Ordering::Relaxed) {
+            PiRpcError::Protocol("cancelled".into())
+        } else {
+            PiRpcError::Timeout
+        }
+    })
+}
+
+fn recv_with_deadline<T>(
+    receiver: &mpsc::Receiver<T>,
+    deadline: &Deadline,
+    cancelled: &AtomicBool,
+    disconnected: PiRpcError,
+) -> Result<T, PiRpcError> {
+    loop {
+        let remaining = remaining_budget(deadline, cancelled)?;
+        match receiver.recv_timeout(remaining.min(Duration::from_millis(100))) {
+            Ok(value) => return Ok(value),
+            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Disconnected) => return Err(disconnected),
+        }
+    }
+}
+
 pub fn run_selected_pi_prompt(
     cfg: &PiRpcConfig,
     execution: &verity_core::delegation::Execution,
     environment: &[(String, String)],
     prompt_text: &str,
-    cancelled: &std::sync::atomic::AtomicBool,
+    cancelled: &AtomicBool,
     evidence: &std::path::Path,
 ) -> Result<PiPromptResult, PiRpcError> {
-    use std::sync::atomic::Ordering;
-    let started = Instant::now();
-    if cancelled.load(Ordering::Relaxed) {
-        return Err(PiRpcError::Protocol("cancelled".into()));
-    }
-    if cfg.timeout.is_zero() {
-        return Err(PiRpcError::Timeout);
-    }
+    let deadline = Deadline::new(Instant::now(), cfg.timeout);
+    remaining_budget(&deadline, cancelled)?;
     let mut cmd = Command::new(resolve_pi_program(&cfg.program));
     cmd.args(&cfg.args).current_dir(&cfg.cwd);
     crate::process::clean_environment(&mut cmd);
@@ -194,22 +215,13 @@ pub fn run_selected_pi_prompt(
         let mut bytes = 0usize;
         let mut receive = || -> Result<JsonValue, PiRpcError> {
             loop {
-                if cancelled.load(Ordering::Relaxed) {
-                    return Err(PiRpcError::Protocol("cancelled".into()));
-                }
-                let remaining = cfg
-                    .timeout
-                    .checked_sub(started.elapsed())
-                    .ok_or(PiRpcError::Timeout)?;
-                let line = match receiver.recv_timeout(remaining.min(Duration::from_millis(100))) {
-                    Ok(value) => value.map_err(PiRpcError::Io)?,
-                    Err(RecvTimeoutError::Timeout) => continue,
-                    Err(RecvTimeoutError::Disconnected) => {
-                        return Err(PiRpcError::Protocol(
-                            "worker closed stdout before settling".into(),
-                        ))
-                    }
-                };
+                let line = recv_with_deadline(
+                    &receiver,
+                    &deadline,
+                    cancelled,
+                    PiRpcError::Protocol("worker closed stdout before settling".into()),
+                )?
+                .map_err(PiRpcError::Io)?;
                 if line.trim().is_empty() {
                     continue;
                 }
@@ -233,22 +245,13 @@ pub fn run_selected_pi_prompt(
             requests
                 .send(payload)
                 .map_err(|e| PiRpcError::Io(e.to_string()))?;
-            loop {
-                if cancelled.load(Ordering::Relaxed) {
-                    return Err(PiRpcError::Protocol("cancelled".into()));
-                }
-                let remaining = cfg
-                    .timeout
-                    .checked_sub(started.elapsed())
-                    .ok_or(PiRpcError::Timeout)?;
-                match completions.recv_timeout(remaining.min(Duration::from_millis(100))) {
-                    Ok(result) => return result.map_err(PiRpcError::Io),
-                    Err(RecvTimeoutError::Timeout) => continue,
-                    Err(RecvTimeoutError::Disconnected) => {
-                        return Err(PiRpcError::Io("RPC stdin writer stopped".into()))
-                    }
-                }
-            }
+            recv_with_deadline(
+                &completions,
+                &deadline,
+                cancelled,
+                PiRpcError::Io("RPC stdin writer stopped".into()),
+            )?
+            .map_err(PiRpcError::Io)
         };
         let mut request = |value: serde_json::Value| -> Result<JsonValue, PiRpcError> {
             let id = value["id"].as_str().unwrap_or_default().to_string();
@@ -317,8 +320,6 @@ pub fn run_selected_pi_prompt(
         .map_err(|e| PiRpcError::Io(e.to_string()));
     if cancelled.load(Ordering::Relaxed) {
         Err(PiRpcError::Protocol("cancelled".into()))
-    } else if started.elapsed() >= cfg.timeout {
-        Err(PiRpcError::Timeout)
     } else {
         let output = result?;
         stopped?;
