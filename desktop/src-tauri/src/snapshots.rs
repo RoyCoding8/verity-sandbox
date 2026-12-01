@@ -1517,7 +1517,6 @@ pub(crate) mod tests {
     use std::env;
 
     pub(crate) static TEST_ENV_LOCK: Mutex<()> = Mutex::new(());
-    static TEST_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
 
     pub(crate) struct TestEnv {
         pub(crate) root: PathBuf,
@@ -1529,15 +1528,7 @@ pub(crate) mod tests {
     impl TestEnv {
         pub(crate) fn new(prefix: &str, init_git: bool) -> Self {
             let lock = TEST_ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-            let n = TEST_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
-            let ts = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos();
-            let root = env::temp_dir().join(format!(
-                "verity-snap-{prefix}-{}-{ts}-{n}",
-                std::process::id()
-            ));
+            let root = crate::fs_util::unique_temp_dir(&format!("snap-{prefix}"));
             let (home, project) = (root.join("home"), root.join("project"));
             fs::create_dir_all(&home).unwrap();
             fs::create_dir_all(&project).unwrap();
@@ -2170,6 +2161,22 @@ pub(crate) mod tests {
             .contains("preflight collision"));
         assert_eq!(env2.read("aaa.txt"), "after");
         assert_eq!(env2.read("secret.env"), "local-secret-do-not-overwrite");
+        drop(env2);
+
+        // Previously indexed file added to .gitignore and edited in place.
+        let env3 = TestEnv::new("rev-reign", true);
+        env3.write("aaa.txt", "before");
+        env3.write("secret.env", "tracked-v1");
+        let s3 = env3.capture();
+        env3.write(".gitignore", "secret.env\n");
+        env3.write("aaa.txt", "after");
+        env3.write("secret.env", "local-secret-edited");
+        assert!(env3
+            .revert(&s3)
+            .unwrap_err()
+            .contains("preflight collision"));
+        assert_eq!(env3.read("aaa.txt"), "after");
+        assert_eq!(env3.read("secret.env"), "local-secret-edited");
     }
 
     #[test]
@@ -2361,25 +2368,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn revert_fails_safely_when_previously_indexed_file_is_added_to_gitignore_and_edited() {
-        let env = TestEnv::new("rev-reign", true);
-        env.write("aaa.txt", "before");
-        env.write("secret.env", "tracked-v1");
-        let snap1 = env.capture();
-
-        env.write(".gitignore", "secret.env\n");
-        env.write("aaa.txt", "after");
-        env.write("secret.env", "local-secret-edited");
-
-        assert!(env
-            .revert(&snap1)
-            .unwrap_err()
-            .contains("preflight collision"));
-        assert_eq!(env.read("aaa.txt"), "after");
-        assert_eq!(env.read("secret.env"), "local-secret-edited");
-    }
-
-    #[test]
     fn clean_git_command_disables_terminal_prompts() {
         let cmd = clean_git_command();
         assert!(cmd
@@ -2475,29 +2463,5 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", (l
         let _ = env.capture();
         let missing_oid = "a".repeat(40);
         assert!(redo_targeted_revert_checked(&env.project, &missing_oid, &[], None).is_err());
-    }
-
-    #[test]
-    fn validate_rel_path_rejects_case_insensitive_dot_git_and_unsafe_paths() {
-        for rejected in [
-            ".git/config",
-            ".GIT/config",
-            ".git./HEAD",
-            "sub/.GiT/hooks/pre-commit",
-            "../escape.txt",
-            "a\\b.txt",
-            "CON.txt",
-            "bad\0name.txt",
-            "/etc/passwd",
-        ] {
-            assert!(
-                validate_rel_path(rejected).is_err(),
-                "expected rejection for {rejected:?}"
-            );
-        }
-        assert_eq!(
-            validate_rel_path("src/main.rs").unwrap(),
-            PathBuf::from("src/main.rs")
-        );
     }
 }

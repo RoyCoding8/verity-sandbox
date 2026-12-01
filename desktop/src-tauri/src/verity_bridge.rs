@@ -366,8 +366,7 @@ pub async fn approve_and_merge_handoff(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::env;
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use crate::fs_util::unique_temp_dir;
     use verity_core::{CheckerVerdict, CommitOid, RelPath, VerifierKind};
     use verity_runtime::handoff::build_spec_handoff;
     use verity_runtime::orchestrator::{handoff_path_for, handoff_to_json};
@@ -383,7 +382,7 @@ mod tests {
     }
 
     fn merge_fixture(scenario: &str) -> (PathBuf, String, String) {
-        let repo = unique_temp_repo("merge-head");
+        let repo = unique_temp_dir("bridge-merge-head");
         git(&repo, &["init", "-b", "develop"]);
         git(&repo, &["config", "user.email", "fixture@example.test"]);
         git(&repo, &["config", "user.name", "Fixture"]);
@@ -524,21 +523,6 @@ mod tests {
         }
     }
 
-    fn unique_temp_repo(label: &str) -> PathBuf {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = env::temp_dir().join(format!(
-            "verity-bridge-{}-{}-{}",
-            label,
-            std::process::id(),
-            nanos
-        ));
-        fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
     fn write_sample_handoff(repo_dir: &Path, task_id: &str, path: &str, code: &str) -> String {
         let id = TaskId::parse(task_id).unwrap();
         let base = CommitOid::parse(&"1".repeat(40)).unwrap();
@@ -570,8 +554,8 @@ mod tests {
     }
 
     #[test]
-    fn lists_complete_persisted_handoffs_and_ignores_temp_files() {
-        let repo = unique_temp_repo("handoffs");
+    fn lists_complete_persisted_handoffs_and_skips_temp_corrupt_and_invalid_files() {
+        let repo = unique_temp_dir("bridge-handoffs");
 
         // Empty repo without .verity/handoffs returns empty list.
         assert!(list_persisted_handoffs(&repo).unwrap().is_empty());
@@ -589,12 +573,11 @@ mod tests {
             "pub fn a() -> u32 { 2 }\nkani::cover!(true);\n",
         );
 
-        // Stale temp file from an interrupted write must be ignored.
-        let stale_tmp = repo
-            .join(".verity")
-            .join("handoffs")
-            .join("task-c.json.tmp.9999");
-        fs::write(&stale_tmp, "{half written").unwrap();
+        // Stale temp files, corrupt JSON, and invalid task-id filenames must be ignored.
+        let handoffs_dir = repo.join(".verity").join("handoffs");
+        fs::write(handoffs_dir.join("task-c.json.tmp.9999"), "{half written").unwrap();
+        fs::write(handoffs_dir.join("task-corrupt.json"), "{not valid json").unwrap();
+        fs::write(handoffs_dir.join("bad name!.json"), "{}").unwrap();
 
         let listed = list_persisted_handoffs(&repo).unwrap();
         assert_eq!(listed.len(), 2);
@@ -615,29 +598,8 @@ mod tests {
     }
 
     #[test]
-    fn list_persisted_handoffs_skips_corrupt_json_and_invalid_task_id_files() {
-        let repo = unique_temp_repo("corrupt-handoff");
-        let digest_ok = write_sample_handoff(
-            &repo,
-            "task-good",
-            "src/good.rs",
-            "pub fn good() -> u32 { 1 }\nassert!(true);\n",
-        );
-        let handoffs_dir = repo.join(".verity").join("handoffs");
-        fs::write(handoffs_dir.join("task-corrupt.json"), "{not valid json").unwrap();
-        fs::write(handoffs_dir.join("bad name!.json"), "{}").unwrap();
-
-        let listed = list_persisted_handoffs(&repo).unwrap();
-        assert_eq!(listed.len(), 1);
-        assert_eq!(listed[0].task_id, "task-good");
-        assert_eq!(listed[0].spec_digest, digest_ok);
-
-        let _ = fs::remove_dir_all(&repo);
-    }
-
-    #[test]
     fn delegation_keys_normalize_paths_and_shutdown_is_bounded() {
-        let repo = unique_temp_repo("deleg-key");
+        let repo = unique_temp_dir("bridge-deleg-key");
         let k1 = normalize_delegation_key(&repo.to_string_lossy(), "task-1");
         let k2 = normalize_delegation_key(&repo.join(".").to_string_lossy(), " task-1 ");
         assert_eq!(k1, k2);

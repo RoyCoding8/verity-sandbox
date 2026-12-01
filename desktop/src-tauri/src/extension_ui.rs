@@ -672,17 +672,15 @@ mod tests {
         assert_eq!(dialog.title.as_deref(), Some("Choose"));
         assert_eq!(dialog.options, vec!["a".to_string(), "b".to_string()]);
         assert_eq!(dialog.timeout_ms, Some(1500));
-    }
 
-    #[test]
-    fn huge_timeout_does_not_panic_and_clears_deadline() {
-        let raw = parse_json(
+        // Huge timeout delegates to verity_core::extension_ui_core::parse_timeout_ms_f64 and clears deadline.
+        let huge = parse_json(
             r#"{"type":"extension_ui_request","id":"req-huge","method":"confirm","title":"Huge","timeout":1e20}"#,
         )
         .unwrap();
-        let dialog = parse_extension_ui_request(&raw).unwrap();
-        assert_eq!(dialog.id.as_str(), "req-huge");
-        assert_eq!(dialog.timeout_ms, None);
+        let huge_dialog = parse_extension_ui_request(&huge).unwrap();
+        assert_eq!(huge_dialog.id.as_str(), "req-huge");
+        assert_eq!(huge_dialog.timeout_ms, None);
     }
 
     #[test]

@@ -158,22 +158,24 @@ pub fn atomic_write_bytes(path: &Path, bytes: &[u8], owner_only_unix: bool) -> R
 }
 
 #[cfg(test)]
+pub(crate) fn unique_temp_dir(label: &str) -> PathBuf {
+    static TEMP_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
+    let seq = TEMP_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let dir = env::temp_dir().join(format!(
+        "verity-{label}-{}-{nanos}-{seq}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    fn unique_temp_dir(label: &str) -> PathBuf {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = env::temp_dir().join(format!(
-            "verity-fs-util-{label}-{}-{nanos}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&dir).unwrap();
-        dir
-    }
 
     #[test]
     fn read_json_or_default_typed_distinguishes_io_and_parse_errors() {

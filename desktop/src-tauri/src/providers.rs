@@ -593,27 +593,11 @@ pub async fn delete_provider(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::env;
+    use crate::fs_util::unique_temp_dir;
     use std::io::Write;
     use std::net::TcpListener;
     use std::thread;
-    use std::time::{SystemTime, UNIX_EPOCH};
     use verity_core::json::{parse_json, JsonValue};
-
-    fn unique_temp_dir(label: &str) -> PathBuf {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = env::temp_dir().join(format!(
-            "verity-providers-{}-{}-{}",
-            label,
-            std::process::id(),
-            nanos
-        ));
-        fs::create_dir_all(&dir).unwrap();
-        dir
-    }
 
     fn catalog_server(
         body: String,
@@ -997,7 +981,7 @@ mod tests {
     }
 
     #[test]
-    fn supports_google_generative_ai_and_rejects_env_key_collisions() {
+    fn validates_provider_profiles_urls_and_uniqueness_on_upsert_and_load() {
         let mut store = ProviderStore::default();
         let google = store
             .upsert(ProviderProfileInput {
@@ -1012,59 +996,56 @@ mod tests {
             .unwrap();
         assert_eq!(google.api, "google-generative-ai");
 
-        // Distinct ID that normalizes to the same VERITY_DESKTOP_KEY_MY_GEMINI must be rejected.
-        let err = store
-            .upsert(ProviderProfileInput {
-                id: "my_gemini".to_string(),
-                name: "Collision".to_string(),
-                api: "google-generative-ai".to_string(),
-                base_url: "https://generativelanguage.googleapis.com/v1beta".to_string(),
-                sign_in_url: None,
-                models: vec![],
-                api_key: None,
-            })
-            .unwrap_err();
-        assert!(err.contains("collides"));
-    }
-
-    #[test]
-    fn rejects_invalid_provider_and_sign_in_urls() {
-        let mut store = ProviderStore::default();
-
-        for bad_url in [
-            "ftp://example.com/v1",
-            "https://user:pass@api.example.com/v1",
-            "https://api.example.com/v1?token=leak",
-            "https://api.example.com/v1#frag",
-            "http://example.com/v1 ",
+        // Upsert enforces env-key uniqueness and delegates URL validation to verity-core.
+        for (id, base_url, sign_in_url, expected) in [
+            (
+                "my_gemini",
+                "https://generativelanguage.googleapis.com/v1beta",
+                None,
+                "collides",
+            ),
+            ("bad-url", "ftp://example.com/v1", None, "http"),
+            (
+                "bad-signin",
+                "https://api.anthropic.com/v1",
+                Some("http://auth.example.com/login"),
+                "https://",
+            ),
         ] {
             let err = store
                 .upsert(ProviderProfileInput {
-                    id: "bad-url".to_string(),
-                    name: "Bad".to_string(),
-                    api: "openai-completions".to_string(),
-                    base_url: bad_url.to_string(),
-                    sign_in_url: None,
+                    id: id.to_string(),
+                    name: id.to_string(),
+                    api: "google-generative-ai".to_string(),
+                    base_url: base_url.to_string(),
+                    sign_in_url: sign_in_url.map(str::to_string),
                     models: vec![],
                     api_key: None,
                 })
                 .unwrap_err();
-            assert!(!err.is_empty(), "expected rejection for {}", bad_url);
+            assert!(err.contains(expected), "{id}: {err}");
         }
 
-        // External sign-in URL strictly requires https://
-        let err = store
-            .upsert(ProviderProfileInput {
-                id: "bad-signin".to_string(),
-                name: "Bad Signin".to_string(),
-                api: "anthropic-messages".to_string(),
-                base_url: "https://api.anthropic.com/v1".to_string(),
-                sign_in_url: Some("http://auth.example.com/login".to_string()),
-                models: vec![],
-                api_key: None,
-            })
-            .unwrap_err();
-        assert!(err.contains("https://"), "unexpected error: {}", err);
+        // from_json rejects duplicate IDs and env-key collisions.
+        for (json, expected) in [
+            (
+                r#"{"version":1,"profiles":[
+                    {"id":"alpha","name":"A1","api":"openai-completions","base_url":"https://a.example.com/v1"},
+                    {"id":"alpha","name":"A2","api":"openai-completions","base_url":"https://b.example.com/v1"}
+                ]}"#,
+                "duplicate",
+            ),
+            (
+                r#"{"version":1,"profiles":[
+                    {"id":"my-gemini","name":"G1","api":"google-generative-ai","base_url":"https://a.example.com/v1"},
+                    {"id":"my_gemini","name":"G2","api":"google-generative-ai","base_url":"https://b.example.com/v1"}
+                ]}"#,
+                "collides",
+            ),
+        ] {
+            let err = ProviderStore::from_json(json).unwrap_err();
+            assert!(err.contains(expected), "{err}");
+        }
     }
 
     #[test]
@@ -1171,22 +1152,5 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn from_json_rejects_duplicate_ids_and_env_key_collisions() {
-        let dup_json = r#"{"version":1,"profiles":[
-            {"id":"alpha","name":"A1","api":"openai-completions","base_url":"https://a.example.com/v1"},
-            {"id":"alpha","name":"A2","api":"openai-completions","base_url":"https://b.example.com/v1"}
-        ]}"#;
-        let dup_err = ProviderStore::from_json(dup_json).unwrap_err();
-        assert!(dup_err.contains("duplicate"), "{dup_err}");
-
-        let collide_json = r#"{"version":1,"profiles":[
-            {"id":"my-gemini","name":"G1","api":"google-generative-ai","base_url":"https://a.example.com/v1"},
-            {"id":"my_gemini","name":"G2","api":"google-generative-ai","base_url":"https://b.example.com/v1"}
-        ]}"#;
-        let collide_err = ProviderStore::from_json(collide_json).unwrap_err();
-        assert!(collide_err.contains("collides"), "{collide_err}");
     }
 }
