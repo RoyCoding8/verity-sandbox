@@ -822,21 +822,7 @@ pub fn merge_live_and_disk_sessions(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn unique_temp_dir(label: &str) -> PathBuf {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = env::temp_dir().join(format!(
-            "verity-projects-{}-{}-{}",
-            label,
-            std::process::id(),
-            nanos
-        ));
-        fs::create_dir_all(&dir).unwrap();
-        dir
-    }
+    use crate::fs_util::unique_temp_dir;
 
     #[test]
     fn startup_preserves_malformed_projects_and_initializes_missing_projects() {
