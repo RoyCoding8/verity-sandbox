@@ -2162,7 +2162,7 @@ mod tests {
 
         let mut output = Capture {
             status: std::process::ExitStatus::from_raw(0),
-            stdout: "Model checking completed. No error has been found.\n2 distinct states found"
+            stdout: "Model checking completed. No error has been found.\n4 states generated, 2 distinct states found"
                 .into(),
             stderr: String::new(),
         };
