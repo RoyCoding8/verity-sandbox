@@ -106,8 +106,11 @@ pub fn freeze_baseline(
         } else {
             format!("{project}/")
         };
-        let has_cargo_lib =
-            check.adapter == TestAdapter::Cargo && check.targets.iter().any(|t| t == "lib");
+        let has_cargo_lib = checks.iter().any(|other| {
+            other.project_dir.trim_end_matches('/') == project
+                && other.adapter == TestAdapter::Cargo
+                && other.targets.iter().any(|t| t == "lib")
+        });
         for (path, oid) in &blobs {
             if relevant_config(path, &check.project_dir) {
                 frozen.insert(path.clone(), oid.clone());
