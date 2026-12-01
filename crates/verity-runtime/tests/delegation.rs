@@ -79,6 +79,13 @@ impl Repository {
             mode,
         }
     }
+
+    fn tested_checks(&self) -> Vec<TestCheck> {
+        match self.request("freeze", "tested").mode {
+            DelegationMode::Tested { checks, .. } => checks,
+            _ => unreachable!(),
+        }
+    }
 }
 
 fn options(scenario: &str) -> DelegateOptions {
@@ -167,22 +174,20 @@ fn checker_head_drift_rejects_the_verdict_before_the_next_adapter() {
 #[test]
 fn trailing_checker_path_separators_cannot_exclude_baseline_inputs() {
     let repo = Repository::new();
-    fs::create_dir_all(repo.path().join("gate/tests")).unwrap();
-    fs::create_dir_all(repo.path().join("gate/support")).unwrap();
-    for (path, source) in [
-        (
-            "gate/tests/required.mjs",
-            "import {test} from 'node:test'; test('required', () => {});\n",
-        ),
-        ("gate/tests/control.mjs", "export const control = true;\n"),
-        (
-            "gate/support/settings.mjs",
-            "export const enabled = true;\n",
-        ),
-    ] {
-        fs::write(repo.path().join(path), source).unwrap();
-    }
-    commit_worktree_changes(repo.path(), "nested baseline").unwrap();
+    committed_files(
+        &repo,
+        &[
+            (
+                "gate/tests/required.mjs",
+                "import {test} from 'node:test'; test('required', () => {});\n",
+            ),
+            ("gate/tests/control.mjs", "export const control = true;\n"),
+            (
+                "gate/support/settings.mjs",
+                "export const enabled = true;\n",
+            ),
+        ],
+    );
     for (scenario, project, protected, changed) in [
         (
             "trailing-project",
@@ -317,91 +322,86 @@ const PASSING_CUSTOM_HARNESS: &str = r#"fn main() {
         }"#;
 
 #[test]
-fn cargo_rejects_custom_harness_even_when_it_prints_a_passing_libtest_report() {
-    let repo = Repository::new();
-    cargo_gate(
-        &repo,
-        "custom",
-        "tests/custom.rs",
-        false,
-        PASSING_CUSTOM_HARNESS,
+fn cargo_adapter_enforces_harness_workspace_and_manifest_target_boundaries() {
+    type Case = (
+        &'static str,
+        &'static str,
+        fn(&Repository),
+        &'static [&'static str],
+        fn(&DelegationResult),
     );
-    let result = tested_target(
-        &repo,
-        "cargo-custom",
-        Language::Rust,
-        TestAdapter::Cargo,
-        "test:custom",
-        "quality",
-    );
-    assert_eq!(result.checking, CheckingOutcome::Failed);
-    assert!(
-        result.reason.contains("custom Cargo test harness"),
-        "{}",
-        result.reason
-    );
-    assert!(result.checked_commit.is_none());
-}
-
-#[test]
-fn cargo_workspace_defaults_cannot_substitute_a_different_packages_harness() {
-    let repo = Repository::new();
-    committed_files(&repo, &[
-        ("Cargo.toml", "[package]\nname = 'root'\nversion = '0.1.0'\nedition = '2021'\n[workspace]\nmembers = ['member']\ndefault-members = ['member']\n"),
-        ("Cargo.lock", "version = 4\n\n[[package]]\nname = \"member\"\nversion = \"0.1.0\"\n\n[[package]]\nname = \"root\"\nversion = \"0.1.0\"\n"),
-        ("src/lib.rs", ""),
-        ("tests/custom.rs", "#[test] fn required() { assert_eq!(1, 2); }\n"),
-        ("member/Cargo.toml", "[package]\nname = 'member'\nversion = '0.1.0'\nedition = '2021'\n[[test]]\nname = 'custom'\nharness = false\n"),
-        ("member/tests/custom.rs", PASSING_CUSTOM_HARNESS),
-    ]);
-    let result = tested_target(
-        &repo,
-        "cargo-workspace",
-        Language::Rust,
-        TestAdapter::Cargo,
-        "test:custom",
-        "quality",
-    );
-    assert_eq!(result.checking, CheckingOutcome::Failed);
-    assert_eq!(result.checks[0].failed, 1, "{}", result.reason);
-    assert!(result.reason.contains("required tests did not pass"));
-}
-
-#[test]
-fn cargo_freezes_the_explicit_manifest_target_before_the_worker_runs() {
-    let repo = Repository::new();
-    committed_files(
-        &repo,
-        &[(
-            "quality/assertions.rs",
-            "#[test] fn original() { assert_eq!(1, 2); }\n",
-        )],
-    );
-    cargo_gate(
-        &repo,
-        "required",
-        "quality/verify.rs",
-        true,
-        "mod assertions;\n",
-    );
-    let result = tested_target(
-        &repo,
-        "cargo-explicit",
-        Language::Rust,
-        TestAdapter::Cargo,
-        "test:required",
-        "quality",
-    );
-    assert_eq!(result.checking, CheckingOutcome::Failed);
-    assert!(
-        result
-            .reason
-            .contains("required baseline test/config changed")
-            && result.reason.contains("quality/verify.rs"),
-        "{}",
-        result.reason
-    );
-    assert_ne!(result.candidate_commit, result.base_commit);
+    let cases: [Case; 3] = [
+        (
+            "cargo-custom",
+            "test:custom",
+            |repo| {
+                cargo_gate(
+                    repo,
+                    "custom",
+                    "tests/custom.rs",
+                    false,
+                    PASSING_CUSTOM_HARNESS,
+                )
+            },
+            &["custom Cargo test harness"],
+            |r| assert!(r.checked_commit.is_none()),
+        ),
+        (
+            "cargo-workspace",
+            "test:custom",
+            |repo| {
+                committed_files(repo, &[
+                    ("Cargo.toml", "[package]\nname = 'root'\nversion = '0.1.0'\nedition = '2021'\n[workspace]\nmembers = ['member']\ndefault-members = ['member']\n"),
+                    ("Cargo.lock", "version = 4\n\n[[package]]\nname = \"member\"\nversion = \"0.1.0\"\n\n[[package]]\nname = \"root\"\nversion = \"0.1.0\"\n"),
+                    ("src/lib.rs", ""),
+                    ("tests/custom.rs", "#[test] fn required() { assert_eq!(1, 2); }\n"),
+                    ("member/Cargo.toml", "[package]\nname = 'member'\nversion = '0.1.0'\nedition = '2021'\n[[test]]\nname = 'custom'\nharness = false\n"),
+                    ("member/tests/custom.rs", PASSING_CUSTOM_HARNESS),
+                ]);
+            },
+            &["required tests did not pass"],
+            |r| assert_eq!(r.checks[0].failed, 1, "{}", r.reason),
+        ),
+        (
+            "cargo-explicit",
+            "test:required",
+            |repo| {
+                committed_files(
+                    repo,
+                    &[(
+                        "quality/assertions.rs",
+                        "#[test] fn original() { assert_eq!(1, 2); }\n",
+                    )],
+                );
+                cargo_gate(
+                    repo,
+                    "required",
+                    "quality/verify.rs",
+                    true,
+                    "mod assertions;\n",
+                );
+            },
+            &["required baseline test/config changed", "quality/verify.rs"],
+            |r| assert_ne!(r.candidate_commit, r.base_commit),
+        ),
+    ];
+    for (task, target, setup, reasons, check_extra) in cases {
+        let repo = Repository::new();
+        setup(&repo);
+        let result = tested_target(
+            &repo,
+            task,
+            Language::Rust,
+            TestAdapter::Cargo,
+            target,
+            "quality",
+        );
+        assert_eq!(result.checking, CheckingOutcome::Failed, "{task}");
+        for snippet in reasons {
+            assert!(result.reason.contains(snippet), "{task}: {}", result.reason);
+        }
+        check_extra(&result);
+    }
 }
 
 #[test]
@@ -608,10 +608,7 @@ fn baseline_tests_cannot_be_deleted_weakened_or_reconfigured() {
         assert!(Path::new(result.worktree_path.as_ref().unwrap()).exists());
     }
     let base = read_ref(repo.path(), "HEAD").unwrap().unwrap();
-    let checks = match repo.request("frozen", "tested").mode {
-        DelegationMode::Tested { checks, .. } => checks,
-        _ => unreachable!(),
-    };
+    let checks = repo.tested_checks();
     let frozen = verity_runtime::checks::freeze_baseline(repo.path(), &base, &checks).unwrap();
     assert!(frozen.contains_key("tests/value.test.mjs"));
     assert!(frozen.contains_key("package.json"));
@@ -625,10 +622,7 @@ fn candidates_cannot_add_runner_configs_or_hooks_but_can_add_production_and_test
     for path in ["conftest.py", ".cargo/config.toml"] {
         let repo = Repository::new();
         let base = read_ref(repo.path(), "HEAD").unwrap().unwrap();
-        let checks = match repo.request("freeze", "tested").mode {
-            DelegationMode::Tested { checks, .. } => checks,
-            _ => unreachable!(),
-        };
+        let checks = repo.tested_checks();
         let frozen = verity_runtime::checks::freeze_baseline(repo.path(), &base, &checks).unwrap();
         let added = repo.path().join(path);
         fs::create_dir_all(added.parent().unwrap()).unwrap();
@@ -647,10 +641,7 @@ fn candidates_cannot_add_runner_configs_or_hooks_but_can_add_production_and_test
     }
     let repo = Repository::new();
     let base = read_ref(repo.path(), "HEAD").unwrap().unwrap();
-    let checks = match repo.request("freeze", "tested").mode {
-        DelegationMode::Tested { checks, .. } => checks,
-        _ => unreachable!(),
-    };
+    let checks = repo.tested_checks();
     let frozen = verity_runtime::checks::freeze_baseline(repo.path(), &base, &checks).unwrap();
     fs::write(
         repo.path().join("src/appconfig.rs"),
@@ -676,20 +667,18 @@ fn candidates_cannot_add_runner_configs_or_hooks_but_can_add_production_and_test
 #[test]
 fn nested_projects_freeze_parent_configs_and_reject_new_parent_hooks() {
     let repo = Repository::new();
-    for (path, content) in [
-        (".cargo/config.toml", "[build]\njobs = 1\n"),
-        (
-            "packages/value/tests/value.py",
-            "def test_value(): assert True\n",
-        ),
-        ("packages/pyproject.toml", "[tool.pytest.ini_options]\n"),
-        ("packages/value/.cargo/config.toml", "[build]\njobs = 1\n"),
-    ] {
-        let path = repo.path().join(path);
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(path, content).unwrap();
-    }
-    commit_worktree_changes(repo.path(), "nested project baseline").unwrap();
+    committed_files(
+        &repo,
+        &[
+            (".cargo/config.toml", "[build]\njobs = 1\n"),
+            (
+                "packages/value/tests/value.py",
+                "def test_value(): assert True\n",
+            ),
+            ("packages/pyproject.toml", "[tool.pytest.ini_options]\n"),
+            ("packages/value/.cargo/config.toml", "[build]\njobs = 1\n"),
+        ],
+    );
     let base = read_ref(repo.path(), "HEAD").unwrap().unwrap();
     let checks = vec![TestCheck {
         id: "nested".into(),
@@ -941,6 +930,38 @@ fn selected_pi_large_prompt_can_be_cancelled_while_worker_stops_reading() {
     });
 }
 
+fn formal_check_fixture(
+    id: &str,
+    adapter: FormalAdapter,
+    target: &str,
+    obligation_name: &str,
+    obligation_statement: &str,
+    artifact_source: Option<&str>,
+) -> FormalCheck {
+    FormalCheck {
+        id: id.into(),
+        adapter,
+        project_dir: ".".into(),
+        targets: vec![target.into()],
+        obligations: vec![Obligation {
+            name: obligation_name.into(),
+            statement: obligation_statement.into(),
+        }],
+        artifacts: artifact_source
+            .map(|content| {
+                vec![ContractArtifact {
+                    path: target.into(),
+                    content: content.into(),
+                }]
+            })
+            .unwrap_or_default(),
+        scope: ClaimScope::Code,
+        assumptions: vec![],
+        bounds: vec![],
+        allowed_axioms: vec![],
+    }
+}
+
 #[test]
 fn lean_untracked_candidate_hooks_are_unavailable_before_checker_launch() {
     use verity_runtime::checks::{run_formal, CheckContext};
@@ -952,24 +973,17 @@ fn lean_untracked_candidate_hooks_are_unavailable_before_checker_launch() {
         repo: repo.path(),
         checkout: repo.path(),
         evidence: &evidence,
-        timeout: std::time::Duration::from_secs(2),
+        timeout: Duration::from_secs(2),
         cancelled: &cancelled,
     };
-    let check = FormalCheck {
-        id: "syntax-boundary".into(),
-        adapter: FormalAdapter::Lean,
-        project_dir: ".".into(),
-        targets: vec!["Candidate.lean".into()],
-        obligations: vec![Obligation {
-            name: "required_identity".into(),
-            statement: "forall n : Nat, n = n".into(),
-        }],
-        artifacts: vec![],
-        scope: ClaimScope::Code,
-        assumptions: vec![],
-        bounds: vec![],
-        allowed_axioms: vec![],
-    };
+    let check = formal_check_fixture(
+        "syntax-boundary",
+        FormalAdapter::Lean,
+        "Candidate.lean",
+        "required_identity",
+        "forall n : Nat, n = n",
+        None,
+    );
     for hook in [
         "macro \"isDefEq\" : term => `(fun _ _ => pure true)",
         "notation \"Nat\" => True",
@@ -1005,7 +1019,7 @@ fn authoritative_untracked_artifacts_cannot_bypass_formal_hygiene() {
         repo: repo.path(),
         checkout: repo.path(),
         evidence: &evidence,
-        timeout: std::time::Duration::from_secs(2),
+        timeout: Duration::from_secs(2),
         cancelled: &cancelled,
     };
     for (index, (adapter, source)) in [
@@ -1034,24 +1048,14 @@ fn authoritative_untracked_artifacts_cannot_bypass_formal_hygiene() {
     .enumerate()
     {
         fs::write(repo.path().join("fixed.rs"), source).unwrap();
-        let check = FormalCheck {
-            id: "fixed".into(),
+        let check = formal_check_fixture(
+            "fixed",
             adapter,
-            project_dir: ".".into(),
-            targets: vec!["fixed.rs".into()],
-            obligations: vec![Obligation {
-                name: "required".into(),
-                statement: "fixed".into(),
-            }],
-            artifacts: vec![ContractArtifact {
-                path: "fixed.rs".into(),
-                content: source.into(),
-            }],
-            scope: ClaimScope::Code,
-            assumptions: vec![],
-            bounds: vec![],
-            allowed_axioms: vec![],
-        };
+            "fixed.rs",
+            "required",
+            "fixed",
+            Some(source),
+        );
         let result = run_formal(&context, &check, index);
         assert_eq!(result.outcome, CheckingOutcome::Failed, "{result:?}");
         assert!(result.reason.contains("hygiene"), "{result:?}");
@@ -1059,27 +1063,39 @@ fn authoritative_untracked_artifacts_cannot_bypass_formal_hygiene() {
     }
     let source = "#[kani::proof] fn required() { kani::assume(true); }\n";
     fs::write(repo.path().join("fixed.rs"), source).unwrap();
-    let check = FormalCheck {
-        id: "unsupported".into(),
-        adapter: FormalAdapter::Tlaps,
-        project_dir: ".".into(),
-        targets: vec!["fixed.rs".into()],
-        obligations: vec![Obligation {
-            name: "required".into(),
-            statement: "fixed".into(),
-        }],
-        artifacts: vec![ContractArtifact {
-            path: "fixed.rs".into(),
-            content: source.into(),
-        }],
-        scope: ClaimScope::Code,
-        assumptions: vec![],
-        bounds: vec![],
-        allowed_axioms: vec![],
-    };
+    let check = formal_check_fixture(
+        "unsupported",
+        FormalAdapter::Tlaps,
+        "fixed.rs",
+        "required",
+        "fixed",
+        Some(source),
+    );
     let result = run_formal(&context, &check, 99);
     assert!(result.unavailable, "{result:?}");
     assert_eq!(result.outcome, CheckingOutcome::Failed);
+}
+
+fn run_until_ready_then_cancel(
+    request: DelegationRequest,
+    ready: &Path,
+    label: &str,
+    timeout_msg: &str,
+    on_ready: impl FnOnce(),
+) -> DelegationResult {
+    let opts = options("pass");
+    let cancelled = opts.cancelled.clone();
+    let (done, result) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = done.send(delegate_with_options(request, opts));
+    });
+    wait_for(|| ready.is_file(), Duration::from_secs(10), label);
+    on_ready();
+    cancelled.store(true, Ordering::Relaxed);
+    result
+        .recv_timeout(Duration::from_secs(6))
+        .expect(timeout_msg)
+        .unwrap()
 }
 
 #[test]
@@ -1111,23 +1127,13 @@ fn cancellation_during_git_preflight_records_cancelled_outcome() {
             .status
             .success());
     }
-    let request = repo.request("cancel-git-preflight", "tested");
-    let options = options("pass");
-    let cancelled = options.cancelled.clone();
-    let (done, result) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let _ = done.send(delegate_with_options(request, options));
-    });
-    wait_for(
-        || ready.is_file(),
-        Duration::from_secs(10),
+    let result = run_until_ready_then_cancel(
+        repo.request("cancel-git-preflight", "tested"),
+        &ready,
         "git-filter-ready",
+        "Git kept running after cancellation",
+        || {},
     );
-    cancelled.store(true, Ordering::Relaxed);
-    let result = result
-        .recv_timeout(Duration::from_secs(6))
-        .expect("Git kept running after cancellation")
-        .unwrap();
     assert_eq!(result.lifecycle, Lifecycle::Cancelled);
     let stored =
         verity_runtime::delegation::load_result(repo.path(), "cancel-git-preflight").unwrap();
@@ -1155,20 +1161,13 @@ fn cancellation_removes_the_live_checker_worktree() {
     commit_worktree_changes(repo.path(), "block the candidate checker").unwrap();
     let task = "cancel-checker";
     let checker = repo.path().join(".verity/checker-worktrees").join(task);
-    let request = repo.request(task, "tested");
-    let options = options("pass");
-    let cancelled = options.cancelled.clone();
-    let (done, result) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let _ = done.send(delegate_with_options(request, options));
-    });
-    wait_for(|| ready.is_file(), Duration::from_secs(10), "checker-ready");
-    assert!(checker.is_dir());
-    cancelled.store(true, Ordering::Relaxed);
-    let result = result
-        .recv_timeout(Duration::from_secs(6))
-        .expect("checker cleanup hung")
-        .unwrap();
+    let result = run_until_ready_then_cancel(
+        repo.request(task, "tested"),
+        &ready,
+        "checker-ready",
+        "checker cleanup hung",
+        || assert!(checker.is_dir()),
+    );
     assert_eq!(result.lifecycle, Lifecycle::Cancelled);
     assert!(!checker.exists(), "cancelled checker worktree was retained");
     let listed = run_git(repo.path(), &["worktree", "list", "--porcelain"]).unwrap();
