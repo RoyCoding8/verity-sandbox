@@ -1,10 +1,10 @@
 use crate::attachments::PendingAttachment;
 use crate::extension_ui::{
     parse_extension_ui_effect, parse_extension_ui_request, DialogId, DialogKind, ExtensionUiAnswer,
-    ExtensionUiError, ExtensionUiResponse, ExtensionUiTracker,
+    ExtensionUiEffectPayload, ExtensionUiError, ExtensionUiResponse, ExtensionUiTracker,
 };
 use serde::Serialize;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -295,136 +295,121 @@ impl PiRpcCommand {
         }
     }
 
+    fn session_command(&self) -> Option<SessionCommand> {
+        match self {
+            Self::Prompt { .. } => Some(SessionCommand::SendPrompt),
+            Self::Steer { .. } => Some(SessionCommand::Steer),
+            Self::FollowUp { .. } => Some(SessionCommand::FollowUp),
+            Self::ClearQueue => Some(SessionCommand::ClearQueue),
+            Self::Compact { .. } => Some(SessionCommand::Compact),
+            Self::SwitchSession { .. } => Some(SessionCommand::SwitchSession),
+            Self::NewSession { .. } => Some(SessionCommand::NewSession),
+            Self::Fork { .. } => Some(SessionCommand::Fork),
+            Self::Clone { .. } => Some(SessionCommand::CloneSession),
+            _ => None,
+        }
+    }
+
     /// Serializes this command into a single-line JSONL payload with the given correlation ID.
     pub fn to_jsonl(&self, request_id: &RequestId) -> String {
         if let Self::ExtensionUiResponse(resp) = self {
             return resp.to_jsonl();
         }
 
-        let mut map = BTreeMap::new();
-        map.insert("id".to_string(), JsonValue::String(request_id.0.clone()));
-        map.insert(
-            "type".to_string(),
-            JsonValue::String(self.command_type().to_string()),
-        );
+        let mut obj = serde_json::Map::new();
+        obj.insert("id".to_string(), serde_json::json!(request_id.0));
+        obj.insert("type".to_string(), serde_json::json!(self.command_type()));
 
         match self {
-            Self::GetState
-            | Self::GetMessages
-            | Self::GetSessionStats
-            | Self::GetAvailableModels
-            | Self::GetAvailableThinkingLevels
-            | Self::GetCommands
-            | Self::GetTree
-            | Self::GetForkMessages
-            | Self::ClearQueue
-            | Self::Abort
-            | Self::AbortRetry
-            | Self::AbortBash
-            | Self::CycleModel
-            | Self::CycleThinkingLevel
-            | Self::GetLastAssistantText => {}
-
             Self::SetModel { provider, model_id } => {
-                map.insert("provider".to_string(), JsonValue::String(provider.clone()));
-                map.insert("modelId".to_string(), JsonValue::String(model_id.clone()));
+                obj.insert("provider".to_string(), serde_json::json!(provider));
+                obj.insert("modelId".to_string(), serde_json::json!(model_id));
             }
             Self::SetThinkingLevel { level } => {
-                map.insert("level".to_string(), JsonValue::String(level.clone()));
+                obj.insert("level".to_string(), serde_json::json!(level));
             }
-            Self::NewSession { parent_session } => {
-                if let Some(parent) = parent_session {
-                    map.insert(
-                        "parentSession".to_string(),
-                        JsonValue::String(parent.clone()),
-                    );
-                }
+            Self::NewSession {
+                parent_session: Some(parent),
+            } => {
+                obj.insert("parentSession".to_string(), serde_json::json!(parent));
             }
             Self::SwitchSession { session_path } => {
-                map.insert(
-                    "sessionPath".to_string(),
-                    JsonValue::String(session_path.clone()),
-                );
+                obj.insert("sessionPath".to_string(), serde_json::json!(session_path));
             }
             Self::SetSessionName { name } => {
-                map.insert("name".to_string(), JsonValue::String(name.clone()));
+                obj.insert("name".to_string(), serde_json::json!(name));
             }
-            Self::Fork { entry_id } => {
-                map.insert("entryId".to_string(), JsonValue::String(entry_id.clone()));
+            Self::Fork { entry_id }
+            | Self::Clone {
+                entry_id: Some(entry_id),
+            } => {
+                obj.insert("entryId".to_string(), serde_json::json!(entry_id));
             }
-            Self::Clone { entry_id } => {
-                if let Some(id) = entry_id {
-                    map.insert("entryId".to_string(), JsonValue::String(id.clone()));
-                }
-            }
-            Self::ExportHtml { output_path } => {
-                if let Some(path) = output_path {
-                    map.insert("outputPath".to_string(), JsonValue::String(path.clone()));
-                }
+            Self::ExportHtml {
+                output_path: Some(path),
+            } => {
+                obj.insert("outputPath".to_string(), serde_json::json!(path));
             }
             Self::Prompt { message, images }
             | Self::Steer { message, images }
             | Self::FollowUp { message, images } => {
-                map.insert("message".to_string(), JsonValue::String(message.clone()));
+                obj.insert("message".to_string(), serde_json::json!(message));
                 if !images.is_empty() {
-                    map.insert("images".to_string(), attachments_to_json(images));
+                    obj.insert(
+                        "images".to_string(),
+                        serde_json::to_value(wire_images(images))
+                            .expect("serializing image attachments should not fail"),
+                    );
                 }
             }
             Self::Compact {
-                custom_instructions,
+                custom_instructions: Some(instr),
             } => {
-                if let Some(instr) = custom_instructions {
-                    map.insert(
-                        "customInstructions".to_string(),
-                        JsonValue::String(instr.clone()),
-                    );
-                }
+                obj.insert("customInstructions".to_string(), serde_json::json!(instr));
             }
             Self::Bash {
                 command,
                 exclude_from_context,
             } => {
-                map.insert("command".to_string(), JsonValue::String(command.clone()));
-                map.insert(
+                obj.insert("command".to_string(), serde_json::json!(command));
+                obj.insert(
                     "excludeFromContext".to_string(),
-                    JsonValue::Bool(*exclude_from_context),
+                    serde_json::json!(exclude_from_context),
                 );
             }
             Self::SetAutoCompaction { enabled } | Self::SetAutoRetry { enabled } => {
-                map.insert("enabled".to_string(), JsonValue::Bool(*enabled));
+                obj.insert("enabled".to_string(), serde_json::json!(enabled));
             }
             Self::SetSteeringMode { mode } | Self::SetFollowUpMode { mode } => {
-                map.insert("mode".to_string(), JsonValue::String(mode.clone()));
+                obj.insert("mode".to_string(), serde_json::json!(mode));
             }
-            Self::ExtensionUiResponse(_) => unreachable!("handled above"),
+            _ => {}
         }
 
-        to_json_string(&JsonValue::Object(map))
+        serde_json::Value::Object(obj).to_string()
     }
 }
 
-fn attachments_to_json(images: &[PendingAttachment]) -> JsonValue {
-    let items = images
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WireImage<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    mime_type: &'a str,
+    data: &'a str,
+    filename: &'a str,
+}
+
+fn wire_images(images: &[PendingAttachment]) -> Vec<WireImage<'_>> {
+    images
         .iter()
-        .map(|img| {
-            let mut obj = BTreeMap::new();
-            obj.insert("type".to_string(), JsonValue::String("image".to_string()));
-            obj.insert(
-                "mimeType".to_string(),
-                JsonValue::String(img.mime_type.clone()),
-            );
-            obj.insert(
-                "data".to_string(),
-                JsonValue::String(img.base64_data.clone()),
-            );
-            obj.insert(
-                "filename".to_string(),
-                JsonValue::String(img.filename.clone()),
-            );
-            JsonValue::Object(obj)
+        .map(|img| WireImage {
+            kind: "image",
+            mime_type: &img.mime_type,
+            data: &img.base64_data,
+            filename: &img.filename,
         })
-        .collect();
-    JsonValue::Array(items)
+        .collect()
 }
 
 /// Pi JSONL stdout events forwarded to the Tauri UI via `app.emit("pi:event", ...)`.
@@ -556,23 +541,8 @@ pub enum PiUiEvent {
     },
     #[serde(rename = "extension_ui_effect")]
     ExtensionUiEffect {
-        method: String,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        message: Option<String>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        notify_type: Option<String>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        status_key: Option<String>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        status_text: Option<String>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        widget_key: Option<String>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        widget_lines: Option<Vec<String>>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        title: Option<String>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        text: Option<String>,
+        #[serde(flatten)]
+        effect: ExtensionUiEffectPayload,
         raw_json: String,
     },
     Error {
@@ -779,18 +749,7 @@ pub fn parse_pi_ui_event(val: &JsonValue, raw_json: &str) -> Option<PiUiEvent> {
                 });
             }
             let effect = parse_extension_ui_effect(val)?;
-            Some(PiUiEvent::ExtensionUiEffect {
-                method: effect.method,
-                message: effect.message,
-                notify_type: effect.notify_type,
-                status_key: effect.status_key,
-                status_text: effect.status_text,
-                widget_key: effect.widget_key,
-                widget_lines: effect.widget_lines,
-                title: effect.title,
-                text: effect.text,
-                raw_json,
-            })
+            Some(PiUiEvent::ExtensionUiEffect { effect, raw_json })
         }
         "error" | "extension_error" => {
             let message = opt_str(
@@ -990,13 +949,18 @@ fn parse_message_update_deltas(val: &JsonValue) -> (Option<String>, Option<Strin
         }
     }
 
-    if let Some(delta_obj) = val.get("delta").filter(|d| d.as_object().is_some()) {
-        return parse_nested_delta_object(delta_obj);
-    }
+    parse_object_deltas(val)
+        .or_else(|| val.get("message").and_then(parse_object_deltas))
+        .unwrap_or((None, None))
+}
 
-    let flat_delta = opt_non_empty_str(val, &["delta", "text"]);
-    let flat_thinking = opt_non_empty_str(
-        val,
+fn parse_object_deltas(obj: &JsonValue) -> Option<(Option<String>, Option<String>)> {
+    if let Some(delta_obj) = obj.get("delta").filter(|d| d.as_object().is_some()) {
+        return Some(parse_nested_delta_object(delta_obj));
+    }
+    let text = opt_non_empty_str(obj, &["delta", "text"]);
+    let thinking = opt_non_empty_str(
+        obj,
         &[
             "thinking_delta",
             "thinkingDelta",
@@ -1006,32 +970,7 @@ fn parse_message_update_deltas(val: &JsonValue) -> (Option<String>, Option<Strin
             "reasoning_content",
         ],
     );
-    if flat_delta.is_some() || flat_thinking.is_some() {
-        return (flat_delta, flat_thinking);
-    }
-
-    if let Some(msg) = val.get("message") {
-        if let Some(delta_obj) = msg.get("delta").filter(|d| d.as_object().is_some()) {
-            return parse_nested_delta_object(delta_obj);
-        }
-        let msg_delta = opt_non_empty_str(msg, &["delta", "text"]);
-        let msg_thinking = opt_non_empty_str(
-            msg,
-            &[
-                "thinking_delta",
-                "thinkingDelta",
-                "reasoning_delta",
-                "reasoningDelta",
-                "reasoning",
-                "reasoning_content",
-            ],
-        );
-        if msg_delta.is_some() || msg_thinking.is_some() {
-            return (msg_delta, msg_thinking);
-        }
-    }
-
-    (None, None)
+    (text.is_some() || thinking.is_some()).then_some((text, thinking))
 }
 
 fn extract_message_end_content(val: &JsonValue) -> (Option<String>, Option<String>) {
@@ -1271,7 +1210,32 @@ pub struct PiSessionSupervisor {
     next_id: AtomicU64,
     shutdown_state: Arc<Mutex<ShutdownState>>,
     shutdown_lock: Mutex<()>,
+    exit_emitted: Arc<AtomicBool>,
     delegations: Arc<Mutex<HashMap<String, TrackedDelegation>>>,
+}
+
+fn emit_process_exited(
+    sink: &EventSink,
+    exit_emitted: &AtomicBool,
+    exit_code: Option<i32>,
+    stderr_tail: Option<String>,
+) {
+    if !exit_emitted.swap(true, Ordering::AcqRel) {
+        sink(PiUiEvent::ProcessExited {
+            exit_code,
+            stderr_tail,
+        });
+    }
+}
+
+fn abort_ok_response(id: RequestId) -> PiRpcResponse {
+    PiRpcResponse {
+        id,
+        command: Some("abort".to_string()),
+        success: true,
+        data_json: None,
+        error: None,
+    }
 }
 
 impl PiSessionSupervisor {
@@ -1338,6 +1302,7 @@ impl PiSessionSupervisor {
         let pending: Arc<Mutex<PendingMap>> = Arc::new(Mutex::new(HashMap::new()));
         let extension_ui = Arc::new(Mutex::new(ExtensionUiTracker::new()));
         let shutdown_state = Arc::new(Mutex::new(ShutdownState::Running));
+        let exit_emitted = Arc::new(AtomicBool::new(false));
         let delegations = Arc::new(Mutex::new(HashMap::new()));
 
         let s_buf = Arc::clone(&stderr_buf);
@@ -1367,6 +1332,7 @@ impl PiSessionSupervisor {
         let r_reload = Arc::clone(&reload_hook);
         let r_sink = Arc::clone(&event_sink);
         let r_shutdown = Arc::clone(&shutdown_state);
+        let r_exit_emitted = Arc::clone(&exit_emitted);
         let r_delegations = Arc::clone(&delegations);
         let delegation_cwd = config.cwd.clone();
 
@@ -1566,10 +1532,7 @@ impl PiSessionSupervisor {
                 if !was_shutdown
                     && *r_shutdown.lock().expect("shutdown lock poisoned") == ShutdownState::Stopped
                 {
-                    r_sink(PiUiEvent::ProcessExited {
-                        exit_code,
-                        stderr_tail: tail,
-                    });
+                    emit_process_exited(&r_sink, &r_exit_emitted, exit_code, tail);
                 }
             }) {
             Ok(h) => h,
@@ -1598,6 +1561,7 @@ impl PiSessionSupervisor {
             next_id: AtomicU64::new(1),
             shutdown_state,
             shutdown_lock: Mutex::new(()),
+            exit_emitted,
             delegations,
         })
     }
@@ -1704,17 +1668,7 @@ impl PiSessionSupervisor {
                         reload_deferred: reload_deferred || prev_reload,
                     };
                 }
-            } else if let Some(session_cmd) = match cmd {
-                PiRpcCommand::Prompt { .. } => Some(SessionCommand::SendPrompt),
-                PiRpcCommand::Steer { .. } => Some(SessionCommand::Steer),
-                PiRpcCommand::FollowUp { .. } => Some(SessionCommand::FollowUp),
-                PiRpcCommand::Compact { .. } => Some(SessionCommand::Compact),
-                PiRpcCommand::SwitchSession { .. } => Some(SessionCommand::SwitchSession),
-                PiRpcCommand::NewSession { .. } => Some(SessionCommand::NewSession),
-                PiRpcCommand::Fork { .. } => Some(SessionCommand::Fork),
-                PiRpcCommand::Clone { .. } => Some(SessionCommand::CloneSession),
-                _ => None,
-            } {
+            } else if let Some(session_cmd) = cmd.session_command() {
                 let had_deferred_reload = matches!(
                     *act,
                     SessionActivity::Streaming {
@@ -1736,13 +1690,13 @@ impl PiSessionSupervisor {
 
     /// Forces recovery from a wedged or dead Pi process during `Abort`:
     /// kills the process tree, transitions activity to `Idle`, clears open dialogs,
-    /// emits synthetic `AgentSettled`, and runs any deferred provider reload.
+    /// emits synthetic `AgentSettled` followed by `ProcessExited`, and runs any deferred provider reload.
     fn force_abort_recovery(&self) -> Result<(), PiSessionError> {
         self.shutdown();
-        self.finish_abort_recovery()
+        self.finish_abort_recovery(None)
     }
 
-    fn finish_abort_recovery(&self) -> Result<(), PiSessionError> {
+    fn finish_abort_recovery(&self, exit_code: Option<i32>) -> Result<(), PiSessionError> {
         if *self.shutdown_state.lock().expect("shutdown lock poisoned") != ShutdownState::Stopped {
             return Err(PiSessionError::Protocol(
                 "Delegation cancellation has not settled; the Pi supervisor is retained"
@@ -1770,6 +1724,12 @@ impl PiSessionSupervisor {
             summary: Some("aborted".to_string()),
             raw_json: r#"{"type":"agent_settled","summary":"aborted"}"#.to_string(),
         });
+        emit_process_exited(
+            &self.event_sink,
+            &self.exit_emitted,
+            exit_code,
+            self.stderr_tail(),
+        );
         if trigger_reload {
             (self.reload_hook)();
         }
@@ -1789,13 +1749,7 @@ impl PiSessionSupervisor {
         {
             if matches!(cmd, PiRpcCommand::Abort) {
                 self.force_abort_recovery()?;
-                return Ok(Some(PiRpcResponse {
-                    id: self.allocate_request_id(),
-                    command: Some("abort".to_string()),
-                    success: true,
-                    data_json: None,
-                    error: None,
-                }));
+                return Ok(Some(abort_ok_response(self.allocate_request_id())));
             }
             return Err(PiSessionError::AlreadyShutdown);
         }
@@ -1804,7 +1758,7 @@ impl PiSessionSupervisor {
             let deadline = Instant::now() + self.config.command_timeout;
             if let Err(error) = self.write_jsonl_until(resp.to_jsonl(), deadline) {
                 if error.kind() == io::ErrorKind::TimedOut {
-                    self.shutdown_unresponsive_transport();
+                    self.shutdown_unresponsive_transport(true);
                 }
                 return Err(PiSessionError::Io(error.to_string()));
             }
@@ -1820,18 +1774,7 @@ impl PiSessionSupervisor {
         let deadline = Instant::now() + timeout;
 
         // Apply pre-send state machine transition where applicable.
-        let pre_transition = match &cmd {
-            PiRpcCommand::Prompt { .. } => Some(SessionCommand::SendPrompt),
-            PiRpcCommand::Steer { .. } => Some(SessionCommand::Steer),
-            PiRpcCommand::FollowUp { .. } => Some(SessionCommand::FollowUp),
-            PiRpcCommand::ClearQueue => Some(SessionCommand::ClearQueue),
-            PiRpcCommand::Compact { .. } => Some(SessionCommand::Compact),
-            PiRpcCommand::SwitchSession { .. } => Some(SessionCommand::SwitchSession),
-            PiRpcCommand::NewSession { .. } => Some(SessionCommand::NewSession),
-            PiRpcCommand::Fork { .. } => Some(SessionCommand::Fork),
-            PiRpcCommand::Clone { .. } => Some(SessionCommand::CloneSession),
-            _ => None,
-        };
+        let pre_transition = cmd.session_command();
 
         let previous_activity = if let Some(scmd) = pre_transition {
             let mut act = self.activity.lock().expect("activity lock poisoned");
@@ -1870,16 +1813,11 @@ impl PiSessionSupervisor {
                 .lock()
                 .expect("pending lock poisoned")
                 .remove(&request_id);
-            self.shutdown_unresponsive_transport();
-            if matches!(cmd, PiRpcCommand::Abort) {
-                self.finish_abort_recovery()?;
-                return Ok(Some(PiRpcResponse {
-                    id: request_id,
-                    command: Some("abort".to_string()),
-                    success: true,
-                    data_json: None,
-                    error: None,
-                }));
+            let is_abort = matches!(cmd, PiRpcCommand::Abort);
+            let exit_code = self.shutdown_unresponsive_transport(!is_abort);
+            if is_abort {
+                self.finish_abort_recovery(exit_code)?;
+                return Ok(Some(abort_ok_response(request_id)));
             }
             return Err(PiSessionError::Timeout {
                 request_id,
@@ -1940,13 +1878,7 @@ impl PiSessionSupervisor {
             Ok(Err(e)) => {
                 if matches!(cmd, PiRpcCommand::Abort) {
                     self.force_abort_recovery()?;
-                    return Ok(Some(PiRpcResponse {
-                        id: request_id,
-                        command: Some("abort".to_string()),
-                        success: true,
-                        data_json: None,
-                        error: None,
-                    }));
+                    return Ok(Some(abort_ok_response(request_id)));
                 }
                 if let Some(prev) = previous_activity {
                     self.rollback_pre_transition(&cmd, prev);
@@ -1959,13 +1891,7 @@ impl PiSessionSupervisor {
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 if matches!(cmd, PiRpcCommand::Abort) {
                     self.force_abort_recovery()?;
-                    return Ok(Some(PiRpcResponse {
-                        id: request_id,
-                        command: Some("abort".to_string()),
-                        success: true,
-                        data_json: None,
-                        error: None,
-                    }));
+                    return Ok(Some(abort_ok_response(request_id)));
                 }
                 if let Some(prev) = previous_activity {
                     self.rollback_pre_transition(&cmd, prev);
@@ -1977,201 +1903,10 @@ impl PiSessionSupervisor {
         }
     }
 
-    // --- Typed convenience methods for all 33 Pi RPC stdin commands ---
-
-    pub fn get_state(&self) -> Result<PiRpcResponse, PiSessionError> {
-        self.send_expect_response(PiRpcCommand::GetState)
-    }
-
-    pub fn get_messages(&self) -> Result<PiRpcResponse, PiSessionError> {
-        self.send_expect_response(PiRpcCommand::GetMessages)
-    }
-
-    pub fn get_session_stats(&self) -> Result<PiRpcResponse, PiSessionError> {
-        self.send_expect_response(PiRpcCommand::GetSessionStats)
-    }
-
-    pub fn get_available_models(&self) -> Result<PiRpcResponse, PiSessionError> {
-        self.send_expect_response(PiRpcCommand::GetAvailableModels)
-    }
-
-    pub fn set_model(
-        &self,
-        provider: impl Into<String>,
-        model_id: impl Into<String>,
-    ) -> Result<PiRpcResponse, PiSessionError> {
-        self.send_expect_response(PiRpcCommand::SetModel {
-            provider: provider.into(),
-            model_id: model_id.into(),
-        })
-    }
-
-    pub fn get_available_thinking_levels(&self) -> Result<PiRpcResponse, PiSessionError> {
-        self.send_expect_response(PiRpcCommand::GetAvailableThinkingLevels)
-    }
-
-    pub fn set_thinking_level(
-        &self,
-        level: impl Into<String>,
-    ) -> Result<PiRpcResponse, PiSessionError> {
-        self.send_expect_response(PiRpcCommand::SetThinkingLevel {
-            level: level.into(),
-        })
-    }
-
-    pub fn get_commands(&self) -> Result<PiRpcResponse, PiSessionError> {
-        self.send_expect_response(PiRpcCommand::GetCommands)
-    }
-
-    pub fn new_session(
-        &self,
-        parent_session: Option<String>,
-    ) -> Result<PiRpcResponse, PiSessionError> {
-        self.send_expect_response(PiRpcCommand::NewSession { parent_session })
-    }
-
-    pub fn switch_session(
-        &self,
-        session_path: impl Into<String>,
-    ) -> Result<PiRpcResponse, PiSessionError> {
-        self.send_expect_response(PiRpcCommand::SwitchSession {
-            session_path: session_path.into(),
-        })
-    }
-
-    pub fn set_session_name(
-        &self,
-        name: impl Into<String>,
-    ) -> Result<PiRpcResponse, PiSessionError> {
-        self.send_expect_response(PiRpcCommand::SetSessionName { name: name.into() })
-    }
-
-    pub fn get_tree(&self) -> Result<PiRpcResponse, PiSessionError> {
-        self.send_expect_response(PiRpcCommand::GetTree)
-    }
-
-    pub fn get_fork_messages(&self) -> Result<PiRpcResponse, PiSessionError> {
-        self.send_expect_response(PiRpcCommand::GetForkMessages)
-    }
-
-    pub fn fork(&self, entry_id: impl Into<String>) -> Result<PiRpcResponse, PiSessionError> {
-        self.send_expect_response(PiRpcCommand::Fork {
-            entry_id: entry_id.into(),
-        })
-    }
-
-    pub fn clone_session(&self, entry_id: Option<String>) -> Result<PiRpcResponse, PiSessionError> {
-        self.send_expect_response(PiRpcCommand::Clone { entry_id })
-    }
-
-    pub fn export_html(
-        &self,
-        output_path: Option<String>,
-    ) -> Result<PiRpcResponse, PiSessionError> {
-        self.send_expect_response(PiRpcCommand::ExportHtml { output_path })
-    }
-
-    pub fn prompt(
-        &self,
-        message: impl Into<String>,
-        images: Vec<PendingAttachment>,
-    ) -> Result<PiRpcResponse, PiSessionError> {
-        self.send_expect_response(PiRpcCommand::Prompt {
-            message: message.into(),
-            images,
-        })
-    }
-
-    pub fn compact(
-        &self,
-        custom_instructions: Option<String>,
-    ) -> Result<PiRpcResponse, PiSessionError> {
-        self.send_expect_response(PiRpcCommand::Compact {
-            custom_instructions,
-        })
-    }
-
-    pub fn steer(
-        &self,
-        message: impl Into<String>,
-        images: Vec<PendingAttachment>,
-    ) -> Result<PiRpcResponse, PiSessionError> {
-        self.send_expect_response(PiRpcCommand::Steer {
-            message: message.into(),
-            images,
-        })
-    }
-
-    pub fn follow_up(
-        &self,
-        message: impl Into<String>,
-        images: Vec<PendingAttachment>,
-    ) -> Result<PiRpcResponse, PiSessionError> {
-        self.send_expect_response(PiRpcCommand::FollowUp {
-            message: message.into(),
-            images,
-        })
-    }
-
-    pub fn clear_queue(&self) -> Result<PiRpcResponse, PiSessionError> {
-        self.send_expect_response(PiRpcCommand::ClearQueue)
-    }
-
-    pub fn abort(&self) -> Result<PiRpcResponse, PiSessionError> {
-        self.send_expect_response(PiRpcCommand::Abort)
-    }
-
-    pub fn abort_retry(&self) -> Result<PiRpcResponse, PiSessionError> {
-        self.send_expect_response(PiRpcCommand::AbortRetry)
-    }
-
-    pub fn bash(
-        &self,
-        command: impl Into<String>,
-        exclude_from_context: bool,
-    ) -> Result<PiRpcResponse, PiSessionError> {
-        self.send_expect_response(PiRpcCommand::Bash {
-            command: command.into(),
-            exclude_from_context,
-        })
-    }
-
-    pub fn abort_bash(&self) -> Result<PiRpcResponse, PiSessionError> {
-        self.send_expect_response(PiRpcCommand::AbortBash)
-    }
-
-    pub fn set_auto_compaction(&self, enabled: bool) -> Result<PiRpcResponse, PiSessionError> {
-        self.send_expect_response(PiRpcCommand::SetAutoCompaction { enabled })
-    }
-
-    pub fn set_auto_retry(&self, enabled: bool) -> Result<PiRpcResponse, PiSessionError> {
-        self.send_expect_response(PiRpcCommand::SetAutoRetry { enabled })
-    }
-
-    pub fn set_steering_mode(
-        &self,
-        mode: impl Into<String>,
-    ) -> Result<PiRpcResponse, PiSessionError> {
-        self.send_expect_response(PiRpcCommand::SetSteeringMode { mode: mode.into() })
-    }
-
-    pub fn set_follow_up_mode(
-        &self,
-        mode: impl Into<String>,
-    ) -> Result<PiRpcResponse, PiSessionError> {
-        self.send_expect_response(PiRpcCommand::SetFollowUpMode { mode: mode.into() })
-    }
-
-    pub fn cycle_model(&self) -> Result<PiRpcResponse, PiSessionError> {
-        self.send_expect_response(PiRpcCommand::CycleModel)
-    }
-
-    pub fn cycle_thinking_level(&self) -> Result<PiRpcResponse, PiSessionError> {
-        self.send_expect_response(PiRpcCommand::CycleThinkingLevel)
-    }
-
-    pub fn get_last_assistant_text(&self) -> Result<PiRpcResponse, PiSessionError> {
-        self.send_expect_response(PiRpcCommand::GetLastAssistantText)
+    /// Sends a correlated Pi RPC command and returns its response.
+    pub(crate) fn rpc(&self, cmd: PiRpcCommand) -> Result<PiRpcResponse, PiSessionError> {
+        self.send_command(cmd)?
+            .ok_or_else(|| PiSessionError::Protocol("expected correlated rpc response".to_string()))
     }
 
     /// Validates an answer against the tracked Extension UI dialog and writes
@@ -2202,16 +1937,16 @@ impl PiSessionSupervisor {
         self.shutdown_until(Instant::now() + Duration::from_secs(30));
     }
 
-    fn shutdown_unresponsive_transport(&self) {
+    fn shutdown_unresponsive_transport(&self, emit_exit: bool) -> Option<i32> {
         {
             let mut state = self.shutdown_state.lock().expect("shutdown lock poisoned");
             if *state == ShutdownState::Stopped {
-                return;
+                return None;
             }
             *state = ShutdownState::Draining;
         }
         let until = cleanup_deadline();
-        close_transport(&self.child, &self.stdin, until);
+        let exit_code = close_transport(&self.child, &self.stdin, until);
         self.shutdown_until(until);
         if self.shutdown_status() == ShutdownState::Stopped {
             let mut activity = self.activity.lock().expect("activity lock poisoned");
@@ -2222,7 +1957,16 @@ impl PiSessionSupervisor {
                 .extension_ui
                 .lock()
                 .expect("extension_ui lock poisoned") = ExtensionUiTracker::new();
+            if emit_exit {
+                emit_process_exited(
+                    &self.event_sink,
+                    &self.exit_emitted,
+                    exit_code,
+                    self.stderr_tail(),
+                );
+            }
         }
+        exit_code
     }
 
     fn shutdown_until(&self, deadline: Instant) {
@@ -2342,11 +2086,6 @@ impl PiSessionSupervisor {
             }
         }
         *self.shutdown_state.lock().expect("shutdown lock poisoned") = ShutdownState::Stopped;
-    }
-
-    fn send_expect_response(&self, cmd: PiRpcCommand) -> Result<PiRpcResponse, PiSessionError> {
-        self.send_command(cmd)?
-            .ok_or_else(|| PiSessionError::Protocol("expected correlated rpc response".to_string()))
     }
 
     fn allocate_request_id(&self) -> RequestId {
@@ -2663,23 +2402,34 @@ done
 
         // Steer while Idle is rejected by verity_core::session::transition_session.
         assert_eq!(
-            sup.steer("too early", vec![]),
+            sup.rpc(PiRpcCommand::Steer {
+                message: "too early".into(),
+                images: vec![]
+            }),
             Err(PiSessionError::Session(SessionError::NotStreaming))
         );
 
         // Correlated get_state command succeeds.
-        let state = sup.get_state().expect("get_state");
+        let state = sup.rpc(PiRpcCommand::GetState).expect("get_state");
         assert!(state.success);
         assert_eq!(state.command.as_deref(), Some("get_state"));
 
         // Start prompt -> transitions to Streaming.
-        let prompt_resp = sup.prompt("say hi", vec![]).expect("prompt");
+        let prompt_resp = sup
+            .rpc(PiRpcCommand::Prompt {
+                message: "say hi".into(),
+                images: vec![],
+            })
+            .expect("prompt");
         assert!(prompt_resp.success);
         assert!(sup.activity().is_streaming());
 
         // Single-flight exclusivity: second prompt while Streaming is rejected.
         assert_eq!(
-            sup.prompt("overlap", vec![]),
+            sup.rpc(PiRpcCommand::Prompt {
+                message: "overlap".into(),
+                images: vec![]
+            }),
             Err(PiSessionError::Session(SessionError::NotIdle))
         );
 
@@ -2692,12 +2442,22 @@ done
         assert!(sup.activity().reload_deferred());
 
         // Steer while Streaming increments pending queue.
-        let steer_resp = sup.steer("focus", vec![]).expect("steer");
+        let steer_resp = sup
+            .rpc(PiRpcCommand::Steer {
+                message: "focus".into(),
+                images: vec![],
+            })
+            .expect("steer");
         assert!(steer_resp.success);
         assert_eq!(sup.activity().pending_queue(), 1);
 
         // FollowUp while Streaming triggers agent_settled from mock script.
-        let fu_resp = sup.follow_up("finish", vec![]).expect("follow_up");
+        let fu_resp = sup
+            .rpc(PiRpcCommand::FollowUp {
+                message: "finish".into(),
+                images: vec![],
+            })
+            .expect("follow_up");
         assert!(fu_resp.success);
 
         settled_rx
@@ -2739,7 +2499,10 @@ done
         // Idempotent shutdown + Drop.
         sup.shutdown();
         sup.shutdown();
-        assert_eq!(sup.get_state(), Err(PiSessionError::AlreadyShutdown));
+        assert_eq!(
+            sup.rpc(PiRpcCommand::GetState),
+            Err(PiSessionError::AlreadyShutdown)
+        );
     }
 
     #[test]
@@ -2769,7 +2532,11 @@ done
         let sup = PiSessionSupervisor::spawn(mock_sh_config(script), sink, Arc::new(|| {}))
             .expect("spawn mock pi");
 
-        sup.prompt("boom", vec![]).expect("prompt");
+        sup.rpc(PiRpcCommand::Prompt {
+            message: "boom".into(),
+            images: vec![],
+        })
+        .expect("prompt");
         let (_exit_code, stderr_tail) = exit_rx
             .recv_timeout(Duration::from_secs(3))
             .expect("must emit ProcessExited on unexpected EOF");
@@ -2803,7 +2570,10 @@ done
         let writer = sup.clone();
         let (write_tx, write_rx) = mpsc::channel();
         std::thread::spawn(move || {
-            let _ = write_tx.send(writer.prompt("x".repeat(1024 * 1024), vec![]));
+            let _ = write_tx.send(writer.rpc(PiRpcCommand::Prompt {
+                message: "x".repeat(1024 * 1024),
+                images: vec![],
+            }));
         });
         assert!(matches!(
             write_rx.recv_timeout(Duration::from_millis(200)),
@@ -2848,7 +2618,10 @@ done
             let mut cfg = mock_sh_config("read -r prompt; sleep 15");
             cfg.command_timeout = Duration::from_millis(300);
             let sup = PiSessionSupervisor::spawn(cfg, Arc::new(|_| {}), Arc::new(|| {})).unwrap();
-            let result = sup.prompt("start", vec![]);
+            let result = sup.rpc(PiRpcCommand::Prompt {
+                message: "start".into(),
+                images: vec![],
+            });
             let _ = tx.send((result, sup.activity(), sup.is_alive()));
         });
         let (result, activity, alive) = rx.recv_timeout(Duration::from_secs(3)).unwrap();
@@ -2880,10 +2653,15 @@ done
             }
         });
         let sup = PiSessionSupervisor::spawn(cfg, sink, Arc::new(|| {})).expect("spawn mock pi");
-        sup.prompt("hang", vec![]).expect("prompt");
+        sup.rpc(PiRpcCommand::Prompt {
+            message: "hang".into(),
+            images: vec![],
+        })
+        .expect("prompt");
         assert!(sup.activity().is_streaming());
 
-        sup.abort().expect("wedged abort must recover cleanly");
+        sup.rpc(PiRpcCommand::Abort)
+            .expect("wedged abort must recover cleanly");
         assert_eq!(sup.activity(), SessionActivity::Idle);
         assert!(!sup.is_alive());
         settled_rx
@@ -3023,9 +2801,13 @@ require("node:readline").createInterface({input:process.stdin}).on("line", (line
             }
         });
         let supervisor = PiSessionSupervisor::spawn(config, sink, Arc::new(|| {})).unwrap();
-        supervisor.get_state().unwrap();
+        supervisor.rpc(PiRpcCommand::GetState).unwrap();
         shown.recv_timeout(Duration::from_secs(2)).unwrap();
-        let switched = supervisor.new_session(None).unwrap();
+        let switched = supervisor
+            .rpc(PiRpcCommand::NewSession {
+                parent_session: None,
+            })
+            .unwrap();
         assert_eq!(switched.data_json.as_deref(), Some(r#"{"cancelled":true}"#));
         supervisor.shutdown_until(Instant::now());
         assert!(supervisor.shutdown_status() == ShutdownState::Draining);
@@ -3097,8 +2879,11 @@ done
                 .try_wait(),
             Ok(None)
         ));
-        assert!(sup.finish_abort_recovery().is_err());
-        assert_eq!(sup.get_state(), Err(PiSessionError::AlreadyShutdown));
+        assert!(sup.finish_abort_recovery(None).is_err());
+        assert_eq!(
+            sup.rpc(PiRpcCommand::GetState),
+            Err(PiSessionError::AlreadyShutdown)
+        );
         sup.write_jsonl(r#"{"type":"release"}"#).unwrap();
         sup.shutdown_until(Instant::now() + Duration::from_secs(2));
         assert!(!sup.is_alive());
@@ -3140,7 +2925,7 @@ done
         sup.shutdown_until(Instant::now());
         assert!(sup.is_alive());
         assert!(!sup.activity().is_idle());
-        assert!(sup.finish_abort_recovery().is_err());
+        assert!(sup.finish_abort_recovery(None).is_err());
         assert!(!events
             .lock()
             .unwrap()
@@ -3165,7 +2950,7 @@ done
         assert!(sup.is_alive());
         std::fs::remove_file(directory.join("active")).unwrap();
         sup.shutdown_until(Instant::now() + Duration::from_secs(5));
-        sup.finish_abort_recovery().unwrap();
+        sup.finish_abort_recovery(None).unwrap();
         assert!(!sup.is_alive());
         assert!(sup.activity().is_idle());
         assert!(sup.reader_handle.lock().unwrap().is_none());
@@ -3342,7 +3127,11 @@ done
         let sup = PiSessionSupervisor::spawn(mock_sh_config(script), sink, reload_hook)
             .expect("spawn mock pi");
 
-        sup.prompt("test nested", vec![]).expect("prompt");
+        sup.rpc(PiRpcCommand::Prompt {
+            message: "test nested".into(),
+            images: vec![],
+        })
+        .expect("prompt");
         settled_rx
             .recv_timeout(Duration::from_secs(3))
             .expect("agent_end must settle session");
@@ -3701,7 +3490,11 @@ done
 
         let sup = PiSessionSupervisor::spawn(mock_sh_config(script), sink, Arc::new(|| {}))
             .expect("spawn streaming mock");
-        sup.prompt("stream test", vec![]).expect("prompt");
+        sup.rpc(PiRpcCommand::Prompt {
+            message: "stream test".into(),
+            images: vec![],
+        })
+        .expect("prompt");
 
         let (chunk1, t1) = chunk_rx
             .recv_timeout(Duration::from_secs(3))
@@ -3937,5 +3730,69 @@ sleep 0.2
             "dialog must remain tracked when stdin write fails"
         );
         sup.shutdown();
+    }
+
+    #[test]
+    fn rpc_command_timeout_emits_process_exited_and_stops_supervisor() {
+        let mut cfg = mock_sh_config("read -r _line; sleep 15");
+        cfg.command_timeout = Duration::from_millis(300);
+
+        let (exit_tx, exit_rx) = mpsc::channel();
+        let sink: EventSink = Arc::new(move |ev| {
+            if matches!(ev, PiUiEvent::ProcessExited { .. }) {
+                let _ = exit_tx.send(());
+            }
+        });
+        let sup = PiSessionSupervisor::spawn(cfg, sink, Arc::new(|| {})).unwrap();
+        let err = sup.rpc(PiRpcCommand::GetState).unwrap_err();
+        assert!(matches!(err, PiSessionError::Timeout { .. }), "{err:?}");
+        assert!(!sup.is_alive());
+        assert_eq!(sup.activity(), SessionActivity::Idle);
+        exit_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("ProcessExited must be emitted when an RPC command times out");
+    }
+
+    #[test]
+    fn abort_timeout_emits_agent_settled_then_process_exited() {
+        let script = r#"
+while IFS= read -r line; do
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+  typ=$(printf '%s\n' "$line" | sed -n 's/.*"type":"\([^"]*\)".*/\1/p')
+  if [ "$typ" = "prompt" ]; then
+    printf '{"type":"response","id":"%s","command":"prompt","success":true}\n' "$id"
+  elif [ "$typ" = "abort" ]; then
+    sleep 30
+  fi
+done
+"#;
+        let mut cfg = mock_sh_config(script);
+        cfg.command_timeout = Duration::from_millis(300);
+
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_clone = Arc::clone(&seen);
+        let sink: EventSink = Arc::new(move |ev| {
+            let label = match ev {
+                PiUiEvent::AgentSettled { .. } => Some("agent_settled"),
+                PiUiEvent::ProcessExited { .. } => Some("process_exited"),
+                _ => None,
+            };
+            if let Some(label) = label {
+                seen_clone.lock().unwrap().push(label);
+            }
+        });
+        let sup = PiSessionSupervisor::spawn(cfg, sink, Arc::new(|| {})).unwrap();
+        sup.rpc(PiRpcCommand::Prompt {
+            message: "hang".into(),
+            images: vec![],
+        })
+        .unwrap();
+        sup.rpc(PiRpcCommand::Abort).unwrap();
+        assert!(!sup.is_alive());
+        assert_eq!(sup.activity(), SessionActivity::Idle);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec!["agent_settled", "process_exited"]
+        );
     }
 }

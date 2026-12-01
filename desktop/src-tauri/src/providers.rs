@@ -1,12 +1,11 @@
-use crate::fs_util::{atomic_write_bytes, default_verity_home, resolve_verity_home_from_env};
+use crate::fs_util::{atomic_write_bytes, default_verity_home};
+use crate::pi_ipc::run_blocking;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 use std::fs;
-use std::io::Read;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
-use verity_core::json::{parse_json, to_json_string, JsonValue};
 pub use verity_core::provider::provider_env_key_name;
 use verity_core::provider::{validate_external_sign_in_url, validate_provider_url};
 
@@ -119,23 +118,17 @@ fn scan_models_at(
     let url = models_url(&input.base_url)?;
     let key = match input.api_key {
         Some(key) => Some(key),
-        None if input.provider_id.is_none() => None,
-        None => {
-            let _guard = STORE_WRITE_LOCK
-                .lock()
-                .map_err(|_| "Provider store unavailable")?;
-            let store = ProviderStore::load(store_path)
-                .map_err(|_| "Could not read saved provider credentials")?;
-            store
-                .profiles
-                .iter()
-                .find(|profile| {
-                    Some(&profile.id) == input.provider_id.as_ref()
-                        && profile.api == api
-                        && models_url(&profile.base_url).ok().as_ref() == Some(&url)
-                })
-                .and_then(|profile| profile.api_key.clone())
-        }
+        None => match input.provider_id.as_deref() {
+            None => None,
+            Some(provider_id) => {
+                let _guard = STORE_WRITE_LOCK
+                    .lock()
+                    .map_err(|_| "Provider store unavailable")?;
+                let store = ProviderStore::load(store_path)
+                    .map_err(|_| "Could not read saved provider credentials")?;
+                store.saved_key_for(provider_id, api, &url)
+            }
+        },
     };
     let client = reqwest::blocking::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
@@ -196,11 +189,8 @@ fn scan_models_at(
 
 #[tauri::command]
 pub async fn scan_provider_models(input: ProviderModelScanInput) -> Result<Vec<String>, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        scan_models_at(&default_store_path(), input, Duration::from_secs(10))
-    })
-    .await
-    .map_err(|_| "Model scan task failed".to_string())?
+    run_blocking(move || scan_models_at(&default_store_path(), input, Duration::from_secs(10)))
+        .await
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -234,45 +224,12 @@ pub fn validate_provider_id(raw: &str) -> Result<String, String> {
     verity_core::provider::validate_provider_id(raw).map_err(|e| e.to_string())
 }
 
-pub fn resolve_verity_dir_from_env(
-    home: Option<&str>,
-    userprofile: Option<&str>,
-    homedrive: Option<&str>,
-    homepath: Option<&str>,
-) -> PathBuf {
-    resolve_verity_home_from_env(None, home, userprofile, homedrive, homepath)
-}
-
-pub fn default_verity_dir() -> PathBuf {
-    default_verity_home()
-}
-
-pub fn resolve_store_path_from_env(
-    home: Option<&str>,
-    userprofile: Option<&str>,
-    homedrive: Option<&str>,
-    homepath: Option<&str>,
-) -> PathBuf {
-    resolve_verity_dir_from_env(home, userprofile, homedrive, homepath).join("providers.json")
-}
-
 pub fn default_store_path() -> PathBuf {
-    default_verity_dir().join("providers.json")
-}
-
-pub fn resolve_pi_extension_path_from_env(
-    home: Option<&str>,
-    userprofile: Option<&str>,
-    homedrive: Option<&str>,
-    homepath: Option<&str>,
-) -> PathBuf {
-    resolve_verity_dir_from_env(home, userprofile, homedrive, homepath)
-        .join("extensions")
-        .join(VERITY_PI_EXTENSION_FILENAME)
+    default_verity_home().join("providers.json")
 }
 
 pub fn default_pi_extension_path() -> PathBuf {
-    default_verity_dir()
+    default_verity_home()
         .join("extensions")
         .join(VERITY_PI_EXTENSION_FILENAME)
 }
@@ -319,43 +276,75 @@ fn sanitize_models(models: Vec<String>) -> Vec<String> {
     out
 }
 
-fn require_str<'a>(obj: &'a JsonValue, key: &str) -> Result<&'a str, String> {
-    obj.get(key)
-        .and_then(JsonValue::as_str)
-        .ok_or_else(|| format!("provider store missing string field '{}'", key))
+#[derive(Deserialize)]
+struct RawProviderStore {
+    profiles: Vec<RawProviderProfile>,
 }
 
-fn optional_str(obj: &JsonValue, key: &str) -> Result<Option<String>, String> {
-    match obj.get(key) {
-        None | Some(JsonValue::Null) => Ok(None),
-        Some(JsonValue::String(s)) => Ok(Some(s.clone())),
-        Some(_) => Err(format!(
-            "provider store field '{}' must be string or null",
-            key
-        )),
-    }
+#[derive(Deserialize)]
+struct RawProviderProfile {
+    id: String,
+    name: String,
+    api: String,
+    base_url: String,
+    #[serde(default)]
+    sign_in_url: Option<String>,
+    #[serde(default)]
+    models: Option<Vec<String>>,
+    #[serde(default)]
+    api_key: Option<String>,
+}
+
+#[derive(Serialize)]
+struct SerializedProviderStore<'a> {
+    version: u32,
+    profiles: Vec<SerializedProviderProfile<'a>>,
+}
+
+#[derive(Serialize)]
+struct SerializedProviderProfile<'a> {
+    id: &'a str,
+    name: &'a str,
+    api: &'static str,
+    base_url: &'a str,
+    sign_in_url: Option<&'a str>,
+    models: &'a [String],
+    api_key: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+struct PiProviderEnvEntry<'a> {
+    id: &'a str,
+    name: &'a str,
+    api: &'static str,
+    base_url: &'a str,
+    models: &'a [String],
+    api_key_env: Option<String>,
 }
 
 impl ProviderStore {
     pub fn load(path: &Path) -> Result<Self, String> {
-        if !path.exists() {
-            return Ok(Self::default());
-        }
-        let raw = fs::read_to_string(path)
-            .map_err(|e| format!("failed to read provider store {}: {}", path.display(), e))?;
+        let raw = match fs::read_to_string(path) {
+            Ok(raw) => raw,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(err) => {
+                return Err(format!(
+                    "failed to read provider store {}: {}",
+                    path.display(),
+                    err
+                ))
+            }
+        };
         Self::from_json(&raw)
     }
 
     pub fn from_json(raw: &str) -> Result<Self, String> {
-        let root = parse_json(raw).map_err(|e| format!("invalid provider store json: {}", e))?;
-        let arr = root
-            .get("profiles")
-            .and_then(JsonValue::as_array)
-            .ok_or_else(|| "provider store missing 'profiles' array".to_string())?;
+        let parsed: RawProviderStore =
+            serde_json::from_str(raw).map_err(|e| format!("invalid provider store json: {}", e))?;
 
-        let mut profiles: Vec<StoredProviderProfile> = Vec::with_capacity(arr.len());
-        for item in arr {
-            let id = validate_provider_id(require_str(item, "id")?)?;
+        let mut profiles: Vec<StoredProviderProfile> = Vec::with_capacity(parsed.profiles.len());
+        for item in parsed.profiles {
+            let id = validate_provider_id(&item.id)?;
             if profiles.iter().any(|existing| existing.id == id) {
                 return Err(format!(
                     "provider store contains duplicate provider id '{}'",
@@ -372,37 +361,21 @@ impl ProviderStore {
                     id, conflict.id, env_key
                 ));
             }
-            let name = require_str(item, "name")?.trim().to_string();
+            let name = item.name.trim().to_string();
             if name.is_empty() {
                 return Err(format!("provider '{}' has empty name", id));
             }
-            let api = parse_provider_api(require_str(item, "api")?)?;
-            let base_url = require_str(item, "base_url")?.to_string();
-            validate_provider_url(&base_url).map_err(|e| e.to_string())?;
-            let sign_in_url = validate_optional_sign_in_url(optional_str(item, "sign_in_url")?)?;
-
-            let models = match item.get("models") {
-                None | Some(JsonValue::Null) => Vec::new(),
-                Some(JsonValue::Array(entries)) => {
-                    let mut list = Vec::with_capacity(entries.len());
-                    for entry in entries {
-                        let model = entry
-                            .as_str()
-                            .ok_or_else(|| "provider models must be strings".to_string())?;
-                        list.push(model.to_string());
-                    }
-                    sanitize_models(list)
-                }
-                Some(_) => return Err("provider 'models' must be an array".to_string()),
-            };
-
-            let api_key = optional_str(item, "api_key")?.filter(|k| !k.is_empty());
+            let api = parse_provider_api(&item.api)?;
+            validate_provider_url(&item.base_url).map_err(|e| e.to_string())?;
+            let sign_in_url = validate_optional_sign_in_url(item.sign_in_url)?;
+            let models = sanitize_models(item.models.unwrap_or_default());
+            let api_key = item.api_key.filter(|k| !k.is_empty());
 
             profiles.push(StoredProviderProfile {
                 id,
                 name,
                 api,
-                base_url,
+                base_url: item.base_url,
                 sign_in_url,
                 models,
                 api_key,
@@ -414,47 +387,23 @@ impl ProviderStore {
     }
 
     pub fn to_json(&self) -> String {
-        let items: Vec<JsonValue> = self
-            .profiles
-            .iter()
-            .map(|p| {
-                let mut obj = BTreeMap::new();
-                obj.insert("id".to_string(), JsonValue::String(p.id.clone()));
-                obj.insert("name".to_string(), JsonValue::String(p.name.clone()));
-                obj.insert(
-                    "api".to_string(),
-                    JsonValue::String(provider_api_str(p.api).to_string()),
-                );
-                obj.insert(
-                    "base_url".to_string(),
-                    JsonValue::String(p.base_url.clone()),
-                );
-                obj.insert(
-                    "sign_in_url".to_string(),
-                    match &p.sign_in_url {
-                        Some(u) => JsonValue::String(u.clone()),
-                        None => JsonValue::Null,
-                    },
-                );
-                obj.insert(
-                    "models".to_string(),
-                    JsonValue::Array(p.models.iter().cloned().map(JsonValue::String).collect()),
-                );
-                obj.insert(
-                    "api_key".to_string(),
-                    match &p.api_key {
-                        Some(k) if !k.is_empty() => JsonValue::String(k.clone()),
-                        _ => JsonValue::Null,
-                    },
-                );
-                JsonValue::Object(obj)
-            })
-            .collect();
-
-        let mut root = BTreeMap::new();
-        root.insert("version".to_string(), JsonValue::Number(1.0));
-        root.insert("profiles".to_string(), JsonValue::Array(items));
-        to_json_string(&JsonValue::Object(root))
+        let store = SerializedProviderStore {
+            version: 1,
+            profiles: self
+                .profiles
+                .iter()
+                .map(|p| SerializedProviderProfile {
+                    id: &p.id,
+                    name: &p.name,
+                    api: provider_api_str(p.api),
+                    base_url: &p.base_url,
+                    sign_in_url: p.sign_in_url.as_deref(),
+                    models: &p.models,
+                    api_key: p.api_key.as_deref().filter(|k| !k.is_empty()),
+                })
+                .collect(),
+        };
+        serde_json::to_string(&store).expect("serializing provider store should not fail")
     }
 
     /// Atomically persists the store using a `0o600` temp file in the target
@@ -470,6 +419,17 @@ impl ProviderStore {
             .iter()
             .map(PublicProviderProfile::from)
             .collect()
+    }
+
+    fn saved_key_for(&self, id: &str, api: ProviderApi, url: &reqwest::Url) -> Option<String> {
+        self.profiles
+            .iter()
+            .find(|profile| {
+                profile.id == id
+                    && profile.api == api
+                    && models_url(&profile.base_url).ok().as_ref() == Some(url)
+            })
+            .and_then(|profile| profile.api_key.clone())
     }
 
     pub fn upsert(&mut self, input: ProviderProfileInput) -> Result<PublicProviderProfile, String> {
@@ -498,16 +458,9 @@ impl ProviderStore {
         let api_key = match input.api_key {
             Some(k) if k.is_empty() => None,
             Some(k) => Some(k),
-            None => models_url(&input.base_url).ok().and_then(|url| {
-                self.profiles
-                    .iter()
-                    .find(|profile| {
-                        profile.id == id
-                            && profile.api == api
-                            && models_url(&profile.base_url).ok().as_ref() == Some(&url)
-                    })
-                    .and_then(|profile| profile.api_key.clone())
-            }),
+            None => models_url(&input.base_url)
+                .ok()
+                .and_then(|url| self.saved_key_for(&id, api, &url)),
         };
 
         let profile = StoredProviderProfile {
@@ -549,54 +502,27 @@ pub fn build_pi_provider_env(store: &ProviderStore) -> Vec<(String, String)> {
 
     for profile in &store.profiles {
         let key_env = provider_env_key_name(&profile.id);
-        let has_key = profile
-            .api_key
-            .as_deref()
-            .is_some_and(|key| !key.is_empty());
-
-        if let Some(key) = &profile.api_key {
-            if !key.is_empty() {
-                env_pairs.push((key_env.clone(), key.clone()));
+        let api_key_env = match profile.api_key.as_deref() {
+            Some(key) if !key.is_empty() => {
+                env_pairs.push((key_env.clone(), key.to_string()));
+                Some(key_env)
             }
-        }
-
-        let mut entry = BTreeMap::new();
-        entry.insert("id".to_string(), JsonValue::String(profile.id.clone()));
-        entry.insert("name".to_string(), JsonValue::String(profile.name.clone()));
-        entry.insert(
-            "api".to_string(),
-            JsonValue::String(provider_api_str(profile.api).to_string()),
-        );
-        entry.insert(
-            "base_url".to_string(),
-            JsonValue::String(profile.base_url.clone()),
-        );
-        entry.insert(
-            "models".to_string(),
-            JsonValue::Array(
-                profile
-                    .models
-                    .iter()
-                    .cloned()
-                    .map(JsonValue::String)
-                    .collect(),
-            ),
-        );
-        entry.insert(
-            "api_key_env".to_string(),
-            if has_key {
-                JsonValue::String(key_env)
-            } else {
-                JsonValue::Null
-            },
-        );
-        metadata.push(JsonValue::Object(entry));
+            _ => None,
+        };
+        metadata.push(PiProviderEnvEntry {
+            id: &profile.id,
+            name: &profile.name,
+            api: provider_api_str(profile.api),
+            base_url: &profile.base_url,
+            models: &profile.models,
+            api_key_env,
+        });
     }
 
     let mut out = Vec::with_capacity(env_pairs.len() + 1);
     out.push((
         "VERITY_DESKTOP_PROVIDERS".to_string(),
-        to_json_string(&JsonValue::Array(metadata)),
+        serde_json::to_string(&metadata).expect("serializing provider env should not fail"),
     ));
     out.extend(env_pairs);
     out
@@ -604,7 +530,7 @@ pub fn build_pi_provider_env(store: &ProviderStore) -> Vec<(String, String)> {
 
 #[tauri::command]
 pub async fn list_providers() -> Result<Vec<PublicProviderProfile>, String> {
-    tauri::async_runtime::spawn_blocking(|| {
+    run_blocking(|| {
         let _guard = STORE_WRITE_LOCK
             .lock()
             .expect("provider store lock poisoned");
@@ -612,7 +538,6 @@ pub async fn list_providers() -> Result<Vec<PublicProviderProfile>, String> {
         Ok(store.public_profiles())
     })
     .await
-    .map_err(|e| format!("blocking task failed: {}", e))?
 }
 
 #[tauri::command]
@@ -621,7 +546,7 @@ pub async fn upsert_provider(
     input: ProviderProfileInput,
 ) -> Result<PublicProviderProfile, String> {
     let app_state = state.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || {
+    run_blocking(move || {
         let public = {
             let _guard = STORE_WRITE_LOCK
                 .lock()
@@ -636,7 +561,6 @@ pub async fn upsert_provider(
         Ok(public)
     })
     .await
-    .map_err(|e| format!("blocking task failed: {}", e))?
 }
 
 #[tauri::command]
@@ -645,7 +569,7 @@ pub async fn delete_provider(
     id: String,
 ) -> Result<bool, String> {
     let app_state = state.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || {
+    run_blocking(move || {
         let removed = {
             let _guard = STORE_WRITE_LOCK
                 .lock()
@@ -664,7 +588,6 @@ pub async fn delete_provider(
         Ok(removed)
     })
     .await
-    .map_err(|e| format!("blocking task failed: {}", e))?
 }
 
 #[cfg(test)]
@@ -675,6 +598,7 @@ mod tests {
     use std::net::TcpListener;
     use std::thread;
     use std::time::{SystemTime, UNIX_EPOCH};
+    use verity_core::json::{parse_json, JsonValue};
 
     fn unique_temp_dir(label: &str) -> PathBuf {
         let nanos = SystemTime::now()
@@ -1219,99 +1143,6 @@ mod tests {
             secret.to_string()
         )));
         assert!(!env.iter().any(|(k, _)| k == "VERITY_DESKTOP_KEY_OLLAMA"));
-    }
-
-    #[test]
-    fn store_path_prefers_unix_home() {
-        let path = resolve_store_path_from_env(
-            Some("/Users/alice"),
-            Some("C:\\Users\\alice"),
-            Some("C:"),
-            Some("\\Users\\bob"),
-        );
-        assert_eq!(
-            path,
-            PathBuf::from("/Users/alice")
-                .join(".verity")
-                .join("providers.json")
-        );
-    }
-
-    #[test]
-    fn store_path_uses_windows_userprofile_when_home_unset() {
-        let path = resolve_store_path_from_env(
-            None,
-            Some("C:\\Users\\alice"),
-            Some("D:"),
-            Some("\\Users\\bob"),
-        );
-        assert_eq!(
-            path,
-            PathBuf::from("C:\\Users\\alice")
-                .join(".verity")
-                .join("providers.json")
-        );
-    }
-
-    #[test]
-    fn store_path_uses_windows_homedrive_and_homepath() {
-        let path = resolve_store_path_from_env(None, None, Some("C:"), Some("\\Users\\alice"));
-        assert_eq!(
-            path,
-            PathBuf::from("C:\\Users\\alice")
-                .join(".verity")
-                .join("providers.json")
-        );
-    }
-
-    #[test]
-    fn store_path_skips_blank_env_vars() {
-        assert_eq!(
-            resolve_store_path_from_env(Some("   "), Some("C:\\Users\\alice"), None, None),
-            PathBuf::from("C:\\Users\\alice")
-                .join(".verity")
-                .join("providers.json")
-        );
-        assert_eq!(
-            resolve_store_path_from_env(Some(""), Some(" \t "), Some("C:"), Some("\\Users\\alice")),
-            PathBuf::from("C:\\Users\\alice")
-                .join(".verity")
-                .join("providers.json")
-        );
-        assert_eq!(
-            resolve_store_path_from_env(None, None, Some("C:"), Some("   ")),
-            PathBuf::from(".verity").join("providers.json")
-        );
-        assert_eq!(
-            resolve_store_path_from_env(None, None, Some(" "), Some("\\Users\\alice")),
-            PathBuf::from(".verity").join("providers.json")
-        );
-    }
-
-    #[test]
-    fn store_path_falls_back_when_no_home_env_is_set() {
-        assert_eq!(
-            resolve_store_path_from_env(None, None, None, None),
-            PathBuf::from(".verity").join("providers.json")
-        );
-    }
-
-    #[test]
-    fn pi_extension_path_uses_verity_extensions_directory() {
-        assert_eq!(
-            resolve_pi_extension_path_from_env(Some("/Users/alice"), None, None, None),
-            PathBuf::from("/Users/alice")
-                .join(".verity")
-                .join("extensions")
-                .join(VERITY_PI_EXTENSION_FILENAME)
-        );
-        assert_eq!(
-            resolve_pi_extension_path_from_env(None, Some("C:\\Users\\alice"), None, None),
-            PathBuf::from("C:\\Users\\alice")
-                .join(".verity")
-                .join("extensions")
-                .join(VERITY_PI_EXTENSION_FILENAME)
-        );
     }
 
     #[test]
