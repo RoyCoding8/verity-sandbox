@@ -1,3 +1,4 @@
+import type { ExtensionToastItem } from "../api/tauri";
 import {
   AlertIcon,
   CloseIcon,
@@ -7,20 +8,15 @@ import {
 } from "./Icons";
 import "./ExtensionToastLayer.css";
 
-export interface ExtensionToastItem {
-  id: string;
-  message: string;
-  level: "info" | "warning" | "error";
-  createdAt: number;
-}
+export type { ExtensionToastItem };
 
 export interface ExtensionToastLayerProps {
-  toasts: ExtensionToastItem[];
+  toasts: readonly ExtensionToastItem[];
   onDismissToast: (id: string) => void;
-  widgets: Record<string, string[]>;
+  widgets?: Readonly<Record<string, readonly string[]>>;
 }
 
-function ToastLevelIcon({ level }: { readonly level: ExtensionToastItem["level"] }) {
+function ToastLevelIcon({ level }: { readonly level: ExtensionToastItem["notifyType"] }) {
   switch (level) {
     case "error":
       return <XCircleIcon size={16} className="etl-toast-icon" />;
@@ -38,7 +34,7 @@ function ToastLevelIcon({ level }: { readonly level: ExtensionToastItem["level"]
 export function ExtensionToastLayer({
   toasts,
   onDismissToast,
-  widgets,
+  widgets = {},
 }: ExtensionToastLayerProps) {
   const widgetEntries = Object.entries(widgets);
 
@@ -49,16 +45,9 @@ export function ExtensionToastLayer({
   return (
     <>
       {widgetEntries.length > 0 && (
-        <aside
-          className="etl-widget-stack"
-          aria-label="Extension widgets"
-        >
+        <aside className="etl-widget-stack" aria-label="Extension widgets">
           {widgetEntries.map(([widgetKey, lines]) => (
-            <section
-              key={widgetKey}
-              className="etl-widget-card"
-              aria-label={widgetKey}
-            >
+            <section key={widgetKey} className="etl-widget-card" aria-label={widgetKey}>
               <div className="etl-widget-header">
                 <SparklesIcon size={13} />
                 <span className="etl-widget-key" title={widgetKey}>
@@ -88,11 +77,11 @@ export function ExtensionToastLayer({
           {toasts.map((toast) => (
             <div
               key={toast.id}
-              className={`etl-toast etl-toast--${toast.level}`}
-              role={toast.level === "error" ? "alert" : "status"}
+              className={`etl-toast etl-toast--${toast.notifyType}`}
+              role={toast.notifyType === "error" ? "alert" : "status"}
             >
               <div className="etl-toast-body">
-                <ToastLevelIcon level={toast.level} />
+                <ToastLevelIcon level={toast.notifyType} />
                 <span className="etl-toast-message">{toast.message}</span>
               </div>
               <button

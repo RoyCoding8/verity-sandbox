@@ -7,7 +7,7 @@ import {
   type MouseEvent,
   type ReactNode,
 } from "react";
-import { tauriApi, type PiChatMessage, type PiToolCallState } from "../api/tauri";
+import { isAllowedRasterMime, tauriApi, type PiChatMessage, type PiToolCallState } from "../api/tauri";
 import type { RetryBannerState } from "../state/piStore";
 import {
   AlertIcon,
@@ -16,6 +16,7 @@ import {
   CopyIcon,
   GitBranchIcon,
   InfoIcon,
+  RevertArrowIcon,
   ShieldCheckIcon,
   TerminalIcon,
   VerityLogoMark,
@@ -49,44 +50,14 @@ export interface ChatTranscriptProps {
   readonly onRedoRevert?: () => void;
 }
 
-function RevertArrowIcon({ size = 13 }: { readonly size?: number }) {
-  return (
-    <svg
-      width={size}
-      height={size}
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth={1.85}
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-    >
-      <path d="M9 14 4 9l5-5" />
-      <path d="M4 9h10.5a5.5 5.5 0 0 1 5.5 5.5v0a5.5 5.5 0 0 1-5.5 5.5H11" />
-    </svg>
-  );
-}
-
 // ============================================================
 // External Links & Attachment Boundary Validation
 // ============================================================
 
 const EXTERNAL_URL_RE = /^https?:\/\//i;
 
-const ALLOWED_RASTER_MIMES: ReadonlySet<string> = new Set([
-  "image/png",
-  "image/jpeg",
-  "image/webp",
-  "image/gif",
-]);
-
 function isAllowedExternalUrl(url: string): boolean {
   return EXTERNAL_URL_RE.test(url);
-}
-
-function isAllowedRasterMime(mime: string): boolean {
-  return ALLOWED_RASTER_MIMES.has(mime.trim().toLowerCase());
 }
 
 export async function handleExternalLinkClick(
@@ -117,25 +88,16 @@ interface CodeToken {
   readonly text: string;
 }
 
+const LANG_ALIASES: Record<string, SyntaxLang> = {
+  rust: "rust", rs: "rust",
+  ts: "ts", tsx: "ts", typescript: "ts", js: "ts", jsx: "ts", javascript: "ts",
+  lean: "lean", lean4: "lean",
+  json: "json", jsonc: "json",
+  bash: "bash", sh: "bash", shell: "bash", zsh: "bash",
+};
+
 function normalizeLang(raw: string): SyntaxLang {
-  const lower = raw.trim().toLowerCase();
-  if (lower === "rust" || lower === "rs") return "rust";
-  if (
-    lower === "ts" ||
-    lower === "tsx" ||
-    lower === "typescript" ||
-    lower === "js" ||
-    lower === "jsx" ||
-    lower === "javascript"
-  ) {
-    return "ts";
-  }
-  if (lower === "lean" || lower === "lean4") return "lean";
-  if (lower === "json" || lower === "jsonc") return "json";
-  if (lower === "bash" || lower === "sh" || lower === "shell" || lower === "zsh") {
-    return "bash";
-  }
-  return "plain";
+  return LANG_ALIASES[raw.trim().toLowerCase()] ?? "plain";
 }
 
 interface TokenRule {
@@ -361,20 +323,7 @@ function isFenceClose(line: string, fenceChar: "`" | "~", fenceLength: number): 
 }
 
 function toHeadingLevel(count: number): HeadingLevel {
-  switch (count) {
-    case 1:
-      return 1;
-    case 2:
-      return 2;
-    case 3:
-      return 3;
-    case 4:
-      return 4;
-    case 5:
-      return 5;
-    default:
-      return 6;
-  }
+  return Math.min(6, Math.max(1, count)) as HeadingLevel;
 }
 
 function splitTableRow(line: string): readonly string[] {
@@ -782,53 +731,12 @@ function renderListNode(block: ListBlock, keyPrefix: string, onExternalLinkError
   return <ul key={keyPrefix}>{listItems}</ul>;
 }
 
-function renderHeadingNode(
-  level: HeadingLevel,
-  children: ReactNode[],
-  key: string
-): ReactNode {
-  switch (level) {
-    case 1:
-      return <h1 key={key}>{children}</h1>;
-    case 2:
-      return <h2 key={key}>{children}</h2>;
-    case 3:
-      return <h3 key={key}>{children}</h3>;
-    case 4:
-      return <h4 key={key}>{children}</h4>;
-    case 5:
-      return <h5 key={key}>{children}</h5>;
-    case 6:
-      return <h6 key={key}>{children}</h6>;
-    default: {
-      const _exhaustive: never = level;
-      return _exhaustive;
-    }
-  }
+function renderHeadingNode(level: HeadingLevel, children: ReactNode[], key: string): ReactNode {
+  const Tag = `h${level}` as const;
+  return <Tag key={key}>{children}</Tag>;
 }
 
 type CopyState = "idle" | "copied" | "failed";
-
-function copyWithExecCommand(text: string): boolean {
-  if (typeof document === "undefined") return false;
-  const textarea = document.createElement("textarea");
-  textarea.value = text;
-  textarea.setAttribute("readonly", "");
-  textarea.style.position = "fixed";
-  textarea.style.opacity = "0";
-  textarea.style.pointerEvents = "none";
-  document.body.appendChild(textarea);
-  textarea.select();
-  let ok = false;
-  try {
-    ok = document.execCommand("copy");
-  } catch {
-    ok = false;
-  } finally {
-    document.body.removeChild(textarea);
-  }
-  return ok;
-}
 
 const CodeBlock = memo(function CodeBlock({
   lang,
@@ -855,10 +763,8 @@ const CodeBlock = memo(function CodeBlock({
         await navigator.clipboard.writeText(code);
         succeeded = true;
       } catch {
-        succeeded = copyWithExecCommand(code);
+        succeeded = false;
       }
-    } else {
-      succeeded = copyWithExecCommand(code);
     }
 
     setCopyState(succeeded ? "copied" : "failed");
@@ -1317,10 +1223,8 @@ export function ChatTranscript({
         await navigator.clipboard.writeText(text);
         succeeded = true;
       } catch {
-        succeeded = copyWithExecCommand(text);
+        succeeded = false;
       }
-    } else {
-      succeeded = copyWithExecCommand(text);
     }
     if (!succeeded) return;
     setCopiedMessageId(messageId);

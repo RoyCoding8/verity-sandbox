@@ -287,6 +287,26 @@ async function main() {
       } });
     }
 
+    async function bootstrappedState(generation = "1") {
+      return workspace(createInitialPiState(), generation, "connected", await confirmedFixture());
+    }
+
+    function toolEvent(kind, id, name, extra = {}) {
+      return { type: `tool_execution_${kind}`, tool_call_id: id, tool_name: name, ...extra };
+    }
+
+    function streamTurn(state, promptText, assistantId, deltas, label) {
+      let next = dispatchAction(state, {
+        type: "prompt_submitted",
+        message: { id: `u-${label}`, role: "user", content: promptText, timestamp: "10:00" },
+      }, `${label}.prompt`);
+      next = dispatchEvent(next, { type: "message_start", message_id: assistantId, role: "assistant" }, `${label}.start`);
+      for (const [i, delta] of deltas.entries()) {
+        next = dispatchEvent(next, { type: "message_update", message_id: assistantId, delta }, `${label}.d${i}`);
+      }
+      return next;
+    }
+
     scenarios.push(["NoStaleApply drops old bash output and fork candidates", async () => {
       const data = await confirmedFixture();
       const old = workspace(createInitialPiState(), "1", "connected", data);
@@ -312,7 +332,7 @@ async function main() {
       state = dispatchEvent(state, {
         type: "extension_ui_effect", method: "setWidget", widget_key: "build", widget_lines: ["Build running"],
       }, "setWidget");
-      assert.deepEqual(state.extensionWidgetLines, { build: ["Build running"] });
+      assert.deepEqual(state.extensionWidgets[0].lines, ["Build running"]);
       state = workspace(state, "3", "switching", data);
       assert.equal(state.connectionState, "connecting");
       assert.deepEqual(state.messages.map(message => message.content), ["Confirmed chat"]);
@@ -322,7 +342,6 @@ async function main() {
       assert.equal(state.activeSessionId, "new-chat");
       assert.deepEqual(state.messages.map(message => message.content), ["New chat"]);
       assert.deepEqual(state.extensionWidgets, []);
-      assert.deepEqual(state.extensionWidgetLines, {});
     }]);
 
     scenarios.push(["FailedSwitchKeepsState closes the attempt dialog and preserves disconnected transcript", async () => {
@@ -1299,8 +1318,8 @@ async function main() {
           },
           "S16.widget_set"
         );
-        assert.deepEqual(s.extensionWidgetLines["coverage"], ["Lines: 94%", "Branches: 88%"]);
         assert.equal(s.extensionWidgets.length, 1);
+        assert.deepEqual(s.extensionWidgets[0].lines, ["Lines: 94%", "Branches: 88%"]);
         assert.equal(s.extensionWidgets[0].id, "coverage");
         assert.equal(s.extensionWidgets[0].body, "Lines: 94%\nBranches: 88%");
 
@@ -1314,7 +1333,6 @@ async function main() {
           },
           "S16.widget_clear"
         );
-        assert.equal("coverage" in s.extensionWidgetLines, false);
         assert.equal(s.extensionWidgets.length, 0);
 
         // set_editor_text + consume_editor_prefill
@@ -1880,6 +1898,66 @@ async function main() {
       scenariosPassed += 1;
       console.log(`  [PASS] Scenario ${scenariosPassed}: ${name}`);
     }
+
+    scenarios.push([
+      "P2-06 generation fencing & cross-workspace resets (sessionStats, error unstick, expectedGeneration)",
+      async () => {
+        let s = await bootstrappedState("1");
+        // Populate sessionStats, start streaming with a queued prompt, then verify idless Error clears streaming & queue
+        s = dispatchAction(s, { type: "set_session_stats", stats: { sessionId: "sess-1", totalMessages: 4 } }, "P2.stats");
+        assert.equal(s.sessionStats?.totalMessages, 4);
+        s = streamTurn(s, "Trigger error", "m-err-p2", ["partial"], "P2.stream");
+        s = dispatchEvent(s, { type: "queue_update", pending_count: 2 }, "P2.queue");
+        assert.equal(s.isStreaming, true);
+        assert.equal(s.pendingQueueCount, 2);
+        s = dispatchEvent(s, { type: "error", message: "Provider dropped connection" }, "P2.error");
+        assert.equal(s.isStreaming, false);
+        assert.equal(s.pendingQueueCount, 0);
+
+        // Workspace switch via generation bump resets sessionStats to null
+        const data = await confirmedFixture();
+        const switched = workspace(s, "2", "connected", { ...data, activeSessionId: "sess-2" });
+        assert.equal(switched.generation, "2");
+        assert.equal(switched.sessionStats, null);
+
+        // session_switched also bumps generation and resets sessionStats
+        let s2 = dispatchAction(switched, { type: "set_session_stats", stats: { sessionId: "sess-2", totalMessages: 7 } }, "P2.stats2");
+        s2 = dispatchAction(s2, {
+          type: "session_switched",
+          session: { id: "sess-3", projectId: data.activeProjectId, name: "S3", path: "/tmp/s3.jsonl", updatedAt: "now", messageCount: 0 },
+          messages: [],
+        }, "P2.switch");
+        assert.equal(s2.generation, "3");
+        assert.equal(s2.sessionStats, null);
+
+        // Verify refreshSessionStats / selectModel / selectThinkingLevel forward expectedGeneration in desktop IPC
+        const calls = [];
+        const prevWindow = globalThis.window;
+        globalThis.window = {
+          __TAURI_INTERNALS__: {
+            invoke: async (cmd, args) => {
+              calls.push({ cmd, expectedGeneration: args?.expectedGeneration });
+              if (cmd === "pi_get_session_stats") return { sessionId: "sess-3", totalMessages: 1 };
+              if (cmd === "pi_set_model") return { provider: args.provider, modelId: args.modelId, label: args.modelId };
+              if (cmd === "pi_set_thinking_level") return args.level;
+              return null;
+            },
+          },
+        };
+        try {
+          await tauriApi.piGetSessionStats("3");
+          await tauriApi.setModel("openai", "gpt-6.1-sol", "3");
+          await tauriApi.setThinkingLevel("high", "3");
+          assert.deepEqual(calls, [
+            { cmd: "pi_get_session_stats", expectedGeneration: "3" },
+            { cmd: "pi_set_model", expectedGeneration: "3" },
+            { cmd: "pi_set_thinking_level", expectedGeneration: "3" },
+          ]);
+        } finally {
+          globalThis.window = prevWindow;
+        }
+      },
+    ]);
 
     // ------------------------------------------------------------
     // Part B: 500-trace property-based fuzzer over piReducer

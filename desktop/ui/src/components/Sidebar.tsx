@@ -3,6 +3,7 @@ import "./Sidebar.css";
 import type { PiProject, PiSessionSummary } from "../api/tauri";
 import type { ThemeMode } from "../theme/md3";
 import {
+  ArchiveIcon,
   CheckIcon,
   ChevronRightIcon,
   CloseIcon,
@@ -19,49 +20,9 @@ import {
   SunIcon,
   TerminalIcon,
   TrashIcon,
+  UnarchiveIcon,
   VerityLogoMark,
 } from "./Icons";
-
-function ArchiveIcon({ size = 13 }: { readonly size?: number }) {
-  return (
-    <svg
-      width={size}
-      height={size}
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth={1.75}
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-    >
-      <rect width="20" height="5" x="2" y="3" rx="1" />
-      <path d="M4 8v11a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8" />
-      <path d="M10 12h4" />
-    </svg>
-  );
-}
-
-function UnarchiveIcon({ size = 13 }: { readonly size?: number }) {
-  return (
-    <svg
-      width={size}
-      height={size}
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth={1.75}
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-    >
-      <rect width="20" height="5" x="2" y="3" rx="1" />
-      <path d="M4 8v11a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8" />
-      <path d="M12 17v-5" />
-      <path d="m9.5 14.5 2.5-2.5 2.5 2.5" />
-    </svg>
-  );
-}
 
 export interface SidebarProps {
   readonly projects: readonly PiProject[];
