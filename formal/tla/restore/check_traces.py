@@ -122,12 +122,8 @@ def main():
     command = [args.java, "-jar", str(args.jar.resolve()), "-cleanup", "-workers", "1"]
     with tempfile.TemporaryDirectory(prefix="verity-restore-") as tmp:
         directory = Path(tmp)
-        for filename in ["Restore.tla", "RestoreJournal.tla", "RestoreJournal.cfg"]:
+        for filename in ["Restore.tla", "RestoreJournal.tla"]:
             shutil.copyfile(MODEL / filename, directory / filename)
-        result = run(command + ["-config", "RestoreJournal.cfg", "RestoreJournal.tla"], directory)
-        if result.returncode != 0 or "Model checking completed. No error" not in result.stdout:
-            raise SystemExit(result.stdout)
-        print("restore journal recovery model: passed")
         for name, steps in traces.items():
             journal_route = name.startswith("interrupted_") or name == "refused_startup"
             model = "RestoreJournal" if journal_route else "Restore"

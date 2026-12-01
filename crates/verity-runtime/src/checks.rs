@@ -107,11 +107,6 @@ pub fn freeze_baseline(
         } else {
             format!("{project}/")
         };
-        let has_cargo_lib = checks.iter().any(|other| {
-            other.project_dir.trim_end_matches('/') == project
-                && other.adapter == TestAdapter::Cargo
-                && other.targets.iter().any(|t| t == "lib")
-        });
         for (path, oid) in &blobs {
             if relevant_config(path, &check.project_dir) {
                 frozen.insert(path.clone(), oid.clone());
@@ -131,13 +126,6 @@ pub fn freeze_baseline(
             });
             if explicit_target || explicit_protected {
                 frozen.insert(path.clone(), oid.clone());
-                continue;
-            }
-            // Do not freeze Rust lib sources under src/ when a Cargo check in this project specifies "lib" unit tests.
-            if has_cargo_lib
-                && verity_core::scope::within_str(local, "src")
-                && local.ends_with(".rs")
-            {
                 continue;
             }
             if baseline_file(local, "") {
