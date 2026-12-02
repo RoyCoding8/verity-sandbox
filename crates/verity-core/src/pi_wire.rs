@@ -95,7 +95,7 @@ pub fn check_record_depth_bytes(bytes: &[u8], max_depth: usize) -> bool {
                 b'\\' if in_string => escaped = true,
                 b'"' => in_string = !in_string,
                 b'[' | b'{' if !in_string => {
-                    depth += 1;
+                    depth = depth.saturating_add(1);
                     if depth > max_depth {
                         return false;
                     }
@@ -178,6 +178,7 @@ pub struct PromptTurn {
     assistant_failure: Option<String>,
     seen_tool_call_ids: BTreeSet<String>,
     pending_unnamed_tool_calls: usize,
+    settled: bool,
 }
 
 impl PromptTurn {
@@ -247,14 +248,15 @@ impl PromptTurn {
             "message_end" => {
                 if let Some(message) = event.get("message").filter(|message| is_assistant(message))
                 {
-                    self.record_message(message);
+                    self.record_message(message)?;
                 }
             }
             "tool_call" => {
                 let counted = if let Some(call_id) = extract_tool_call_id(event) {
                     self.seen_tool_call_ids.insert(call_id.to_string())
                 } else {
-                    self.pending_unnamed_tool_calls += 1;
+                    self.pending_unnamed_tool_calls =
+                        self.pending_unnamed_tool_calls.saturating_add(1);
                     true
                 };
                 if counted {
@@ -292,7 +294,7 @@ impl PromptTurn {
                         messages.iter().rev().find(|message| is_assistant(message))
                     })
                 {
-                    self.record_message(message);
+                    self.record_message(message)?;
                 }
                 match event.get("willRetry").and_then(JsonValue::as_bool) {
                     Some(true) => {
@@ -300,17 +302,17 @@ impl PromptTurn {
                         self.assistant_failure = None;
                     }
                     Some(false) => {}
-                    None => return Ok(self.settle(event)),
+                    None => return self.settle(event),
                 }
             }
-            "agent_settled" => return Ok(self.settle(event)),
+            "agent_settled" => return self.settle(event),
             _ => {}
         }
         Ok(false)
     }
 
     fn count_tool_call(&mut self, tool_limit: usize) -> Result<(), PiWireError> {
-        self.tool_calls += 1;
+        self.tool_calls = self.tool_calls.saturating_add(1);
         if self.tool_calls > tool_limit {
             return Err(PiWireError::ToolCallBudgetExceeded {
                 used: self.tool_calls,
@@ -320,7 +322,7 @@ impl PromptTurn {
         Ok(())
     }
 
-    fn record_message(&mut self, message: &JsonValue) {
+    fn record_message(&mut self, message: &JsonValue) -> Result<(), PiWireError> {
         let reason = message
             .get("stopReason")
             .or_else(|| message.get("stop_reason"))
@@ -339,21 +341,37 @@ impl PromptTurn {
             _ => error.map(str::to_string),
         };
         if let Some(parts) = message.get("content").and_then(JsonValue::as_array) {
-            self.text = parts
+            let mut next_text = String::new();
+            for text in parts
                 .iter()
                 .filter(|part| part.get("type").and_then(JsonValue::as_str) == Some("text"))
                 .filter_map(|part| part.get("text").and_then(JsonValue::as_str))
-                .collect();
+            {
+                if next_text.len().saturating_add(text.len()) > MAX_RPC_BYTES {
+                    return Err(PiWireError::Protocol(
+                        "RPC answer exceeds size limit".into(),
+                    ));
+                }
+                next_text.push_str(text);
+            }
+            self.text = next_text;
         }
+        Ok(())
     }
 
-    fn settle(&mut self, event: &JsonValue) -> bool {
+    fn settle(&mut self, event: &JsonValue) -> Result<bool, PiWireError> {
         if self.text.is_empty() {
             if let Some(summary) = event.get("summary").and_then(JsonValue::as_str) {
+                if summary.len() > MAX_RPC_BYTES {
+                    return Err(PiWireError::Protocol(
+                        "RPC answer exceeds size limit".into(),
+                    ));
+                }
                 self.text.push_str(summary);
             }
         }
-        true
+        self.settled = true;
+        Ok(true)
     }
 
     pub fn finish(self) -> Result<PiTurnResult, PiWireError> {
@@ -363,7 +381,7 @@ impl PromptTurn {
         Ok(PiTurnResult {
             final_text: self.text,
             tool_calls: self.tool_calls,
-            settled: true,
+            settled: self.settled,
         })
     }
 }
@@ -477,6 +495,45 @@ mod tests {
         }
         let out = turn.finish().unwrap();
         assert_eq!(out.final_text, "recovered");
+        assert!(out.settled);
+
+        let mut unsettled = PromptTurn::default();
+        let ev = parse_json(r#"{"type":"message_update","delta":"partial"}"#).unwrap();
+        assert!(!unsettled.accept(&ev, "p1", 4).unwrap());
+        assert!(!unsettled.finish().unwrap().settled);
+
+        let huge = "a".repeat(MAX_RPC_BYTES + 1);
+        let huge_msg = JsonValue::Object(std::collections::BTreeMap::from([
+            ("type".into(), JsonValue::String("message_end".into())),
+            (
+                "message".into(),
+                JsonValue::Object(std::collections::BTreeMap::from([
+                    ("role".into(), JsonValue::String("assistant".into())),
+                    (
+                        "content".into(),
+                        JsonValue::Array(vec![JsonValue::Object(
+                            std::collections::BTreeMap::from([
+                                ("type".into(), JsonValue::String("text".into())),
+                                ("text".into(), JsonValue::String(huge.clone())),
+                            ]),
+                        )]),
+                    ),
+                ])),
+            ),
+        ]));
+        assert!(matches!(
+            PromptTurn::default().accept(&huge_msg, "p1", 4),
+            Err(PiWireError::Protocol(_))
+        ));
+
+        let huge_settle = JsonValue::Object(std::collections::BTreeMap::from([
+            ("type".into(), JsonValue::String("agent_settled".into())),
+            ("summary".into(), JsonValue::String(huge)),
+        ]));
+        assert!(matches!(
+            PromptTurn::default().accept(&huge_settle, "p1", 4),
+            Err(PiWireError::Protocol(_))
+        ));
     }
 
     #[test]

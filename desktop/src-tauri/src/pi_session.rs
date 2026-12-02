@@ -1171,7 +1171,7 @@ fn close_transport(
         .and_then(|status| status.code())
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ShutdownState {
     Running,
     Draining,
@@ -1191,6 +1191,16 @@ fn delegation_is_inactive(task: &TrackedDelegation) -> bool {
     };
     matches!(std::fs::metadata(common.join("verity-delegations").join(&task.task).join("active")),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+}
+
+fn flush_expired_extension_ui(ext_ui: &Mutex<ExtensionUiTracker>, stdin: &StdinSender) {
+    let expired = ext_ui
+        .lock()
+        .expect("extension_ui lock poisoned")
+        .purge_expired();
+    for response in expired {
+        let _ = queue_jsonl(stdin, response.to_jsonl());
+    }
 }
 
 /// Long-lived supervisor managing a `pi --mode rpc --no-session` child process.
@@ -1377,6 +1387,11 @@ impl PiSessionSupervisor {
                         }
 
                         if let Some(event) = parse_pi_ui_event(&val, trimmed) {
+                            if *r_shutdown.lock().expect("shutdown lock poisoned")
+                                == ShutdownState::Running
+                            {
+                                flush_expired_extension_ui(&r_ext_ui, &r_stdin);
+                            }
                             let mut trigger_reload = false;
                             match &event {
                                 PiUiEvent::ToolExecutionStart {
@@ -1451,10 +1466,19 @@ impl PiSessionSupervisor {
                                     match state {
                                         ShutdownState::Running => {
                                             if let Ok(dlg) = parse_extension_ui_request(&val) {
-                                                let _ = r_ext_ui
-                                                    .lock()
-                                                    .expect("extension_ui lock poisoned")
-                                                    .register(dlg);
+                                                let expired = {
+                                                    let mut tracker = r_ext_ui
+                                                        .lock()
+                                                        .expect("extension_ui lock poisoned");
+                                                    match tracker.register(dlg) {
+                                                        Ok(expired) => expired,
+                                                        Err(_) => tracker.purge_expired(),
+                                                    }
+                                                };
+                                                for response in expired {
+                                                    let _ =
+                                                        queue_jsonl(&r_stdin, response.to_jsonl());
+                                                }
                                             }
                                             r_sink(event);
                                         }
@@ -1916,12 +1940,31 @@ impl PiSessionSupervisor {
         dialog_id: &DialogId,
         answer: ExtensionUiAnswer,
     ) -> Result<ExtensionUiResponse, PiSessionError> {
-        let resp = {
+        let (validated, expired) = {
             let mut tracker = self
                 .extension_ui
                 .lock()
                 .expect("extension_ui lock poisoned");
-            tracker.validate_resolve(dialog_id, answer)?
+            let validated = tracker.validate_resolve(dialog_id, answer);
+            let expired = tracker.purge_expired();
+            (validated, expired)
+        };
+        for response in expired {
+            let _ = queue_jsonl(&self.stdin, response.to_jsonl());
+        }
+        let resp = match validated {
+            Ok(resp) => resp,
+            Err(ExtensionUiError::Expired(expired_id)) => {
+                let cancelled = ExtensionUiResponse {
+                    id: expired_id.clone(),
+                    answer: ExtensionUiAnswer::Cancelled,
+                };
+                let _ = queue_jsonl(&self.stdin, cancelled.to_jsonl());
+                return Err(PiSessionError::ExtensionUi(ExtensionUiError::Expired(
+                    expired_id,
+                )));
+            }
+            Err(err) => return Err(PiSessionError::ExtensionUi(err)),
         };
         self.send_command(PiRpcCommand::ExtensionUiResponse(resp.clone()))?;
         self.extension_ui

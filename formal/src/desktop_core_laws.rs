@@ -128,7 +128,7 @@ pub fn prove_extension_ui_deadline_and_kind_laws() {
 
 /// Law: `validate_pending_attachment_meta_bytes` accepts iff filename is non-empty after trim with
 /// no control chars, MIME is an allowed image type, `1 <= size_bytes <= MAX_IMAGE_BYTES`, and
-/// `1 <= base64_len <= MAX_BASE64_IMAGE_BYTES && base64_len % 4 == 0`.
+/// `ceil(size_bytes * 4 / 3) <= base64_len <= ceil(size_bytes / 3) * 4`.
 #[kani::proof]
 #[kani::unwind(16)]
 pub fn prove_attachment_meta_and_restore_entry_laws() {
@@ -166,14 +166,14 @@ pub fn prove_attachment_meta_and_restore_entry_laws() {
         i += 1;
     }
     let expected_mime_ok = mime_bytes != b"image/svg+xml";
-    let expected_ok = !has_ctrl
-        && has_non_space
-        && expected_mime_ok
-        && size_bytes > 0
-        && size_bytes <= MAX_IMAGE_BYTES
-        && base64_len > 0
-        && base64_len <= MAX_BASE64_IMAGE_BYTES
-        && base64_len % 4 == 0;
+    let size_ok = size_bytes > 0 && size_bytes <= MAX_IMAGE_BYTES;
+    let b64_ok = if size_ok {
+        let expected_b64 = size_bytes.div_ceil(3) * 4;
+        base64_len == expected_b64 && expected_b64 <= MAX_BASE64_IMAGE_BYTES
+    } else {
+        false
+    };
+    let expected_ok = !has_ctrl && has_non_space && expected_mime_ok && size_ok && b64_ok;
 
     assert_eq!(res.is_ok(), expected_ok);
     if has_ctrl {

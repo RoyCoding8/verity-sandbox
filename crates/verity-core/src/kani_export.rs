@@ -502,9 +502,27 @@ pub fn normalize_kani_source_path(worktree_dir: &str, raw: &str) -> String {
         ""
     };
     let rest = &unified[prefix.len()..];
-    let mut parts = Vec::new();
+    let is_drive = |seg: &str| {
+        let bytes = seg.as_bytes();
+        bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+    };
+    let mut parts: Vec<&str> = Vec::new();
     for segment in rest.split('/') {
         if segment.is_empty() || segment == "." {
+            continue;
+        }
+        if segment == ".." {
+            if !prefix.is_empty() {
+                parts.pop();
+            } else if parts.first().is_some_and(|first| is_drive(first)) {
+                if parts.len() > 1 {
+                    parts.pop();
+                }
+            } else if parts.last().is_some_and(|last| *last != "..") {
+                parts.pop();
+            } else {
+                parts.push("..");
+            }
             continue;
         }
         parts.push(segment);
@@ -827,6 +845,19 @@ fn verify_cfg_attr_harness() {
             normalize_kani_source_path(r"\\?\C:\worktree", r".\src\lib.rs"),
             "C:/worktree/src/lib.rs"
         );
+        assert_eq!(
+            normalize_kani_source_path("/worktree", "src/../proof.rs"),
+            "/worktree/proof.rs"
+        );
+        assert_eq!(
+            normalize_kani_source_path("/worktree", "../../proof.rs"),
+            "/proof.rs"
+        );
+        assert_eq!(
+            normalize_kani_source_path(r"\\?\C:\worktree", r"..\..\lib.rs"),
+            "C:/lib.rs"
+        );
+        assert_eq!(normalize_kani_source_path("", "a/../../b.rs"), "../b.rs");
     }
 
     #[test]

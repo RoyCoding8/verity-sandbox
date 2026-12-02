@@ -1,5 +1,5 @@
 use crate::attachments::{validate_pending_attachments, PendingAttachment};
-use crate::extension_ui::{DialogId, ExtensionUiAnswer};
+use crate::extension_ui::{DialogId, ExtensionUiAnswer, ExtensionUiError};
 use crate::pi_session::{
     EventSink, PiRpcCommand, PiRpcResponse, PiSessionConfig, PiSessionError, PiSessionSupervisor,
     PiUiEvent, ReloadDisposition, ReloadHook, ShutdownState,
@@ -3074,10 +3074,7 @@ impl PiAppState {
         let _workspace = self.lock_workspace();
         self.require_idle_supervisor()?;
         let project_dir = self.project_path();
-        recover_project_restore(&project_dir)?;
-        let sup = self
-            .live_supervisor()
-            .ok_or("Reconnect Pi before redoing a revert.")?;
+        let sup = self.ensure_supervisor_with_sink(Arc::new(|_| {}))?;
         let session = self.active_session_summary(&sup, &project_from_path(&project_dir).id)?;
         self.require_confirmed_parent(&session)?;
         let restored_files = redo_last_revert(&project_dir, Some(&session.id))?;
@@ -3607,27 +3604,54 @@ impl PiAppState {
         dialog_id: String,
         answer: ExtensionUiAnswer,
     ) -> Result<(), String> {
-        let (supervisor, id) = {
+        let (supervisor, id, source) = {
             let mut stream = self.stream();
             stream.check(expected)?;
-            let dialog = stream
-                .dialogs
-                .remove(&dialog_id)
-                .ok_or("Dialog is closed.")?;
-            let supervisor = stream
-                .children
-                .get(&dialog.source)
-                .and_then(Weak::upgrade)
-                .ok_or("The Pi child that opened this dialog has exited.")?;
+            let dialog = stream.dialogs.get(&dialog_id).ok_or("Dialog is closed.")?;
+            let source = dialog.source;
+            let raw_id = dialog.id.clone();
+            let Some(supervisor) = stream.children.get(&source).and_then(Weak::upgrade) else {
+                stream.dialogs.remove(&dialog_id);
+                return Err("The Pi child that opened this dialog has exited.".to_string());
+            };
             (
                 supervisor,
-                DialogId::parse(dialog.id).map_err(|error| error.to_string())?,
+                DialogId::parse(raw_id).map_err(|error| error.to_string())?,
+                source,
             )
         };
-        supervisor
-            .extension_ui_response(&id, answer)
-            .map_err(|error| error.to_string())?;
-        Ok(())
+        match supervisor.extension_ui_response(&id, answer) {
+            Ok(_) => {
+                let mut stream = self.stream();
+                if stream
+                    .dialogs
+                    .get(&dialog_id)
+                    .is_some_and(|d| d.source == source)
+                {
+                    stream.dialogs.remove(&dialog_id);
+                }
+                Ok(())
+            }
+            Err(error) => {
+                if matches!(
+                    error,
+                    PiSessionError::ExtensionUi(
+                        ExtensionUiError::UnknownDialog(_) | ExtensionUiError::Expired(_)
+                    ) | PiSessionError::AlreadyShutdown
+                        | PiSessionError::ProcessExited { .. }
+                ) {
+                    let mut stream = self.stream();
+                    if stream
+                        .dialogs
+                        .get(&dialog_id)
+                        .is_some_and(|d| d.source == source)
+                    {
+                        stream.dialogs.remove(&dialog_id);
+                    }
+                }
+                Err(error.to_string())
+            }
+        }
     }
 }
 
@@ -3890,12 +3914,45 @@ pub async fn pi_redo_revert(
 
 #[tauri::command]
 pub async fn pi_discard_interrupted_restore(
-    state: tauri::State<'_, PiAppState>,
+    state: State<'_, PiAppState>,
     project_dir: String,
+    expected_generation: Option<String>,
 ) -> Result<bool, String> {
-    let _ = state;
-    run_blocking(move || crate::snapshots::discard_interrupted_restore(Path::new(&project_dir)))
-        .await
+    let app_state = state.inner().clone();
+    let expected = expected_generation
+        .as_deref()
+        .map(parse_generation)
+        .transpose()?;
+    run_blocking(move || {
+        if let Some(expected) = expected {
+            app_state.stream().check(expected)?;
+        }
+        let _request = app_state
+            .inner
+            .request_gate
+            .try_write()
+            .map_err(|_| "Wait for the current Pi request to finish.".to_string())?;
+        if let Some(expected) = expected {
+            app_state.stream().check(expected)?;
+        }
+        let _workspace = app_state.lock_workspace();
+        let requested = crate::projects::normalize_project_path(Path::new(&project_dir));
+        let active = crate::projects::normalize_project_path(&app_state.project_path());
+        let is_registered = requested == active
+            || app_state
+                .inner
+                .registry
+                .lock()
+                .expect("project registry lock poisoned")
+                .projects
+                .iter()
+                .any(|p| crate::projects::normalize_project_path(Path::new(&p.path)) == requested);
+        if !is_registered {
+            return Err("Project directory is not registered.".to_string());
+        }
+        crate::snapshots::discard_interrupted_restore(&requested)
+    })
+    .await
 }
 
 #[cfg(test)]

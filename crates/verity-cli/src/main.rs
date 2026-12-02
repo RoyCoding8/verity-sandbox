@@ -11,6 +11,25 @@ fn usage() {
     eprintln!("Verity {}\nCommands:\n  verity delegate <request-json|@request-file|->\n  verity results <repo>\n  verity review <repo> <task-id>\n  verity cancel <repo> <task-id>\n  verity cleanup <repo> <task-id> <expected-candidate>\n  verity merge <repo> <task-id> <target-ref> <approved-digest>\n  verity capabilities\n  verity schema\n  verity log <repo>\n  verity mcp", env!("CARGO_PKG_VERSION"));
 }
 
+const MAX_DELEGATE_INPUT_BYTES: usize = 4 * 1024 * 1024;
+
+fn read_bounded_utf8(mut reader: impl std::io::Read, max_bytes: usize) -> Result<String, String> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    reader
+        .by_ref()
+        .take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|error| error.to_string())?;
+    if bytes.len() > max_bytes {
+        return Err(format!(
+            "delegation request input exceeds maximum size of {max_bytes} bytes"
+        ));
+    }
+    String::from_utf8(bytes)
+        .map_err(|error| format!("delegation request is not valid UTF-8: {error}"))
+}
+
 fn fail(error: &str) -> ! {
     eprintln!("{error}");
     process::exit(1)
@@ -108,14 +127,17 @@ fn main() {
                 process::exit(2);
             }
             let raw = if args[1] == "-" {
-                use std::io::Read;
-                let mut text = String::new();
-                std::io::stdin()
-                    .read_to_string(&mut text)
-                    .unwrap_or_else(|error| fail(&error.to_string()));
-                text
+                read_bounded_utf8(std::io::stdin().lock(), MAX_DELEGATE_INPUT_BYTES)
+                    .unwrap_or_else(|error| fail(&error))
             } else if let Some(path) = args[1].strip_prefix('@') {
-                std::fs::read_to_string(path).unwrap_or_else(|error| fail(&error.to_string()))
+                let file = std::fs::File::open(path)
+                    .unwrap_or_else(|error| fail(&error.to_string()));
+                read_bounded_utf8(file, MAX_DELEGATE_INPUT_BYTES)
+                    .unwrap_or_else(|error| fail(&error))
+            } else if args[1].len() > MAX_DELEGATE_INPUT_BYTES {
+                fail(&format!(
+                    "delegation request input exceeds maximum size of {MAX_DELEGATE_INPUT_BYTES} bytes"
+                ))
             } else {
                 args[1].clone()
             };

@@ -128,6 +128,7 @@ export function ProviderSettingsModal({
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [scan, setScan] = useState<ModelScanState>({ kind: "idle" });
   const scanGeneration = useRef(0);
+  const modalGeneration = useRef(0);
 
   const draftModelInputRef = useRef<HTMLInputElement>(null);
 
@@ -171,6 +172,7 @@ export function ProviderSettingsModal({
   }
 
   function closeModal() {
+    modalGeneration.current += 1;
     invalidateScan();
     onClose();
   }
@@ -202,6 +204,7 @@ export function ProviderSettingsModal({
 
   // Reset form edits, error banner, and pending delete confirmation on close/reopen
   useEffect(() => {
+    modalGeneration.current += 1;
     if (!open) {
       invalidateScan();
       setForm(EMPTY_FORM);
@@ -222,7 +225,10 @@ export function ProviderSettingsModal({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [open, onClose]);
 
-  useEffect(() => () => { scanGeneration.current += 1; }, [open]);
+  useEffect(() => () => {
+    scanGeneration.current += 1;
+    modalGeneration.current += 1;
+  }, [open]);
 
   useEffect(() => {
     if (addingModel) {
@@ -330,6 +336,7 @@ export function ProviderSettingsModal({
           ? form.apiKey.trim()
           : undefined;
 
+    const generation = modalGeneration.current;
     setSubmitting(true);
     setError(null);
     try {
@@ -342,28 +349,41 @@ export function ProviderSettingsModal({
         models,
         api_key: apiKeyPayload,
       });
-      resetFormState();
+      if (generation === modalGeneration.current) {
+        resetFormState();
+      }
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : String(err));
+      if (generation === modalGeneration.current) {
+        setError(err instanceof Error ? err.message : String(err));
+      }
     } finally {
-      setSubmitting(false);
+      if (generation === modalGeneration.current) {
+        setSubmitting(false);
+      }
     }
   }
 
   async function handleConfirmDelete(id: string) {
     if (isBusy) return;
+    const generation = modalGeneration.current;
     setDeletingId(id);
     setError(null);
     try {
       await onDelete(id);
-      if (form.id === id) {
-        resetFormState();
+      if (generation === modalGeneration.current) {
+        if (form.id === id) {
+          resetFormState();
+        }
+        setPendingDeleteId(null);
       }
-      setPendingDeleteId(null);
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : String(err));
+      if (generation === modalGeneration.current) {
+        setError(err instanceof Error ? err.message : String(err));
+      }
     } finally {
-      setDeletingId(null);
+      if (generation === modalGeneration.current) {
+        setDeletingId(null);
+      }
     }
   }
 
@@ -471,9 +491,14 @@ export function ProviderSettingsModal({
                       {safeSignInUrl && !isConfirmingDelete && (
                         <a
                           href={safeSignInUrl}
-                          target="_blank"
                           rel="noopener noreferrer"
                           className="md3-btn-outlined vo-provider-signin-link"
+                          onClick={(e) => {
+                            e.preventDefault();
+                            void tauriApi.openExternalUrl(safeSignInUrl).catch((err: unknown) => {
+                              setError(err instanceof Error ? err.message : String(err));
+                            });
+                          }}
                         >
                           Sign in
                         </a>

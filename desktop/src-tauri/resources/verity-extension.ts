@@ -340,6 +340,7 @@ function registerVeritySubagentTools(pi: ExtensionAPI): void {
       };
       let result: Awaited<ReturnType<ExtensionAPI["exec"]>>;
       let deadline: ReturnType<typeof setTimeout> | undefined;
+      let primaryFailed = false;
       try {
         await writeFile(requestFile, JSON.stringify(request), { flag: "wx", mode: 0o600 });
         const running = pi.exec(verityBin, ["delegate", `@${requestFile}`], { cwd: repo });
@@ -347,14 +348,21 @@ function registerVeritySubagentTools(pi: ExtensionAPI): void {
         if (signal?.aborted) cancel();
         deadline = setTimeout(cancel, Math.min((params.timeout_secs + 120) * 1000, 2_147_483_647));
         result = await running;
+      } catch (error) {
+        primaryFailed = true;
+        throw error;
       } finally {
         settled = true;
         signal?.removeEventListener("abort", cancel);
         clearTimeout(deadline);
         await cancellation;
+        let unlinkError: unknown;
         try { await unlink(requestFile); }
-        catch (error) { if (!isRecord(error) || error.code !== "ENOENT") throw error; }
-        finally { try { await rmdir(directory); } catch {} }
+        catch (error) {
+          if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") unlinkError = error;
+        }
+        try { await rmdir(directory); } catch {}
+        if (!primaryFailed && unlinkError !== undefined) throw unlinkError;
       }
       if (result.killed) {
         return { isError: true, content: [{ type: "text", text: formatSubagentOutput(result.stdout, result.stderr, result.code) }],

@@ -407,13 +407,13 @@ export type PiAction =
   | { readonly type: "session_renamed"; readonly session: PiSessionSummary }
   | { readonly type: "set_draft"; readonly draft: string }
   | { readonly type: "clear_composer" }
-  | { readonly type: "restore_composer"; readonly composerEdit: number; readonly draft: string; readonly attachments: readonly PendingAttachment[] }
+  | { readonly type: "restore_composer"; readonly generation?: string; readonly composerEdit: number; readonly draft: string; readonly attachments: readonly PendingAttachment[] }
   | { readonly type: "recall_up" }
   | { readonly type: "recall_down" }
   | { readonly type: "add_attachment"; readonly attachment: PendingAttachment }
   | { readonly type: "remove_attachment"; readonly filename: string }
   | { readonly type: "prompt_submitted"; readonly message: PiChatMessage }
-  | { readonly type: "prompt_failed"; readonly composerEdit?: number; readonly messageId?: string; readonly draft?: string; readonly attachments?: readonly PendingAttachment[] }
+  | { readonly type: "prompt_failed"; readonly generation?: string; readonly composerEdit?: number; readonly messageId?: string; readonly draft?: string; readonly attachments?: readonly PendingAttachment[] }
   | { readonly type: "turn_aborted" }
   | { readonly type: "model_selected"; readonly model: ModelOption }
   | { readonly type: "thinking_selected"; readonly level: ThinkingLevel }
@@ -1060,7 +1060,7 @@ export function piReducer(state: PiWorkspaceState, action: PiAction): PiWorkspac
           connectionState: phase === "switching" ? "connecting" : phase,
           isStreaming: streaming,
           pendingQueueCount: streaming ? confirmed.pendingQueueCount : 0,
-          extensionDialogs: phase === "switching" ? confirmed.extensionDialogs : [],
+          extensionDialogs: changed || phase === "disconnected" || (state.connectionState === "connecting" && phase !== "switching") ? [] : confirmed.extensionDialogs,
         };
       }
       if (event.generation !== state.generation) return state;
@@ -1189,6 +1189,7 @@ export function piReducer(state: PiWorkspaceState, action: PiAction): PiWorkspac
       return { ...state, draft: "", attachments: [], recall: { ...state.recall, index: null } };
 
     case "restore_composer":
+      if (action.generation !== undefined && action.generation !== state.generation) return state;
       return action.composerEdit !== state.composerEdit
         ? state
         : { ...state, draft: action.draft, attachments: action.attachments, recall: { ...state.recall, index: null } };
@@ -1231,6 +1232,7 @@ export function piReducer(state: PiWorkspaceState, action: PiAction): PiWorkspac
     }
 
     case "prompt_failed": {
+      if (action.generation !== undefined && action.generation !== state.generation) return state;
       const nowMs = Date.now();
       const filteredMessages = action.messageId ? state.messages.filter((m) => m.id !== action.messageId) : state.messages;
       return {
@@ -1401,6 +1403,7 @@ export function usePiWorkspace() {
   const settingRequestIdsRef = useRef<Record<string, number>>({});
   const lastConfirmedSettingsRef = useRef<Record<string, unknown>>({});
   const submittingRef = useRef(false);
+  const slashExecutingRef = useRef(false);
   const changingWorkspaceRef = useRef(false);
 
   // Sync dynamic MD3 tokens and persist theme preference whenever theme changes
@@ -1441,7 +1444,7 @@ export function usePiWorkspace() {
       }
 
       try {
-        const data = await tauriApi.bootstrapPiWorkspace(stateRef.current.generation);
+        const data = await tauriApi.bootstrapPiWorkspace("0");
         if (!active || !data) return;
         lastConfirmedSettingsRef.current = {};
         dispatch({ type: "bootstrap_loaded", data });
@@ -1483,7 +1486,7 @@ export function usePiWorkspace() {
   }, [notify]);
 
   const runWorkspaceOp = useCallback(async (errorPrefix: string, op: (gen: string) => Promise<void>) => {
-    if (changingWorkspaceRef.current || submittingRef.current || stateRef.current.isStreaming) {
+    if (changingWorkspaceRef.current || (submittingRef.current && !slashExecutingRef.current) || stateRef.current.isStreaming) {
       notify("Wait for the current chat operation to finish.", "error");
       return;
     }
@@ -1923,16 +1926,18 @@ export function usePiWorkspace() {
   const submitQueuedPrompt = useCallback(
     async (send: (text: string, attachments: readonly PendingAttachment[], gen: string) => Promise<void>, errorPrefix: string) => {
       if (submittingRef.current || changingWorkspaceRef.current) return;
-      const { draft: prevDraft, attachments: prevAttachments, composerEdit } = stateRef.current;
+      const { draft: prevDraft, attachments: prevAttachments, composerEdit, generation: gen } = stateRef.current;
       const text = prevDraft.trim();
       if (!text) return;
       submittingRef.current = true;
       dispatch({ type: "clear_composer" });
       try {
-        await send(text, prevAttachments, stateRef.current.generation);
+        await send(text, prevAttachments, gen);
       } catch (err: unknown) {
-        dispatch({ type: "restore_composer", composerEdit, draft: prevDraft, attachments: prevAttachments });
-        notify(`${errorPrefix}: ${formatErrorMessage(err)}`, "error");
+        dispatch({ type: "restore_composer", generation: gen, composerEdit, draft: prevDraft, attachments: prevAttachments });
+        if (stateRef.current.generation === gen) {
+          notify(`${errorPrefix}: ${formatErrorMessage(err)}`, "error");
+        }
       } finally {
         submittingRef.current = false;
       }
@@ -1988,61 +1993,73 @@ export function usePiWorkspace() {
       notify("Wait for the current chat operation to finish.", "error");
       return;
     }
-    const { draft: prevDraft, attachments, composerEdit } = stateRef.current;
+    const { draft: prevDraft, attachments, composerEdit, generation: gen } = stateRef.current;
     const text = prevDraft.trim();
     if (!text && attachments.length === 0) return;
 
     const bashInvocation = parseBashPrefix(text);
     if (bashInvocation) {
+      submittingRef.current = true;
       dispatch({ type: "set_draft", draft: "" });
-      await runBash(bashInvocation.command, bashInvocation.excludeFromContext);
+      try {
+        await runBash(bashInvocation.command, bashInvocation.excludeFromContext);
+      } finally {
+        submittingRef.current = false;
+      }
       return;
     }
 
     const slashInvocation = parseBuiltinSlashInvocation(text);
     if (slashInvocation) {
+      submittingRef.current = true;
+      slashExecutingRef.current = true;
       dispatch({ type: "set_draft", draft: "" });
-      switch (slashInvocation.command) {
-        case "new": await createSession(); return;
-        case "name": {
-          const title = slashInvocation.args.trim();
-          if (!title) { pushToast("Usage: /name <title>", "warning"); return; }
-          if (stateRef.current.activeSessionId) await renameSession(stateRef.current.activeSessionId, title);
-          return;
+      try {
+        switch (slashInvocation.command) {
+          case "new": await createSession(); return;
+          case "name": {
+            const title = slashInvocation.args.trim();
+            if (!title) { pushToast("Usage: /name <title>", "warning"); return; }
+            if (stateRef.current.activeSessionId) await renameSession(stateRef.current.activeSessionId, title);
+            return;
+          }
+          case "compact": await compactSession(slashInvocation.args || undefined); return;
+          case "fork": await openForkModal(); return;
+          case "tree": await openHistoryTree(); return;
+          case "export": await exportSessionHtml(); return;
+          case "session": openSettingsModal("stats"); return;
+          case "copy": await copyLastAssistantText(); return;
+          case "model": {
+            const arg = slashInvocation.args.trim().toLowerCase();
+            if (!arg) { await cycleModel(); return; }
+            const matched = stateRef.current.models.find(
+              (m) =>
+                m.modelId.toLowerCase() === arg ||
+                m.label.toLowerCase() === arg ||
+                `${m.provider}/${m.modelId}`.toLowerCase() === arg ||
+                m.modelId.toLowerCase().includes(arg) ||
+                m.label.toLowerCase().includes(arg)
+            );
+            if (matched) await selectModel(matched.provider, matched.modelId);
+            else pushToast(`No model matching "${slashInvocation.args.trim()}".`, "warning");
+            return;
+          }
+          case "thinking": {
+            const arg = slashInvocation.args.trim().toLowerCase();
+            if (!arg) { await cycleThinkingLevel(); return; }
+            if (isThinkingLevel(arg)) await selectThinkingLevel(arg);
+            else pushToast(`Invalid thinking level "${slashInvocation.args.trim()}". Use off, minimal, low, medium, high, or xhigh.`, "warning");
+            return;
+          }
+          case "settings": openSettingsModal("behavior"); return;
+          default: {
+            const _exhaustive: never = slashInvocation.command;
+            return _exhaustive;
+          }
         }
-        case "compact": await compactSession(slashInvocation.args || undefined); return;
-        case "fork": await openForkModal(); return;
-        case "tree": await openHistoryTree(); return;
-        case "export": await exportSessionHtml(); return;
-        case "session": openSettingsModal("stats"); return;
-        case "copy": await copyLastAssistantText(); return;
-        case "model": {
-          const arg = slashInvocation.args.trim().toLowerCase();
-          if (!arg) { await cycleModel(); return; }
-          const matched = stateRef.current.models.find(
-            (m) =>
-              m.modelId.toLowerCase() === arg ||
-              m.label.toLowerCase() === arg ||
-              `${m.provider}/${m.modelId}`.toLowerCase() === arg ||
-              m.modelId.toLowerCase().includes(arg) ||
-              m.label.toLowerCase().includes(arg)
-          );
-          if (matched) await selectModel(matched.provider, matched.modelId);
-          else pushToast(`No model matching "${slashInvocation.args.trim()}".`, "warning");
-          return;
-        }
-        case "thinking": {
-          const arg = slashInvocation.args.trim().toLowerCase();
-          if (!arg) { await cycleThinkingLevel(); return; }
-          if (isThinkingLevel(arg)) await selectThinkingLevel(arg);
-          else pushToast(`Invalid thinking level "${slashInvocation.args.trim()}". Use off, minimal, low, medium, high, or xhigh.`, "warning");
-          return;
-        }
-        case "settings": openSettingsModal("behavior"); return;
-        default: {
-          const _exhaustive: never = slashInvocation.command;
-          return _exhaustive;
-        }
+      } finally {
+        slashExecutingRef.current = false;
+        submittingRef.current = false;
       }
     }
 
@@ -2060,11 +2077,13 @@ export function usePiWorkspace() {
         text,
         attachments,
         { projectId: stateRef.current.activeProjectId, sessionId: stateRef.current.activeSessionId },
-        stateRef.current.generation
+        gen
       );
     } catch (err: unknown) {
-      dispatch({ type: "prompt_failed", messageId: optimisticMsg.id, composerEdit, draft: prevDraft, attachments });
-      notify(`Failed to send prompt: ${formatErrorMessage(err)}`, "error");
+      dispatch({ type: "prompt_failed", generation: gen, messageId: optimisticMsg.id, composerEdit, draft: prevDraft, attachments });
+      if (stateRef.current.generation === gen) {
+        notify(`Failed to send prompt: ${formatErrorMessage(err)}`, "error");
+      }
     } finally {
       submittingRef.current = false;
     }
@@ -2110,11 +2129,17 @@ export function usePiWorkspace() {
   );
 
   const respondExtensionDialog = useCallback(
-    (dialogId: string, answer: ExtensionUiAnswer) => runGuardedOp("Failed to send dialog response", async (gen) => {
-      await tauriApi.respondExtensionUi(dialogId, answer, gen);
-      dispatch({ type: "shift_extension_dialog", dialogId });
-    }),
-    [runGuardedOp]
+    async (dialogId: string, answer: ExtensionUiAnswer) => {
+      const gen = stateRef.current.generation;
+      try {
+        await tauriApi.respondExtensionUi(dialogId, answer, gen);
+      } catch (err: unknown) {
+        notify(`Failed to send dialog response: ${formatErrorMessage(err)}`, "error");
+      } finally {
+        dispatch({ type: "shift_extension_dialog", dialogId });
+      }
+    },
+    [notify]
   );
 
   const projectSessions = useMemo(

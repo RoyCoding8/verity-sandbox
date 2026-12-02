@@ -591,10 +591,27 @@ fn move_staged_entry(src: &Path, dst: &Path) -> Result<(), String> {
         std::os::unix::fs::symlink(&target, &tmp)
             .map_err(|e| format!("create temp symlink '{}': {e}", tmp.display()))?;
         #[cfg(windows)]
-        std::os::windows::fs::symlink_file(&target, &tmp)
-            .map_err(|e| format!("create temp symlink '{}': {e}", tmp.display()))?;
+        {
+            let target_path = if target.is_absolute() {
+                target.clone()
+            } else {
+                dst.parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or_else(|| Path::new("."))
+                    .join(&target)
+            };
+            let is_dir = fs::metadata(&target_path).is_ok_and(|m| m.is_dir())
+                || fs::symlink_metadata(src).is_ok_and(|m| m.is_dir());
+            if is_dir {
+                std::os::windows::fs::symlink_dir(&target, &tmp)
+                    .map_err(|e| format!("create temp dir symlink '{}': {e}", tmp.display()))?;
+            } else {
+                std::os::windows::fs::symlink_file(&target, &tmp)
+                    .map_err(|e| format!("create temp symlink '{}': {e}", tmp.display()))?;
+            }
+        }
         if let Err(e) = rename_clearing_readonly(&tmp, dst) {
-            let _ = remove_file_clearing_readonly(&tmp);
+            let _ = remove_file_clearing_readonly(&tmp).or_else(|_| fs::remove_dir(&tmp));
             return Err(format!("replace with symlink '{}': {e}", dst.display()));
         }
         let _ = remove_file_clearing_readonly(src);
@@ -1126,18 +1143,15 @@ impl RestoreJournal {
                 stdin_bytes.push(0);
             }
             let prefix = format!("--prefix={}/", stage.0.to_string_lossy().replace('\\', "/"));
-            let checkout_res = run_git_with_stdin(
+            run_git_with_stdin(
                 Some(shadow),
                 Some(project),
                 &["checkout-index", "--force", &prefix, "--stdin", "-z"],
                 Some(stdin_bytes),
-            );
+            )?;
             for rel in &pending_restores {
                 let buf = validate_rel_path(rel)?;
                 let staged = stage.0.join(&buf);
-                if checkout_res.is_err() && meta_opt(&staged, "inspect staged file")?.is_none() {
-                    break;
-                }
                 check_ancestors_no_symlink(project, rel)?;
                 let full = project.join(&buf);
                 if let Some(parent) = full.parent() {
@@ -1155,7 +1169,6 @@ impl RestoreJournal {
                 #[cfg(test)]
                 tests::restore_boundary("after");
             }
-            checkout_res?;
         }
 
         match fs::remove_file(Self::path(shadow)) {
@@ -2010,7 +2023,7 @@ pub(crate) mod tests {
         }
         let failure = env.revert(&target).unwrap_err();
         assert!(failure.contains("smudge filter"), "{failure}");
-        assert_eq!(env.read("a.txt"), "Checkpoint\n");
+        assert_eq!(env.read("a.txt"), "Before\n");
         assert_eq!(env.read("z.txt"), "Before\n");
         assert!(load_checkpoint_store(&env.project)
             .unwrap_err()

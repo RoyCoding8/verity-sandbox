@@ -64,7 +64,12 @@ function ProjectShell({ workspace }: { workspace: ReturnType<typeof usePiWorkspa
   );
 
   const [subagents, setSubagents] = useState<SubagentTaskItem[]>([]);
-  const cleanupsDuringPoll = useRef<Set<string> | null>(null);
+  const pollInFlightRef = useRef(false);
+  const pollDirtyRef = useRef(false);
+  const cleanupsDuringPollRef = useRef<Set<string>>(new Set());
+  const latestRefreshRef = useRef<(() => Promise<void>) | null>(null);
+  const generationRef = useRef(state.generation);
+  generationRef.current = state.generation;
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
   const [approvedIds, setApprovedIds] = useState<Record<string, boolean>>({});
   const [mergeEntries, setMergeEntries] = useState<MergeQueueEntry[]>([]);
@@ -128,9 +133,15 @@ function ProjectShell({ workspace }: { workspace: ReturnType<typeof usePiWorkspa
     if (!desktopRuntime || !activeProjectPath) return;
     let cancelled = false;
     async function refresh() {
-      if (cancelled || cleanupsDuringPoll.current || !activeProjectPath) return;
+      if (cancelled || !activeProjectPath) return;
+      if (pollInFlightRef.current) {
+        pollDirtyRef.current = true;
+        return;
+      }
+      pollInFlightRef.current = true;
+      pollDirtyRef.current = false;
       const confirmedCleanups = new Set<string>();
-      cleanupsDuringPoll.current = confirmedCleanups;
+      cleanupsDuringPollRef.current = confirmedCleanups;
       try {
         const results = await tauriApi.listDelegationResults(activeProjectPath);
         if (cancelled) return;
@@ -147,19 +158,30 @@ function ProjectShell({ workspace }: { workspace: ReturnType<typeof usePiWorkspa
       } catch (error) {
         if (!cancelled) setShellError(`Cannot refresh delegation results: ${String(error)}`);
       } finally {
-        if (!cancelled) cleanupsDuringPoll.current = null;
+        pollInFlightRef.current = false;
+        if (cleanupsDuringPollRef.current === confirmedCleanups) {
+          cleanupsDuringPollRef.current = new Set();
+        }
+        if (pollDirtyRef.current) {
+          pollDirtyRef.current = false;
+          void latestRefreshRef.current?.();
+        }
       }
     }
+    latestRefreshRef.current = refresh;
     void refresh();
     const timer = watchingDelegations ? window.setInterval(() => void refresh(), 1000) : undefined;
-    const listening = tauriApi.listenPiEvents(event => {
+    const listening = tauriApi.listenPiEvents((event, generation) => {
+      if (generation !== undefined && generation !== generationRef.current) return;
       if (event.type === "agent_settled" || event.type === "tool_execution_end") void refresh();
     });
     return () => {
       cancelled = true;
-      cleanupsDuringPoll.current = null;
+      if (latestRefreshRef.current === refresh) {
+        latestRefreshRef.current = null;
+      }
       window.clearInterval(timer);
-      void listening.then(unlisten => unlisten());
+      void listening.then(unlisten => unlisten()).catch(() => {});
     };
   }, [desktopRuntime, activeProjectPath, watchingDelegations]);
 
@@ -204,9 +226,7 @@ function ProjectShell({ workspace }: { workspace: ReturnType<typeof usePiWorkspa
   );
 
   const handleRespondExtensionDialog = useCallback(
-    (id: string, ans: ExtensionUiAnswer) => {
-      void actions.respondExtensionDialog(id, ans);
-    },
+    (id: string, ans: ExtensionUiAnswer) => actions.respondExtensionDialog(id, ans),
     [actions.respondExtensionDialog]
   );
 
@@ -645,6 +665,7 @@ function ProjectShell({ workspace }: { workspace: ReturnType<typeof usePiWorkspa
           <>
             <div className="verity-transcript-stage">
               <ChatTranscript
+                sessionId={state.activeSessionId}
                 messages={state.messages}
                 isStreaming={state.isStreaming}
                 liveTools={state.liveTools}
@@ -711,7 +732,7 @@ function ProjectShell({ workspace }: { workspace: ReturnType<typeof usePiWorkspa
                   onCleanup={async expectedCandidate => {
                     if (!activeProjectPath) throw new Error("Select a project before cleanup");
                     const cleaned = await tauriApi.cleanupDelegation(activeProjectPath, selectedTask.taskId, expectedCandidate);
-                    cleanupsDuringPoll.current?.add(cleaned.task_id);
+                    cleanupsDuringPollRef.current.add(cleaned.task_id);
                     setSubagents(prev => prev.map(task => task.taskId === cleaned.task_id && task.result
                       ? { ...task, result: cleaned } : task));
                   }}
