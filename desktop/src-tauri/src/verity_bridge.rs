@@ -1,3 +1,5 @@
+use crate::pi_ipc::{run_blocking, PiAppState};
+use crate::projects::normalize_project_path;
 use serde::Serialize;
 use std::collections::HashMap;
 use std::fs;
@@ -8,8 +10,6 @@ use std::time::{Duration, Instant};
 use tauri::State;
 use verity_core::delegation::{DelegationRequest, DelegationResult};
 use verity_core::{TaskId, VerdictStatus};
-use verity_desktop::pi_ipc::{run_blocking, PiAppState};
-use verity_desktop::projects::normalize_project_path;
 use verity_runtime::delegation::{self, DelegateOptions};
 use verity_runtime::handoff::RunLog;
 use verity_runtime::orchestrator::{
@@ -366,19 +366,7 @@ pub async fn approve_and_merge_handoff(
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn unique_temp_dir(label: &str) -> std::path::PathBuf {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static TEMP_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
-        let seq = TEMP_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir =
-            std::env::temp_dir().join(format!("{label}-{}-{nanos}-{seq}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
+    use crate::fs_util::unique_temp_dir;
     use verity_core::{CheckerVerdict, CommitOid, RelPath, VerifierKind};
     use verity_runtime::handoff::build_spec_handoff;
     use verity_runtime::orchestrator::{handoff_path_for, handoff_to_json};

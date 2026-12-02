@@ -1,3 +1,4 @@
+use crate::fs_util::opt_str;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
@@ -253,12 +254,6 @@ pub struct ExtensionUiEffectPayload {
     pub text: Option<String>,
 }
 
-fn opt_str_field(val: &JsonValue, keys: &[&str]) -> Option<String> {
-    keys.iter()
-        .find_map(|k| val.get(k).and_then(JsonValue::as_str))
-        .map(ToString::to_string)
-}
-
 /// Parses a fire-and-forget Pi `extension_ui_request` effect (`notify`, `setStatus`,
 /// `setWidget`, `setTitle`, `set_editor_text`) so it can be forwarded to the UI instead of dropped.
 pub fn parse_extension_ui_effect(val: &JsonValue) -> Option<ExtensionUiEffectPayload> {
@@ -270,15 +265,15 @@ pub fn parse_extension_ui_effect(val: &JsonValue) -> Option<ExtensionUiEffectPay
     match raw_method {
         "notify" => Some(ExtensionUiEffectPayload {
             method: "notify".to_string(),
-            message: opt_str_field(val, &["message", "text"]),
-            notify_type: opt_str_field(val, &["notifyType", "notify_type", "level"]),
-            title: opt_str_field(val, &["title"]),
+            message: opt_str(val, &["message", "text"]),
+            notify_type: opt_str(val, &["notifyType", "notify_type", "level"]),
+            title: opt_str(val, &["title"]),
             ..Default::default()
         }),
         "setStatus" | "set_status" => Some(ExtensionUiEffectPayload {
             method: raw_method.to_string(),
-            status_key: opt_str_field(val, &["statusKey", "status_key", "key"]),
-            status_text: opt_str_field(val, &["statusText", "status_text", "text", "value"]),
+            status_key: opt_str(val, &["statusKey", "status_key", "key"]),
+            status_text: opt_str(val, &["statusText", "status_text", "text", "value"]),
             ..Default::default()
         }),
         "setWidget" | "set_widget" => {
@@ -294,19 +289,19 @@ pub fn parse_extension_ui_effect(val: &JsonValue) -> Option<ExtensionUiEffectPay
                 });
             Some(ExtensionUiEffectPayload {
                 method: raw_method.to_string(),
-                widget_key: opt_str_field(val, &["widgetKey", "widget_key", "key"]),
+                widget_key: opt_str(val, &["widgetKey", "widget_key", "key"]),
                 widget_lines,
                 ..Default::default()
             })
         }
         "setTitle" | "set_title" => Some(ExtensionUiEffectPayload {
             method: raw_method.to_string(),
-            title: opt_str_field(val, &["title", "value"]),
+            title: opt_str(val, &["title", "value"]),
             ..Default::default()
         }),
         "set_editor_text" | "setEditorText" => Some(ExtensionUiEffectPayload {
             method: raw_method.to_string(),
-            text: opt_str_field(val, &["text", "value"]),
+            text: opt_str(val, &["text", "value"]),
             ..Default::default()
         }),
         _ => None,
