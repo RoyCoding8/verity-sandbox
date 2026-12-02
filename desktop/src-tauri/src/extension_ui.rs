@@ -351,18 +351,22 @@ impl ExtensionUiTracker {
         self.open.remove(id).map(|entry| entry.dialog)
     }
 
-    /// Registers a new open dialog using `Instant::now()`.
-    pub fn register(&mut self, dialog: PendingDialog) -> Result<(), ExtensionUiError> {
+    /// Registers a new open dialog using `Instant::now()`, returning any expired cancellations.
+    pub fn register(
+        &mut self,
+        dialog: PendingDialog,
+    ) -> Result<Vec<ExtensionUiResponse>, ExtensionUiError> {
         self.register_at(dialog, Instant::now())
     }
 
-    /// Registers a new open dialog at an explicit timestamp (purging stale expired entries first).
+    /// Registers a new open dialog at an explicit timestamp (purging stale expired entries first)
+    /// and returns cancellation responses for any dialogs purged due to timeout.
     pub fn register_at(
         &mut self,
         dialog: PendingDialog,
         now: Instant,
-    ) -> Result<(), ExtensionUiError> {
-        let _ = self.purge_expired_at(now);
+    ) -> Result<Vec<ExtensionUiResponse>, ExtensionUiError> {
+        let expired = self.purge_expired_at(now);
         if self.open.contains_key(&dialog.id) {
             return Err(ExtensionUiError::DuplicateDialog(dialog.id));
         }
@@ -377,7 +381,12 @@ impl ExtensionUiTracker {
                 deadline_ms,
             },
         );
-        Ok(())
+        Ok(expired)
+    }
+
+    /// Purges all dialogs whose deadline has elapsed at `Instant::now()`, returning cancellation responses.
+    pub fn purge_expired(&mut self) -> Vec<ExtensionUiResponse> {
+        self.purge_expired_at(Instant::now())
     }
 
     /// Validates an answer against the tracked dialog without removing it from the tracker,
@@ -658,6 +667,38 @@ mod tests {
             ),
             Err(ExtensionUiError::UnknownDialog(id))
         );
+
+        // Registering a new dialog returns cancellation responses for previously expired dialogs.
+        let id2 = DialogId::parse("dlg-timeout-2").unwrap();
+        let id3 = DialogId::parse("dlg-fresh").unwrap();
+        assert!(tracker
+            .register_at(
+                PendingDialog {
+                    id: id2.clone(),
+                    kind: DialogKind::Confirm,
+                    title: None,
+                    options: Vec::new(),
+                    timeout_ms: Some(1_000),
+                },
+                t0 + Duration::from_secs(6),
+            )
+            .unwrap()
+            .is_empty());
+        let purged_on_register = tracker
+            .register_at(
+                PendingDialog {
+                    id: id3,
+                    kind: DialogKind::Confirm,
+                    title: None,
+                    options: Vec::new(),
+                    timeout_ms: None,
+                },
+                t0 + Duration::from_secs(8),
+            )
+            .unwrap();
+        assert_eq!(purged_on_register.len(), 1);
+        assert_eq!(purged_on_register[0].id, id2);
+        assert_eq!(purged_on_register[0].answer, ExtensionUiAnswer::Cancelled);
     }
 
     #[test]

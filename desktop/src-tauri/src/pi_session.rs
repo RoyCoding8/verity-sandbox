@@ -1193,6 +1193,16 @@ fn delegation_is_inactive(task: &TrackedDelegation) -> bool {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound)
 }
 
+fn flush_expired_extension_ui(ext_ui: &Mutex<ExtensionUiTracker>, stdin: &StdinSender) {
+    let expired = ext_ui
+        .lock()
+        .expect("extension_ui lock poisoned")
+        .purge_expired();
+    for response in expired {
+        let _ = queue_jsonl(stdin, response.to_jsonl());
+    }
+}
+
 /// Long-lived supervisor managing a `pi --mode rpc --no-session` child process.
 pub struct PiSessionSupervisor {
     config: PiSessionConfig,
@@ -1342,6 +1352,7 @@ impl PiSessionSupervisor {
                 let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     let mut reader = BufReader::with_capacity(4096, stdout);
                     let mut line = String::new();
+                    let mut pending_delegation_reload = false;
                     loop {
                         line.clear();
                         match reader.read_line(&mut line) {
@@ -1377,6 +1388,11 @@ impl PiSessionSupervisor {
                         }
 
                         if let Some(event) = parse_pi_ui_event(&val, trimmed) {
+                            if *r_shutdown.lock().expect("shutdown lock poisoned")
+                                == ShutdownState::Running
+                            {
+                                flush_expired_extension_ui(&r_ext_ui, &r_stdin);
+                            }
                             let mut trigger_reload = false;
                             match &event {
                                 PiUiEvent::ToolExecutionStart {
@@ -1422,28 +1438,43 @@ impl PiSessionSupervisor {
                                             tasks.remove(id);
                                         }
                                     }
+                                    if pending_delegation_reload && tasks.is_empty() {
+                                        pending_delegation_reload = false;
+                                        trigger_reload = true;
+                                    }
                                 }
                                 PiUiEvent::AgentSettled { .. } => {
-                                    let mut tasks =
-                                        r_delegations.lock().expect("delegation lock poisoned");
-                                    for task in tasks.values_mut() {
-                                        task.launch_finished = true;
-                                    }
-                                    tasks.retain(|_, task| !delegation_is_inactive(task));
-                                    if !tasks.is_empty()
-                                        || *r_shutdown.lock().expect("shutdown lock poisoned")
-                                            != ShutdownState::Running
+                                    if *r_shutdown.lock().expect("shutdown lock poisoned")
+                                        != ShutdownState::Running
                                     {
                                         continue;
                                     }
-                                    drop(tasks);
+                                    let has_active_delegations = {
+                                        let mut tasks =
+                                            r_delegations.lock().expect("delegation lock poisoned");
+                                        for task in tasks.values_mut() {
+                                            task.launch_finished = true;
+                                        }
+                                        tasks.retain(|_, task| !delegation_is_inactive(task));
+                                        !tasks.is_empty()
+                                    };
                                     let mut act =
                                         r_activity.lock().expect("activity lock poisoned");
                                     if let Ok(tr) =
                                         transition_session(*act, SessionCommand::AgentSettled)
                                     {
                                         *act = tr.activity;
-                                        trigger_reload = tr.run_provider_reload;
+                                        if tr.run_provider_reload {
+                                            if has_active_delegations {
+                                                pending_delegation_reload = true;
+                                            } else {
+                                                trigger_reload = true;
+                                            }
+                                        }
+                                    }
+                                    if pending_delegation_reload && !has_active_delegations {
+                                        pending_delegation_reload = false;
+                                        trigger_reload = true;
                                     }
                                 }
                                 PiUiEvent::ExtensionUiRequest { .. } => {
@@ -1451,10 +1482,19 @@ impl PiSessionSupervisor {
                                     match state {
                                         ShutdownState::Running => {
                                             if let Ok(dlg) = parse_extension_ui_request(&val) {
-                                                let _ = r_ext_ui
-                                                    .lock()
-                                                    .expect("extension_ui lock poisoned")
-                                                    .register(dlg);
+                                                let expired = {
+                                                    let mut tracker = r_ext_ui
+                                                        .lock()
+                                                        .expect("extension_ui lock poisoned");
+                                                    match tracker.register(dlg) {
+                                                        Ok(expired) => expired,
+                                                        Err(_) => tracker.purge_expired(),
+                                                    }
+                                                };
+                                                for response in expired {
+                                                    let _ =
+                                                        queue_jsonl(&r_stdin, response.to_jsonl());
+                                                }
                                             }
                                             r_sink(event);
                                         }
@@ -1916,12 +1956,31 @@ impl PiSessionSupervisor {
         dialog_id: &DialogId,
         answer: ExtensionUiAnswer,
     ) -> Result<ExtensionUiResponse, PiSessionError> {
-        let resp = {
+        let (validated, expired) = {
             let mut tracker = self
                 .extension_ui
                 .lock()
                 .expect("extension_ui lock poisoned");
-            tracker.validate_resolve(dialog_id, answer)?
+            let validated = tracker.validate_resolve(dialog_id, answer);
+            let expired = tracker.purge_expired();
+            (validated, expired)
+        };
+        for response in expired {
+            let _ = queue_jsonl(&self.stdin, response.to_jsonl());
+        }
+        let resp = match validated {
+            Ok(resp) => resp,
+            Err(ExtensionUiError::Expired(expired_id)) => {
+                let cancelled = ExtensionUiResponse {
+                    id: expired_id.clone(),
+                    answer: ExtensionUiAnswer::Cancelled,
+                };
+                let _ = queue_jsonl(&self.stdin, cancelled.to_jsonl());
+                return Err(PiSessionError::ExtensionUi(ExtensionUiError::Expired(
+                    expired_id,
+                )));
+            }
+            Err(err) => return Err(PiSessionError::ExtensionUi(err)),
         };
         self.send_command(PiRpcCommand::ExtensionUiResponse(resp.clone()))?;
         self.extension_ui
@@ -2005,6 +2064,7 @@ impl PiSessionSupervisor {
             .saturating_duration_since(started)
             .max(Duration::from_millis(500));
         let cancel = Arc::new(AtomicBool::new(false));
+        let mut delegation_drain_timed_out = false;
         loop {
             let tasks: Vec<_> = self
                 .delegations
@@ -2054,17 +2114,24 @@ impl PiSessionSupervisor {
                 break;
             }
             if Instant::now() >= deadline {
-                let message = "Delegation cancellation has not settled. The Pi/controller processes were retained to preserve their results.".to_string();
+                delegation_drain_timed_out = true;
+                let message =
+                    "Delegation cancellation has not settled. Stopping Pi after drain timeout."
+                        .to_string();
                 eprintln!("{message}");
                 (self.event_sink)(PiUiEvent::Error {
                     message,
                     raw_json: String::new(),
                 });
-                return;
+                break;
             }
             std::thread::sleep(Duration::from_millis(100));
         }
-        let until = deadline.min(cleanup_deadline());
+        let until = if delegation_drain_timed_out {
+            cleanup_deadline()
+        } else {
+            deadline.min(cleanup_deadline())
+        };
         close_transport(&self.child, &self.stdin, until);
 
         // Drain any remaining waiters.
@@ -3037,7 +3104,8 @@ require("node:readline").createInterface({input:process.stdin}).on("line", (line
                 let _ = dialogs.send(());
             }
         });
-        let supervisor = PiSessionSupervisor::spawn(config, sink, Arc::new(|| {})).unwrap();
+        let supervisor =
+            Arc::new(PiSessionSupervisor::spawn(config, sink, Arc::new(|| {})).unwrap());
         supervisor.rpc(PiRpcCommand::GetState).unwrap();
         shown.recv_timeout(Duration::from_secs(2)).unwrap();
         let switched = supervisor
@@ -3046,8 +3114,18 @@ require("node:readline").createInterface({input:process.stdin}).on("line", (line
             })
             .unwrap();
         assert_eq!(switched.data_json.as_deref(), Some(r#"{"cancelled":true}"#));
-        supervisor.shutdown_until(Instant::now());
-        assert!(supervisor.shutdown_status() == ShutdownState::Draining);
+        let draining_sup = Arc::clone(&supervisor);
+        let shutdown_thread = std::thread::spawn(move || {
+            draining_sup.shutdown_until(Instant::now() + Duration::from_secs(5));
+        });
+        let drain_wait = Instant::now() + Duration::from_secs(2);
+        while supervisor.shutdown_status() != ShutdownState::Draining {
+            assert!(
+                Instant::now() < drain_wait,
+                "supervisor did not enter Draining"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
 
         let visible = DialogId::parse("visible").unwrap();
         let rejected =
@@ -3064,7 +3142,8 @@ require("node:readline").createInterface({input:process.stdin}).on("line", (line
             std::thread::sleep(Duration::from_millis(10));
         });
         std::fs::remove_file(active).unwrap();
-        supervisor.shutdown_until(Instant::now() + Duration::from_secs(2));
+        shutdown_thread.join().unwrap();
+        assert_eq!(supervisor.shutdown_status(), ShutdownState::Stopped);
         std::fs::remove_dir_all(repo).unwrap();
 
         assert_eq!(rejected, Err(PiSessionError::AlreadyShutdown));
@@ -3716,5 +3795,116 @@ sleep 0.2
             "dialog must remain tracked when stdin write fails"
         );
         sup.shutdown();
+    }
+
+    #[test]
+    fn agent_settled_with_active_delegation_forwards_event_and_defers_reload() {
+        let repo = crate::fs_util::unique_temp_dir("agent-settled-delegation");
+        assert!(std::process::Command::new("git")
+            .args(["init", "-q"])
+            .arg(&repo)
+            .status()
+            .unwrap()
+            .success());
+        let active_dir = repo.join(".git/verity-delegations/fixture");
+        std::fs::create_dir_all(&active_dir).unwrap();
+        let active = active_dir.join("active");
+        std::fs::write(&active, "active").unwrap();
+
+        let script = r#"
+const readline = require("readline");
+const rl = readline.createInterface({ input: process.stdin });
+rl.on("line", (line) => {
+  const req = JSON.parse(line);
+  if (req.type === "prompt") {
+    console.log(JSON.stringify({ type: "response", id: req.id, command: "prompt", success: true }));
+    console.log(JSON.stringify({
+      type: "tool_execution_start",
+      toolCallId: "tc-del-1",
+      toolName: "verity_delegate",
+      args: { task_id: "fixture" }
+    }));
+  } else if (req.type === "get_state") {
+    console.log(JSON.stringify({ type: "response", id: req.id, command: "get_state", success: true, data: {} }));
+    console.log(JSON.stringify({ type: "agent_end" }));
+  } else {
+    console.log(JSON.stringify({ type: "response", id: req.id, command: req.type, success: true, data: {} }));
+  }
+});
+"#;
+        let config = PiSessionConfig {
+            program: "node".into(),
+            args: vec!["-e".into(), script.into()],
+            cwd: repo.clone(),
+            env: vec![],
+            command_timeout: Duration::from_secs(5),
+            no_session: false,
+        };
+        let (tx, rx) = mpsc::channel();
+        let reload_count = Arc::new(AtomicU64::new(0));
+        let reload_counter = Arc::clone(&reload_count);
+        let sup = PiSessionSupervisor::spawn(
+            config,
+            Arc::new(move |ev| {
+                let _ = tx.send(ev);
+            }),
+            Arc::new(move || {
+                reload_counter.fetch_add(1, Ordering::SeqCst);
+            }),
+        )
+        .unwrap();
+
+        sup.rpc(PiRpcCommand::Prompt {
+            message: "run delegation".into(),
+            images: vec![],
+        })
+        .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut saw_tool_start = false;
+        while Instant::now() < deadline {
+            if let Ok(PiUiEvent::ToolExecutionStart { .. }) =
+                rx.recv_timeout(Duration::from_millis(50))
+            {
+                saw_tool_start = true;
+                break;
+            }
+        }
+        assert!(saw_tool_start, "expected tool_execution_start");
+
+        assert_eq!(
+            sup.request_provider_reload().unwrap(),
+            ReloadDisposition::DeferredUntilSettled
+        );
+
+        // Trigger agent_end while delegation is still active.
+        sup.rpc(PiRpcCommand::GetState).unwrap();
+
+        let settle_deadline = Instant::now() + Duration::from_secs(3);
+        let mut saw_settled = false;
+        while Instant::now() < settle_deadline {
+            if let Ok(PiUiEvent::AgentSettled { .. }) = rx.recv_timeout(Duration::from_millis(50)) {
+                saw_settled = true;
+                break;
+            }
+        }
+        assert!(
+            saw_settled,
+            "AgentSettled must be forwarded even while delegation is active"
+        );
+        assert_eq!(
+            *sup.activity.lock().expect("activity lock poisoned"),
+            SessionActivity::Idle,
+            "internal activity must transition to Idle on AgentSettled"
+        );
+        assert_eq!(
+            reload_count.load(Ordering::SeqCst),
+            0,
+            "provider reload must remain deferred while delegation is active"
+        );
+
+        std::fs::remove_file(&active).unwrap();
+        sup.shutdown();
+        let _ = std::fs::remove_dir_all(&repo);
     }
 }

@@ -1,6 +1,7 @@
 use crate::fs_util::{atomic_write_bytes, default_verity_home};
 use crate::pi_ipc::run_blocking;
 use serde::{Deserialize, Serialize};
+use std::fmt;
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -22,7 +23,7 @@ pub enum ProviderApi {
     GoogleGenerativeAi,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct StoredProviderProfile {
     pub id: String,
     pub name: String,
@@ -31,6 +32,20 @@ pub struct StoredProviderProfile {
     pub sign_in_url: Option<String>,
     pub models: Vec<String>,
     pub api_key: Option<String>,
+}
+
+impl fmt::Debug for StoredProviderProfile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StoredProviderProfile")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("api", &self.api)
+            .field("base_url", &self.base_url)
+            .field("sign_in_url", &self.sign_in_url)
+            .field("models", &self.models)
+            .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
 }
 
 /// WebView-safe projection of a provider profile.
@@ -1152,5 +1167,28 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stored_provider_profile_debug_redacts_api_key() {
+        let with_key = StoredProviderProfile {
+            id: "openai".to_string(),
+            name: "OpenAI".to_string(),
+            api: ProviderApi::OpenAiResponses,
+            base_url: "https://api.openai.com/v1".to_string(),
+            sign_in_url: None,
+            models: vec!["gpt-5".to_string()],
+            api_key: Some("sk-super-secret-token".to_string()),
+        };
+        let rendered = format!("{with_key:?}");
+        assert!(rendered.contains("[REDACTED]"), "{rendered}");
+        assert!(!rendered.contains("sk-super-secret-token"), "{rendered}");
+
+        let without_key = StoredProviderProfile {
+            api_key: None,
+            ..with_key
+        };
+        let rendered_none = format!("{without_key:?}");
+        assert!(rendered_none.contains("api_key: None"), "{rendered_none}");
     }
 }
