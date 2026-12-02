@@ -177,52 +177,91 @@ pub fn check_scope(
 mod tests {
     use super::{check_scope_core, ScopeViolationKind};
 
-    fn cases() -> Vec<Vec<&'static str>> {
-        const PATHS: [&str; 6] = ["a/b", "a/b/c", "a/b/s", "a/b/s/x", "a/b_2/c", "r"];
-        let mut lists = vec![vec![]];
-        for first in PATHS {
-            lists.push(vec![first]);
-            for second in PATHS {
-                lists.push(vec![first, second]);
-            }
-        }
-        lists
-    }
-
     #[test]
-    fn scope_decision_matches_the_policy_for_every_bounded_list() {
-        let lists = cases();
-        for changed in &lists {
-            for allowed in &lists {
-                for forbidden in &lists {
-                    let expected = if changed.is_empty() {
-                        Err(ScopeViolationKind::EmptyDiff)
-                    } else {
-                        let first_violation =
-                            changed.iter().enumerate().find_map(|(index, path)| {
-                                let under = |prefix: &&str| {
-                                    path == prefix
-                                        || path
-                                            .strip_prefix(prefix)
-                                            .is_some_and(|tail| tail.starts_with('/'))
-                                };
-                                if forbidden.iter().any(under) {
-                                    Some(ScopeViolationKind::ForbiddenPath { index })
-                                } else if !allowed.iter().any(under) {
-                                    Some(ScopeViolationKind::OutsideWriteScope { index })
-                                } else {
-                                    None
-                                }
-                            });
-                        first_violation.map_or(Ok(()), Err)
-                    };
-                    assert_eq!(
-                        check_scope_core(changed, allowed, forbidden),
-                        expected,
-                        "changed={changed:?}, allowed={allowed:?}, forbidden={forbidden:?}"
-                    );
-                }
-            }
+    fn scope_decision_smoke_cases() {
+        use ScopeViolationKind::*;
+        // Unbounded soundness is proved in `scope/proof.rs` (Verus); keep a fast
+        // table-driven smoke matrix over each decision branch and boundary.
+        type Case<'a> = (
+            &'a str,
+            &'a [&'a str],
+            &'a [&'a str],
+            &'a [&'a str],
+            Result<(), ScopeViolationKind>,
+        );
+        let cases: &[Case<'_>] = &[
+            ("empty diff", &[], &["a/b"], &["a/b/s"], Err(EmptyDiff)),
+            ("exact allowed", &["a/b"], &["a/b"], &[], Ok(())),
+            (
+                "nested allowed",
+                &["a/b/c", "r/x"],
+                &["a/b", "r"],
+                &["a/b/s"],
+                Ok(()),
+            ),
+            (
+                "forbidden overrides allowed (exact)",
+                &["a/b/s"],
+                &["a/b"],
+                &["a/b/s"],
+                Err(ForbiddenPath { index: 0 }),
+            ),
+            (
+                "forbidden overrides allowed (nested)",
+                &["a/b/c", "a/b/s/x"],
+                &["a/b"],
+                &["a/b/s"],
+                Err(ForbiddenPath { index: 1 }),
+            ),
+            (
+                "forbidden precedes out-of-scope",
+                &["r"],
+                &["a/b"],
+                &["r"],
+                Err(ForbiddenPath { index: 0 }),
+            ),
+            (
+                "out-of-scope reports index",
+                &["a/b/c", "r"],
+                &["a/b"],
+                &[],
+                Err(OutsideWriteScope { index: 1 }),
+            ),
+            (
+                "empty write scope rejects path",
+                &["a/b"],
+                &[],
+                &[],
+                Err(OutsideWriteScope { index: 0 }),
+            ),
+            (
+                "component boundary blocks sibling allowed",
+                &["a/b_2/c"],
+                &["a/b"],
+                &[],
+                Err(OutsideWriteScope { index: 0 }),
+            ),
+            (
+                "component boundary skips sibling forbidden",
+                &["a/b_2/c"],
+                &["a/b_2"],
+                &["a/b"],
+                Ok(()),
+            ),
+            (
+                "empty prefix never matches",
+                &["a/b"],
+                &[""],
+                &[""],
+                Err(OutsideWriteScope { index: 0 }),
+            ),
+        ];
+        for &(name, changed, allowed, forbidden, expected) in cases {
+            assert_eq!(
+                check_scope_core(changed, allowed, forbidden),
+                expected,
+                "{name}"
+            );
         }
     }
 }

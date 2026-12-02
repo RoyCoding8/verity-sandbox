@@ -41,12 +41,6 @@
   background: var(--md-sys-color-surface-container-lowest);
 }
 
-@media (prefers-color-scheme: light) {
-  :root:not([data-theme="dark"]) .etl-toast--info {
-    background: var(--md-sys-color-surface-container-lowest);
-  }
-}
-
 .etl-toast--info {
   border-color: color-mix(
     in srgb,

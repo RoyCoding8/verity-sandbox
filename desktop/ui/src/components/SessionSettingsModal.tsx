@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { useEscapeKey } from "../hooks/useEscapeKey";
 import type { PiQueueMode, PiSessionStats, SessionSettingsTab, SlashOrSkillCommand } from "../types/pi";
 import { displaySlashName, mergeSlashCommands, normalizeCommandSource, sourceBadgeMeta } from "../lib/slashCommands";
 import {
@@ -200,14 +201,7 @@ export function SessionSettingsModal({
     setSourceFilter("all");
   }, [open, initialTab]);
 
-  useEffect(() => {
-    if (!open) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (!e.defaultPrevented && e.key === "Escape") onClose();
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [open, onClose]);
+  useEscapeKey(open, onClose);
 
   const directoryCommands = useMemo(
     () =>

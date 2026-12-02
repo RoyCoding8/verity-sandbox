@@ -887,18 +887,6 @@
   color: var(--md-sys-color-on-surface);
 }
 
-@media (prefers-color-scheme: light) {
-  :root:not([data-theme="dark"]) .vr-diff-line--add {
-    background: rgba(20, 108, 46, 0.09);
-    color: var(--md-sys-color-on-surface);
-  }
-
-  :root:not([data-theme="dark"]) .vr-diff-line--del {
-    background: rgba(179, 38, 30, 0.09);
-    color: var(--md-sys-color-on-surface);
-  }
-}
-
 .vr-diff-line--hunk {
   background: var(--md-sys-color-surface-container-high);
   color: var(--md-sys-color-on-surface-variant);

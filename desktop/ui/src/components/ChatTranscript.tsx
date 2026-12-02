@@ -44,7 +44,6 @@ export interface ChatTranscriptProps {
   readonly lastRevertedFiles?: readonly string[];
   readonly onAbortRetry: () => void;
   readonly onExternalLinkError: ExternalLinkError;
-  readonly onPickStarterPrompt?: (prompt: string) => void;
   readonly onRevertTurn?: (
     entryId: string,
     revertCode: boolean,
@@ -580,7 +579,6 @@ export function ChatTranscript({
   lastRevertedFiles = [],
   onAbortRetry,
   onExternalLinkError,
-  onPickStarterPrompt,
   onRevertTurn,
   onRedoRevert,
 }: ChatTranscriptProps) {
@@ -715,23 +713,6 @@ export function ChatTranscript({
           {messages.length === 0 && !isStreaming ? (
             <div className="pi-empty-hero">
               <h2 className="pi-empty-title">Where should we start?</h2>
-              {onPickStarterPrompt && (
-                <div className="verity-hero-suggestions">
-                  {STARTER_SUGGESTIONS.map((item) => (
-                    <button
-                      key={item.id}
-                      type="button"
-                      className="verity-suggestion-line"
-                      onClick={() => onPickStarterPrompt(item.prompt)}
-                    >
-                      <span className="verity-suggestion-icon" aria-hidden="true">
-                        {item.icon}
-                      </span>
-                      <span>{item.label}</span>
-                    </button>
-                  ))}
-                </div>
-              )}
             </div>
           ) : (
             <>

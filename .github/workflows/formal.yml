@@ -31,12 +31,11 @@ jobs:
           java -XX:+UseParallelGC -jar "$RUNNER_TEMP/tla2tools.jar" \
             -metadir "$RUNNER_TEMP/tlc-competing" -workers 1 -config Competing.cfg Approval.tla
 
-      - name: Check approval inductiveness and coverage
+      - name: Check approval inductiveness
         working-directory: formal/tla/approval
         run: |
           java -XX:+UseParallelGC -jar "$RUNNER_TEMP/tla2tools.jar" \
             -metadir "$RUNNER_TEMP/tlc-approval-inductive" -workers 1 -config Inductive.cfg ApprovalInduction.tla
-          bash ../check-witnesses.sh "$RUNNER_TEMP/tla2tools.jar" Approval RepeatTask NotRepeatObserved
 
       - name: Select extended approval checks
         id: affected
@@ -45,18 +44,19 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
           if [ "$EVENT_NAME" = pull_request ] && [ -n "$BASE_SHA" ] && \
-            git diff --quiet "$BASE_SHA" HEAD -- crates/ formal/ .github/workflows/ Cargo.toml Cargo.lock; then
+            git diff --quiet "$BASE_SHA...HEAD" -- crates/ formal/ .github/workflows/ Cargo.toml Cargo.lock; then
             echo 'run=false' >> "$GITHUB_OUTPUT"
           else
             echo 'run=true' >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Check repeated task IDs and the freshness control
+      - name: Check repeated task IDs, coverage, and the freshness control
         if: steps.affected.outputs.run == 'true'
         working-directory: formal/tla/approval
         run: |
           java -XX:+UseParallelGC -jar "$RUNNER_TEMP/tla2tools.jar" \
             -metadir "$RUNNER_TEMP/tlc-repeat" -workers 1 -config RepeatTask.cfg Approval.tla
+          bash ../check-witnesses.sh "$RUNNER_TEMP/tla2tools.jar" Approval RepeatTask NotRepeatObserved
           status=0
           java -XX:+UseParallelGC -jar "$RUNNER_TEMP/tla2tools.jar" \
             -metadir "$RUNNER_TEMP/tlc-negative" -workers 1 -config LostUpdate.cfg Approval.tla \
@@ -111,7 +111,7 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
           if [ "$EVENT_NAME" = pull_request ] && [ -n "$BASE_SHA" ] && \
-            git diff --quiet "$BASE_SHA" HEAD -- desktop/ crates/ formal/ .github/workflows/ Cargo.toml Cargo.lock; then
+            git diff --quiet "$BASE_SHA...HEAD" -- desktop/ crates/ formal/ .github/workflows/ Cargo.toml Cargo.lock; then
             echo 'run=false' >> "$GITHUB_OUTPUT"
           else
             echo 'run=true' >> "$GITHUB_OUTPUT"
@@ -256,7 +256,7 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
           if [ "$EVENT_NAME" = pull_request ] && [ -n "$BASE_SHA" ] && \
-            git diff --quiet "$BASE_SHA" HEAD -- crates/ formal/ .github/workflows/ Cargo.toml Cargo.lock; then
+            git diff --quiet "$BASE_SHA...HEAD" -- crates/ formal/ .github/workflows/ Cargo.toml Cargo.lock; then
             echo 'run=false' >> "$GITHUB_OUTPUT"
           else
             echo 'run=true' >> "$GITHUB_OUTPUT"

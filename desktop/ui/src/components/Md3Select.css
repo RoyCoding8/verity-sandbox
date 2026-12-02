@@ -183,13 +183,6 @@
   box-shadow: var(--verity-surface-highlight), var(--shadow-md);
 }
 
-@media (prefers-color-scheme: light) {
-  :root:not([data-theme="dark"]) .md3-select-menu {
-    background: #ffffff;
-    box-shadow: var(--verity-surface-highlight), var(--shadow-md);
-  }
-}
-
 .md3-select-menu--bottom {
   transform-origin: top center;
 }
@@ -249,13 +242,6 @@
 :root[data-theme="light"] .md3-select-option:hover:not(:disabled),
 :root[data-theme="light"] .md3-select-option.is-highlighted:not(:disabled) {
   background: var(--md-sys-color-surface-container-high);
-}
-
-@media (prefers-color-scheme: light) {
-  :root:not([data-theme="dark"]) .md3-select-option:hover:not(:disabled),
-  :root:not([data-theme="dark"]) .md3-select-option.is-highlighted:not(:disabled) {
-    background: var(--md-sys-color-surface-container-high);
-  }
 }
 
 .md3-select-option.is-selected {

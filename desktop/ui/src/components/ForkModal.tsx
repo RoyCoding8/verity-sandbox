@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import type { ForkCandidate } from "../api/tauri";
+import { useEscapeKey } from "../hooks/useEscapeKey";
 import {
   AlertIcon,
   ClockIcon,
@@ -31,15 +32,10 @@ export function ForkModal({
       setQuery("");
       setForkingId(null);
       setForkError(null);
-      return;
     }
-    function onKeyDown(e: KeyboardEvent) {
-      if (e.defaultPrevented) return;
-      if (e.key === "Escape") onClose();
-    }
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [open, onClose]);
+  }, [open]);
+
+  useEscapeKey(open, onClose);
 
   const trimmedQuery = query.trim();
 

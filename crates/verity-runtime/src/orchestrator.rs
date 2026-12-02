@@ -12,10 +12,8 @@ use verity_core::{
     TaskId,
 };
 
-pub use verity_core::handoff::{
-    handoff_to_json, parse_handoff_json, parse_verdict_status, parse_verifier_kind,
-    verdict_status_str, verifier_kind_str, PersistedHandoff,
-};
+use verity_core::handoff::parse_handoff_json;
+pub use verity_core::handoff::{handoff_to_json, verifier_kind_str, PersistedHandoff};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MergeResult {

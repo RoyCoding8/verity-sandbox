@@ -404,7 +404,6 @@ impl ProviderStore {
 /// Builds environment variable pairs injected strictly into the Pi child process:
 /// - `VERITY_DESKTOP_PROVIDERS`: JSON array of provider metadata referencing key env var names (no raw secrets).
 /// - `VERITY_DESKTOP_KEY_<ID>`: raw API key for each provider that has a configured key.
-#[allow(dead_code)]
 pub fn build_pi_provider_env(store: &ProviderStore) -> Vec<(String, String)> {
     let mut env_pairs = Vec::new();
     let mut metadata = Vec::with_capacity(store.profiles.len());

@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::{atomic::AtomicBool, Arc};
 use std::time::{Duration, Instant};
-use verity_core::git_parse::{parse_merge_tree_z, parse_raw_diff_z};
+use verity_core::git_parse::{parse_cat_file_batch, parse_merge_tree_z, parse_raw_diff_z};
 use verity_core::{CommitOid, RelPath, TaskId};
 
 pub use verity_core::git_parse::MergeOutcome;
@@ -184,47 +184,7 @@ pub(crate) fn cat_file_batch(
             stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
         });
     }
-    let stdout = out.stdout;
-
-    let mut cursor = 0usize;
-    let mut contents = BTreeMap::new();
-    while cursor < stdout.len() {
-        let nl = stdout[cursor..]
-            .iter()
-            .position(|&b| b == b'\n')
-            .ok_or_else(|| GitError::InvalidOutput("truncated cat-file header".into()))?;
-        let header = std::str::from_utf8(&stdout[cursor..cursor + nl])
-            .map_err(|e| GitError::InvalidOutput(e.to_string()))?;
-        cursor += nl + 1;
-        let mut parts = header.split(' ');
-        let oid = parts
-            .next()
-            .ok_or_else(|| GitError::InvalidOutput("missing oid in cat-file header".into()))?;
-        let kind = parts
-            .next()
-            .ok_or_else(|| GitError::InvalidOutput("missing type in cat-file header".into()))?;
-        if kind == "missing" {
-            continue;
-        }
-        let size: usize = parts
-            .next()
-            .and_then(|s| s.parse().ok())
-            .ok_or_else(|| GitError::InvalidOutput("invalid size in cat-file header".into()))?;
-        if cursor + size > stdout.len() {
-            return Err(GitError::InvalidOutput("truncated cat-file body".into()));
-        }
-        if size > MAX_CAT_FILE_BLOB_BYTES {
-            return Err(GitError::InvalidOutput(format!(
-                "baseline candidate blob {oid} exceeds supported 4 MiB limit ({size} bytes)"
-            )));
-        }
-        contents.insert(oid.to_string(), stdout[cursor..cursor + size].to_vec());
-        cursor += size;
-        if stdout.get(cursor) == Some(&b'\n') {
-            cursor += 1;
-        }
-    }
-    Ok(contents)
+    parse_cat_file_batch(&out.stdout, MAX_CAT_FILE_BLOB_BYTES).map_err(GitError::InvalidOutput)
 }
 
 fn require_git_ok(repo_dir: &Path, args: &[&str]) -> Result<Vec<u8>, GitError> {

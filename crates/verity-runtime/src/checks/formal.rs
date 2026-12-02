@@ -515,9 +515,7 @@ pub fn run_formal(context: &CheckContext<'_>, check: &FormalCheck, index: usize)
                 }
                 result.executed = check.obligations.len();
             }
-            FormalAdapter::Tlaps => {
-                return Err("unavailable: TLAPS adapter is not implemented".into())
-            }
+            FormalAdapter::Tlaps => unreachable!("TLAPS adapter rejected before dispatch"),
         }
         if result.executed == 0 {
             return Err("zero formal obligations executed".into());

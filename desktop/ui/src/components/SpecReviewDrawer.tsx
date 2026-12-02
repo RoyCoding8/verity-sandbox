@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { useEscapeKey } from "../hooks/useEscapeKey";
 import {
   approvalBlockers,
   canApproveHandoff,
@@ -112,18 +113,7 @@ export function SpecReviewDrawer({
     };
   }, []);
 
-  useEffect(() => {
-    if (!onClose || handoff === null) {
-      return;
-    }
-    function handleKeyDown(event: KeyboardEvent) {
-      if (event.key === "Escape") {
-        onClose?.();
-      }
-    }
-    window.addEventListener("keydown", handleKeyDown);
-    return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [onClose, handoff]);
+  useEscapeKey(handoff !== null && onClose !== undefined, () => onClose?.());
 
   if (handoff === null) {
     return (
