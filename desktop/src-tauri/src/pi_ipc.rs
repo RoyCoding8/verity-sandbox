@@ -1522,11 +1522,13 @@ impl PiAppState {
             .expect("supervisor lock poisoned")
             .clone();
         let reload_requested = self.inner.provider_reload_pending.load(Ordering::Acquire);
-        let may_replace = {
+        let (was_connected, may_replace) = {
             let stream = self.inner.stream.lock().expect("workspace stream poisoned");
-            stream.emit.is_none()
+            let connected = matches!(stream.phase, WorkspacePhase::Connected);
+            let may_replace = stream.emit.is_none()
                 || matches!(stream.phase, WorkspacePhase::Switching { .. })
-                || (reload_requested && matches!(stream.phase, WorkspacePhase::Connected))
+                || (reload_requested && connected);
+            (connected, may_replace)
         };
         if let Some(existing) = existing {
             let should_recycle = may_replace && reload_requested && existing.activity().is_idle();
@@ -1558,6 +1560,23 @@ impl PiAppState {
                         .store(true, Ordering::Release);
                 }
             })?;
+        if reload_pending && was_connected {
+            if let Err(err) = self.resume_session_after_provider_reload(&arc) {
+                arc.shutdown();
+                self.inner
+                    .provider_reload_pending
+                    .store(true, Ordering::Release);
+                let mut stream = self.inner.stream.lock().expect("workspace stream poisoned");
+                stream
+                    .children
+                    .retain(|_, child| child.upgrade().is_some_and(|c| !Arc::ptr_eq(&c, &arc)));
+                stream.streaming = false;
+                stream.active_source = None;
+                stream.phase = WorkspacePhase::Disconnected;
+                stream.publish();
+                return Err(err);
+            }
+        }
         *self
             .inner
             .supervisor
@@ -1580,6 +1599,78 @@ impl PiAppState {
 
         self.replay_pending_preferences(&arc);
         Ok(arc)
+    }
+
+    fn resume_session_after_provider_reload(
+        &self,
+        sup: &PiSessionSupervisor,
+    ) -> Result<(), String> {
+        let (expected_session_id, confirmed_path) = {
+            let active = self
+                .inner
+                .active_session_id
+                .lock()
+                .expect("active_session_id lock poisoned")
+                .clone()
+                .filter(|id| !id.is_empty());
+            let stream = self.inner.stream.lock().expect("workspace stream poisoned");
+            let expected = active.or_else(|| {
+                stream
+                    .confirmed
+                    .as_ref()
+                    .map(|data| data.active_session_id.clone())
+                    .filter(|id| !id.is_empty())
+            });
+            let confirmed_path = expected.as_deref().and_then(|id| {
+                stream.confirmed.as_ref().and_then(|data| {
+                    data.sessions
+                        .iter()
+                        .find(|s| s.id == id && !s.path.trim().is_empty())
+                        .map(|s| s.path.clone())
+                })
+            });
+            (expected, confirmed_path)
+        };
+        let Some(expected_id) = expected_session_id else {
+            return Ok(());
+        };
+        let state_resp = sup.rpc(PiRpcCommand::GetState).map_err(|e| e.to_string())?;
+        let current_id = parse_data_json(&state_resp)
+            .and_then(|data| opt_str(&data, &["sessionId", "id", "session_id"]));
+        if current_id.as_deref() == Some(expected_id.as_str()) {
+            return Ok(());
+        }
+        let session_path = confirmed_path
+            .filter(|p| !p.trim().is_empty() && Path::new(p).is_file())
+            .or_else(|| {
+                let (_, current_project) = self.snapshot_projects();
+                self.saved_session(&current_project, &expected_id)
+                    .ok()
+                    .map(|s| s.path)
+                    .filter(|p| !p.trim().is_empty() && Path::new(p).is_file())
+            })
+            .ok_or_else(|| {
+                "Pi restarted for updated providers, but the active chat file could not be resumed. Reconnect to continue.".to_string()
+            })?;
+        let switch_resp = sup
+            .rpc(PiRpcCommand::SwitchSession { session_path })
+            .map_err(|e| e.to_string())?;
+        if activation_cancelled(&switch_resp) {
+            return Err(
+                "Pi cancelled resuming the active chat after provider reload. Reconnect to continue."
+                    .to_string(),
+            );
+        }
+        let resumed_resp = sup.rpc(PiRpcCommand::GetState).map_err(|e| e.to_string())?;
+        let resumed_id = parse_data_json(&resumed_resp)
+            .and_then(|data| opt_str(&data, &["sessionId", "id", "session_id"]));
+        if resumed_id.as_deref() != Some(expected_id.as_str()) {
+            return Err(
+                "Pi did not resume the active chat after provider reload. Reconnect to continue."
+                    .to_string(),
+            );
+        }
+        Ok(())
     }
 
     fn spawn_supervisor(
@@ -7078,15 +7169,33 @@ fi"#,
         let dir = unique_temp_dir("p1-01-provider-reload");
         let store_path = dir.join("providers.json");
         let providers_dump = dir.join("providers_env.log");
+        let session_file = dir.join("s-1.jsonl");
+        fs::write(
+            &session_file,
+            "{\"type\":\"session\",\"id\":\"s-1\",\"timestamp\":\"2026-01-01T00:00:00Z\"}\n",
+        )
+        .unwrap();
+        let session_file_str = session_file.to_string_lossy().replace('\\', "/");
 
         let config = FakePiHarness::new()
             .preamble(format!(
-                r#"printf '%s\n' "$VERITY_DESKTOP_PROVIDERS" >> "{}""#,
-                providers_dump.display()
+                "printf '%s\\n' \"$VERITY_DESKTOP_PROVIDERS\" >> \"{}\"\nif [ \"$VERITY_DESKTOP_PROVIDERS\" = \"[]\" ]; then CUR_ID=\"s-1\"; CUR_PATH=\"{}\"; else CUR_ID=\"s-2\"; CUR_PATH=\"\"; fi",
+                providers_dump.display(),
+                session_file_str
             ))
-            .reply("get_state", r#"{"sessionId":"s-1","sessionName":"Main"}"#)
+            .on(
+                "get_state",
+                r#"printf '{"type":"response","id":"%s","command":"get_state","success":true,"data":{"sessionId":"%s","sessionName":"Main","sessionPath":"%s"}}\n' "$id" "$CUR_ID" "$CUR_PATH""#,
+            )
+            .on(
+                "switch_session",
+                r#"CUR_PATH=$(printf '%s\n' "$line" | sed -n 's/.*"sessionPath":"\([^"]*\)".*/\1/p')
+case "$CUR_PATH" in *s-1.jsonl) CUR_ID="s-1" ;; esac
+printf '{"type":"response","id":"%s","command":"switch_session","success":true,"data":{"cancelled":false}}\n' "$id""#,
+            )
             .reply("get_messages", r#"{"messages":[]}"#)
             .reply("get_session_stats", r#"{"ok":true}"#)
+            .reply("prompt", r#"{"disposition":"started"}"#)
             .build_config(dir.clone());
 
         let state = PiAppState::with_config(dir.clone(), store_path.clone(), config);
@@ -7095,7 +7204,7 @@ fi"#,
             let _ = tx.send(event);
         }));
 
-        state
+        let bootstrap = state
             .workspace_switch(
                 0,
                 |sink| state.bootstrap_with_sink(sink),
@@ -7121,12 +7230,24 @@ fi"#,
         state.notify_providers_changed();
         assert!(!state.has_live_supervisor());
 
-        // Subsequent workspace_request while Connected must transparently respawn with fresh env.
+        // Subsequent workspace_request while Connected must transparently respawn with fresh env
+        // and resume s-1 on the replacement child (which boots on s-2).
         let stats = state
             .workspace_request(1, |sink| state.get_session_stats_with_sink(sink))
             .expect("provider reload while connected must not wedge desktop");
         assert_eq!(stats["ok"], true);
         assert!(matches!(state.stream().phase, WorkspacePhase::Connected));
+        state
+            .workspace_request(1, |sink| {
+                state.prompt_with_sink(
+                    sink,
+                    "hello after reload".to_string(),
+                    Vec::new(),
+                    bootstrap.active_project_id.clone(),
+                    "s-1".to_string(),
+                )
+            })
+            .expect("prompt targeting s-1 must succeed on the replacement child");
 
         let lines: Vec<String> = fs::read_to_string(&providers_dump)
             .unwrap()

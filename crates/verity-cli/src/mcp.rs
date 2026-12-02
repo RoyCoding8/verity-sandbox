@@ -275,7 +275,7 @@ fn serve_mcp(
     );
     drop(incoming);
     cancel_active(active);
-    let until = Instant::now() + Duration::from_secs(5);
+    let until = Instant::now() + Duration::from_secs(20);
     let mut cleanup = Ok(());
     for delegate in delegates {
         cleanup = cleanup.and(join_until(delegate, until));

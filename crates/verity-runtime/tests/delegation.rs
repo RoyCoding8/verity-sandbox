@@ -405,7 +405,7 @@ fn cargo_adapter_enforces_harness_workspace_and_manifest_target_boundaries() {
 }
 
 #[test]
-fn cargo_lib_unit_tests_and_package_json_entrypoints_are_not_frozen() {
+fn cargo_lib_embedded_tests_are_frozen_while_non_test_sources_and_entrypoints_remain_editable() {
     let repo = Repository::new();
     committed_files(
         &repo,
@@ -479,6 +479,7 @@ fn cargo_lib_unit_tests_and_package_json_entrypoints_are_not_frozen() {
     let frozen = verity_runtime::checks::freeze_baseline(repo.path(), &base, &checks).unwrap();
     for expected_frozen in [
         "Cargo.toml",
+        "src/lib.rs",
         "tests/integration.rs",
         "helpers/rust_helper.rs",
         "package.json",
@@ -493,13 +494,7 @@ fn cargo_lib_unit_tests_and_package_json_entrypoints_are_not_frozen() {
             "expected {expected_frozen} to be frozen"
         );
     }
-    for expected_unfrozen in [
-        "src/lib.rs",
-        "src/helper.rs",
-        "src/value.mjs",
-        "index.js",
-        "cli.js",
-    ] {
+    for expected_unfrozen in ["src/helper.rs", "src/value.mjs", "index.js", "cli.js"] {
         assert!(
             !frozen.contains_key(expected_unfrozen),
             "{expected_unfrozen} must not be frozen"

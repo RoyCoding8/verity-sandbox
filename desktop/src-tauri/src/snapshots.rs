@@ -848,6 +848,7 @@ fn tree_entry_mode(shadow: &Path, tree_oid: &str, rel: &str) -> Result<Option<St
 }
 
 fn entry_matches_target(
+    project: &Path,
     shadow: &Path,
     tree_oid: &str,
     rel: &str,
@@ -866,6 +867,24 @@ fn entry_matches_target(
         EntryDigest::Link(_) if !is_target_link => return Ok(false),
         _ => {}
     }
+    #[cfg(unix)]
+    if matches!(actual, EntryDigest::File(_)) {
+        use std::os::unix::fs::PermissionsExt;
+        let path = project.join(validate_rel_path(rel)?);
+        let Some(meta) = meta_opt(&path, &format!("inspect restore mode {}", path.display()))?
+        else {
+            return Ok(false);
+        };
+        if !meta.is_file() || meta.file_type().is_symlink() {
+            return Ok(false);
+        }
+        let is_exec = (meta.permissions().mode() & 0o100) != 0;
+        if is_exec != (mode == "100755") {
+            return Ok(false);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = project;
     let spec = format!("{tree_oid}:{rel}");
     let bytes = run_git(Some(shadow), None, &["cat-file", "blob", &spec])?;
     Ok(match actual {
@@ -1039,7 +1058,7 @@ impl RestoreJournal {
                         )?;
                     }
                     EntryDigest::File(_) | EntryDigest::Link(_) => {
-                        if entry_matches_target(shadow, &self.tree_oid, rel, &actual)? {
+                        if entry_matches_target(project, shadow, &self.tree_oid, rel, &actual)? {
                             continue;
                         }
                         if self.before.get(&key) != Some(&actual) {
@@ -1051,6 +1070,16 @@ impl RestoreJournal {
                 }
             }
             pending_restores.push(rel.as_str());
+        }
+
+        if recovering {
+            for rel in pending_removals.iter().chain(&pending_restores) {
+                if is_git_ignored(shadow, project, rel)? {
+                    return Err(format!(
+                        "interrupted restore refused: '{rel}' is now ignored by Git"
+                    ));
+                }
+            }
         }
 
         for rel in pending_removals {
@@ -1819,6 +1848,14 @@ pub(crate) mod tests {
         assert_eq!(env.read("a.txt"), "new a");
         env.rm("shape/local.ignored");
 
+        env.write(".gitignore", "*.ignored\nz.txt\n");
+        assert!(load_checkpoint_store(&env.project)
+            .unwrap_err()
+            .contains("is now ignored by Git"));
+        assert_eq!(env.read("a.txt"), "new a");
+        assert_eq!(env.read("z.txt"), "new z");
+        env.write(".gitignore", "*.ignored\n");
+
         env.write("z.txt", "user edit");
         assert!(env
             .revert(&checkpoint)
@@ -1842,6 +1879,25 @@ pub(crate) mod tests {
         // Escape hatch clears the corrupt journal cleanly and is idempotent.
         assert!(discard_interrupted_restore(&env.project).unwrap());
         assert!(!discard_interrupted_restore(&env.project).unwrap());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            env.write("script.sh", "#!/bin/sh\n");
+            fs::set_permissions(env.path("script.sh"), fs::Permissions::from_mode(0o740)).unwrap();
+            let mode_cp = env.capture();
+            fs::set_permissions(env.path("script.sh"), fs::Permissions::from_mode(0o641)).unwrap();
+            interrupt_restore(&env, "revert", &mode_cp, "before", 0);
+            load_checkpoint_store(&env.project).unwrap();
+            assert_ne!(
+                fs::metadata(env.path("script.sh"))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o100,
+                0
+            );
+        }
         assert!(!journal.exists());
     }
 
