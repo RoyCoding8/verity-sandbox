@@ -26,7 +26,7 @@ pub(super) struct WorkspaceStream {
 pub(super) enum WorkspacePhase {
     Connected,
     Switching {
-        pub(super) attempt: u64,
+        attempt: u64,
         after_source: u64,
     },
     #[default]
@@ -36,7 +36,7 @@ pub(super) enum WorkspacePhase {
 pub(super) struct WorkspaceDialog {
     pub(super) source: u64,
     pub(super) id: String,
-    attempt: Option<u64>,
+    pub(super) attempt: Option<u64>,
 }
 
 impl WorkspaceStream {
