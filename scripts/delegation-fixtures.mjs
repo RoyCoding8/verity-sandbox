@@ -48,11 +48,29 @@ function relative(value) {
   return value;
 }
 
+function quoteCmdArg(arg) {
+  const value = String(arg);
+  if (/[\r\n\0]/.test(value)) {
+    throw new Error(`Invalid cmd.exe argument: ${JSON.stringify(value)}`);
+  }
+  if (value.length > 0 && /^[\w./:@+-]+$/.test(value)) return value;
+  return `"${value.replaceAll('"', '""')}"`;
+}
+
 function run(command, args, cwd) {
   const windowsNpm = process.platform === 'win32' && command === 'npm';
-  const result = spawnSync(windowsNpm ? (process.env.ComSpec || 'cmd.exe') : command,
-    windowsNpm ? ['/d', '/s', '/c', `npm ${args.join(' ')}`] : args,
-    { cwd, encoding: 'utf8', timeout: 120_000, maxBuffer: 1024 * 1024, windowsHide: true });
+  const result = spawnSync(
+    windowsNpm ? (process.env.ComSpec || 'cmd.exe') : command,
+    windowsNpm ? ['/d', '/s', '/c', `"npm ${args.map(quoteCmdArg).join(' ')}"`] : args,
+    {
+      cwd,
+      encoding: 'utf8',
+      timeout: 120_000,
+      maxBuffer: 1024 * 1024,
+      windowsHide: true,
+      windowsVerbatimArguments: windowsNpm,
+    },
+  );
   if (result.error || result.status !== 0) {
     throw new Error(`${command} fixture setup failed: ${result.error?.message
       || result.stderr?.slice(-2000) || `exit ${result.status}, signal ${result.signal}`}`);
