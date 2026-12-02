@@ -37,13 +37,6 @@
   box-shadow: 4px 0 24px rgba(15, 23, 42, 0.06);
 }
 
-@media (prefers-color-scheme: light) {
-  :root:not([data-theme="dark"]) .verity-sidebar--expanded {
-    border-right: 1px solid var(--verity-hairline);
-    box-shadow: 4px 0 24px rgba(15, 23, 42, 0.06);
-  }
-}
-
 /* Brand / rail toggle header */
 .verity-sidebar-header {
   display: flex;
@@ -487,12 +480,6 @@
 
 :root[data-theme="light"] .verity-session-item:hover {
   background: var(--md-sys-color-surface-container-high);
-}
-
-@media (prefers-color-scheme: light) {
-  :root:not([data-theme="dark"]) .verity-session-item:hover {
-    background: var(--md-sys-color-surface-container-high);
-  }
 }
 
 .verity-session-item.active,

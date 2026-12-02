@@ -1,4 +1,4 @@
-import { useEffect } from "react";
+import { useEscapeKey } from "../hooks/useEscapeKey";
 import {
   digestsMatch,
   formatVerifierLabel,
@@ -60,18 +60,7 @@ export function MergeQueueModal({
   onInspectSpec,
   onClose,
 }: MergeQueueModalProps) {
-  useEffect(() => {
-    if (!open) {
-      return;
-    }
-    function handleKeyDown(event: KeyboardEvent) {
-      if (event.key === "Escape") {
-        onClose();
-      }
-    }
-    window.addEventListener("keydown", handleKeyDown);
-    return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [open, onClose]);
+  useEscapeKey(open, onClose);
 
   if (!open) {
     return null;
