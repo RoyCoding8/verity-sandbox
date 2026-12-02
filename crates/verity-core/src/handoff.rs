@@ -150,10 +150,12 @@ pub fn build_spec_handoff(
     let extracted_spec = extract_spec_only(verifier, files);
     let spec_digest = candidate_spec_digest(
         &candidate_commit,
+        &changed_paths,
         verifier,
         &verdict,
         &hygiene,
         &extracted_spec,
+        back_translation.as_deref(),
     );
 
     SpecHandoff {
@@ -167,23 +169,67 @@ pub fn build_spec_handoff(
     }
 }
 
+fn push_digest_field(buf: &mut String, value: &str) {
+    use std::fmt::Write;
+    let _ = writeln!(buf, "{}:{value}", value.len());
+}
+
 pub fn candidate_spec_digest(
     candidate: &CommitOid,
+    changed_paths: &[RelPath],
     verifier: VerifierKind,
     verdict: &CheckerVerdict,
     hygiene: &HygieneReport,
     spec: &str,
+    back_translation: Option<&str>,
 ) -> SpecDigest {
-    SpecDigest::of_spec(&format!(
-        "verity-handoff-v3\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{spec}",
-        candidate.as_str(),
-        verifier_kind_str(verifier),
-        verdict_status_str(verdict.status),
+    use std::fmt::Write;
+    let mut preimage = String::from("verity-handoff-v4\n");
+    push_digest_field(&mut preimage, candidate.as_str());
+    let _ = writeln!(preimage, "paths:{}", changed_paths.len());
+    for path in changed_paths {
+        push_digest_field(&mut preimage, path.as_str());
+    }
+    push_digest_field(&mut preimage, verifier_kind_str(verifier));
+    push_digest_field(&mut preimage, verdict_status_str(verdict.status));
+    push_digest_field(&mut preimage, &verdict.reason);
+    let _ = writeln!(
+        preimage,
+        "{}\n{}\n{}\nviolations:{}",
         verdict.checks_passed,
         verdict.probes_satisfied,
         hygiene.is_clean(),
         hygiene.violations.len(),
-    ))
+    );
+    for violation in &hygiene.violations {
+        push_digest_field(&mut preimage, &violation.rule);
+        push_digest_field(&mut preimage, &violation.path);
+        let _ = writeln!(preimage, "{}", violation.line);
+        push_digest_field(&mut preimage, &violation.detail);
+    }
+    match back_translation {
+        Some(text) => {
+            let _ = writeln!(preimage, "some");
+            push_digest_field(&mut preimage, text);
+        }
+        None => {
+            let _ = writeln!(preimage, "none");
+        }
+    }
+    push_digest_field(&mut preimage, spec);
+    SpecDigest::of_spec(&preimage)
+}
+
+pub fn persisted_handoff_digest(
+    task_id: &TaskId,
+    base_commit: &CommitOid,
+    spec_digest: &SpecDigest,
+) -> SpecDigest {
+    let mut preimage = String::from("verity-persisted-handoff-v1\n");
+    push_digest_field(&mut preimage, task_id.as_str());
+    push_digest_field(&mut preimage, base_commit.as_str());
+    push_digest_field(&mut preimage, &spec_digest.to_hex());
+    SpecDigest::of_spec(&preimage)
 }
 
 pub fn verifier_kind_str(verifier: VerifierKind) -> &'static str {
@@ -226,8 +272,8 @@ pub fn parse_verdict_status(raw: &str) -> Result<VerdictStatus, String> {
 #[cfg(not(verus_only))]
 mod json_codec {
     use super::{
-        candidate_spec_digest, parse_verdict_status, parse_verifier_kind, verdict_status_str,
-        verifier_kind_str, PersistedHandoff, SpecHandoff,
+        candidate_spec_digest, parse_verdict_status, parse_verifier_kind, persisted_handoff_digest,
+        verdict_status_str, verifier_kind_str, PersistedHandoff, SpecHandoff,
     };
     use crate::mcp::MAX_SAFE_JSONRPC_ID;
     use crate::types::{CommitOid, RelPath, SpecDigest, TaskId};
@@ -270,6 +316,7 @@ mod json_codec {
         hygiene: HygieneDto,
         verdict: VerdictDto,
         spec_digest: String,
+        record_digest: String,
     }
 
     fn check_safe_usize(value: usize, field: &str) -> Result<usize, String> {
@@ -315,6 +362,12 @@ mod json_codec {
                 probes_satisfied: h.verdict.probes_satisfied,
             },
             spec_digest: h.spec_digest.to_hex(),
+            record_digest: persisted_handoff_digest(
+                &record.task_id,
+                &record.base_commit,
+                &h.spec_digest,
+            )
+            .to_hex(),
         };
         serde_json::to_string(&dto).expect("serializable handoff")
     }
@@ -363,12 +416,18 @@ mod json_codec {
         let spec_digest = SpecDigest::parse_hex(&dto.spec_digest).map_err(|e| e.to_string())?;
         if candidate_spec_digest(
             &candidate_commit,
+            &changed_paths,
             verifier,
             &verdict,
             &hygiene,
             &dto.extracted_spec,
+            dto.back_translation.as_deref(),
         ) != spec_digest
         {
+            return Err("handoff spec_digest integrity check failed".into());
+        }
+        let record_digest = SpecDigest::parse_hex(&dto.record_digest).map_err(|e| e.to_string())?;
+        if persisted_handoff_digest(&task_id, &base_commit, &spec_digest) != record_digest {
             return Err("handoff spec_digest integrity check failed".into());
         }
 
@@ -464,6 +523,48 @@ mod tests {
 
         let tampered_clean = encoded.replace("\"clean\":true", "\"clean\":false");
         assert!(parse_handoff_json(&tampered_clean).is_err());
+
+        for (from, to) in [
+            ("\"task-1\"", "\"task-9\""),
+            (
+                &format!("\"base_commit\":\"{}\"", "a".repeat(40)),
+                &format!("\"base_commit\":\"{}\"", "c".repeat(40)),
+            ),
+            (
+                "\"changed_paths\":[\"src/lib.rs\"]",
+                "\"changed_paths\":[\"src/other.rs\"]",
+            ),
+            ("\"all checks passed\"", "\"tampered reason\""),
+            ("\"plain summary\"", "\"tampered summary\""),
+        ] {
+            let tampered = encoded.replacen(from, to, 1);
+            assert_ne!(tampered, encoded, "replacement {from} -> {to} must apply");
+            assert!(
+                parse_handoff_json(&tampered).is_err(),
+                "expected tamper rejection for {from} -> {to}"
+            );
+        }
+
+        let dirty_files = vec![(
+            RelPath::parse("src/cheat.rs").unwrap(),
+            "pub fn f() { kani::assume(false); }\n".into(),
+        )];
+        let dirty = PersistedHandoff {
+            task_id: TaskId::parse("task-dirty").unwrap(),
+            base_commit: sample_oid('a'),
+            verifier: VerifierKind::RustKani,
+            handoff: build_spec_handoff(
+                sample_oid('b'),
+                &dirty_files,
+                VerifierKind::RustKani,
+                sample_verdict(),
+                None,
+            ),
+        };
+        let dirty_json = handoff_to_json(&dirty);
+        let tampered_violation = dirty_json.replacen("unreviewed-kani-assume", "harmless-rule", 1);
+        assert_ne!(tampered_violation, dirty_json);
+        assert!(parse_handoff_json(&tampered_violation).is_err());
     }
 
     #[test]

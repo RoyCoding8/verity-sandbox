@@ -194,6 +194,9 @@ pub fn validate_lean_axioms(
     obligations: &[Obligation],
     allowed: &[String],
 ) -> Result<(), String> {
+    if obligations.is_empty() {
+        return Err("Lean requires nonempty fixed obligations".into());
+    }
     for obligation in obligations {
         let prefix = format!("'{}' ", obligation.name);
         let line = stdout
@@ -208,10 +211,15 @@ pub fn validate_lean_axioms(
             .and_then(|(_, rest)| rest.split_once(']'))
             .map(|(inner, _)| inner)
             .ok_or("malformed Lean axiom report")?;
+        let mut saw_axiom = false;
         for axiom in axioms.split(',').map(str::trim).filter(|a| !a.is_empty()) {
+            saw_axiom = true;
             if axiom == "sorryAx" || !allowed.iter().any(|name| name == axiom) {
                 return Err(format!("unauthorized Lean axiom {axiom}"));
             }
+        }
+        if !saw_axiom {
+            return Err("malformed Lean axiom report".into());
         }
     }
     Ok(())
@@ -254,6 +262,7 @@ pub fn validate_verus_typed(
 ) -> Result<usize, VerusValidationError> {
     let Some(summary) = stdout
         .lines()
+        .rev()
         .find_map(|line| line.strip_prefix("verification results:: "))
     else {
         return Err(if success {
@@ -313,7 +322,7 @@ pub fn validate_verus_typed(
 }
 
 pub fn validate_verus(stdout: &str, success: bool) -> Result<(), String> {
-    validate_verus_typed(stdout, success, true)
+    validate_verus_typed(stdout, success, false)
         .map(|_| ())
         .map_err(|e| e.to_string())
 }
@@ -428,6 +437,9 @@ mod tests {
         );
         assert!(validate_lean_axioms("no report", &obligations, &[]).is_err());
         assert!(validate_lean_axioms("'r' malformed", &obligations, &[]).is_err());
+        assert!(validate_lean_axioms("'r' []", &obligations, &[]).is_err());
+        assert!(validate_lean_axioms("'r' [ , ]", &obligations, &[]).is_err());
+        assert!(validate_lean_axioms("'r' does not depend on any axioms", &[], &[]).is_err());
     }
 
     #[test]
@@ -468,7 +480,20 @@ mod tests {
             validate_verus_typed("ok", false, true),
             Err(VerusValidationError::ProcessFailed)
         );
+        assert_eq!(
+            validate_verus_typed(
+                "verification results:: 2 verified, 0 errors\nverification results:: 0 verified, 1 error",
+                false,
+                false
+            ),
+            Err(VerusValidationError::ErrorsReported(1))
+        );
         assert!(validate_verus("verification results:: 1 verified, 0 errors", true).is_ok());
+        assert!(validate_verus(
+            "verification results:: 1 verified, 0 errors (partial verification with `--verify-*`)",
+            true
+        )
+        .is_err());
         assert!(validate_verus("ok", false).is_err());
     }
 

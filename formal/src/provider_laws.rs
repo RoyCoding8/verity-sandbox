@@ -213,7 +213,7 @@ pub fn prove_provider_loopback_host_laws() {
     assert!(validate_provider_url_bytes(b"http://[::1]", false).is_ok());
 }
 
-/// Provider ID laws (len <= 8) and external open URL injection/scheme/credentials laws (len <= 10).
+/// Provider ID laws (len <= 8) and external open URL injection/scheme/credentials laws (len <= 15).
 #[kani::proof]
 #[kani::unwind(18)]
 pub fn prove_provider_id_and_external_open_url_laws() {
@@ -257,10 +257,11 @@ pub fn prove_provider_id_and_external_open_url_laws() {
         "provider_id_char_reject_reachable"
     );
 
-    // 2. Symbolic external open URL validation for all byte slices of length <= 10.
-    let url_buf: [u8; 10] = kani::any();
+    // 2. Symbolic external open URL validation for all byte slices of length <= 15
+    // (wide enough for loopback `http://[::1]` of length 12 to be reachable).
+    let url_buf: [u8; 15] = kani::any();
     let url_len: usize = kani::any();
-    kani::assume(url_len <= 10);
+    kani::assume(url_len <= 15);
     let url_slice = &url_buf[..url_len];
 
     let open_res = validate_external_open_url_bytes(url_slice);
@@ -304,8 +305,10 @@ pub fn prove_provider_id_and_external_open_url_laws() {
         assert!(open_res.is_err());
     }
     if open_res.is_ok() {
-        assert!(url_len >= 9);
-        assert!(is_https);
+        assert!(
+            (is_https && url_len >= 9)
+                || (is_http && url_len >= 12 && url_slice[7..].starts_with(b"[::1]"))
+        );
     }
 
     // Concrete query/fragment acceptance on https:// and loopback http://, and remote http:// rejection.
@@ -316,7 +319,14 @@ pub fn prove_provider_id_and_external_open_url_laws() {
         Err(ProviderError::HttpsRequired)
     );
 
-    kani::cover!(open_res.is_ok(), "open_url_https_accept_reachable");
+    kani::cover!(
+        open_res.is_ok() && is_https,
+        "open_url_https_accept_reachable"
+    );
+    kani::cover!(
+        open_res.is_ok() && is_http,
+        "open_url_http_loopback_accept_reachable"
+    );
     kani::cover!(
         open_res == Err(ProviderError::EmbeddedCredentials),
         "open_url_creds_reject_reachable"

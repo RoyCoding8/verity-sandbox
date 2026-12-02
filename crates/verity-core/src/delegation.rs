@@ -375,6 +375,9 @@ mod schema {
                     nonempty(&contract.identity, "contract.identity")?;
                     ids(contract.checks.iter().map(|c| c.id.as_str()))?;
                     for check in &contract.checks {
+                        // FormalAdapter::Tlaps is intentionally accepted here so runtime
+                        // delegation tests and run_formal surface it as Unavailable rather than
+                        // failing request validation up front.
                         project_targets(&check.project_dir, &check.targets)?;
                         ids(check.obligations.iter().map(|o| o.name.as_str()))?;
                         if check.artifacts.is_empty() {
@@ -444,6 +447,9 @@ mod schema {
 
     fn qualified_identifier(value: &str) -> bool {
         !value.is_empty()
+            && value
+                .bytes()
+                .any(|b| b.is_ascii_alphanumeric() || b == b'_')
             && value.bytes().all(|b| {
                 b.is_ascii_alphanumeric() || b == b'_' || b == b':' || b == b'.' || b == b'\''
             })
@@ -558,7 +564,7 @@ mod schema {
             "targets":{"type":"array","minItems":1,"uniqueItems":true,"items":text},"protected_paths":strings}});
         let formal = json!({"type":"object","additionalProperties":false,
             "required":["id","adapter","project_dir","targets","obligations","artifacts","scope","assumptions","bounds","allowed_axioms"],
-            "properties":{"id":text,"adapter":{"enum":["kani","lean","verus","tlc","tlaps"]},"project_dir":text,"targets":{"type":"array","minItems":1,"items":text},
+            "properties":{"id":text,"adapter":{"enum":["kani","lean","verus","tlc","tlaps"]},"project_dir":text,"targets":{"type":"array","minItems":1,"uniqueItems":true,"items":text},
             "obligations":{"type":"array","minItems":1,"items":{"type":"object","additionalProperties":false,"required":["name","statement"],"properties":{"name":text,"statement":text}}},
             "artifacts":{"type":"array","minItems":1,"items":{"type":"object","additionalProperties":false,"required":["path","content"],"properties":{"path":text,"content":text}}},
             "scope":{"enum":["code","model","correspondence"]},"assumptions":strings,"bounds":strings,"allowed_axioms":strings}});
@@ -682,6 +688,22 @@ mod tests {
             },
         };
         assert_eq!(dup_tested_target.validate(), Err("duplicate target".into()));
+
+        for bad_name in ["::.", "...", "'''", ":"] {
+            let mut req = formal_request(vec!["foo"], vec!["foo"]);
+            if let DelegationMode::Formal {
+                ref mut contract, ..
+            } = req.mode
+            {
+                contract.checks[0].obligations[0].name = bad_name.into();
+            }
+            assert_eq!(req.validate(), Err("invalid obligation name".into()));
+        }
+
+        let schema = request_schema();
+        let formal_targets = &schema["properties"]["mode"]["oneOf"][2]["properties"]["contract"]
+            ["properties"]["checks"]["items"]["properties"]["targets"];
+        assert_eq!(formal_targets["uniqueItems"], serde_json::json!(true));
     }
 
     #[test]

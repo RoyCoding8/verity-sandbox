@@ -567,6 +567,7 @@ fn kani_assumption_lines(tokens: &[(&str, usize)]) -> (BTreeSet<usize>, BTreeSet
 pub fn hygiene_lint_rust(rel_path: &str, source: &str) -> HygieneReport {
     let mut violations = Vec::new();
     let stripped = strip_rust_source(source, true);
+    let uncommented = strip_rust_source(source, false);
     let tokens = rust_tokens_from_stripped(&stripped);
     let namespaces = kani_namespaces(&tokens);
     let (assumption_lines, assumption_imports) = kani_assumption_lines(&tokens);
@@ -595,7 +596,7 @@ pub fn hygiene_lint_rust(rel_path: &str, source: &str) -> HygieneReport {
     };
     let stub_lines = attribute_lines("stub");
     let panic_lines = attribute_lines("should_panic");
-    for (idx, code) in stripped.lines().enumerate() {
+    for (idx, code) in uncommented.lines().enumerate() {
         let line_no = idx + 1;
         if assumption_imports.contains(&line_no) {
             violations.push(HygieneViolation {
@@ -962,6 +963,9 @@ pub fn tla_code(source: &str) -> String {
             }
             i += 1;
         } else if string && b == b'\\' {
+            if next == Some(b'\n') {
+                code.push('\n');
+            }
             i = (i + 2).min(len);
         } else if b == b'"' {
             string = !string;
@@ -970,6 +974,9 @@ pub fn tla_code(source: &str) -> String {
         } else if !string {
             i = push_char_at(source, i, &mut code);
         } else {
+            if b == b'\n' {
+                code.push('\n');
+            }
             i += 1;
         }
     }
@@ -1017,6 +1024,18 @@ mod tests {
             .violations
             .iter()
             .any(|v| v.rule == "unreviewed-kani-assume"));
+
+        let flags = "#[kani::flags(\"--no-unwinding-assertions\")]\nfn h() {}\n";
+        let report = hygiene_lint_rust("proof.rs", flags);
+        assert!(report
+            .violations
+            .iter()
+            .any(|v| v.rule == "require-unwinding-assertions" && v.line == 1));
+        assert!(hygiene_lint_rust(
+            "proof.rs",
+            "// #[kani::flags(\"--no-unwinding-assertions\")]\n/* no-unwinding-assertions */\n"
+        )
+        .is_clean());
     }
 
     #[test]
@@ -1061,6 +1080,11 @@ mod tests {
         let clean =
             "---- MODULE M ----\n\\* ASSUME AXIOM\n(* ASSUMPTION *)\nS == \"AXIOM\"\n====\n";
         assert!(hygiene_lint_tlc("M.tla", clean).is_clean());
+
+        let multiline = "---- MODULE M ----\nS == \"line2\nline3\\\nline4\"\nASSUME TRUE\n====\n";
+        let report = hygiene_lint_tlc("M.tla", multiline);
+        assert_eq!(report.violations.len(), 1);
+        assert_eq!(report.violations[0].line, 5);
     }
 
     #[test]
