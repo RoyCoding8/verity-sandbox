@@ -183,17 +183,44 @@ jobs:
           test "$status" -ne 0
           grep -F 'Error: Temporal properties were violated.' "$RUNNER_TEMP/tlc-dialog-no-fairness.log"
 
+      - name: Check delegation coordination and idempotent cleanup
+        working-directory: formal/tla/delegation
+        run: |
+          java -XX:+UseParallelGC -jar "$RUNNER_TEMP/tla2tools.jar" \
+            -metadir "$RUNNER_TEMP/tlc-delegation" -workers 1 -config Delegation.cfg Delegation.tla
+          bash ../check-witnesses.sh "$RUNNER_TEMP/tla2tools.jar" Delegation Delegation NotIdempotentCleanupAfterCrash
+
   kani:
     name: Kani proofs (formal/)
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Select Kani verification
+        id: affected
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          paths="crates/verity-core/ crates/verity-runtime/ formal/ .github/workflows/formal.yml Cargo.toml Cargo.lock"
+          if [ "$EVENT_NAME" = pull_request ] && [ -n "$BASE_SHA" ] &&             git diff --quiet "$BASE_SHA...HEAD" -- $paths; then
+            echo 'run=false' >> "$GITHUB_OUTPUT"
+          elif [ "$EVENT_NAME" = push ] && [ -n "$BEFORE_SHA" ] && [ "$BEFORE_SHA" != "0000000000000000000000000000000000000000" ] &&             git cat-file -e "$BEFORE_SHA^{commit}" 2>/dev/null &&             git diff --quiet "$BEFORE_SHA..HEAD" -- $paths; then
+            echo 'run=false' >> "$GITHUB_OUTPUT"
+          else
+            echo 'run=true' >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Install Rust toolchain
+        if: steps.affected.outputs.run == 'true'
         uses: dtolnay/rust-toolchain@stable
 
       - name: Cache Cargo and Kani
+        if: steps.affected.outputs.run == 'true'
         uses: actions/cache@v6
         with:
           path: |
@@ -204,6 +231,7 @@ jobs:
           key: kani-0.68.0-${{ runner.os }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'crates/verity-core/Cargo.toml', 'crates/verity-runtime/Cargo.toml', 'formal/Cargo.toml') }}
 
       - name: Install Kani 0.68.0
+        if: steps.affected.outputs.run == 'true'
         run: |
           if ! command -v cargo-kani >/dev/null 2>&1; then
             cargo install --locked kani-verifier --version 0.68.0
@@ -218,9 +246,11 @@ jobs:
           fi
 
       - name: Run Kani proofs on verity-formal
+        if: steps.affected.outputs.run == 'true'
         run: cargo kani -p verity-formal
 
       - name: Qualify standalone and Cargo Kani delegation checks
+        if: steps.affected.outputs.run == 'true'
         run: |
           checkers="$RUNNER_TEMP/verity-checkers"
           mkdir -p "$checkers"
@@ -254,9 +284,15 @@ jobs:
         env:
           EVENT_NAME: ${{ github.event_name }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          BEFORE_SHA: ${{ github.event.before }}
         run: |
+          paths="crates/ formal/ .github/workflows/formal.yml Cargo.toml Cargo.lock"
           if [ "$EVENT_NAME" = pull_request ] && [ -n "$BASE_SHA" ] && \
-            git diff --quiet "$BASE_SHA...HEAD" -- crates/ formal/ .github/workflows/ Cargo.toml Cargo.lock; then
+            git diff --quiet "$BASE_SHA...HEAD" -- $paths; then
+            echo 'run=false' >> "$GITHUB_OUTPUT"
+          elif [ "$EVENT_NAME" = push ] && [ -n "$BEFORE_SHA" ] && [ "$BEFORE_SHA" != "0000000000000000000000000000000000000000" ] && \
+            git cat-file -e "$BEFORE_SHA^{commit}" 2>/dev/null && \
+            git diff --quiet "$BEFORE_SHA..HEAD" -- $paths; then
             echo 'run=false' >> "$GITHUB_OUTPUT"
           else
             echo 'run=true' >> "$GITHUB_OUTPUT"
@@ -289,14 +325,38 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Select Lean verification
+        id: affected
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          paths="crates/verity-core/ crates/verity-runtime/ .github/workflows/formal.yml Cargo.toml Cargo.lock"
+          if [ "$EVENT_NAME" = pull_request ] && [ -n "$BASE_SHA" ] && \
+            git diff --quiet "$BASE_SHA...HEAD" -- $paths; then
+            echo 'run=false' >> "$GITHUB_OUTPUT"
+          elif [ "$EVENT_NAME" = push ] && [ -n "$BEFORE_SHA" ] && [ "$BEFORE_SHA" != "0000000000000000000000000000000000000000" ] && \
+            git cat-file -e "$BEFORE_SHA^{commit}" 2>/dev/null && \
+            git diff --quiet "$BEFORE_SHA..HEAD" -- $paths; then
+            echo 'run=false' >> "$GITHUB_OUTPUT"
+          else
+            echo 'run=true' >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Install Rust toolchain
+        if: steps.affected.outputs.run == 'true'
         uses: dtolnay/rust-toolchain@stable
 
       - name: Install Lean archive support
+        if: steps.affected.outputs.run == 'true'
         run: sudo apt-get update && sudo apt-get install -y zstd
 
       - name: Install Lean 4.35.0
+        if: steps.affected.outputs.run == 'true'
         run: |
           archive="$RUNNER_TEMP/lean.tar.zst"
           curl --fail --location --retry 3 --output "$archive" \
@@ -306,6 +366,7 @@ jobs:
           tar --zstd --extract --file "$archive" --directory "$RUNNER_TEMP/lean" --strip-components=1
 
       - name: Qualify native Lean delegation checks
+        if: steps.affected.outputs.run == 'true'
         run: |
           lean_bin="$RUNNER_TEMP/lean/bin"
           export PATH="$lean_bin:$PATH"
