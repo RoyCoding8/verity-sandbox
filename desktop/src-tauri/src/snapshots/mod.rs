@@ -765,80 +765,120 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn revert_fails_safely_when_ignored_file_blocks_ancestor_or_exact_path() {
-        let env = TestEnv::new("rev-anc-ign", true);
-        env.write("aaa.txt", "before");
-        env.write("shape/visible.txt", "v1");
-        let snap1 = env.capture();
-        env.rm("shape");
-        let _snap2 = env.capture();
-        env.write(".gitignore", "shape\n");
-        env.write("aaa.txt", "after");
-        env.write("shape", "ignored file blocking dir");
-        assert!(env
-            .revert(&snap1)
-            .unwrap_err()
-            .contains("preflight collision"));
-        assert_eq!(env.read("aaa.txt"), "after");
-        assert_eq!(env.read("shape"), "ignored file blocking dir");
-        drop(env);
+    fn revert_refuses_ignored_and_dir_to_file_collisions() {
+        #[derive(Default)]
+        struct Case {
+            prefix: &'static str,
+            initial: &'static [(&'static str, &'static str)],
+            rm_before_snap2: Option<&'static str>,
+            rm_after_snap: Option<&'static str>,
+            after_writes: &'static [(&'static str, &'static str)],
+            after_dir: Option<&'static str>,
+            err: &'static str,
+            expect_files: &'static [(&'static str, &'static str)],
+            expect_dir: Option<&'static str>,
+        }
 
-        let env2 = TestEnv::new("rev-exact-ign", true);
-        env2.write("aaa.txt", "before");
-        env2.write("secret.env", "tracked-v1");
-        let s1 = env2.capture();
-        env2.rm("secret.env");
-        let _s2 = env2.capture();
-        env2.write(".gitignore", "secret.env\n");
-        env2.write("aaa.txt", "after");
-        env2.write("secret.env", "local-secret-do-not-overwrite");
-        assert!(env2
-            .revert(&s1)
-            .unwrap_err()
-            .contains("preflight collision"));
-        assert_eq!(env2.read("aaa.txt"), "after");
-        assert_eq!(env2.read("secret.env"), "local-secret-do-not-overwrite");
-        drop(env2);
+        let cases = [
+            Case {
+                prefix: "rev-anc-ign",
+                initial: &[("shape/visible.txt", "v1")],
+                rm_before_snap2: Some("shape"),
+                after_writes: &[
+                    (".gitignore", "shape\n"),
+                    ("shape", "ignored file blocking dir"),
+                ],
+                err: "preflight collision",
+                expect_files: &[("shape", "ignored file blocking dir")],
+                ..Default::default()
+            },
+            Case {
+                prefix: "rev-exact-ign",
+                initial: &[("secret.env", "tracked-v1")],
+                rm_before_snap2: Some("secret.env"),
+                after_writes: &[
+                    (".gitignore", "secret.env\n"),
+                    ("secret.env", "local-secret-do-not-overwrite"),
+                ],
+                err: "preflight collision",
+                expect_files: &[("secret.env", "local-secret-do-not-overwrite")],
+                ..Default::default()
+            },
+            // Previously indexed file added to .gitignore and edited in place.
+            Case {
+                prefix: "rev-reign",
+                initial: &[("secret.env", "tracked-v1")],
+                after_writes: &[
+                    (".gitignore", "secret.env\n"),
+                    ("secret.env", "local-secret-edited"),
+                ],
+                err: "preflight collision",
+                expect_files: &[("secret.env", "local-secret-edited")],
+                ..Default::default()
+            },
+            Case {
+                prefix: "rev-nested-ign",
+                initial: &[(".gitignore", "*.ignored\n"), ("shape", "original file")],
+                rm_after_snap: Some("shape"),
+                after_writes: &[
+                    ("shape/visible.txt", "current file"),
+                    ("shape/local.ignored", "keep local ignored"),
+                    ("shape/nested/deep.ignored", "keep deep ignored"),
+                ],
+                err: "preflight collision",
+                expect_files: &[
+                    ("shape/visible.txt", "current file"),
+                    ("shape/local.ignored", "keep local ignored"),
+                    ("shape/nested/deep.ignored", "keep deep ignored"),
+                ],
+                expect_dir: Some("shape"),
+                ..Default::default()
+            },
+            Case {
+                prefix: "shape-empty-sub",
+                initial: &[("shape", "original file")],
+                rm_after_snap: Some("shape"),
+                after_writes: &[("shape/visible.txt", "dir file")],
+                after_dir: Some("shape/empty_sub"),
+                err: "empty directory",
+                expect_files: &[("shape/visible.txt", "dir file")],
+                expect_dir: Some("shape/empty_sub"),
+                ..Default::default()
+            },
+        ];
 
-        // Previously indexed file added to .gitignore and edited in place.
-        let env3 = TestEnv::new("rev-reign", true);
-        env3.write("aaa.txt", "before");
-        env3.write("secret.env", "tracked-v1");
-        let s3 = env3.capture();
-        env3.write(".gitignore", "secret.env\n");
-        env3.write("aaa.txt", "after");
-        env3.write("secret.env", "local-secret-edited");
-        assert!(env3
-            .revert(&s3)
-            .unwrap_err()
-            .contains("preflight collision"));
-        assert_eq!(env3.read("aaa.txt"), "after");
-        assert_eq!(env3.read("secret.env"), "local-secret-edited");
-    }
+        for case in cases {
+            let env = TestEnv::new(case.prefix, true);
+            env.write("aaa.txt", "before");
+            for &(path, content) in case.initial {
+                env.write(path, content);
+            }
+            let snap1 = env.capture();
+            if let Some(rm_path) = case.rm_before_snap2 {
+                env.rm(rm_path);
+                let _snap2 = env.capture();
+            }
+            if let Some(rm_path) = case.rm_after_snap {
+                env.rm(rm_path);
+            }
+            env.write("aaa.txt", "after");
+            for &(path, content) in case.after_writes {
+                env.write(path, content);
+            }
+            if let Some(dir) = case.after_dir {
+                fs::create_dir_all(env.path(dir)).unwrap();
+            }
 
-    #[test]
-    fn revert_fails_safely_without_losing_nested_ignored_file_when_reverting_dir_to_file() {
-        let env = TestEnv::new("rev-nested-ign", true);
-        env.write(".gitignore", "*.ignored\n");
-        env.write("aaa.txt", "before");
-        env.write("shape", "original file");
-        let snap1 = env.capture();
-
-        env.write("aaa.txt", "after");
-        env.rm("shape");
-        env.write("shape/visible.txt", "current file");
-        env.write("shape/local.ignored", "keep local ignored");
-        env.write("shape/nested/deep.ignored", "keep deep ignored");
-
-        assert!(env
-            .revert(&snap1)
-            .unwrap_err()
-            .contains("preflight collision"));
-        assert_eq!(env.read("aaa.txt"), "after");
-        assert!(env.path("shape").is_dir());
-        assert_eq!(env.read("shape/visible.txt"), "current file");
-        assert_eq!(env.read("shape/local.ignored"), "keep local ignored");
-        assert_eq!(env.read("shape/nested/deep.ignored"), "keep deep ignored");
+            let err = env.revert(&snap1).unwrap_err();
+            assert!(err.contains(case.err), "{}: {err}", case.prefix);
+            assert_eq!(env.read("aaa.txt"), "after", "{}", case.prefix);
+            for &(path, expected) in case.expect_files {
+                assert_eq!(env.read(path), expected, "{}: {path}", case.prefix);
+            }
+            if let Some(dir) = case.expect_dir {
+                assert!(env.path(dir).is_dir(), "{}: {dir}", case.prefix);
+            }
+        }
     }
 
     #[test]
@@ -861,49 +901,76 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn redo_fails_safely_without_losing_ignored_or_unrelated_files_on_collision() {
-        let env = TestEnv::new("redo-coll", true);
-        env.write(".gitignore", "*.ignored\n");
-        env.write("aaa.txt", "before");
-        env.write("shape/visible.txt", "original dir file");
-        let snap1 = env.capture();
-        env.write("aaa.txt", "after");
-        env.rm("shape");
-        env.write("shape", "current file");
+    fn redo_refuses_ignored_and_unrelated_file_collisions() {
+        struct Case {
+            prefix: &'static str,
+            initial: &'static [(&'static str, &'static str)],
+            rm_before_revert: &'static str,
+            write_before_revert: &'static [(&'static str, &'static str)],
+            write_after_revert: &'static [(&'static str, &'static str)],
+            expect_files: &'static [(&'static str, &'static str)],
+        }
 
-        let outcome = env.revert(&snap1).unwrap();
-        env.write("shape/local.ignored", "keep ignored");
-        env.write("shape/unrelated.txt", "keep unrelated");
+        let cases = [
+            Case {
+                prefix: "redo-coll",
+                initial: &[
+                    (".gitignore", "*.ignored\n"),
+                    ("shape/visible.txt", "original dir file"),
+                ],
+                rm_before_revert: "shape",
+                write_before_revert: &[("shape", "current file")],
+                write_after_revert: &[
+                    ("shape/local.ignored", "keep ignored"),
+                    ("shape/unrelated.txt", "keep unrelated"),
+                ],
+                expect_files: &[
+                    ("shape/visible.txt", "original dir file"),
+                    ("shape/local.ignored", "keep ignored"),
+                    ("shape/unrelated.txt", "keep unrelated"),
+                ],
+            },
+            Case {
+                prefix: "redo-ign-rm",
+                initial: &[("temp.dat", "tracked-v1")],
+                rm_before_revert: "temp.dat",
+                write_before_revert: &[],
+                write_after_revert: &[
+                    (".gitignore", "temp.dat\n"),
+                    ("temp.dat", "local-ignored-keep"),
+                ],
+                expect_files: &[("temp.dat", "local-ignored-keep")],
+            },
+        ];
 
-        assert!(env
-            .redo(&outcome)
-            .unwrap_err()
-            .contains("preflight collision"));
-        assert_eq!(env.read("aaa.txt"), "before");
-        assert_eq!(env.read("shape/visible.txt"), "original dir file");
-        assert_eq!(env.read("shape/local.ignored"), "keep ignored");
-        assert_eq!(env.read("shape/unrelated.txt"), "keep unrelated");
-    }
+        for case in cases {
+            let env = TestEnv::new(case.prefix, true);
+            env.write("aaa.txt", "before");
+            for &(path, content) in case.initial {
+                env.write(path, content);
+            }
+            let snap1 = env.capture();
+            env.write("aaa.txt", "after");
+            env.rm(case.rm_before_revert);
+            for &(path, content) in case.write_before_revert {
+                env.write(path, content);
+            }
+            let outcome = env.revert(&snap1).unwrap();
+            for &(path, content) in case.write_after_revert {
+                env.write(path, content);
+            }
 
-    #[test]
-    fn redo_fails_safely_without_deleting_ignored_file_at_removal_path() {
-        let env = TestEnv::new("redo-ign-rm", true);
-        env.write("aaa.txt", "before");
-        env.write("temp.dat", "tracked-v1");
-        let snap1 = env.capture();
-        env.write("aaa.txt", "after");
-        env.rm("temp.dat");
-
-        let outcome = env.revert(&snap1).unwrap();
-        env.write(".gitignore", "temp.dat\n");
-        env.write("temp.dat", "local-ignored-keep");
-
-        assert!(env
-            .redo(&outcome)
-            .unwrap_err()
-            .contains("preflight collision"));
-        assert_eq!(env.read("aaa.txt"), "before");
-        assert_eq!(env.read("temp.dat"), "local-ignored-keep");
+            let err = env.redo(&outcome).unwrap_err();
+            assert!(
+                err.contains("preflight collision"),
+                "{}: {err}",
+                case.prefix
+            );
+            assert_eq!(env.read("aaa.txt"), "before", "{}", case.prefix);
+            for &(path, expected) in case.expect_files {
+                assert_eq!(env.read(path), expected, "{}: {path}", case.prefix);
+            }
+        }
     }
 
     #[test]
@@ -951,24 +1018,6 @@ pub(crate) mod tests {
             .unwrap()
             .last_redo
             .is_none());
-    }
-
-    #[test]
-    fn revert_refuses_a_directory_to_file_transition_with_an_empty_subdirectory() {
-        let env = TestEnv::new("shape-empty-sub", true);
-        env.write("aaa.txt", "before");
-        env.write("shape", "original file");
-        let snap1 = env.capture();
-
-        env.write("aaa.txt", "after");
-        env.rm("shape");
-        env.write("shape/visible.txt", "dir file");
-        fs::create_dir_all(env.path("shape/empty_sub")).unwrap();
-
-        assert!(env.revert(&snap1).unwrap_err().contains("empty directory"));
-        assert_eq!(env.read("aaa.txt"), "after");
-        assert_eq!(env.read("shape/visible.txt"), "dir file");
-        assert!(env.path("shape/empty_sub").is_dir());
     }
 
     #[test]

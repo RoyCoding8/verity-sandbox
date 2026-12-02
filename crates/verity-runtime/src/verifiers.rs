@@ -3,11 +3,9 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::{env, fs};
-pub use verity_core::hygiene::{hygiene_lint_lean, hygiene_lint_rust};
-pub use verity_core::kani_export::{
-    classify_kani_export_with_crate, discover_kani_proofs, no_checker_evidence,
-    normalize_kani_source_path, parse_kani_export, validate_kani_export_summary_core, KaniExport,
-    KaniProofTarget,
+pub(crate) use verity_core::kani_export::discover_kani_proofs;
+use verity_core::kani_export::{
+    classify_kani_export_with_crate, no_checker_evidence, KaniProofTarget,
 };
 #[cfg(test)]
 use verity_core::RelPath;

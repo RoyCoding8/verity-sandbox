@@ -32,10 +32,6 @@ for await (const line of createInterface({ input: process.stdin })) {
       if (scenario === 'out-of-scope') writeFileSync('src/config.rs', 'fn forbidden_change() {}\n');
       if (scenario === 'trailing-project') writeFileSync('gate/tests/control.mjs', 'export {};\n');
       if (scenario === 'trailing-protected') writeFileSync('gate/support/settings.mjs', 'export {};\n');
-      if (scenario === 'node-helper') writeFileSync('fixtures/node-helper.mjs', 'export const expected = 2;\n');
-      if (scenario === 'python-helper') writeFileSync('suite/fixtures/python_helper.py', 'expected = 2\n');
-      if (scenario === 'cargo-helper') writeFileSync('fixtures/support.inc', 'pub fn expected() -> u8 { 2 }\n');
-      if (scenario === 'cargo-module') writeFileSync('quality/plain.rs', 'pub fn expected() -> u8 { 2 }\n');
       if (scenario === 'cargo-explicit') writeFileSync('quality/verify.rs', '#[test] fn replacement() {}\n');
       git(['add', '--all']);
       git(['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-m', 'candidate']);
