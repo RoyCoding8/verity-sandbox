@@ -1171,7 +1171,7 @@ fn close_transport(
         .and_then(|status| status.code())
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ShutdownState {
     Running,
     Draining,

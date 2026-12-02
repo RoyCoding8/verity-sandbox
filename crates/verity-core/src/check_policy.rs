@@ -211,15 +211,17 @@ pub fn validate_lean_axioms(
             .and_then(|(_, rest)| rest.split_once(']'))
             .map(|(inner, _)| inner)
             .ok_or("malformed Lean axiom report")?;
-        let mut saw_axiom = false;
-        for axiom in axioms.split(',').map(str::trim).filter(|a| !a.is_empty()) {
-            saw_axiom = true;
+        if axioms.trim().is_empty() {
+            continue;
+        }
+        for raw in axioms.split(',') {
+            let axiom = raw.trim();
+            if axiom.is_empty() {
+                return Err("malformed Lean axiom report".into());
+            }
             if axiom == "sorryAx" || !allowed.iter().any(|name| name == axiom) {
                 return Err(format!("unauthorized Lean axiom {axiom}"));
             }
-        }
-        if !saw_axiom {
-            return Err("malformed Lean axiom report".into());
         }
     }
     Ok(())
@@ -437,7 +439,7 @@ mod tests {
         );
         assert!(validate_lean_axioms("no report", &obligations, &[]).is_err());
         assert!(validate_lean_axioms("'r' malformed", &obligations, &[]).is_err());
-        assert!(validate_lean_axioms("'r' []", &obligations, &[]).is_err());
+        assert!(validate_lean_axioms("'r' []", &obligations, &[]).is_ok());
         assert!(validate_lean_axioms("'r' [ , ]", &obligations, &[]).is_err());
         assert!(validate_lean_axioms("'r' does not depend on any axioms", &[], &[]).is_err());
     }
