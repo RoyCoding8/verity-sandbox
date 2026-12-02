@@ -40,8 +40,8 @@ use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use tauri::{AppHandle, Emitter, Runtime, State};
-use verity_core::json::JsonValue;
 #[cfg(test)]
+use verity_core::json::parse_json;
 use verity_core::json::JsonValue;
 use workspace_stream::{WorkspaceEmitter, WorkspacePhase, WorkspaceStream};
 

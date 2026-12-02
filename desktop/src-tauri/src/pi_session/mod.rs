@@ -1,3 +1,5 @@
+#[cfg(test)]
+use crate::attachments::PendingAttachment;
 mod protocol;
 pub use protocol::*;
 
