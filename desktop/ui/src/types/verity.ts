@@ -148,6 +148,14 @@ export function formatVerifierLabel(verifier: VerifierKind | null): string {
   }
 }
 
+export function parseVerdictStatus(raw: string): VerdictStatus {
+  const lower = raw.toLowerCase();
+  if (lower === "pass") return "pass";
+  if (lower === "counterexample") return "counterexample";
+  if (lower === "inconclusive") return "inconclusive";
+  return "invalid_report";
+}
+
 export function formatVerdictStatus(status: VerdictStatus): string {
   switch (status) {
     case "pass":

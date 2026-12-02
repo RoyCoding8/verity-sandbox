@@ -1,13 +1,13 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import "./md3-tokens.css";
 import "./components/AppShell.css";
 import {
   isTauriRuntime,
-  tauriApi,
   type ExtensionUiAnswer,
 } from "./api/tauri";
 import { ChatTranscript, STARTER_SUGGESTIONS } from "./components/ChatTranscript";
 import { Composer } from "./components/Composer";
+import { DelegationReview } from "./components/DelegationReview";
 import { ExtensionToastLayer } from "./components/ExtensionToastLayer";
 import { ExtensionUiLayer } from "./components/ExtensionUiLayer";
 import { ForkModal } from "./components/ForkModal";
@@ -27,25 +27,9 @@ import { RunLogDrawer } from "./components/RunLogDrawer";
 import { SessionSettingsModal } from "./components/SessionSettingsModal";
 import { Sidebar } from "./components/Sidebar";
 import { SpecReviewDrawer } from "./components/SpecReviewDrawer";
-import { DelegationReview } from "./components/DelegationReview";
-import { appendMissingDelegations, delegationTask } from "./types/delegationTask";
 import { SubagentRail } from "./components/SubagentRail";
+import { useDelegationWorkspace } from "./hooks/useDelegationWorkspace";
 import { usePiWorkspace } from "./state/piStore";
-import type {
-  HandoffView,
-  VerdictStatus,
-  MergeQueueEntry,
-  SpawnSubagentRequest,
-  SubagentTaskItem,
-} from "./types/verity";
-
-function parseVerdictStatus(raw: string): VerdictStatus {
-  const lower = raw.toLowerCase();
-  if (lower === "pass") return "pass";
-  if (lower === "counterexample") return "counterexample";
-  if (lower === "inconclusive") return "inconclusive";
-  return "invalid_report";
-}
 
 export function App() {
   const workspace = usePiWorkspace();
@@ -62,22 +46,6 @@ function ProjectShell({ workspace }: { workspace: ReturnType<typeof usePiWorkspa
   const [pendingComposerInsert, setPendingComposerInsert] = useState<string | null>(
     null
   );
-
-  const [subagents, setSubagents] = useState<SubagentTaskItem[]>([]);
-  const pollInFlightRef = useRef(false);
-  const pollDirtyRef = useRef(false);
-  const cleanupsDuringPollRef = useRef<Set<string>>(new Set());
-  const latestRefreshRef = useRef<(() => Promise<void>) | null>(null);
-  const generationRef = useRef(state.generation);
-  generationRef.current = state.generation;
-  const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
-  const [approvedIds, setApprovedIds] = useState<Record<string, boolean>>({});
-  const [mergeEntries, setMergeEntries] = useState<MergeQueueEntry[]>([]);
-  const [rawLogLines, setRawLogLines] = useState<string[]>([]);
-  const [spawning, setSpawning] = useState(false);
-  const [manualTask, setManualTask] = useState<{ taskId: string; repoPath: string } | null>(null);
-  const [cancellingManual, setCancellingManual] = useState(false);
-  const [shellError, setShellError] = useState<string | null>(null);
   const [dismissedStoreError, setDismissedStoreError] = useState<string | null>(
     null
   );
@@ -94,106 +62,19 @@ function ProjectShell({ workspace }: { workspace: ReturnType<typeof usePiWorkspa
   );
   const activeProjectPath = activeProject?.path ?? null;
 
-  useEffect(() => {
-    if (!desktopRuntime || !activeProjectPath) return;
-    let cancelled = false;
-    Promise.all([
-      tauriApi.listHandoffs(activeProjectPath),
-      tauriApi.listRunLog(activeProjectPath).catch(() => []),
-    ]).then(([handoffs, logs]) => {
-      if (cancelled) return;
-      const mapped: SubagentTaskItem[] = handoffs.map((h) => ({
-        taskId: h.task_id,
-        goal: `Write task ${h.task_id}`,
-        mode: "formal",
-        status: "awaiting_spec_review",
-        verifier: h.verifier === "lean" ? "lean" : "kani",
-        worktreePath: null,
-        writeScope: [...h.changed_paths],
-        budget: null,
-        handoff: {
-          ...h,
-          verifier: h.verifier === "lean" ? "lean" : "kani",
-          changed_paths: [...h.changed_paths],
-          hygiene_violations: [...h.hygiene_violations],
-          verdict: { ...h.verdict, status: parseVerdictStatus(h.verdict.status) },
-        },
-      }));
-      setSubagents(previous => appendMissingDelegations(previous, mapped));
-      setSelectedTaskId(previous => previous ?? mapped[0]?.taskId ?? null);
-      setRawLogLines(previous => [...new Set([...previous, ...logs])]);
-    }).catch(error => { if (!cancelled) setShellError(`Cannot load delegation review: ${String(error)}`); });
-    return () => {
-      cancelled = true;
-    };
-  }, [desktopRuntime, activeProjectPath]);
+  const handleOpenMergeQueueOnApprove = useCallback(() => {
+    setMergeQueueOpen(true);
+  }, []);
 
-  const watchingDelegations = spawning || state.isStreaming || subagents.some(task => task.status === "running");
-  useEffect(() => {
-    if (!desktopRuntime || !activeProjectPath) return;
-    let cancelled = false;
-    async function refresh() {
-      if (cancelled || !activeProjectPath) return;
-      if (pollInFlightRef.current) {
-        pollDirtyRef.current = true;
-        return;
-      }
-      pollInFlightRef.current = true;
-      pollDirtyRef.current = false;
-      const confirmedCleanups = new Set<string>();
-      cleanupsDuringPollRef.current = confirmedCleanups;
-      try {
-        const results = await tauriApi.listDelegationResults(activeProjectPath);
-        if (cancelled) return;
-        setSubagents(previous => {
-          const current = results.map(result => {
-            const old = previous.find(task => task.taskId === result.task_id);
-            if (old && confirmedCleanups.has(result.task_id)) return old;
-            if (old?.result && old.result.lifecycle !== "running" && result.lifecycle === "running") return old;
-            return { ...delegationTask(result), goal: old?.goal ?? result.task_id };
-          });
-          return [...current, ...previous.filter(task => !results.some(result => result.task_id === task.taskId))];
-        });
-        setSelectedTaskId(previous => previous ?? results[0]?.task_id ?? null);
-      } catch (error) {
-        if (!cancelled) setShellError(`Cannot refresh delegation results: ${String(error)}`);
-      } finally {
-        pollInFlightRef.current = false;
-        if (cleanupsDuringPollRef.current === confirmedCleanups) {
-          cleanupsDuringPollRef.current = new Set();
-        }
-        if (pollDirtyRef.current) {
-          pollDirtyRef.current = false;
-          void latestRefreshRef.current?.();
-        }
-      }
-    }
-    latestRefreshRef.current = refresh;
-    void refresh();
-    const timer = watchingDelegations ? window.setInterval(() => void refresh(), 1000) : undefined;
-    const listening = tauriApi.listenPiEvents((event, generation) => {
-      if (generation !== undefined && generation !== generationRef.current) return;
-      if (event.type === "agent_settled" || event.type === "tool_execution_end") void refresh();
-    });
-    return () => {
-      cancelled = true;
-      if (latestRefreshRef.current === refresh) {
-        latestRefreshRef.current = null;
-      }
-      window.clearInterval(timer);
-      void listening.then(unlisten => unlisten()).catch(() => {});
-    };
-  }, [desktopRuntime, activeProjectPath, watchingDelegations]);
-
-  const selectedTask = useMemo(
-    () => subagents.find((t) => t.taskId === selectedTaskId) ?? null,
-    [subagents, selectedTaskId]
-  );
-
-  const pendingHandoffCount = useMemo(
-    () => subagents.filter((t) => t.status === "awaiting_spec_review").length,
-    [subagents]
-  );
+  const delegation = useDelegationWorkspace({
+    desktopRuntime,
+    activeProjectPath,
+    generation: state.generation,
+    isStreaming: state.isStreaming,
+    selectedModel: state.selectedModel,
+    thinkingLevel: state.thinkingLevel,
+    onSpecApproved: handleOpenMergeQueueOnApprove,
+  });
 
   const contextUsagePercent = useMemo(() => {
     const raw = state.sessionStats?.contextUsagePercent;
@@ -234,150 +115,15 @@ function ProjectShell({ workspace }: { workspace: ReturnType<typeof usePiWorkspa
     setRunLogOpen((open) => !open);
   }
 
-  async function handleSpawnSubagent(req: SpawnSubagentRequest) {
-    setSpawning(true);
-    setShellError(null);
-    try {
-      if (!activeProjectPath) throw new Error("Select a project before delegation");
-      if (!desktopRuntime) throw new Error("Native delegation is unavailable in browser preview. No worker or checker ran.");
-      setSelectedTaskId(req.taskId);
-      setManualTask({ taskId: req.taskId, repoPath: activeProjectPath });
-      setCancellingManual(false);
-      const result = await tauriApi.delegate({
-        repo_path: activeProjectPath, task_id: req.taskId, goal: req.goal, mode: req.mode,
-        execution: { provider: state.selectedModel.provider, model: state.selectedModel.modelId,
-          thinking: state.thinkingLevel, timeout_secs: req.timeoutSecs, max_tool_calls: req.maxToolCalls },
-      });
-      const item = delegationTask(result, req);
-      setSubagents(prev => [item, ...prev.filter(t => t.taskId !== item.taskId)]);
-      setSelectedTaskId(item.taskId);
-      setRawLogLines(prev => [JSON.stringify({ task_id: result.task_id, kind: result.lifecycle, detail: result.reason }), ...prev]);
-    } catch (err: unknown) {
-      const message = err instanceof Error ? err.message : String(err);
-      setShellError(`Failed to spawn subagent: ${message}`);
-    } finally {
-      setSpawning(false);
-      setManualTask(null);
-    }
-  }
-
-  async function handleCancelManualTask() {
-    if (!manualTask) return;
-    setCancellingManual(true);
-    try { await tauriApi.cancelDelegation(manualTask.repoPath, manualTask.taskId); }
-    catch (error) { setShellError(`Cannot cancel task: ${String(error)}`); setCancellingManual(false); }
-  }
-
-  function handleApproveSpec(handoff: HandoffView) {
-    setApprovedIds((prev) => ({ ...prev, [handoff.task_id]: true }));
-    setSubagents((prev) =>
-      prev.map((t) =>
-        t.taskId === handoff.task_id ? { ...t, status: "approved_for_merge" } : t
-      )
-    );
-    setMergeEntries((prev) => {
-      if (prev.some((e) => e.taskId === handoff.task_id)) return prev;
-      return [
-        {
-          taskId: handoff.task_id,
-          targetRef: "HEAD",
-          worktreePath: subagents.find(t => t.taskId === handoff.task_id)?.worktreePath ?? "Not recorded in legacy handoff",
-          handoff,
-          approvedDigest: handoff.spec_digest,
-          mergeTree: { kind: "unchecked" },
-          mergeState: "ready",
-        },
-        ...prev,
-      ];
-    });
-    setMergeQueueOpen(true);
-  }
-
-  function handleRejectSpec(handoff: HandoffView, reason?: string) {
-    setSubagents((prev) =>
-      prev.map((t) =>
-        t.taskId === handoff.task_id ? { ...t, status: "rejected" } : t
-      )
-    );
-    setRawLogLines((prev) => [
-      JSON.stringify({
-        task_id: handoff.task_id,
-        kind: "rejected",
-        detail: reason || "Spec rejected by reviewer",
-      }),
-      ...prev,
-    ]);
-  }
-
-  async function handleTriggerMerge(entry: MergeQueueEntry) {
-    const repoPath = activeProjectPath ?? ".";
-    setMergeEntries((prev) =>
-      prev.map((e) =>
-        e.taskId === entry.taskId
-          ? { ...e, mergeState: "merging", errorMessage: undefined }
-          : e
-      )
-    );
-    try {
-      const res = await tauriApi.approveAndMergeHandoff({
-        repoPath,
-        taskId: entry.taskId,
-        targetRef: entry.targetRef,
-        approvedDigest: entry.approvedDigest,
-      });
-      setMergeEntries((prev) =>
-        prev.map((e) =>
-          e.taskId === entry.taskId
-            ? {
-                ...e,
-                mergeState: res.status === "merged" ? "merged" : "conflict",
-                mergedCommit: res.commit ?? undefined,
-                alreadyMerged: res.already_merged,
-                errorMessage: undefined,
-                mergeTree:
-                  res.conflicts.length > 0
-                    ? { kind: "conflict", conflictedPaths: [...res.conflicts] }
-                    : { kind: "clean" },
-              }
-            : e
-        )
-      );
-      if (res.status === "merged") {
-        setSubagents((prev) =>
-          prev.map((t) =>
-            t.taskId === entry.taskId ? { ...t, status: "merged" } : t
-          )
-        );
-        setRawLogLines((prev) => [
-          JSON.stringify({
-            task_id: entry.taskId,
-            kind: "merged",
-            detail: res.commit ?? entry.approvedDigest,
-          }),
-          ...prev,
-        ]);
-      }
-    } catch (err: unknown) {
-      const message = err instanceof Error ? err.message : String(err);
-      setMergeEntries((prev) =>
-        prev.map((e) =>
-          e.taskId === entry.taskId
-            ? { ...e, mergeState: "error", errorMessage: message }
-            : e
-        )
-      );
-    }
-  }
-
   const visibleError =
-    shellError ??
+    delegation.shellError ??
     (state.error !== null && state.error !== dismissedStoreError
       ? state.error
       : null);
 
   function handleDismissError() {
-    if (shellError !== null) {
-      setShellError(null);
+    if (delegation.shellError !== null) {
+      delegation.setShellError(null);
     } else if (state.error !== null) {
       setDismissedStoreError(state.error);
     }
@@ -532,7 +278,7 @@ function ProjectShell({ workspace }: { workspace: ReturnType<typeof usePiWorkspa
             <button
               type="button"
               className={
-                mergeEntries.length > 0
+                delegation.mergeEntries.length > 0
                   ? "verity-topbar-pill verity-topbar-pill--highlighted"
                   : "verity-topbar-pill"
               }
@@ -541,9 +287,9 @@ function ProjectShell({ workspace }: { workspace: ReturnType<typeof usePiWorkspa
             >
               <GitMergeIcon size={15} />
               <span className="verity-topbar-btn-label">Merge Queue</span>
-              {mergeEntries.length > 0 && (
+              {delegation.mergeEntries.length > 0 && (
                 <span className="verity-topbar-badge">
-                  {mergeEntries.length}
+                  {delegation.mergeEntries.length}
                 </span>
               )}
             </button>
@@ -580,12 +326,12 @@ function ProjectShell({ workspace }: { workspace: ReturnType<typeof usePiWorkspa
             >
               <ShieldCheckIcon size={15} />
               <span className="verity-topbar-btn-label">Verification</span>
-              {pendingHandoffCount > 0 ? (
+              {delegation.pendingHandoffCount > 0 ? (
                 <span className="verity-topbar-badge">
-                  {pendingHandoffCount}
+                  {delegation.pendingHandoffCount}
                 </span>
               ) : (
-                subagents.length > 0 && (
+                delegation.subagents.length > 0 && (
                   <span className="verity-topbar-dot" aria-hidden="true" />
                 )
               )}
@@ -697,10 +443,10 @@ function ProjectShell({ workspace }: { workspace: ReturnType<typeof usePiWorkspa
         >
           {runLogOpen && (
             <RunLogDrawer
-              rawLines={rawLogLines}
+              rawLines={delegation.rawLogLines}
               open={runLogOpen}
               onSelectTask={(taskId) => {
-                setSelectedTaskId(taskId);
+                delegation.setSelectedTaskId(taskId);
                 setVerityPanelOpen(true);
               }}
               onClose={() => setRunLogOpen(false)}
@@ -709,43 +455,48 @@ function ProjectShell({ workspace }: { workspace: ReturnType<typeof usePiWorkspa
           {verityPanelOpen && (
             <>
               <SubagentRail
-                tasks={subagents}
-                selectedTaskId={selectedTaskId}
-                onSelectTask={setSelectedTaskId}
-                onSpawnSubagent={handleSpawnSubagent}
-                spawning={spawning}
+                tasks={delegation.subagents}
+                selectedTaskId={delegation.selectedTaskId}
+                onSelectTask={delegation.setSelectedTaskId}
+                onSpawnSubagent={delegation.handleSpawnSubagent}
+                spawning={delegation.spawning}
               />
-              {manualTask?.repoPath === activeProjectPath && !subagents.some(task => task.taskId === manualTask.taskId) && (
+              {delegation.manualTask?.repoPath === activeProjectPath &&
+                !delegation.subagents.some((task) => task.taskId === delegation.manualTask?.taskId) && (
                 <section className="vr-panel" aria-label="Active delegation">
-                  <p>Task {manualTask.taskId}. Waiting for the runtime to publish its worktree and initial result.</p>
-                  <button type="button" className="vr-btn" disabled={cancellingManual} onClick={() => void handleCancelManualTask()}>
-                    {cancellingManual ? "Cancellation requested" : "Cancel task"}
+                  <p>Task {delegation.manualTask.taskId}. Waiting for the runtime to publish its worktree and initial result.</p>
+                  <button
+                    type="button"
+                    className="vr-btn"
+                    disabled={delegation.cancellingManual}
+                    onClick={() => void delegation.handleCancelManualTask()}
+                  >
+                    {delegation.cancellingManual ? "Cancellation requested" : "Cancel task"}
                   </button>
                 </section>
               )}
-              {selectedTask?.result && (
-                <DelegationReview key={selectedTask.taskId} result={selectedTask.result}
-                  onCancel={async () => {
-                    if (!activeProjectPath) throw new Error("Select a project before cancellation");
-                    await tauriApi.cancelDelegation(activeProjectPath, selectedTask.taskId);
-                  }}
-                  onCleanup={async expectedCandidate => {
-                    if (!activeProjectPath) throw new Error("Select a project before cleanup");
-                    const cleaned = await tauriApi.cleanupDelegation(activeProjectPath, selectedTask.taskId, expectedCandidate);
-                    cleanupsDuringPollRef.current.add(cleaned.task_id);
-                    setSubagents(prev => prev.map(task => task.taskId === cleaned.task_id && task.result
-                      ? { ...task, result: cleaned } : task));
-                  }}
+              {delegation.selectedTask?.result && (
+                <DelegationReview
+                  key={delegation.selectedTask.taskId}
+                  result={delegation.selectedTask.result}
+                  onCancel={() => delegation.handleCancelTask(delegation.selectedTask!.taskId)}
+                  onCleanup={(expectedCandidate) =>
+                    delegation.handleCleanupTask(delegation.selectedTask!.taskId, expectedCandidate)
+                  }
                 />
               )}
-              {!selectedTask?.result && <SpecReviewDrawer
-                handoff={selectedTask?.handoff ?? null}
-                approved={
-                  selectedTask ? Boolean(approvedIds[selectedTask.taskId]) : false
-                }
-                onApprove={handleApproveSpec}
-                onReject={handleRejectSpec}
-              />}
+              {!delegation.selectedTask?.result && (
+                <SpecReviewDrawer
+                  handoff={delegation.selectedTask?.handoff ?? null}
+                  approved={
+                    delegation.selectedTask
+                      ? Boolean(delegation.approvedIds[delegation.selectedTask.taskId])
+                      : false
+                  }
+                  onApprove={delegation.handleApproveSpec}
+                  onReject={delegation.handleRejectSpec}
+                />
+              )}
             </>
           )}
         </aside>
@@ -791,10 +542,10 @@ function ProjectShell({ workspace }: { workspace: ReturnType<typeof usePiWorkspa
       />
       <MergeQueueModal
         open={mergeQueueOpen}
-        entries={mergeEntries}
-        onTriggerMerge={handleTriggerMerge}
+        entries={delegation.mergeEntries}
+        onTriggerMerge={delegation.handleTriggerMerge}
         onInspectSpec={(id) => {
-          setSelectedTaskId(id);
+          delegation.setSelectedTaskId(id);
           setMergeQueueOpen(false);
           setVerityPanelOpen(true);
         }}
