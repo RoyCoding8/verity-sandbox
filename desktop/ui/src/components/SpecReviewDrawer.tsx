@@ -151,10 +151,17 @@ export function SpecReviewDrawer({
       : [];
   const hasDiffText = diffLines.length > 0;
 
-  function handleCopyDigest() {
-    if (typeof navigator !== "undefined" && navigator.clipboard) {
-      void navigator.clipboard.writeText(specDigest);
-      setCopiedDigest(true);
+  async function handleCopyDigest(): Promise<void> {
+    if (typeof navigator === "undefined" || !navigator.clipboard?.writeText) {
+      return;
+    }
+    try {
+      await navigator.clipboard.writeText(specDigest);
+    } catch {
+      return;
+    }
+    setCopiedDigest(true);
+    if (typeof window !== "undefined") {
       if (copyTimerRef.current !== null) {
         window.clearTimeout(copyTimerRef.current);
       }
@@ -212,7 +219,7 @@ export function SpecReviewDrawer({
 
         <button
           type="button"
-          onClick={handleCopyDigest}
+          onClick={() => void handleCopyDigest()}
           title={`Copy canonical SpecDigest: ${handoff.spec_digest}`}
           className="vr-digest-btn"
         >

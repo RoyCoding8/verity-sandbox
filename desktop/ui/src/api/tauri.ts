@@ -808,10 +808,10 @@ const noop = () => undefined;
 export const tauriApi = {
   isDesktop: isTauriRuntime,
 
-  async listenPiEvents(handler: (event: PiUiEvent) => void): Promise<UnlistenFn> {
-    if (!isTauriRuntime()) return previewRuntime.subscribe(handler);
+  async listenPiEvents(handler: (event: PiUiEvent, generation?: string) => void): Promise<UnlistenFn> {
+    if (!isTauriRuntime()) return previewRuntime.subscribe((event) => handler(event, undefined));
     return tauriApi.listenWorkspaceEvents((event) => {
-      if (event.kind === "pi") handler(event.payload);
+      if (event.kind === "pi") handler(event.payload, event.generation);
     });
   },
 
@@ -946,6 +946,9 @@ export const tauriApi = {
 
   piRedoRevert: (expectedGeneration = "0"): Promise<RedoRevertResult> =>
     ipc("pi_redo_revert", { expectedGeneration }, () => previewRuntime.redoRevert()),
+
+  piDiscardInterruptedRestore: (projectDir: string, expectedGeneration = "0"): Promise<boolean> =>
+    ipc("pi_discard_interrupted_restore", { expectedGeneration, projectDir }, () => false),
 
   openExternalUrl: (url: string): Promise<void> =>
     ipc("pi_open_external_url", { url }, () => {

@@ -31,6 +31,7 @@ type TranscriptMessage = PiChatMessage & {
 type ExternalLinkError = (message: string, tone: "error") => void;
 
 export interface ChatTranscriptProps {
+  readonly sessionId?: string;
   readonly messages: readonly TranscriptMessage[];
   readonly isStreaming: boolean;
   readonly liveTools: readonly PiToolCallState[];
@@ -1170,6 +1171,7 @@ function ThinkingPanel({
 // ============================================================
 
 export function ChatTranscript({
+  sessionId,
   messages,
   isStreaming,
   liveTools,
@@ -1269,6 +1271,11 @@ export function ChatTranscript({
     }
     return liveTools.filter((tool) => !renderedToolIds.has(tool.id));
   }, [messages, liveTools]);
+
+  useEffect(() => {
+    isPinnedToBottomRef.current = true;
+    bottomRef.current?.scrollIntoView({ behavior: "auto", block: "end" });
+  }, [sessionId]);
 
   useEffect(() => {
     const el = scrollContainerRef.current;
