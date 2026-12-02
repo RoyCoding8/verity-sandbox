@@ -183,6 +183,13 @@ jobs:
           test "$status" -ne 0
           grep -F 'Error: Temporal properties were violated.' "$RUNNER_TEMP/tlc-dialog-no-fairness.log"
 
+      - name: Check delegation coordination and idempotent cleanup
+        working-directory: formal/tla/delegation
+        run: |
+          java -XX:+UseParallelGC -jar "$RUNNER_TEMP/tla2tools.jar" \
+            -metadir "$RUNNER_TEMP/tlc-delegation" -workers 1 -config Delegation.cfg Delegation.tla
+          bash ../check-witnesses.sh "$RUNNER_TEMP/tla2tools.jar" Delegation Delegation NotIdempotentCleanupAfterCrash
+
   kani:
     name: Kani proofs (formal/)
     runs-on: ubuntu-latest
