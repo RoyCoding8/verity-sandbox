@@ -168,9 +168,8 @@ pub fn prove_attachment_meta_and_restore_entry_laws() {
     let expected_mime_ok = mime_bytes != b"image/svg+xml";
     let size_ok = size_bytes > 0 && size_bytes <= MAX_IMAGE_BYTES;
     let b64_ok = if size_ok {
-        let min_b64 = (size_bytes * 4).div_ceil(3);
-        let max_b64 = size_bytes.div_ceil(3) * 4;
-        base64_len >= min_b64 && base64_len <= max_b64 && max_b64 <= MAX_BASE64_IMAGE_BYTES
+        let expected_b64 = size_bytes.div_ceil(3) * 4;
+        base64_len == expected_b64 && expected_b64 <= MAX_BASE64_IMAGE_BYTES
     } else {
         false
     };

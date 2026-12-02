@@ -102,9 +102,8 @@ pub fn validate_pending_attachment_meta_bytes(
     if size_bytes > MAX_IMAGE_BYTES {
         return Err(AttachmentError::TooLarge);
     }
-    let min_base64_len = (size_bytes * 4).div_ceil(3);
-    let max_base64_len = size_bytes.div_ceil(3) * 4;
-    if base64_len < min_base64_len || base64_len > max_base64_len {
+    let expected_base64_len = size_bytes.div_ceil(3) * 4;
+    if base64_len != expected_base64_len {
         return Err(AttachmentError::InvalidBase64Length);
     }
     Ok(mime)
@@ -229,6 +228,10 @@ mod tests {
         );
         assert_eq!(
             validate_pending_attachment_meta("a.png", "image/png", 1, 2),
+            Err(AttachmentError::InvalidBase64Length)
+        );
+        assert_eq!(
+            validate_pending_attachment_meta("a.png", "image/png", 1, 4),
             Ok(ImageMimeType::Png)
         );
         assert_eq!(

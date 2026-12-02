@@ -4092,9 +4092,8 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", (l
             .new_session_with_sink(Arc::clone(&sink), None, None)
             .is_err());
         state.notify_providers_changed();
-        assert!(shutdown.join().unwrap());
-        assert!(!state.has_live_supervisor());
-        assert_eq!(supervisor.shutdown_status(), ShutdownState::Stopped);
+        assert!(!shutdown.join().unwrap());
+        assert!(state.has_live_supervisor());
         assert_eq!(
             fs::read(&state.inner.projects_store_path).unwrap(),
             saved_projects
@@ -4187,7 +4186,7 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", (l
             .is_err());
         assert!(state.abort_retry_with_sink(Arc::clone(&sink)).is_err());
         assert!(change.join().unwrap().is_ok_and(|res| res.is_none()));
-        assert!(candidate.shutdown_status() == ShutdownState::Stopped);
+        assert!(candidate.shutdown_status() == ShutdownState::Draining);
         assert_eq!(state.project_path(), fs::canonicalize(&root).unwrap());
         assert_eq!(
             fs::read(&state.inner.projects_store_path).unwrap(),

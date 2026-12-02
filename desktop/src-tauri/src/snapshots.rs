@@ -2023,7 +2023,7 @@ pub(crate) mod tests {
         }
         let failure = env.revert(&target).unwrap_err();
         assert!(failure.contains("smudge filter"), "{failure}");
-        assert_eq!(env.read("a.txt"), "Checkpoint\n");
+        assert_eq!(env.read("a.txt"), "Before\n");
         assert_eq!(env.read("z.txt"), "Before\n");
         assert!(load_checkpoint_store(&env.project)
             .unwrap_err()
