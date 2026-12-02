@@ -1,0 +1,203 @@
+mod locks;
+mod run;
+mod storage;
+
+use crate::git::GitError;
+use std::collections::BTreeMap;
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+use verity_core::TaskId;
+
+pub use run::delegate_with_options;
+pub use storage::{cancel, cleanup, list_results, load_result, try_load_result};
+
+#[derive(Clone, Default)]
+pub struct DelegateOptions {
+    pub pi_program: Option<String>,
+    pub pi_args: Vec<String>,
+    pub providers_json: Option<String>,
+    pub provider_keys: BTreeMap<String, String>,
+    pub cancelled: Arc<AtomicBool>,
+}
+
+impl DelegateOptions {
+    pub fn from_environment() -> Self {
+        Self {
+            pi_program: std::env::var("VERITY_PI_BIN").ok(),
+            providers_json: std::env::var("VERITY_DESKTOP_PROVIDERS").ok(),
+            provider_keys: std::env::vars()
+                .filter(|(name, _)| {
+                    name.starts_with("VERITY_DESKTOP_KEY_") || name.ends_with("_API_KEY")
+                })
+                .collect(),
+            ..Self::default()
+        }
+    }
+}
+
+pub(super) fn io(error: std::io::Error) -> String {
+    error.to_string()
+}
+pub(super) fn ge(error: GitError) -> String {
+    error.to_string()
+}
+
+pub(super) fn candidate_ref_for(task: &TaskId) -> String {
+    format!("refs/verity/candidates/{}", task.as_str())
+}
+
+pub fn candidate_ref(task_id: &str) -> Result<String, String> {
+    let task = TaskId::parse(task_id).map_err(|e| e.to_string())?;
+    Ok(candidate_ref_for(&task))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::storage::{atomic_write, repository, reserve_task_directory, storage, task_dir};
+    use super::*;
+    use crate::git;
+    use std::fs;
+    use verity_core::delegation::*;
+
+    #[test]
+    fn list_results_skips_corrupt_and_non_task_id_entries() {
+        let root =
+            std::env::temp_dir().join(format!("verity-list-results-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let init = git::run_git(&root, &["init"]).unwrap();
+        assert!(init.status.success());
+
+        let store = storage(&root).unwrap();
+        fs::create_dir_all(&store).unwrap();
+
+        // Valid result entry
+        let valid = DelegationResult {
+            schema_version: SCHEMA_VERSION,
+            task_id: "valid-task".into(),
+            mode: "audit".into(),
+            lifecycle: Lifecycle::Completed,
+            checking: CheckingOutcome::NotChecked,
+            reason: "ok".into(),
+            provider: "openai".into(),
+            model: "gpt-5".into(),
+            thinking: None,
+            worktree_path: None,
+            base_commit: None,
+            candidate_commit: None,
+            checked_commit: None,
+            request_digest: "0".repeat(64),
+            checks: vec![],
+            evidence: vec![],
+            summary: "done".into(),
+            elapsed_ms: 1,
+            tool_calls: 0,
+            claim_limits: vec![],
+            cleaned_up: false,
+        };
+        let valid_dir = store.join("valid-task");
+        fs::create_dir_all(&valid_dir).unwrap();
+        fs::write(valid_dir.join("result.json"), valid.to_json()).unwrap();
+
+        // Corrupt result.json entry
+        let corrupt_dir = store.join("corrupt-task");
+        fs::create_dir_all(&corrupt_dir).unwrap();
+        fs::write(corrupt_dir.join("result.json"), "{not valid json").unwrap();
+
+        // Non-TaskId directory name (spaces / invalid chars)
+        let bad_name_dir = store.join("not a task id!");
+        fs::create_dir_all(&bad_name_dir).unwrap();
+        fs::write(bad_name_dir.join("result.json"), valid.to_json()).unwrap();
+
+        let listed = list_results(&root).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].task_id, "valid-task");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cleanup_is_idempotent_after_partial_crash_and_partial_task_dir_recovers() {
+        let root = std::env::temp_dir().join(format!(
+            "verity-cleanup-recovery-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        assert!(git::run_git(&root, &["init", "-b", "main"])
+            .unwrap()
+            .status
+            .success());
+        fs::write(
+            root.join("a.txt"),
+            "hello
+",
+        )
+        .unwrap();
+        let base = git::commit_worktree_changes(&root, "base").unwrap();
+        let repo = repository(&root).unwrap();
+
+        // 1. Partial task dir (crash before first result.json write) recovers cleanly.
+        let partial_task = TaskId::parse("partial-task").unwrap();
+        let partial_dir = task_dir(&repo, &partial_task).unwrap();
+        fs::create_dir_all(&partial_dir).unwrap();
+        fs::write(
+            partial_dir.join("active"),
+            "locked
+",
+        )
+        .unwrap();
+        fs::write(partial_dir.join("request.json"), "{}").unwrap();
+        let cand_ref = candidate_ref_for(&partial_task);
+        let active = reserve_task_directory(&repo, &partial_dir, &partial_task, &cand_ref).unwrap();
+        // While live controller holds active lock, second reservation is rejected.
+        assert!(reserve_task_directory(&repo, &partial_dir, &partial_task, &cand_ref).is_err());
+        drop(active);
+
+        // 2. Cleanup after prior crash between worktree removal and update-ref -d / result.json.
+        for (task_name, delete_ref_first) in
+            [("crash-before-ref", false), ("crash-after-ref", true)]
+        {
+            let tid = TaskId::parse(task_name).unwrap();
+            let dir = task_dir(&repo, &tid).unwrap();
+            fs::create_dir_all(&dir).unwrap();
+            let cref = candidate_ref_for(&tid);
+            if !delete_ref_first {
+                git::update_ref_cas(&repo, &cref, &base, None).unwrap();
+            }
+            let expected_wt = repo.join(".verity/worktrees").join(tid.as_str());
+            let record = DelegationResult {
+                schema_version: SCHEMA_VERSION,
+                task_id: task_name.into(),
+                mode: "tested".into(),
+                lifecycle: Lifecycle::Running,
+                checking: CheckingOutcome::Failed,
+                reason: "interrupted".into(),
+                provider: "openai".into(),
+                model: "gpt-5".into(),
+                thinking: None,
+                worktree_path: Some(expected_wt.to_string_lossy().into_owned()),
+                base_commit: Some(base.as_str().into()),
+                candidate_commit: Some(base.as_str().into()),
+                checked_commit: None,
+                request_digest: "0".repeat(64),
+                checks: vec![],
+                evidence: vec![],
+                summary: String::new(),
+                elapsed_ms: 0,
+                tool_calls: 0,
+                claim_limits: vec![],
+                cleaned_up: false,
+            };
+            atomic_write(&dir.join("result.json"), &record.to_json()).unwrap();
+            let cleaned = cleanup(&repo, task_name, base.as_str()).unwrap();
+            assert!(cleaned.cleaned_up);
+            assert_eq!(cleaned.lifecycle, Lifecycle::Failed);
+            assert_eq!(git::read_ref(&repo, &cref).unwrap(), None);
+            // Calling cleanup again is idempotent.
+            assert!(cleanup(&repo, task_name, base.as_str()).unwrap().cleaned_up);
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+}
