@@ -32,7 +32,6 @@ use parsers::{
 };
 use std::collections::{HashMap, HashSet};
 use std::env;
-#[cfg(test)]
 use std::fs;
 use std::path::{Path, PathBuf};
 #[cfg(any(test, target_os = "macos", target_os = "linux"))]
@@ -40,7 +39,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use tauri::{AppHandle, Emitter, Runtime, State};
-use verity_core::json::JsonValue;
+use verity_core::json::parse_json;
 #[cfg(test)]
 use verity_core::json::JsonValue;
 use workspace_stream::{WorkspaceEmitter, WorkspacePhase, WorkspaceStream};
