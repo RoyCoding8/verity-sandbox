@@ -130,7 +130,7 @@ fn run_git_with_stdin(
 }
 
 /// Batch-reads blob contents for a set of object IDs via `git cat-file --batch`.
-/// Blobs larger than `MAX_CAT_FILE_BLOB_BYTES` are skipped before reading their bodies.
+/// Fails closed if any requested blob exceeds `MAX_CAT_FILE_BLOB_BYTES`.
 pub(crate) fn cat_file_batch(
     repo_dir: &Path,
     oids: &[&str],
@@ -165,10 +165,13 @@ pub(crate) fn cat_file_batch(
         let Some(size) = parts.next().and_then(|s| s.parse::<usize>().ok()) else {
             continue;
         };
-        if size <= MAX_CAT_FILE_BLOB_BYTES {
-            batch_input.extend_from_slice(oid.as_bytes());
-            batch_input.push(b'\n');
+        if size > MAX_CAT_FILE_BLOB_BYTES {
+            return Err(GitError::InvalidOutput(format!(
+                "baseline candidate blob {oid} exceeds supported 4 MiB limit ({size} bytes)"
+            )));
         }
+        batch_input.extend_from_slice(oid.as_bytes());
+        batch_input.push(b'\n');
     }
     if batch_input.is_empty() {
         return Ok(BTreeMap::new());
@@ -210,9 +213,12 @@ pub(crate) fn cat_file_batch(
         if cursor + size > stdout.len() {
             return Err(GitError::InvalidOutput("truncated cat-file body".into()));
         }
-        if size <= MAX_CAT_FILE_BLOB_BYTES {
-            contents.insert(oid.to_string(), stdout[cursor..cursor + size].to_vec());
+        if size > MAX_CAT_FILE_BLOB_BYTES {
+            return Err(GitError::InvalidOutput(format!(
+                "baseline candidate blob {oid} exceeds supported 4 MiB limit ({size} bytes)"
+            )));
         }
+        contents.insert(oid.to_string(), stdout[cursor..cursor + size].to_vec());
         cursor += size;
         if stdout.get(cursor) == Some(&b'\n') {
             cursor += 1;
@@ -482,10 +488,19 @@ pub(crate) fn integrate_branch(
         return update_ref_cas(repo_dir, branch, merged, Some(expected));
     }
 
-    let local_branch = require_git_ok(repo_dir, &["symbolic-ref", "HEAD"])?;
-    if local_branch.trim_ascii_end() != branch.as_bytes()
-        || read_ref(repo_dir, "HEAD")?.as_ref() != Some(expected)
-    {
+    let local_branch = run_git(repo_dir, &["symbolic-ref", "--quiet", "HEAD"])?;
+    let on_target_branch = match local_branch.status.code() {
+        Some(0) => local_branch.stdout.trim_ascii_end() == branch.as_bytes(),
+        Some(1) => false,
+        code => {
+            return Err(GitError::CommandFailed {
+                args: vec!["symbolic-ref".into(), "--quiet".into(), "HEAD".into()],
+                code,
+                stderr: String::from_utf8_lossy(&local_branch.stderr).into_owned(),
+            });
+        }
+    };
+    if !on_target_branch || read_ref(repo_dir, "HEAD")?.as_ref() != Some(expected) {
         return Err(GitError::InvalidOutput(
             "target is checked out elsewhere or moved; retry from the target checkout".into(),
         ));

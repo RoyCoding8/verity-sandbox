@@ -139,11 +139,12 @@ pub fn freeze_baseline(
         let oids: Vec<&str> = content_candidates.iter().map(|(_, _, oid)| *oid).collect();
         let contents = crate::git::cat_file_batch(repo, &oids).map_err(|e| e.to_string())?;
         for (path, local, oid) in content_candidates {
-            if let Some(bytes) = contents.get(oid) {
-                let text = String::from_utf8_lossy(bytes);
-                if baseline_file(local, &text) {
-                    frozen.insert(path.to_string(), oid.to_string());
-                }
+            let bytes = contents.get(oid).ok_or_else(|| {
+                format!("baseline candidate blob could not be read: {path} ({oid})")
+            })?;
+            let text = String::from_utf8_lossy(bytes);
+            if baseline_file(local, &text) {
+                frozen.insert(path.to_string(), oid.to_string());
             }
         }
     }
@@ -251,7 +252,17 @@ fn extract_rust_deps(file_path: &str, source: &str) -> Vec<String> {
             let after = skip_ws(bytes, end);
             if end > j && bytes.get(after) == Some(&b';') {
                 let ident = &stripped[j..end];
-                for rel in [format!("{ident}.rs"), format!("{ident}/mod.rs")] {
+                let mut candidates = vec![format!("{ident}.rs"), format!("{ident}/mod.rs")];
+                let file_name = file_path.rsplit('/').next().unwrap_or(file_path);
+                if file_name != "mod.rs" {
+                    if let Some(stem) = file_name.strip_suffix(".rs") {
+                        if !stem.is_empty() {
+                            candidates.push(format!("{stem}/{ident}.rs"));
+                            candidates.push(format!("{stem}/{ident}/mod.rs"));
+                        }
+                    }
+                }
+                for rel in candidates {
                     if let Some(p) = resolve_rel_path(file_path, &rel) {
                         out.push(p);
                     }
@@ -265,18 +276,51 @@ fn extract_rust_deps(file_path: &str, source: &str) -> Vec<String> {
     out
 }
 
-fn extract_python_deps(file_path: &str, source: &str) -> Vec<String> {
+fn push_python_module_candidates(out: &mut Vec<String>, project_prefix: &str, rel_mod: &str) {
+    let mut pkg = String::new();
+    for seg in rel_mod.split('/').filter(|s| !s.is_empty()) {
+        if !pkg.is_empty() {
+            pkg.push('/');
+        }
+        pkg.push_str(seg);
+        out.push(format!("{project_prefix}{pkg}/__init__.py"));
+    }
+    if !pkg.is_empty() {
+        out.push(format!("{project_prefix}{pkg}.py"));
+    }
+}
+
+fn extract_python_deps(file_path: &str, project_prefix: &str, source: &str) -> Vec<String> {
     let mut out = Vec::new();
     for line in source.lines() {
         let line = line.split('#').next().unwrap_or("").trim();
+        if let Some(rest) = line.strip_prefix("import ") {
+            for clause in rest.split(',') {
+                if let Some(mod_name) = clause.split_whitespace().next() {
+                    if !mod_name.is_empty()
+                        && mod_name
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.')
+                    {
+                        let rel_mod = mod_name.replace('.', "/");
+                        push_python_module_candidates(&mut out, project_prefix, &rel_mod);
+                        for suffix in [".py", "/__init__.py"] {
+                            if let Some(p) =
+                                resolve_rel_path(file_path, &format!("{rel_mod}{suffix}"))
+                            {
+                                out.push(p);
+                            }
+                        }
+                    }
+                }
+            }
+            continue;
+        }
         let Some(rest) = line.strip_prefix("from ") else {
             continue;
         };
         let rest = rest.trim_start();
         let dots = rest.bytes().take_while(|&b| b == b'.').count();
-        if dots == 0 {
-            continue;
-        }
         let after = &rest[dots..];
         let Some((mod_part, imported)) = after
             .split_once(" import ")
@@ -292,8 +336,34 @@ fn extract_python_deps(file_path: &str, source: &str) -> Vec<String> {
         {
             continue;
         }
-        let up = "../".repeat(dots - 1);
         let rel_mod = mod_part.replace('.', "/");
+        if dots == 0 {
+            if rel_mod.is_empty() {
+                continue;
+            }
+            push_python_module_candidates(&mut out, project_prefix, &rel_mod);
+            for suffix in [".py", "/__init__.py"] {
+                if let Some(p) = resolve_rel_path(file_path, &format!("{rel_mod}{suffix}")) {
+                    out.push(p);
+                }
+            }
+            for item in imported.trim_matches(|c| c == '(' || c == ')').split(',') {
+                if let Some(name) = item.split_whitespace().next() {
+                    if !name.is_empty() && name.bytes().all(is_ident_byte) {
+                        let sub = format!("{rel_mod}/{name}");
+                        push_python_module_candidates(&mut out, project_prefix, &sub);
+                        for suffix in [".py", "/__init__.py"] {
+                            if let Some(p) = resolve_rel_path(file_path, &format!("{sub}{suffix}"))
+                            {
+                                out.push(p);
+                            }
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        let up = "../".repeat(dots - 1);
         if !rel_mod.is_empty() {
             for suffix in [".py", "/__init__.py"] {
                 if let Some(p) = resolve_rel_path(file_path, &format!("{up}{rel_mod}{suffix}")) {
@@ -407,13 +477,18 @@ fn freeze_external_test_deps(
         let oids: Vec<&str> = wave.iter().map(|(_, oid)| *oid).collect();
         let contents = crate::git::cat_file_batch(repo, &oids).map_err(|e| e.to_string())?;
         for (path, oid) in wave {
-            let Some(bytes) = contents.get(oid) else {
-                continue;
-            };
+            let bytes = contents.get(oid).ok_or_else(|| {
+                format!("baseline dependency blob could not be read: {path} ({oid})")
+            })?;
             let source = String::from_utf8_lossy(bytes);
+            let project_prefix = project_prefixes
+                .iter()
+                .find(|prefix| path.starts_with(prefix.as_str()))
+                .map(String::as_str)
+                .unwrap_or("");
             let deps = match Path::new(&path).extension().and_then(|e| e.to_str()) {
                 Some("rs") => extract_rust_deps(&path, &source),
-                Some("py") => extract_python_deps(&path, &source),
+                Some("py") => extract_python_deps(&path, project_prefix, &source),
                 Some("js" | "mjs" | "cjs" | "ts" | "mts") => extract_js_deps(&path, &source),
                 _ => continue,
             };
@@ -1091,7 +1166,7 @@ fn normalize_vitest(value: &Value, targets: &[PathBuf], project: &Path) -> Resul
             }
         }
     }
-    if value["success"].as_bool() != Some(true) {
+    if value["success"].as_bool() != Some(true) && failed == 0 {
         failed += 1;
     }
     Ok(
@@ -1296,13 +1371,17 @@ pub fn run_formal(context: &CheckContext<'_>, check: &FormalCheck, index: usize)
             if let Some(parent) = source_path.parent() {
                 for inc in extract_rust_include_paths(&source) {
                     let candidate = parent.join(&inc);
-                    let Ok(canonical) = candidate.canonicalize() else {
-                        continue;
-                    };
-                    if canonical.starts_with(&checkout_root)
-                        && canonical.is_file()
-                        && !scanned_rust.contains(&canonical)
-                    {
+                    let canonical = candidate.canonicalize().map_err(|e| {
+                        format!(
+                            "formal hygiene {rel_path}: unresolvable include! target '{inc}': {e}"
+                        )
+                    })?;
+                    if !canonical.starts_with(&checkout_root) || !canonical.is_file() {
+                        return Err(format!(
+                            "formal hygiene {rel_path}: include! target '{inc}' escapes checkout or is not a file"
+                        ));
+                    }
+                    if !scanned_rust.contains(&canonical) {
                         let inc_rel = canonical
                             .strip_prefix(&checkout_root)
                             .unwrap_or(&canonical)
@@ -1849,6 +1928,34 @@ mod tests {
             "expected formal hygiene rejection on payload.inc, got: {}",
             result.reason
         );
+
+        // Missing or out-of-tree include! targets must fail closed rather than silently skipping.
+        let outside = directory.join("outside.inc");
+        fs::write(
+            &outside,
+            "let _ = 1;
+",
+        )
+        .unwrap();
+        for (inc_expr, expected_substr) in [
+            ("missing.inc", "unresolvable include!"),
+            ("../../outside.inc", "escapes checkout"),
+        ] {
+            fs::write(
+                repo.join("src/lib.rs"),
+                format!("#[kani::proof]\nfn verify_it() {{\n    include!(\"{inc_expr}\");\n}}\n"),
+            )
+            .unwrap();
+            git_ok(&["add", "src/lib.rs"]);
+            git_ok(&["commit", "-m", inc_expr]);
+            let res = run_formal(&context, &check, 1);
+            assert_eq!(res.outcome, CheckingOutcome::Failed, "{res:?}");
+            assert!(
+                res.reason.contains(expected_substr),
+                "expected '{expected_substr}' for {inc_expr}, got: {}",
+                res.reason
+            );
+        }
         fs::remove_dir_all(directory).unwrap();
     }
 
@@ -1878,6 +1985,42 @@ mod tests {
         assert_eq!(report["executed"], 1);
         assert_eq!(report["failed"], 0);
         assert_eq!(report["skipped"], 0);
+
+        let one_failure = serde_json::json!({
+            "success": false,
+            "testResults": [{
+                "name": canon_target.to_string_lossy(),
+                "assertionResults": [
+                    { "fullName": "fails once", "status": "failed" }
+                ]
+            }]
+        });
+        let report = normalize_vitest(
+            &one_failure,
+            std::slice::from_ref(&canon_target),
+            &canon_project,
+        )
+        .unwrap();
+        assert_eq!(report["executed"], 1);
+        assert_eq!(report["failed"], 1);
+
+        let suite_failure = serde_json::json!({
+            "success": false,
+            "testResults": [{
+                "name": canon_target.to_string_lossy(),
+                "assertionResults": [
+                    { "fullName": "passes", "status": "passed" }
+                ]
+            }]
+        });
+        let report = normalize_vitest(
+            &suite_failure,
+            std::slice::from_ref(&canon_target),
+            &canon_project,
+        )
+        .unwrap();
+        assert_eq!(report["executed"], 1);
+        assert_eq!(report["failed"], 1);
 
         let empty = serde_json::json!({
             "success": true,
@@ -2271,6 +2414,45 @@ mod tests {
         let result = run_test(&context, &check, 0);
         assert_eq!(result.outcome, CheckingOutcome::Failed);
         assert!(result.reason.contains("wall-clock timeout"));
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn baseline_freeze_resolves_rust_stem_submodules_python_local_imports_and_rejects_oversized_blobs(
+    ) {
+        let rust_deps = extract_rust_deps("tests/common/helpers.rs", "mod sub;\n");
+        assert!(rust_deps.contains(&"tests/common/helpers/sub.rs".to_string()));
+        assert!(rust_deps.contains(&"tests/common/helpers/sub/mod.rs".to_string()));
+
+        let py_deps = extract_python_deps(
+            "pkg/tests/test_app.py",
+            "pkg/",
+            "from fixtures.data import helper\nimport shared_utils as su\n",
+        );
+        assert!(py_deps.contains(&"pkg/fixtures/__init__.py".to_string()));
+        assert!(py_deps.contains(&"pkg/fixtures/data.py".to_string()));
+        assert!(py_deps.contains(&"pkg/fixtures/data/helper.py".to_string()));
+        assert!(py_deps.contains(&"pkg/shared_utils.py".to_string()));
+
+        let directory = evidence_directory();
+        let repo = directory.join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        assert!(crate::git::run_git(&repo, &["init"])
+            .unwrap()
+            .status
+            .success());
+        fs::write(repo.join("huge.txt"), vec![b'a'; 4 * 1024 * 1024 + 1]).unwrap();
+        let base = crate::git::commit_worktree_changes(&repo, "huge").unwrap();
+        let check = TestCheck {
+            id: "py".into(),
+            language: Language::Python,
+            adapter: TestAdapter::Unittest,
+            project_dir: ".".into(),
+            targets: vec!["test_a.py".into()],
+            protected_paths: vec![],
+        };
+        let err = freeze_baseline(&repo, &base, &[check]).unwrap_err();
+        assert!(err.contains("4 MiB"), "{err}");
         fs::remove_dir_all(directory).unwrap();
     }
 }

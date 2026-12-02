@@ -1,6 +1,6 @@
 use crate::{cmd_cancel, cmd_cleanup, cmd_merge_approved, cmd_results, cmd_review};
 use serde_json::{json, Value};
-use std::collections::{btree_map::Entry, BTreeMap};
+use std::collections::BTreeMap;
 use std::io::{self, BufRead, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -69,7 +69,7 @@ fn tool_catalog() -> Value {
         {"name": "verity_cleanup", "description": "Explicitly remove the matching clean inactive worker and candidate ref, retaining a tombstone.", "inputSchema": cleanup},
         {"name": "verity_cancel", "description": "Request cooperative controller cancellation; the running controller stops its worker/checker process tree and persists the outcome.", "inputSchema": review},
         {"name": "verity_capabilities", "description": "Describe supported adapters and their limits.", "inputSchema": {"type": "object", "additionalProperties": false}},
-        {"name": "verity_merge_approved", "description": "Strict legacy formal approval with digest and compare-and-swap merge gate. Four-mode results do not authorize this operation.", "inputSchema": {"type": "object", "required": ["repo", "task_id", "target_ref", "approved_digest"], "properties": {"repo": text, "task_id": text, "target_ref": text, "approved_digest": text}}}
+        {"name": "verity_merge_approved", "description": "Strict legacy formal approval with digest and compare-and-swap merge gate. Four-mode results do not authorize this operation.", "inputSchema": {"type": "object", "additionalProperties": false, "required": ["repo", "task_id", "target_ref", "approved_digest"], "properties": {"repo": {"type": "string", "description": "Repository root path."}, "task_id": {"type": "string", "description": "Legacy formal handoff task identifier."}, "target_ref": {"type": "string", "description": "Target branch or ref to merge into."}, "ref_name": {"type": "string", "description": "Legacy alias for target_ref."}, "approved_digest": {"type": "string", "description": "Approved 64-hex-character spec digest."}}}}
     ]})
 }
 
@@ -181,6 +181,8 @@ fn prune_finished_delegates(delegates: &mut Vec<JoinHandle<()>>) {
     }
 }
 
+const MAX_CONCURRENT_DELEGATES: usize = 8;
+
 type ActiveTasks = Arc<Mutex<BTreeMap<String, Arc<AtomicBool>>>>;
 
 struct ActiveTaskGuard {
@@ -252,6 +254,13 @@ pub fn run_mcp_stdio() -> io::Result<()> {
     )
 }
 
+fn take_output_error(output_error: &Mutex<Option<io::Error>>) -> Option<io::Error> {
+    output_error
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take()
+}
+
 fn serve_mcp(
     incoming: mpsc::Receiver<StdioEvent>,
     events: mpsc::SyncSender<StdioEvent>,
@@ -264,11 +273,15 @@ fn serve_mcp(
         + 'static,
 ) -> io::Result<()> {
     let mut delegates: Vec<JoinHandle<()>> = vec![];
+    let output_failed = Arc::new(AtomicBool::new(false));
+    let output_error: Arc<Mutex<Option<io::Error>>> = Arc::new(Mutex::new(None));
     let result = monitor_mcp(
         &incoming,
         &events,
         active,
         shutdown,
+        &output_failed,
+        &output_error,
         &write,
         &handle,
         &mut delegates,
@@ -280,14 +293,24 @@ fn serve_mcp(
     for delegate in delegates {
         cleanup = cleanup.and(join_until(delegate, until));
     }
+    let result = result.and_then(|()| {
+        if let Some(error) = take_output_error(&output_error) {
+            Err(error)
+        } else {
+            Ok(())
+        }
+    });
     result.and(cleanup)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn monitor_mcp(
     incoming: &mpsc::Receiver<StdioEvent>,
     events: &mpsc::SyncSender<StdioEvent>,
     active: &ActiveTasks,
     shutdown: &AtomicBool,
+    output_failed: &Arc<AtomicBool>,
+    output_error: &Arc<Mutex<Option<io::Error>>>,
     write: &(impl Fn(&str) -> io::Result<()> + Clone + Send + 'static),
     handle: &(impl Fn(&JsonValue, McpEnvelope<'_>, Option<Arc<AtomicBool>>) -> Option<String>
           + Clone
@@ -297,14 +320,20 @@ fn monitor_mcp(
 ) -> io::Result<()> {
     while let Ok(event) = incoming.recv() {
         let line = match event {
+            StdioEvent::OutputError(error) => return Err(error),
             StdioEvent::Input(line) => {
+                if output_failed.load(Ordering::Relaxed) {
+                    if let Some(error) = take_output_error(output_error) {
+                        return Err(error);
+                    }
+                    return Err(io::Error::other("MCP output failed"));
+                }
                 if shutdown.load(Ordering::Relaxed) {
                     break;
                 }
                 line?
             }
             StdioEvent::Eof | StdioEvent::Shutdown => break,
-            StdioEvent::OutputError(error) => return Err(error),
         };
         prune_finished_delegates(delegates);
         let trimmed = line.trim();
@@ -354,26 +383,44 @@ fn monitor_mcp(
         {
             if let Some(id) = envelope.id {
                 let token = Arc::new(AtomicBool::new(false));
-                let inserted = {
+                enum SlotError {
+                    Duplicate,
+                    CapacityExceeded,
+                }
+                let slot = {
                     let mut tasks = active
                         .lock()
                         .map_err(|_| io::Error::other("MCP task lock poisoned"))?;
-                    match tasks.entry(id.clone()) {
-                        Entry::Occupied(_) => false,
-                        Entry::Vacant(entry) => {
-                            entry.insert(token.clone());
-                            true
-                        }
+                    if tasks.contains_key(&id) {
+                        Err(SlotError::Duplicate)
+                    } else if tasks.len() >= MAX_CONCURRENT_DELEGATES {
+                        Err(SlotError::CapacityExceeded)
+                    } else {
+                        tasks.insert(id.clone(), token.clone());
+                        Ok(())
                     }
                 };
-                if !inserted {
-                    write(&jsonrpc_error(&id, -32600, "request id is already active"))?;
-                    continue;
+                match slot {
+                    Ok(()) => {}
+                    Err(SlotError::Duplicate) => {
+                        write(&jsonrpc_error(&id, -32600, "request id is already active"))?;
+                        continue;
+                    }
+                    Err(SlotError::CapacityExceeded) => {
+                        write(&jsonrpc_error(
+                            &id,
+                            -32000,
+                            "too many concurrent verity_delegate requests (limit 8)",
+                        ))?;
+                        continue;
+                    }
                 }
                 let write = write.clone();
                 let handle = handle.clone();
                 let events = events.clone();
                 let tasks = active.clone();
+                let output_failed = output_failed.clone();
+                let output_error = output_error.clone();
                 delegates.push(std::thread::spawn(move || {
                     let _guard = ActiveTaskGuard {
                         tasks: tasks.clone(),
@@ -388,7 +435,17 @@ fn monitor_mcp(
                     drop(_guard);
                     if let Err(error) = result {
                         cancel_active(&tasks);
-                        let _ = events.send(StdioEvent::OutputError(error));
+                        output_failed.store(true, Ordering::Relaxed);
+                        if let Err(mpsc::TrySendError::Full(StdioEvent::OutputError(error))) =
+                            events.try_send(StdioEvent::OutputError(error))
+                        {
+                            let mut slot = output_error
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            if slot.is_none() {
+                                *slot = Some(error);
+                            }
+                        }
                     }
                 }));
                 continue;
@@ -545,5 +602,88 @@ mod tests {
         events.send(StdioEvent::Eof).unwrap();
         let _ = done_rx.recv_timeout(Duration::from_secs(4)).unwrap();
         assert!(active.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn concurrent_delegate_cap_rejects_excess_and_output_error_never_blocks_on_full_channel() {
+        // 1. Cap at MAX_CONCURRENT_DELEGATES (8): 9th concurrent delegate gets JSON-RPC error -32000.
+        let (events, incoming) = mpsc::sync_channel(16);
+        let worker_events = events.clone();
+        let (started_tx, started_rx) = mpsc::channel();
+        let (written_tx, written_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let server_shutdown = shutdown.clone();
+        std::thread::spawn(move || {
+            let result = serve_mcp(
+                incoming,
+                worker_events,
+                &ActiveTasks::default(),
+                &server_shutdown,
+                move |resp| {
+                    let _ = written_tx.send(resp.to_string());
+                    Ok(())
+                },
+                move |_, _, token| {
+                    let _ = started_tx.send(());
+                    let token = token.unwrap();
+                    let until = Instant::now() + Duration::from_secs(5);
+                    while !token.load(Ordering::Relaxed) && Instant::now() < until {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    None
+                },
+            );
+            let _ = done_tx.send(result);
+        });
+        for id in 1..=(MAX_CONCURRENT_DELEGATES as u32) {
+            events.send(delegate_request(id)).unwrap();
+        }
+        for _ in 0..MAX_CONCURRENT_DELEGATES {
+            started_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        }
+        events
+            .send(delegate_request((MAX_CONCURRENT_DELEGATES + 1) as u32))
+            .unwrap();
+        let rejected = written_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert!(rejected.contains("-32000"), "{rejected}");
+        assert!(rejected.contains("too many concurrent"), "{rejected}");
+        shutdown.store(true, Ordering::Relaxed);
+        events.send(StdioEvent::Shutdown).unwrap();
+        done_rx
+            .recv_timeout(Duration::from_secs(4))
+            .unwrap()
+            .unwrap();
+
+        // 2. OutputError must not block even when the bounded events channel is completely full.
+        let (events, incoming) = mpsc::sync_channel(1);
+        let worker_events = events.clone();
+        let (done_tx, done_rx) = mpsc::channel();
+        let (failing_tx, failing_rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let result = serve_mcp(
+                incoming,
+                worker_events,
+                &ActiveTasks::default(),
+                &AtomicBool::new(false),
+                |_| Err(io::Error::new(io::ErrorKind::BrokenPipe, "stdout full")),
+                move |_, _, _| {
+                    let _ = failing_tx.send(());
+                    std::thread::sleep(Duration::from_millis(50));
+                    Some("payload".into())
+                },
+            );
+            let _ = done_tx.send(result);
+        });
+        events.send(delegate_request(1)).unwrap();
+        failing_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        // Saturate the 1-slot channel with an input event so try_send hits Full.
+        let _ = events.try_send(StdioEvent::Input(Ok(" ".into())));
+        let _ = events.try_send(StdioEvent::Eof);
+        let err = done_rx
+            .recv_timeout(Duration::from_secs(4))
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
     }
 }

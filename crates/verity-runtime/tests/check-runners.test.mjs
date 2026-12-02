@@ -213,6 +213,8 @@ test('pytest rejects failures, zero cases, skipped or unexecuted targets, and no
   const directory = mkdtempSync(path.join(tmpdir(), 'verity-pytest-rejection-'));
   const cases = [
     ['fail', 'def test_required():\n    assert False\n', 1, 1, 1, 0],
+    ['setup-fail', 'import pytest\n@pytest.fixture\ndef broken():\n    raise RuntimeError("boom")\ndef test_required(broken):\n    assert True\n', 1, 1, 1, 0],
+    ['teardown-fail', 'import pytest\n@pytest.fixture\ndef broken():\n    yield\n    raise RuntimeError("boom")\ndef test_required(broken):\n    assert True\n', 1, 1, 1, 0],
     ['empty', '', 5, 0, 0, 0],
     ['skip', 'import pytest\n@pytest.mark.skip\ndef test_required():\n    pass\n', 1, 0, 0, 1],
     ['missing', 'def test_required():\n    pass\n', 4, 0, 0, 0],
