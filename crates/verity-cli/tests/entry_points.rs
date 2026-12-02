@@ -74,6 +74,31 @@ fn cli_rejects_legacy_execution_and_exposes_shared_schema() {
     let schema = stdout_json(verity(&["schema"]));
     assert!(schema.get("properties").unwrap().get("mode").is_some());
     expect_failure(verity(&["delegate", "{}"]), 1, "missing field");
+
+    let temp = TempDir::new("delegate-size-cap");
+    let huge_file = temp.0.join("huge.json");
+    fs::write(&huge_file, vec![b' '; 4 * 1024 * 1024 + 1]).unwrap();
+    expect_failure(
+        verity(&["delegate", &format!("@{}", huge_file.display())]),
+        1,
+        "exceeds maximum size",
+    );
+    let mut stdin_child = Command::new(env!("CARGO_BIN_EXE_verity"))
+        .args(["delegate", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let mut stdin = stdin_child.stdin.take().unwrap();
+        let _ = stdin.write_all(&vec![b' '; 4 * 1024 * 1024 + 64]);
+    }
+    expect_failure(
+        stdin_child.wait_with_output().unwrap(),
+        1,
+        "exceeds maximum size",
+    );
 }
 
 #[test]
@@ -160,6 +185,9 @@ fn cli_routes_review_approval_and_checkout_errors() {
         &["worktree", "add", other.to_str().unwrap(), "other-checkout"],
     );
     expect_failure(merge("other-checkout", &digest), 1, "checked out elsewhere");
+    git(&repo, &["checkout", "--detach", "HEAD"]);
+    expect_failure(merge("other-checkout", &digest), 1, "checked out elsewhere");
+    git(&repo, &["checkout", "main"]);
     assert_eq!(read_ref(&other, "HEAD").unwrap(), Some(base.clone()));
     remove_worktree(&repo, &other).unwrap();
 
@@ -398,6 +426,11 @@ fn mcp_stdio_routes_protocol_and_tool_errors_and_continues_after_invalid_input()
             "verity_capabilities",
             "verity_merge_approved"
         ]
+    );
+    let merge_schema = tools[6].get("inputSchema").unwrap();
+    assert_eq!(
+        merge_schema.get("additionalProperties"),
+        Some(&JsonValue::Bool(false))
     );
     assert_eq!(
         replies[13].get("id").and_then(JsonValue::as_str),

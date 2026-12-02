@@ -174,19 +174,9 @@ impl ActiveTask {
 impl Drop for ActiveTask {
     fn drop(&mut self) {
         if self.unlink_on_drop {
-            #[cfg(unix)]
-            {
-                let _ = fs::remove_file(&self.path);
-                drop(self.file.take());
-            }
-            #[cfg(not(unix))]
-            {
-                drop(self.file.take());
-                let _ = fs::remove_file(&self.path);
-            }
-        } else {
-            drop(self.file.take());
+            let _ = fs::remove_file(&self.path);
         }
+        drop(self.file.take());
     }
 }
 
@@ -315,6 +305,55 @@ impl Drop for CheckerTree {
     }
 }
 
+fn reserve_task_directory(
+    repo: &Path,
+    directory: &Path,
+    task: &TaskId,
+    candidate_reference: &str,
+) -> Result<ActiveTask, String> {
+    match fs::create_dir(directory) {
+        Ok(()) => {
+            private_directory(directory)?;
+            ActiveTask::acquire_new(directory.join("active"))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            let _guard = ActiveTask::try_acquire(directory.join("cleanup.lock")).map_err(|e| {
+                format!("task_id already reserved or unavailable; retry with a new task_id: {e}")
+            })?;
+            if controller_active(&directory.join("active"))?
+                || directory.join("result.json").exists()
+            {
+                return Err(
+                    "task_id already reserved or unavailable; retry with a new task_id".into(),
+                );
+            }
+            let stale_worktree = repo.join(".verity/worktrees").join(task.as_str());
+            if fs::symlink_metadata(&stale_worktree).is_ok() {
+                let _ = with_cleanup_git(|| git::remove_worktree(repo, &stale_worktree));
+            }
+            let _ =
+                with_cleanup_git(|| git::run_git(repo, &["update-ref", "-d", candidate_reference]));
+            for entry in fs::read_dir(directory).map_err(io)? {
+                let entry = entry.map_err(io)?;
+                if entry.file_name() == "cleanup.lock" {
+                    continue;
+                }
+                let path = entry.path();
+                if entry.file_type().map_err(io)?.is_dir() {
+                    fs::remove_dir_all(&path).map_err(io)?;
+                } else {
+                    fs::remove_file(&path).map_err(io)?;
+                }
+            }
+            private_directory(directory)?;
+            ActiveTask::acquire_new(directory.join("active"))
+        }
+        Err(error) => Err(format!(
+            "task_id already reserved or unavailable; retry with a new task_id: {error}"
+        )),
+    }
+}
+
 fn candidate_ref_for(task: &TaskId) -> String {
     format!("refs/verity/candidates/{}", task.as_str())
 }
@@ -366,11 +405,7 @@ pub fn delegate_with_options(
         return Err("task_id belongs to a legacy formal handoff; retry with a new task_id".into());
     }
     private_directory(directory.parent().ok_or("missing controller directory")?)?;
-    fs::create_dir(&directory).map_err(|e| {
-        format!("task_id already reserved or unavailable; retry with a new task_id: {e}")
-    })?;
-    private_directory(&directory)?;
-    let _active = ActiveTask::acquire_new(directory.join("active"))?;
+    let _active = reserve_task_directory(&repo, &directory, &task, &candidate_reference)?;
     let cancellation = CancellationMonitor::start(&directory, options.cancelled.clone());
     atomic_write(&directory.join("request.json"), &request.to_json())?;
     let mut result = DelegationResult {
@@ -994,11 +1029,14 @@ pub fn cleanup(
     let candidate_reference = candidate_ref_for(&task);
     let expected = CommitOid::parse(expected_candidate).map_err(|e| e.to_string())?;
     let directory = task_dir(&repo, &task)?;
+    if !directory.is_dir() {
+        return Err(format!("delegation result not found for task '{task_id}'"));
+    }
+    let _guard = ActiveTask::try_acquire(directory.join("cleanup.lock"))?;
     let active = directory.join("active");
     if controller_active(&active)? {
         return Err("refusing cleanup of active or interrupted-unknown worker".into());
     }
-    let _guard = ActiveTask::try_acquire(directory.join("cleanup.lock"))?;
     let mut result = load_result(&repo, task.as_str())?;
     if result.candidate_commit.as_deref() != Some(expected_candidate) {
         return Err("cleanup candidate identity mismatch".into());
@@ -1013,53 +1051,70 @@ pub fn cleanup(
             .ok_or("audit has no worker worktree to clean")?,
     );
     let expected_path = repo.join(".verity/worktrees").join(task.as_str());
-    if worktree != expected_path
-        || checks::external_native_path(&worktree.canonicalize().map_err(io)?) != expected_path
-    {
+    if worktree != expected_path {
         return Err("refusing unknown or redirected worker path".into());
     }
-    if checks::external_native_path(
-        &git::git_common_dir(&worktree)
-            .map_err(ge)?
-            .canonicalize()
-            .map_err(io)?,
-    ) != checks::external_native_path(
-        &git::git_common_dir(&repo)
-            .map_err(ge)?
-            .canonicalize()
-            .map_err(io)?,
-    ) {
-        return Err("worker belongs to a different repository".into());
-    }
-    if git::read_ref(&worktree, "HEAD").map_err(ge)?.as_ref() != Some(&expected)
-        || git::read_ref(&repo, &candidate_reference)
-            .map_err(ge)?
-            .as_ref()
-            != Some(&expected)
-    {
-        return Err("cleanup candidate ref or worker HEAD changed".into());
-    }
-    let status = git::run_git(
-        &worktree,
-        &[
-            "status",
-            "--porcelain=v1",
-            "--untracked-files=all",
-            "--ignored=matching",
-        ],
-    )
-    .map_err(ge)?;
-    if !status.status.success() || !status.stdout.is_empty() {
-        return Err("refusing cleanup of dirty worker, including ignored files".into());
-    }
-    git::remove_worktree(&repo, &worktree).map_err(ge)?;
-    let output = git::run_git(
-        &repo,
-        &["update-ref", "-d", &candidate_reference, expected_candidate],
-    )
-    .map_err(ge)?;
-    if !output.status.success() {
-        return Err("candidate ref changed during cleanup; record retained".into());
+    let ref_present = match fs::symlink_metadata(&worktree) {
+        Ok(_) => {
+            if checks::external_native_path(&worktree.canonicalize().map_err(io)?) != expected_path
+            {
+                return Err("refusing unknown or redirected worker path".into());
+            }
+            if checks::external_native_path(
+                &git::git_common_dir(&worktree)
+                    .map_err(ge)?
+                    .canonicalize()
+                    .map_err(io)?,
+            ) != checks::external_native_path(
+                &git::git_common_dir(&repo)
+                    .map_err(ge)?
+                    .canonicalize()
+                    .map_err(io)?,
+            ) {
+                return Err("worker belongs to a different repository".into());
+            }
+            if git::read_ref(&worktree, "HEAD").map_err(ge)?.as_ref() != Some(&expected)
+                || git::read_ref(&repo, &candidate_reference)
+                    .map_err(ge)?
+                    .as_ref()
+                    != Some(&expected)
+            {
+                return Err("cleanup candidate ref or worker HEAD changed".into());
+            }
+            let status = git::run_git(
+                &worktree,
+                &[
+                    "status",
+                    "--porcelain=v1",
+                    "--untracked-files=all",
+                    "--ignored=matching",
+                ],
+            )
+            .map_err(ge)?;
+            if !status.status.success() || !status.stdout.is_empty() {
+                return Err("refusing cleanup of dirty worker, including ignored files".into());
+            }
+            git::remove_worktree(&repo, &worktree).map_err(ge)?;
+            true
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            match git::read_ref(&repo, &candidate_reference).map_err(ge)? {
+                Some(actual) if actual == expected => true,
+                Some(_) => return Err("cleanup candidate ref or worker HEAD changed".into()),
+                None => false,
+            }
+        }
+        Err(error) => return Err(io(error)),
+    };
+    if ref_present {
+        let output = git::run_git(
+            &repo,
+            &["update-ref", "-d", &candidate_reference, expected_candidate],
+        )
+        .map_err(ge)?;
+        if !output.status.success() {
+            return Err("candidate ref changed during cleanup; record retained".into());
+        }
     }
     result.cleaned_up = true;
     if result.lifecycle == Lifecycle::Running {
@@ -1132,6 +1187,91 @@ mod tests {
         let listed = list_results(&root).unwrap();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].task_id, "valid-task");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cleanup_is_idempotent_after_partial_crash_and_partial_task_dir_recovers() {
+        let root = std::env::temp_dir().join(format!(
+            "verity-cleanup-recovery-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        assert!(git::run_git(&root, &["init", "-b", "main"])
+            .unwrap()
+            .status
+            .success());
+        fs::write(
+            root.join("a.txt"),
+            "hello
+",
+        )
+        .unwrap();
+        let base = git::commit_worktree_changes(&root, "base").unwrap();
+        let repo = repository(&root).unwrap();
+
+        // 1. Partial task dir (crash before first result.json write) recovers cleanly.
+        let partial_task = TaskId::parse("partial-task").unwrap();
+        let partial_dir = task_dir(&repo, &partial_task).unwrap();
+        fs::create_dir_all(&partial_dir).unwrap();
+        fs::write(
+            partial_dir.join("active"),
+            "locked
+",
+        )
+        .unwrap();
+        fs::write(partial_dir.join("request.json"), "{}").unwrap();
+        let cand_ref = candidate_ref_for(&partial_task);
+        let active = reserve_task_directory(&repo, &partial_dir, &partial_task, &cand_ref).unwrap();
+        // While live controller holds active lock, second reservation is rejected.
+        assert!(reserve_task_directory(&repo, &partial_dir, &partial_task, &cand_ref).is_err());
+        drop(active);
+
+        // 2. Cleanup after prior crash between worktree removal and update-ref -d / result.json.
+        for (task_name, delete_ref_first) in
+            [("crash-before-ref", false), ("crash-after-ref", true)]
+        {
+            let tid = TaskId::parse(task_name).unwrap();
+            let dir = task_dir(&repo, &tid).unwrap();
+            fs::create_dir_all(&dir).unwrap();
+            let cref = candidate_ref_for(&tid);
+            if !delete_ref_first {
+                git::update_ref_cas(&repo, &cref, &base, None).unwrap();
+            }
+            let expected_wt = repo.join(".verity/worktrees").join(tid.as_str());
+            let record = DelegationResult {
+                schema_version: SCHEMA_VERSION,
+                task_id: task_name.into(),
+                mode: "tested".into(),
+                lifecycle: Lifecycle::Running,
+                checking: CheckingOutcome::Failed,
+                reason: "interrupted".into(),
+                provider: "openai".into(),
+                model: "gpt-5".into(),
+                thinking: None,
+                worktree_path: Some(expected_wt.to_string_lossy().into_owned()),
+                base_commit: Some(base.as_str().into()),
+                candidate_commit: Some(base.as_str().into()),
+                checked_commit: None,
+                request_digest: "0".repeat(64),
+                checks: vec![],
+                evidence: vec![],
+                summary: String::new(),
+                elapsed_ms: 0,
+                tool_calls: 0,
+                claim_limits: vec![],
+                cleaned_up: false,
+            };
+            atomic_write(&dir.join("result.json"), &record.to_json()).unwrap();
+            let cleaned = cleanup(&repo, task_name, base.as_str()).unwrap();
+            assert!(cleaned.cleaned_up);
+            assert_eq!(cleaned.lifecycle, Lifecycle::Failed);
+            assert_eq!(git::read_ref(&repo, &cref).unwrap(), None);
+            // Calling cleanup again is idempotent.
+            assert!(cleanup(&repo, task_name, base.as_str()).unwrap().cleaned_up);
+        }
 
         let _ = fs::remove_dir_all(&root);
     }

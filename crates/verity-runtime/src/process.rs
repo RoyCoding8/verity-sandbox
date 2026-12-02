@@ -3,6 +3,7 @@ use std::io::{self, Read, Write};
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -176,9 +177,17 @@ impl ProcessTree {
         Ok(())
     }
 
-    fn wait(&mut self, deadline: &Deadline, cancelled: &AtomicBool) -> Result<ExitStatus, String> {
+    fn wait(
+        &mut self,
+        deadline: &Deadline,
+        cancelled: &AtomicBool,
+        limit_exceeded: &AtomicBool,
+    ) -> Result<ExitStatus, String> {
         loop {
             let remaining = deadline.remaining(cancelled)?;
+            if limit_exceeded.load(Ordering::Relaxed) {
+                return Err(CAPTURE_LIMIT_ERROR.into());
+            }
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             if self.child_exited_unreaped().map_err(|e| e.to_string())? {
                 // Signal the process group while the child is still an unreaped zombie
@@ -201,10 +210,25 @@ impl ProcessTree {
 
 impl Drop for ProcessTree {
     fn drop(&mut self) {
-        let _ = self.signal_tree();
+        if self.signal_tree().is_err() {
+            let _ = self.child.kill();
+        }
         if !self.reaped {
-            if let Ok(Some(_)) = self.child.try_wait() {
-                self.reaped = true;
+            let until = Instant::now() + Duration::from_millis(500);
+            loop {
+                match self.child.try_wait() {
+                    Ok(Some(_)) => {
+                        self.reaped = true;
+                        break;
+                    }
+                    Ok(None) => {
+                        if Instant::now() >= until {
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
             }
         }
     }
@@ -467,6 +491,9 @@ fn clean_environment_from(
         .env("CI", "1");
 }
 
+const MAX_CAPTURE_BYTES: u64 = 16 * 1024 * 1024;
+const CAPTURE_LIMIT_ERROR: &str = "checker output exceeds supported 16 MiB capture limit";
+
 pub struct Capture {
     pub status: ExitStatus,
     pub stdout: String,
@@ -487,8 +514,8 @@ pub fn capture(
     let stderr = File::create(&stderr_path).map_err(|e| e.to_string())?;
     let (status, _, _) = run(command, &deadline, cancelled, stdout, stderr)?;
     for path in [&stdout_path, &stderr_path] {
-        if fs::metadata(path).map_err(|e| e.to_string())?.len() > 16 * 1024 * 1024 {
-            return Err("checker output exceeds supported 16 MiB capture limit".into());
+        if fs::metadata(path).map_err(|e| e.to_string())?.len() > MAX_CAPTURE_BYTES {
+            return Err(CAPTURE_LIMIT_ERROR.into());
         }
     }
     Ok(Capture {
@@ -535,9 +562,24 @@ pub(crate) fn output_with_stdin(
 fn drain<W: Write + Send + 'static>(
     mut pipe: impl Read + Send + 'static,
     mut output: W,
+    limit: u64,
+    limit_exceeded: Arc<AtomicBool>,
 ) -> io::Result<JoinHandle<io::Result<W>>> {
     thread::Builder::new().spawn(move || {
-        io::copy(&mut pipe, &mut output)?;
+        let mut buf = [0u8; 8192];
+        let mut written = 0u64;
+        loop {
+            let n = pipe.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            written = written.saturating_add(n as u64);
+            if written > limit {
+                limit_exceeded.store(true, Ordering::Relaxed);
+                return Err(io::Error::other(CAPTURE_LIMIT_ERROR));
+            }
+            output.write_all(&buf[..n])?;
+        }
         Ok(output)
     })
 }
@@ -576,13 +618,24 @@ fn run_with_stdin<W: Write + Send + 'static>(
             let _ = stdin.write_all(&data);
         })
     });
-    let stdout = drain(tree.child().stdout.take().expect("piped stdout"), stdout);
-    let stderr = drain(tree.child().stderr.take().expect("piped stderr"), stderr);
+    let limit_exceeded = Arc::new(AtomicBool::new(false));
+    let stdout = drain(
+        tree.child().stdout.take().expect("piped stdout"),
+        stdout,
+        MAX_CAPTURE_BYTES,
+        limit_exceeded.clone(),
+    );
+    let stderr = drain(
+        tree.child().stderr.take().expect("piped stderr"),
+        stderr,
+        MAX_CAPTURE_BYTES,
+        limit_exceeded.clone(),
+    );
     let status = match (&writer, &stdout, &stderr) {
         (Some(Err(error)), _, _) | (_, Err(error), _) | (_, _, Err(error)) => {
             Err(error.to_string())
         }
-        _ => tree.wait(deadline, cancelled),
+        _ => tree.wait(deadline, cancelled, &limit_exceeded),
     };
     let until = cleanup_deadline();
     let stopped = tree.stop(until);
@@ -713,5 +766,40 @@ mod tests {
             .err()
             .unwrap()
             .contains("wall-clock timeout"));
+    }
+
+    #[test]
+    fn drain_enforces_byte_limit_during_streaming() {
+        struct InfiniteZeros;
+        impl Read for InfiniteZeros {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                buf.fill(b'x');
+                Ok(buf.len())
+            }
+        }
+        let exceeded = Arc::new(AtomicBool::new(false));
+        let handle = drain(InfiniteZeros, Vec::new(), 64 * 1024, exceeded.clone()).unwrap();
+        let err = handle.join().unwrap().unwrap_err();
+        assert!(exceeded.load(Ordering::Relaxed));
+        assert!(err.to_string().contains("16 MiB"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn process_tree_drop_reaps_killed_child_without_zombie() {
+        let mut cmd = Command::new("sleep");
+        cmd.arg("30");
+        let tree = ProcessTree::spawn(&mut cmd).unwrap();
+        let pid = tree.child.id() as i32;
+        drop(tree);
+        unsafe extern "C" {
+            fn kill(pid: i32, signal: i32) -> i32;
+        }
+        let rc = unsafe { kill(pid, 0) };
+        assert_ne!(
+            rc, 0,
+            "dropped ProcessTree child {pid} is still alive or unreaped"
+        );
+        assert_eq!(io::Error::last_os_error().raw_os_error(), Some(3)); // ESRCH
     }
 }

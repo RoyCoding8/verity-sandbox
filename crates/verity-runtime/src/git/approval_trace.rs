@@ -449,7 +449,9 @@ impl Fixture {
             ["for-each-ref", "--format=%(worktreepath)", TARGET] if ok => {
                 ("lookup", vec![checkout_label(&self.repo, value)])
             }
-            ["symbolic-ref", "HEAD"] if ok => ("symbolic", vec![branch_label(value)]),
+            ["symbolic-ref", "--quiet", "HEAD"] | ["symbolic-ref", "HEAD"] if ok => {
+                ("symbolic", vec![branch_label(value)])
+            }
             ["rev-parse", "--verify", "--quiet", "--end-of-options", "HEAD"] if ok => {
                 ("head", vec![self.oid(value)])
             }
