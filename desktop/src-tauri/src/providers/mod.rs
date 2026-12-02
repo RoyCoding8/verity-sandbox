@@ -90,7 +90,7 @@ pub async fn delete_provider(
 mod tests {
     use super::*;
     use crate::fs_util::unique_temp_dir;
-    use std::io::Write;
+    use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::thread;
     use verity_core::json::{parse_json, JsonValue};

@@ -8,7 +8,6 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
-use verity_core::restore_policy::RestoreDiffStatus;
 
 const SHADOW_GIT_EXCLUDE: &str = ".git/\ntarget/\nnode_modules/\n.worktrees/\ndist/\n";
 const GIT_COMMAND_TIMEOUT: Duration = Duration::from_secs(30);

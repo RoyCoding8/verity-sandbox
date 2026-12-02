@@ -13,7 +13,7 @@ use verity_core::session::SessionCommand;
 /// Branded request correlation ID for Pi JSONL RPC commands.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(transparent)]
-pub struct RequestId(String);
+pub struct RequestId(pub(super) String);
 
 impl RequestId {
     pub fn parse(raw: impl Into<String>) -> Result<Self, PiSessionError> {

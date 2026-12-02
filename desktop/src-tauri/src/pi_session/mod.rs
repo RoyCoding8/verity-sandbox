@@ -1,7 +1,6 @@
 mod protocol;
 pub use protocol::*;
 
-use crate::attachments::PendingAttachment;
 #[cfg(test)]
 use crate::extension_ui::DialogKind;
 use crate::extension_ui::{

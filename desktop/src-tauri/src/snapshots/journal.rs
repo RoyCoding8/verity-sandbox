@@ -570,7 +570,7 @@ impl RestoreJournal {
         atomic_write_bytes(&Self::path(shadow), &record, true)
             .map_err(|e| format!("persist restore journal: {e}"))?;
         #[cfg(test)]
-        tests::restore_boundary("prepared");
+        super::tests::restore_boundary("prepared");
         journal.apply(project, shadow, false)
     }
 
@@ -707,7 +707,7 @@ impl RestoreJournal {
             let full = project.join(&buf);
             check_ancestors_no_symlink(project, rel)?;
             #[cfg(test)]
-            tests::restore_boundary("before");
+            super::tests::restore_boundary("before");
             if let Some(meta) = meta_opt(&full, "inspect removal target")? {
                 if is_real_dir(&meta) {
                     if !keep_dirs.contains(fs_key(rel).as_str()) {
@@ -720,7 +720,7 @@ impl RestoreJournal {
                 }
             }
             #[cfg(test)]
-            tests::restore_boundary("after");
+            super::tests::restore_boundary("after");
             for (_, anc_buf) in collect_ancestors(rel).into_iter().rev() {
                 let _ = fs::remove_dir(project.join(anc_buf));
             }
@@ -739,7 +739,7 @@ impl RestoreJournal {
             let stage = fresh_stage_dir(shadow)?;
             run_git(Some(shadow), None, &["read-tree", &self.tree_oid])?;
             #[cfg(test)]
-            tests::restore_boundary("staging");
+            super::tests::restore_boundary("staging");
             let mut stdin_bytes = Vec::new();
             for rel in &pending_restores {
                 stdin_bytes.extend_from_slice(rel.as_bytes());
@@ -766,11 +766,11 @@ impl RestoreJournal {
                         .map_err(|e| format!("remove directory at restore path '{rel}': {e}"))?;
                 }
                 #[cfg(test)]
-                tests::restore_boundary("before");
+                super::tests::restore_boundary("before");
                 move_staged_entry(&staged, &full)
                     .map_err(|e| format!("apply restore at '{rel}': {e}"))?;
                 #[cfg(test)]
-                tests::restore_boundary("after");
+                super::tests::restore_boundary("after");
             }
         }
 
