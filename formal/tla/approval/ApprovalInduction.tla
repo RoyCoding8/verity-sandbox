@@ -22,7 +22,7 @@ IndInit ==
     /\ tracked \in Attempts
     /\ mode \in Modes
     /\ attempts \in {[FreshMap EXCEPT ![tracked] = t]: t \in AttemptShapes(tracked)}
-    /\ environmentAction \in {"none", "advance", "switch"}
+    /\ environmentAction \in {"none", "advance", "switch", "edit"}
     /\ branch \in Branches
     /\ away \in IF branch = "target" THEN {FALSE} ELSE BOOLEAN
     /\ IndInvFor(tracked)
