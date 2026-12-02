@@ -878,7 +878,7 @@ fn entry_matches_target(
         if !meta.is_file() || meta.file_type().is_symlink() {
             return Ok(false);
         }
-        let is_exec = (meta.permissions().mode() & 0o111) != 0;
+        let is_exec = (meta.permissions().mode() & 0o100) != 0;
         if is_exec != (mode == "100755") {
             return Ok(false);
         }
@@ -1879,6 +1879,25 @@ pub(crate) mod tests {
         // Escape hatch clears the corrupt journal cleanly and is idempotent.
         assert!(discard_interrupted_restore(&env.project).unwrap());
         assert!(!discard_interrupted_restore(&env.project).unwrap());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            env.write("script.sh", "#!/bin/sh\n");
+            fs::set_permissions(env.path("script.sh"), fs::Permissions::from_mode(0o740)).unwrap();
+            let mode_cp = env.capture();
+            fs::set_permissions(env.path("script.sh"), fs::Permissions::from_mode(0o641)).unwrap();
+            interrupt_restore(&env, "revert", &mode_cp, "before", 0);
+            load_checkpoint_store(&env.project).unwrap();
+            assert_ne!(
+                fs::metadata(env.path("script.sh"))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o100,
+                0
+            );
+        }
         assert!(!journal.exists());
     }
 
