@@ -9,10 +9,12 @@ export function DelegationReview({ result, onCleanup, onCancel }: {
   const [error, setError] = useState<string | null>(null);
   const [cancelling, setCancelling] = useState(false);
   useEffect(() => { setCleanup(result.cleaned_up ? "removed" : "idle"); }, [result.cleaned_up, result.task_id]);
+  useEffect(() => { setCancelling(false); }, [result.task_id, result.lifecycle]);
   async function cancel() {
     setCancelling(true); setError(null);
     try { await onCancel?.(); }
-    catch (error) { setError(String(error)); setCancelling(false); }
+    catch (error) { setError(String(error)); }
+    finally { setCancelling(false); }
   }
   async function remove() {
     setCleanup("pending"); setError(null);

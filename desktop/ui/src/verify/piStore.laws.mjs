@@ -1172,6 +1172,126 @@ async function main() {
       });
     }]);
 
+    // Scenario: Wave 1 UI laws (dialog preservation on connected, composer generation fencing, discard restore IPC)
+    scenarios.push(["same-generation connected event preserves extensionDialogs; generation change or disconnect clears them", () => {
+      let s = createInitialPiState();
+      s = piReducer(s, {
+        type: "workspace_event",
+        event: {
+          kind: "workspace",
+          generation: "5",
+          payload: {
+            phase: "connected",
+            streaming: true,
+            data: {
+              projects: [{ id: "p1", name: "P1", path: "/tmp/p1" }],
+              sessions: [{ id: "s1", projectId: "p1", name: "S1", path: "/tmp/s1.jsonl", updatedAt: "now", messageCount: 0 }],
+              activeProjectId: "p1",
+              activeSessionId: "s1",
+              messages: [],
+              models: [{ provider: "anthropic", modelId: "claude-sonnet-5-5", label: "Claude" }],
+              selectedModel: { provider: "anthropic", modelId: "claude-sonnet-5-5", label: "Claude" },
+              thinkingLevels: ["off", "medium"],
+              thinkingLevel: "medium",
+              commands: [],
+              providers: [],
+            },
+          },
+        },
+      });
+      assert.equal(s.generation, "5");
+      assert.equal(s.isStreaming, true, "reattach with streaming:true must preserve live streaming indicator");
+
+      s = piReducer(s, {
+        type: "pi_event",
+        event: { type: "extension_ui_request", id: "dlg-1", kind: "confirm", title: "Confirm?" },
+      });
+      assert.equal(s.extensionDialogs.length, 1);
+
+      // Same-generation connected event must preserve extensionDialogs
+      s = piReducer(s, {
+        type: "workspace_event",
+        event: { kind: "workspace", generation: "5", payload: { phase: "connected", streaming: true, data: null } },
+      });
+      assert.equal(s.extensionDialogs.length, 1, "same-gen connected must not wipe extensionDialogs");
+      assert.equal(s.extensionDialogs[0].id, "dlg-1");
+
+      // Disconnected event clears extensionDialogs
+      const disconnected = piReducer(s, {
+        type: "workspace_event",
+        event: { kind: "workspace", generation: "5", payload: { phase: "disconnected", streaming: false, data: null } },
+      });
+      assert.equal(disconnected.extensionDialogs.length, 0, "disconnected must clear extensionDialogs");
+
+      // Generation bump clears extensionDialogs
+      const bumped = piReducer(s, {
+        type: "workspace_event",
+        event: { kind: "workspace", generation: "6", payload: { phase: "connected", streaming: false, data: null } },
+      });
+      assert.equal(bumped.extensionDialogs.length, 0, "generation change must clear extensionDialogs");
+    }]);
+
+    scenarios.push(["prompt_failed and restore_composer are fenced by originating generation", () => {
+      let s = createInitialPiState();
+      s = piReducer(s, {
+        type: "workspace_event",
+        event: { kind: "workspace", generation: "2", payload: { phase: "connected", streaming: false, data: null } },
+      });
+      s = piReducer(s, { type: "set_draft", draft: "new workspace draft" });
+      const editInNewGen = s.composerEdit;
+      s = piReducer(s, {
+        type: "workspace_event",
+        event: { kind: "workspace", generation: "2", payload: { phase: "connected", streaming: true, data: null } },
+      });
+
+      // Stale prompt_failed from generation "1" must not clobber draft, attachments, or isStreaming
+      const afterStaleFail = piReducer(s, {
+        type: "prompt_failed",
+        generation: "1",
+        composerEdit: editInNewGen,
+        draft: "stale draft",
+        attachments: [{ filename: "old.png", mimeType: "image/png", dataBase64: "AA==" }],
+      });
+      assert.equal(afterStaleFail.draft, "new workspace draft");
+      assert.equal(afterStaleFail.attachments.length, 0);
+      assert.equal(afterStaleFail.isStreaming, true);
+
+      // Stale restore_composer from generation "1" must not clobber draft or attachments
+      const afterStaleRestore = piReducer(s, {
+        type: "restore_composer",
+        generation: "1",
+        composerEdit: editInNewGen,
+        draft: "stale queued draft",
+        attachments: [{ filename: "old.png", mimeType: "image/png", dataBase64: "AA==" }],
+      });
+      assert.equal(afterStaleRestore.draft, "new workspace draft");
+      assert.equal(afterStaleRestore.attachments.length, 0);
+
+      // Matching generation "2" restores cleanly
+      const afterMatchingRestore = piReducer(s, {
+        type: "restore_composer",
+        generation: "2",
+        composerEdit: editInNewGen,
+        draft: "restored draft",
+        attachments: [],
+      });
+      assert.equal(afterMatchingRestore.draft, "restored draft");
+    }]);
+
+    scenarios.push(["piDiscardInterruptedRestore passes expectedGeneration matching revert IPCs", async () => {
+      const calls = [];
+      await withTauriInvoke(async (cmd, args) => {
+        calls.push({ cmd, args });
+        return true;
+      }, async () => {
+        const res = await tauriApi.piDiscardInterruptedRestore("/tmp/proj", "7");
+        assert.equal(res, true);
+        assert.deepEqual(calls, [
+          { cmd: "pi_discard_interrupted_restore", args: { expectedGeneration: "7", projectDir: "/tmp/proj" } },
+        ]);
+      });
+    }]);
+
     let scenariosPassed = 0;
     for (const [name, fn] of scenarios) {
       await fn();

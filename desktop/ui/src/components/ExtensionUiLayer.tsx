@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type { ExtensionUiAnswer } from "../api/tauri";
 import type {
   ExtensionSnackbar,
@@ -18,7 +18,7 @@ export interface ExtensionUiLayerProps {
   readonly dialogs: readonly QueuedExtensionDialog[];
   readonly snackbars: readonly ExtensionSnackbar[];
   readonly widgets: readonly ExtensionWidget[];
-  readonly onRespond: (dialogId: string, answer: ExtensionUiAnswer) => void;
+  readonly onRespond: (dialogId: string, answer: ExtensionUiAnswer) => void | Promise<void>;
   readonly onDismissSnackbar: (id: string) => void;
   readonly onDismissWidget: (id: string) => void;
 }
@@ -39,12 +39,28 @@ export function ExtensionUiLayer({
   const [textValue, setTextValue] = useState("");
   const [selectedOption, setSelectedOption] = useState("");
   const [remainingMs, setRemainingMs] = useState<number | null>(null);
+  const [respondingId, setRespondingId] = useState<string | null>(null);
 
+  const respondingIdRef = useRef<string | null>(null);
   const snackbarTimersRef = useRef<Map<string, number>>(new Map());
   const onRespondRef = useRef(onRespond);
   onRespondRef.current = onRespond;
   const onDismissSnackbarRef = useRef(onDismissSnackbar);
   onDismissSnackbarRef.current = onDismissSnackbar;
+
+  const submitResponse = useCallback((dialogId: string, answer: ExtensionUiAnswer) => {
+    if (respondingIdRef.current === dialogId) return;
+    respondingIdRef.current = dialogId;
+    setRespondingId(dialogId);
+    void Promise.resolve(onRespondRef.current(dialogId, answer)).finally(() => {
+      if (respondingIdRef.current === dialogId) {
+        respondingIdRef.current = null;
+        setRespondingId((prev) => (prev === dialogId ? null : prev));
+      }
+    });
+  }, []);
+
+  const isResponding = activeDialogId !== null && respondingId === activeDialogId;
 
   // Reset form state whenever the head of the FIFO dialog queue changes
   useEffect(() => {
@@ -61,13 +77,13 @@ export function ExtensionUiLayer({
       const left = deadline - Date.now();
       if (left <= 0) {
         window.clearInterval(interval);
-        onRespondRef.current(activeDialogId, { kind: "cancelled" });
+        submitResponse(activeDialogId, { kind: "cancelled" });
       } else {
         setRemainingMs(left);
       }
     }, 250);
     return () => window.clearInterval(interval);
-  }, [activeDialogId, activeDialogTimeoutMs]);
+  }, [activeDialogId, activeDialogTimeoutMs, submitResponse]);
 
   // Escape key cancels the active FIFO dialog
   useEffect(() => {
@@ -77,12 +93,12 @@ export function ExtensionUiLayer({
       if (e.defaultPrevented) return;
       if (e.key === "Escape") {
         e.preventDefault();
-        onRespondRef.current(dialogId, { kind: "cancelled" });
+        submitResponse(dialogId, { kind: "cancelled" });
       }
     }
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [activeDialogId]);
+  }, [activeDialogId, submitResponse]);
 
   // Track per-snackbar timers so adding a new snackbar never resets existing timers
   useEffect(() => {
@@ -162,7 +178,7 @@ export function ExtensionUiLayer({
       {activeDialog && (
         <div
           className="md3-scrim vo-ext-scrim"
-          onClick={() => onRespond(activeDialog.id, { kind: "cancelled" })}
+          onClick={() => submitResponse(activeDialog.id, { kind: "cancelled" })}
         >
           <div
             className="md3-dialog"
@@ -202,8 +218,9 @@ export function ExtensionUiLayer({
                 type="button"
                 className="md3-icon-btn"
                 aria-label="Cancel extension dialog"
+                disabled={isResponding}
                 onClick={() =>
-                  onRespond(activeDialog.id, { kind: "cancelled" })
+                  submitResponse(activeDialog.id, { kind: "cancelled" })
                 }
               >
                 <CloseIcon size={16} />
@@ -267,7 +284,7 @@ export function ExtensionUiLayer({
                   onKeyDown={(e) => {
                     if (e.key === "Enter" && !e.nativeEvent.isComposing) {
                       e.preventDefault();
-                      onRespond(activeDialog.id, {
+                      submitResponse(activeDialog.id, {
                         kind: "value",
                         data: textValue,
                       });
@@ -291,8 +308,9 @@ export function ExtensionUiLayer({
               <button
                 type="button"
                 className="md3-btn-text"
+                disabled={isResponding}
                 onClick={() =>
-                  onRespond(activeDialog.id, { kind: "cancelled" })
+                  submitResponse(activeDialog.id, { kind: "cancelled" })
                 }
               >
                 Cancel
@@ -303,8 +321,9 @@ export function ExtensionUiLayer({
                   <button
                     type="button"
                     className="md3-btn-outlined"
+                    disabled={isResponding}
                     onClick={() =>
-                      onRespond(activeDialog.id, {
+                      submitResponse(activeDialog.id, {
                         kind: "confirmed",
                         data: false,
                       })
@@ -315,8 +334,9 @@ export function ExtensionUiLayer({
                   <button
                     type="button"
                     className="md3-btn-filled"
+                    disabled={isResponding}
                     onClick={() =>
-                      onRespond(activeDialog.id, {
+                      submitResponse(activeDialog.id, {
                         kind: "confirmed",
                         data: true,
                       })
@@ -332,9 +352,9 @@ export function ExtensionUiLayer({
                 <button
                   type="button"
                   className="md3-btn-filled"
-                  disabled={!selectedOption}
+                  disabled={!selectedOption || isResponding}
                   onClick={() =>
-                    onRespond(activeDialog.id, {
+                    submitResponse(activeDialog.id, {
                       kind: "value",
                       data: selectedOption,
                     })
@@ -350,8 +370,9 @@ export function ExtensionUiLayer({
                 <button
                   type="button"
                   className="md3-btn-filled"
+                  disabled={isResponding}
                   onClick={() =>
-                    onRespond(activeDialog.id, {
+                    submitResponse(activeDialog.id, {
                       kind: "value",
                       data: textValue,
                     })
