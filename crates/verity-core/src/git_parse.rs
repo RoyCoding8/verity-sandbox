@@ -1,6 +1,7 @@
 //! Pure Git output parsers, branch ref normalization, and merge decision logic.
 
 use crate::types::{CommitOid, RelPath};
+use std::collections::BTreeMap;
 #[cfg(verus_only)]
 use vstd::prelude::*;
 
@@ -157,6 +158,58 @@ pub fn parse_merge_tree_z(conflicted: bool, stdout: &[u8]) -> Result<MergeOutcom
     Ok(MergeOutcome::Conflict { conflicted_paths })
 }
 
+/// Parses `git cat-file --batch` stdout into a map of object ID to raw bytes.
+/// Skips `missing` entries and fails closed if any header or body is truncated,
+/// malformed, or exceeds `max_blob_bytes`.
+pub fn parse_cat_file_batch(
+    stdout: &[u8],
+    max_blob_bytes: usize,
+) -> Result<BTreeMap<String, Vec<u8>>, String> {
+    let mut cursor = 0usize;
+    let mut contents = BTreeMap::new();
+    while cursor < stdout.len() {
+        let nl = stdout[cursor..]
+            .iter()
+            .position(|&b| b == b'\n')
+            .ok_or_else(|| "truncated cat-file header".to_string())?;
+        let header =
+            std::str::from_utf8(&stdout[cursor..cursor + nl]).map_err(|e| e.to_string())?;
+        cursor += nl + 1;
+        let mut parts = header.split(' ');
+        let oid = parts
+            .next()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "missing oid in cat-file header".to_string())?;
+        let kind = parts
+            .next()
+            .ok_or_else(|| "missing type in cat-file header".to_string())?;
+        if kind == "missing" {
+            continue;
+        }
+        let size: usize = parts
+            .next()
+            .and_then(|s| s.parse().ok())
+            .ok_or_else(|| "invalid size in cat-file header".to_string())?;
+        if size > max_blob_bytes {
+            return Err(format!(
+                "cat-file blob {oid} exceeds supported limit ({size} bytes > {max_blob_bytes} bytes)"
+            ));
+        }
+        let Some(end) = cursor.checked_add(size) else {
+            return Err("truncated cat-file body".to_string());
+        };
+        if end > stdout.len() {
+            return Err("truncated cat-file body".to_string());
+        }
+        contents.insert(oid.to_string(), stdout[cursor..end].to_vec());
+        cursor = end;
+        if stdout.get(cursor) == Some(&b'\n') {
+            cursor += 1;
+        }
+    }
+    Ok(contents)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -223,5 +276,32 @@ mod tests {
                 conflicted_paths: vec![RelPath::parse("src/lib.rs").unwrap()]
             }
         );
+    }
+
+    #[test]
+    fn parse_cat_file_batch_parses_blobs_skips_missing_and_enforces_limits() {
+        let stream = b"oid1 blob 5\nhello\noid2 missing\noid3 blob 6\na\nb\x00c\n\noid4 blob 0\n\n";
+        let parsed = parse_cat_file_batch(stream, 64).unwrap();
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(parsed["oid1"], b"hello");
+        assert_eq!(parsed["oid3"], b"a\nb\x00c\n");
+        assert_eq!(parsed["oid4"], b"");
+        assert!(!parsed.contains_key("oid2"));
+
+        assert_eq!(
+            parse_cat_file_batch(b"oid1 blob 5", 64).unwrap_err(),
+            "truncated cat-file header"
+        );
+        assert_eq!(
+            parse_cat_file_batch(b"oid1 blob 10\nshort", 64).unwrap_err(),
+            "truncated cat-file body"
+        );
+        assert_eq!(
+            parse_cat_file_batch(b"oid1 blob nope\n", 64).unwrap_err(),
+            "invalid size in cat-file header"
+        );
+        assert!(parse_cat_file_batch(b"oid1 blob 5\nhello\n", 4)
+            .unwrap_err()
+            .contains("exceeds supported limit"));
     }
 }

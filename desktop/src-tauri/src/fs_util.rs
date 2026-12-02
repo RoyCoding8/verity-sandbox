@@ -3,6 +3,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use verity_core::json::JsonValue;
 
 static ATOMIC_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -38,6 +39,22 @@ pub(crate) fn read_json_or_default<T: serde::de::DeserializeOwned + Default>(
     label: &str,
 ) -> Result<T, String> {
     read_json_or_default_typed(path).map_err(|e| e.format(path, label))
+}
+
+/// Returns the first string value found for any of `keys` on `val`.
+pub(crate) fn opt_str(val: &JsonValue, keys: &[&str]) -> Option<String> {
+    keys.iter()
+        .find_map(|k| val.get(k).and_then(JsonValue::as_str))
+        .map(ToString::to_string)
+}
+
+/// Returns the first non-empty (trimmed) string value found for any of `keys` on `val`.
+pub(crate) fn opt_non_empty_str(val: &JsonValue, keys: &[&str]) -> Option<String> {
+    keys.iter()
+        .find_map(|k| val.get(k).and_then(JsonValue::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
 }
 
 fn non_empty_env_str(value: Option<&str>) -> Option<&str> {

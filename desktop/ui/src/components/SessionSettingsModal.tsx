@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState, type ReactNode } from "react";
-import type { PiQueueMode, PiSessionStats, SlashOrSkillCommand } from "../api/tauri";
+import type { PiQueueMode, PiSessionStats, SessionSettingsTab, SlashOrSkillCommand } from "../types/pi";
 import { displaySlashName, mergeSlashCommands, normalizeCommandSource, sourceBadgeMeta } from "../lib/slashCommands";
 import {
   CheckIcon,
@@ -15,7 +15,7 @@ import {
 import "./ModalsOverlay.css";
 import "./SessionSettingsModal.css";
 
-export type SessionSettingsTab = "behavior" | "stats" | "commands";
+export type { SessionSettingsTab };
 
 export interface SessionSettingsModalProps {
   open: boolean;

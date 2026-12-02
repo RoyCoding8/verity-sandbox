@@ -1,0 +1,297 @@
+use super::locks::{controller_active, with_cleanup_git, ActiveTask};
+use super::{candidate_ref_for, ge, io};
+use crate::checks;
+use crate::git;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
+use verity_core::delegation::{DelegationResult, Lifecycle};
+use verity_core::{CommitOid, TaskId};
+
+pub(super) fn repository(path: &Path) -> Result<PathBuf, String> {
+    let path = checks::external_native_path(&path.canonicalize().map_err(io)?);
+    let output = git::run_git(&path, &["rev-parse", "--show-toplevel"]).map_err(ge)?;
+    if !output.status.success() {
+        return Err("repo_path is not a Git working tree".into());
+    }
+    let top = checks::external_native_path(
+        &Path::new(String::from_utf8_lossy(&output.stdout).trim())
+            .canonicalize()
+            .map_err(io)?,
+    );
+    if top != path {
+        return Err("repo_path must identify the repository root".into());
+    }
+    Ok(path)
+}
+
+pub(super) fn storage(repo: &Path) -> Result<PathBuf, String> {
+    let common = git::git_common_dir(repo)
+        .map_err(ge)?
+        .canonicalize()
+        .map_err(io)?;
+    Ok(checks::external_native_path(&common).join("verity-delegations"))
+}
+
+pub(super) fn task_dir(repo: &Path, task: &TaskId) -> Result<PathBuf, String> {
+    Ok(storage(repo)?.join(task.as_str()))
+}
+
+pub(super) fn task_directory(repo: &Path, task: &str) -> Result<PathBuf, String> {
+    let task = TaskId::parse(task).map_err(|e| e.to_string())?;
+    task_dir(repo, &task)
+}
+
+pub(super) fn private_directory(path: &Path) -> Result<(), String> {
+    fs::create_dir_all(path).map_err(io)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).map_err(io)?;
+    }
+    Ok(())
+}
+
+pub(super) fn atomic_write(path: &Path, text: &str) -> Result<(), String> {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = NEXT.fetch_add(1, Ordering::Relaxed);
+    let temporary = path.with_extension(format!("tmp-{}-{seq}", std::process::id()));
+    let write_result = (|| -> Result<(), String> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)
+            .map_err(io)?;
+        file.write_all(text.as_bytes())
+            .and_then(|_| file.sync_all())
+            .map_err(io)?;
+        drop(file);
+        fs::rename(&temporary, path).map_err(io)
+    })();
+    if write_result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    write_result
+}
+
+pub(super) fn reserve_task_directory(
+    repo: &Path,
+    directory: &Path,
+    task: &TaskId,
+    candidate_reference: &str,
+) -> Result<ActiveTask, String> {
+    match fs::create_dir(directory) {
+        Ok(()) => {
+            private_directory(directory)?;
+            ActiveTask::acquire_new(directory.join("active"))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            let _guard = ActiveTask::try_acquire(directory.join("cleanup.lock")).map_err(|e| {
+                format!("task_id already reserved or unavailable; retry with a new task_id: {e}")
+            })?;
+            if controller_active(&directory.join("active"))?
+                || directory.join("result.json").exists()
+            {
+                return Err(
+                    "task_id already reserved or unavailable; retry with a new task_id".into(),
+                );
+            }
+            let stale_worktree = repo.join(".verity/worktrees").join(task.as_str());
+            if fs::symlink_metadata(&stale_worktree).is_ok() {
+                let _ = with_cleanup_git(|| git::remove_worktree(repo, &stale_worktree));
+            }
+            let _ =
+                with_cleanup_git(|| git::run_git(repo, &["update-ref", "-d", candidate_reference]));
+            for entry in fs::read_dir(directory).map_err(io)? {
+                let entry = entry.map_err(io)?;
+                if entry.file_name() == "cleanup.lock" {
+                    continue;
+                }
+                let path = entry.path();
+                if entry.file_type().map_err(io)?.is_dir() {
+                    fs::remove_dir_all(&path).map_err(io)?;
+                } else {
+                    fs::remove_file(&path).map_err(io)?;
+                }
+            }
+            private_directory(directory)?;
+            ActiveTask::acquire_new(directory.join("active"))
+        }
+        Err(error) => Err(format!(
+            "task_id already reserved or unavailable; retry with a new task_id: {error}"
+        )),
+    }
+}
+
+pub fn try_load_result(repo: &Path, task_id: &str) -> Result<Option<DelegationResult>, String> {
+    let repo = repository(repo)?;
+    let path = task_directory(&repo, task_id)?.join("result.json");
+    let raw = match fs::read_to_string(&path) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(io(error)),
+    };
+    let result = DelegationResult::from_json(&raw)?;
+    if result.task_id != task_id {
+        return Err("result task identity mismatch".into());
+    }
+    Ok(Some(result))
+}
+
+pub fn load_result(repo: &Path, task_id: &str) -> Result<DelegationResult, String> {
+    try_load_result(repo, task_id)?
+        .ok_or_else(|| format!("delegation result not found for task '{task_id}'"))
+}
+
+pub fn cancel(repo: &Path, task_id: &str) -> Result<(), String> {
+    let repo = repository(repo)?;
+    let directory = task_directory(&repo, task_id)?;
+    if !controller_active(&directory.join("active"))? {
+        return Err("task is not active".into());
+    }
+    match OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(directory.join("cancel-requested"))
+    {
+        Ok(mut file) => file
+            .write_all(b"requested\n")
+            .and_then(|_| file.sync_all())
+            .map_err(io),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(error) => Err(io(error)),
+    }
+}
+
+pub fn list_results(repo: &Path) -> Result<Vec<DelegationResult>, String> {
+    let repo = repository(repo)?;
+    let root = storage(&repo)?;
+    if !root.exists() {
+        return Ok(vec![]);
+    }
+    let mut results = vec![];
+    for entry in fs::read_dir(root).map_err(io)? {
+        let entry = entry.map_err(io)?;
+        let task = entry.file_name().to_string_lossy().into_owned();
+        if TaskId::parse(&task).is_err() || !entry.path().join("result.json").is_file() {
+            continue;
+        }
+        if let Ok(result) = load_result(&repo, &task) {
+            results.push(result);
+        }
+    }
+    results.sort_by(|a, b| a.task_id.cmp(&b.task_id));
+    Ok(results)
+}
+
+pub fn cleanup(
+    repo: &Path,
+    task_id: &str,
+    expected_candidate: &str,
+) -> Result<DelegationResult, String> {
+    let repo = repository(repo)?;
+    let task = TaskId::parse(task_id).map_err(|e| e.to_string())?;
+    let candidate_reference = candidate_ref_for(&task);
+    let expected = CommitOid::parse(expected_candidate).map_err(|e| e.to_string())?;
+    let directory = task_dir(&repo, &task)?;
+    if !directory.is_dir() {
+        return Err(format!("delegation result not found for task '{task_id}'"));
+    }
+    let _guard = ActiveTask::try_acquire(directory.join("cleanup.lock"))?;
+    let active = directory.join("active");
+    if controller_active(&active)? {
+        return Err("refusing cleanup of active or interrupted-unknown worker".into());
+    }
+    let mut result = load_result(&repo, task.as_str())?;
+    if result.candidate_commit.as_deref() != Some(expected_candidate) {
+        return Err("cleanup candidate identity mismatch".into());
+    }
+    if result.cleaned_up {
+        return Ok(result);
+    }
+    let worktree = PathBuf::from(
+        result
+            .worktree_path
+            .as_ref()
+            .ok_or("audit has no worker worktree to clean")?,
+    );
+    let expected_path = repo.join(".verity/worktrees").join(task.as_str());
+    if worktree != expected_path {
+        return Err("refusing unknown or redirected worker path".into());
+    }
+    let ref_present = match fs::symlink_metadata(&worktree) {
+        Ok(_) => {
+            if checks::external_native_path(&worktree.canonicalize().map_err(io)?) != expected_path
+            {
+                return Err("refusing unknown or redirected worker path".into());
+            }
+            if checks::external_native_path(
+                &git::git_common_dir(&worktree)
+                    .map_err(ge)?
+                    .canonicalize()
+                    .map_err(io)?,
+            ) != checks::external_native_path(
+                &git::git_common_dir(&repo)
+                    .map_err(ge)?
+                    .canonicalize()
+                    .map_err(io)?,
+            ) {
+                return Err("worker belongs to a different repository".into());
+            }
+            if git::read_ref(&worktree, "HEAD").map_err(ge)?.as_ref() != Some(&expected)
+                || git::read_ref(&repo, &candidate_reference)
+                    .map_err(ge)?
+                    .as_ref()
+                    != Some(&expected)
+            {
+                return Err("cleanup candidate ref or worker HEAD changed".into());
+            }
+            let status = git::run_git(
+                &worktree,
+                &[
+                    "status",
+                    "--porcelain=v1",
+                    "--untracked-files=all",
+                    "--ignored=matching",
+                ],
+            )
+            .map_err(ge)?;
+            if !status.status.success() || !status.stdout.is_empty() {
+                return Err("refusing cleanup of dirty worker, including ignored files".into());
+            }
+            git::remove_worktree(&repo, &worktree).map_err(ge)?;
+            true
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            match git::read_ref(&repo, &candidate_reference).map_err(ge)? {
+                Some(actual) if actual == expected => true,
+                Some(_) => return Err("cleanup candidate ref or worker HEAD changed".into()),
+                None => false,
+            }
+        }
+        Err(error) => return Err(io(error)),
+    };
+    if ref_present {
+        let output = git::run_git(
+            &repo,
+            &["update-ref", "-d", &candidate_reference, expected_candidate],
+        )
+        .map_err(ge)?;
+        if !output.status.success() {
+            return Err("candidate ref changed during cleanup; record retained".into());
+        }
+    }
+    result.cleaned_up = true;
+    if result.lifecycle == Lifecycle::Running {
+        result.lifecycle = Lifecycle::Failed;
+        result.reason = "controller interrupted before completion".into();
+    }
+    atomic_write(&directory.join("result.json"), &result.to_json())?;
+    match fs::remove_file(active) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(io(error)),
+    }
+    Ok(result)
+}
