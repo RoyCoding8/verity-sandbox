@@ -1,10 +1,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-mod verity_bridge;
-
 use tauri::Manager;
 use verity_desktop::pi_ipc::{self, PiAppState};
 use verity_desktop::providers;
+use verity_desktop::verity_bridge;
 
 fn main() {
     let app = tauri::Builder::default()
