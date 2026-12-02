@@ -421,7 +421,6 @@ function ProjectShell({ workspace }: { workspace: ReturnType<typeof usePiWorkspa
                 canRedoRevert={state.canRedoRevert}
                 lastRevertedFiles={state.lastRevertedFiles}
                 onAbortRetry={() => void actions.abortRetry()}
-                onPickStarterPrompt={(prompt) => actions.setDraft(prompt)}
                 onRevertTurn={(entryId, revertCode, fallbackPromptText) =>
                   void actions.revertTurn(entryId, revertCode, fallbackPromptText)
                 }

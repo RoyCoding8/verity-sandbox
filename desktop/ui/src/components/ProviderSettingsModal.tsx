@@ -6,6 +6,7 @@ import {
   type FormEvent,
   type KeyboardEvent as ReactKeyboardEvent,
 } from "react";
+import { useEscapeKey } from "../hooks/useEscapeKey";
 import {
   tauriApi,
   validateExternalSignInUrl,
@@ -215,15 +216,10 @@ export function ProviderSettingsModal({
       setSubmitting(false);
       setPendingDeleteId(null);
       setDeletingId(null);
-      return;
     }
-    function onKeyDown(e: KeyboardEvent) {
-      if (e.defaultPrevented) return;
-      if (e.key === "Escape") closeModal();
-    }
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [open, onClose]);
+  }, [open]);
+
+  useEscapeKey(open, closeModal);
 
   useEffect(() => () => {
     scanGeneration.current += 1;

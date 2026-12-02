@@ -10,6 +10,7 @@ import {
   type DragEvent,
   type KeyboardEvent,
 } from "react";
+import { normalizeModels, normalizeThinkingLevels } from "../state/piStore";
 import {
   isAllowedRasterMime,
   isThinkingLevel,
@@ -249,20 +250,10 @@ export function Composer({
   const canSubmit = draft.trim().length > 0 || attachments.length > 0;
   const selectedModelKey = modelKey(selectedModel);
 
-  const effectiveModels = useMemo<readonly ModelOption[]>(() => {
-    const byKey = new Map<string, ModelOption>();
-    for (const model of models) {
-      const key = modelKey(model);
-      if (!byKey.has(key)) {
-        byKey.set(key, model);
-      }
-    }
-    const selectedKey = modelKey(selectedModel);
-    if (!byKey.has(selectedKey)) {
-      byKey.set(selectedKey, selectedModel);
-    }
-    return Array.from(byKey.values());
-  }, [models, selectedModel]);
+  const effectiveModels = useMemo<readonly ModelOption[]>(
+    () => normalizeModels(models, selectedModel),
+    [models, selectedModel]
+  );
 
   const modelOptions = useMemo<readonly Md3SelectOption[]>(
     () =>
@@ -274,20 +265,10 @@ export function Composer({
     [effectiveModels]
   );
 
-  const effectiveThinkingLevels = useMemo<readonly ThinkingLevel[]>(() => {
-    const seen = new Set<ThinkingLevel>();
-    const list: ThinkingLevel[] = [];
-    for (const lvl of thinkingLevels) {
-      if (!seen.has(lvl)) {
-        seen.add(lvl);
-        list.push(lvl);
-      }
-    }
-    if (!seen.has(thinkingLevel)) {
-      list.push(thinkingLevel);
-    }
-    return list;
-  }, [thinkingLevels, thinkingLevel]);
+  const effectiveThinkingLevels = useMemo<readonly ThinkingLevel[]>(
+    () => normalizeThinkingLevels(thinkingLevels, thinkingLevel),
+    [thinkingLevels, thinkingLevel]
+  );
 
   const thinkingOptions = useMemo<readonly Md3SelectOption[]>(
     () =>

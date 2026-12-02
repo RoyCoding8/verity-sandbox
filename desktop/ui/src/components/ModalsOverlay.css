@@ -81,25 +81,6 @@
   background: #ffffff;
 }
 
-@media (prefers-color-scheme: light) {
-  :root:not([data-theme="dark"]) .md3-dialog .md3-input,
-  :root:not([data-theme="dark"]) .md3-dialog .md3-textarea {
-    background: var(--md-sys-color-surface-container-low);
-    border-color: var(--verity-hairline);
-  }
-
-  :root:not([data-theme="dark"]) .md3-dialog .md3-input:hover:not(:disabled),
-  :root:not([data-theme="dark"]) .md3-dialog .md3-textarea:hover:not(:disabled) {
-    background: var(--md-sys-color-surface-container-high);
-    border-color: var(--md-sys-color-outline);
-  }
-
-  :root:not([data-theme="dark"]) .md3-dialog .md3-input:focus,
-  :root:not([data-theme="dark"]) .md3-dialog .md3-textarea:focus {
-    background: #ffffff;
-  }
-}
-
 /* Shared Modal Header & Heading Chrome */
 .vo-dialog-heading {
   display: flex;
@@ -799,12 +780,6 @@
   background: #ffffff;
 }
 
-@media (prefers-color-scheme: light) {
-  :root:not([data-theme="dark"]) .pi-extension-widget.vo-widget-card {
-    background: #ffffff;
-  }
-}
-
 .pi-extension-widget.vo-widget-card:hover {
   box-shadow: var(--verity-surface-highlight), var(--shadow-lg);
 }
@@ -851,12 +826,6 @@
 
 :root[data-theme="light"] .pi-snackbar.vo-snackbar {
   background: #ffffff;
-}
-
-@media (prefers-color-scheme: light) {
-  :root:not([data-theme="dark"]) .pi-snackbar.vo-snackbar {
-    background: #ffffff;
-  }
 }
 
 .pi-snackbar.vo-snackbar.error {

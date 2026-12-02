@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useState } from "react";
+import { useMemo, useState } from "react";
+import { useEscapeKey } from "../hooks/useEscapeKey";
 import {
   classifyRunLogKind,
   parseRunLogLines,
@@ -97,18 +98,7 @@ export function RunLogDrawer({
   const [query, setQuery] = useState("");
   const [activeFilter, setActiveFilter] = useState<LedgerFilter>("All");
 
-  useEffect(() => {
-    if (!open || !onClose) {
-      return;
-    }
-    function handleKeyDown(event: KeyboardEvent) {
-      if (event.key === "Escape") {
-        onClose?.();
-      }
-    }
-    window.addEventListener("keydown", handleKeyDown);
-    return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [open, onClose]);
+  useEscapeKey(open && onClose !== undefined, () => onClose?.());
 
   const resolvedEntries = useMemo<readonly RunLogEntry[]>(() => {
     if (entries !== undefined) {
