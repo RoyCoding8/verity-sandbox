@@ -8,7 +8,8 @@ Target == <<"Checkpoint", "Checkpoint">>
 Init ==
     state = [phase |-> "Running", event |-> "Step", files |-> Before,
              expected |-> Before, next |-> 1, pending |-> FALSE,
-             sibling |-> "Before", corrupt |-> FALSE]
+             sibling |-> "Before", corrupt |-> FALSE,
+             journal |-> "Active", discarded |-> FALSE]
 
 After ==
     IF state.pending
@@ -50,27 +51,47 @@ Recover ==
        IN state' = [state EXCEPT !.phase = IF safe THEN "Running" ELSE "Refused",
                     !.event = IF safe THEN "Step" ELSE "Refused"]
 
+\* Matches snapshots.rs::discard_interrupted_restore: from Refused, the user
+\* can explicitly discard restore.journal and stale stage dirs, returning to
+\* Ready without modifying project files so Pi access is unblocked.
+DiscardInterruptedRestore ==
+    /\ state.phase = "Refused"
+    /\ state' = [state EXCEPT !.phase = "Ready", !.event = "Discarded",
+                 !.journal = "None", !.corrupt = FALSE, !.discarded = TRUE]
+
 Complete ==
     /\ state.phase = "Running" /\ state.next = Len(Before) + 1
-    /\ state' = [state EXCEPT !.phase = "Ready", !.event = "Step"]
+    /\ state' = [state EXCEPT !.phase = "Ready", !.event = "Step", !.journal = "None"]
 
 PiAccess ==
     /\ state.phase = "Ready"
     /\ \E event \in {"Reopened", "Prompt", "Bash"}:
            state' = [state EXCEPT !.event = event]
 
-Next == Prepare \/ Write \/ Advance \/ Crash \/ Edit \/ Corrupt \/ Recover \/ Complete \/ PiAccess
+Next ==
+    \/ Prepare \/ Write \/ Advance \/ Crash \/ Edit \/ Corrupt
+    \/ Recover \/ DiscardInterruptedRestore \/ Complete \/ PiAccess
 Spec == Init /\ [][Next]_state
 
-ReadyComplete == state.phase = "Ready" => state.files = Target /\ ~state.corrupt
+ReadyComplete ==
+    state.phase = "Ready" /\ ~state.discarded =>
+        state.files = Target /\ ~state.corrupt /\ state.journal = "None"
+DiscardUnblocksCleanly ==
+    state.discarded =>
+        state.phase = "Ready" /\ state.journal = "None" /\ ~state.corrupt
 PiAccessSafe ==
-    state.event \in {"Reopened", "Prompt", "Bash"} => state.phase = "Ready"
+    state.event \in {"Reopened", "Prompt", "Bash"} =>
+        state.phase = "Ready" /\ state.journal = "None"
 RunningMatchesJournal ==
-    state.phase = "Running" => state.files \in {state.expected, After} /\ ~state.corrupt
+    state.phase = "Running" =>
+        state.journal = "Active" /\ state.files \in {state.expected, After} /\ ~state.corrupt
 
 PreserveEdits ==
     [][ /\ \A path \in 1..Len(Before): state.files[path] = "Edited" => state'.files[path] = "Edited"
         /\ state'.event # "EditSibling" => state'.sibling = state.sibling ]_state
 
 Observe(s) == <<s.event, s.files, s.sibling, "Parent", FALSE>>
+
+NotDiscardedPiAccess ==
+    ~(state.discarded /\ state.event \in {"Reopened", "Prompt", "Bash"})
 ====

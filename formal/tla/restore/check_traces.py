@@ -53,7 +53,7 @@ def parse_observations(output):
         for event, files, sibling, session, redo in steps:
             if (
                 not isinstance(files, list) or len(files) != 2
-                or any(version not in {"Before", "Checkpoint", "Edited", "Missing"} for version in files)
+                or any(version not in {"Before", "Checkpoint", "Edited"} for version in files)
                 or sibling not in {"Before", "Edited"}
                 or session not in {"Parent", "Child"}
                 or type(redo) is not bool

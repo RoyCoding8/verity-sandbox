@@ -187,7 +187,7 @@ ReportedOutcomes ==
 PreserveSibling ==
     [][(state'.event # "EditedSibling" => state'.sibling = state.sibling)]_state
 
-Versions == {"Before", "Checkpoint", "Older", "Missing", "Edited"}
+Versions == {"Before", "Checkpoint", "Older", "Edited"}
 FilePairs == Versions \X Versions
 Sessions == {"Parent", "Child"}
 RevertPhases == {"RevertPreflight", "RevertApply", "RequestFork", "WaitFork", "WaitNewSession",
