@@ -352,9 +352,8 @@ function registerVeritySubagentTools(pi: ExtensionAPI): void {
         signal?.removeEventListener("abort", cancel);
         clearTimeout(deadline);
         await cancellation;
-        try { await unlink(requestFile); }
-        catch (error) { if (!isRecord(error) || error.code !== "ENOENT") throw error; }
-        finally { try { await rmdir(directory); } catch {} }
+        try { await unlink(requestFile); } catch {}
+        try { await rmdir(directory); } catch {}
       }
       if (result.killed) {
         return { isError: true, content: [{ type: "text", text: formatSubagentOutput(result.stdout, result.stderr, result.code) }],

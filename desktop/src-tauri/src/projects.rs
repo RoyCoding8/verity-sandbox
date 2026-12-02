@@ -683,11 +683,121 @@ pub fn scan_project_sessions_with_root_and_archived(
     }
 
     sessions.sort_by(|a, b| {
-        b.updated_at
-            .cmp(&a.updated_at)
+        updated_at_sort_key(&b.updated_at)
+            .cmp(&updated_at_sort_key(&a.updated_at))
             .then_with(|| b.path.cmp(&a.path))
     });
     sessions
+}
+
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = (y - era * 400) as u64;
+    let m = u64::from(month);
+    let d = u64::from(day);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe as i64 - 719_468
+}
+
+fn parse_iso8601_epoch_ms(s: &str) -> Option<i128> {
+    let bytes = s.as_bytes();
+    if bytes.len() < 10 || bytes[4] != b'-' || bytes[7] != b'-' {
+        return None;
+    }
+    let year: i64 = s.get(0..4)?.parse().ok()?;
+    let month: u32 = s.get(5..7)?.parse().ok()?;
+    let day: u32 = s.get(8..10)?.parse().ok()?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let days = days_from_civil(year, month, day);
+    let rest = s.get(10..)?;
+    if rest.is_empty() {
+        return Some(i128::from(days) * 86_400_000);
+    }
+    let sep = *rest.as_bytes().first()?;
+    if sep != b'T' && sep != b't' && sep != b' ' {
+        return None;
+    }
+    let time_part = &rest[1..];
+    if time_part.len() < 8 || time_part.as_bytes()[2] != b':' || time_part.as_bytes()[5] != b':' {
+        return None;
+    }
+    let hour: i64 = time_part.get(0..2)?.parse().ok()?;
+    let minute: i64 = time_part.get(3..5)?.parse().ok()?;
+    let second: i64 = time_part.get(6..8)?.parse().ok()?;
+    if !(0..=23).contains(&hour) || !(0..=59).contains(&minute) || !(0..=60).contains(&second) {
+        return None;
+    }
+    let mut tail = &time_part[8..];
+    let mut millis: i64 = 0;
+    if let Some(after_dot) = tail.strip_prefix('.') {
+        let digits_len = after_dot.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if digits_len == 0 {
+            return None;
+        }
+        let frac = &after_dot[..digits_len];
+        let mut scale = 100i64;
+        for b in frac.bytes().take(3) {
+            millis += i64::from(b - b'0') * scale;
+            scale /= 10;
+        }
+        tail = &after_dot[digits_len..];
+    }
+    let tz_offset_secs: i64 = if tail.is_empty() || tail == "Z" || tail == "z" {
+        0
+    } else if tail.starts_with('+') || tail.starts_with('-') {
+        let sign: i64 = if tail.starts_with('-') { -1 } else { 1 };
+        let tz = &tail[1..];
+        let (tz_h, tz_m) = if tz.len() == 5 && tz.as_bytes()[2] == b':' {
+            (
+                tz.get(0..2)?.parse::<i64>().ok()?,
+                tz.get(3..5)?.parse::<i64>().ok()?,
+            )
+        } else if tz.len() == 4 {
+            (
+                tz.get(0..2)?.parse::<i64>().ok()?,
+                tz.get(2..4)?.parse::<i64>().ok()?,
+            )
+        } else {
+            return None;
+        };
+        if !(0..=23).contains(&tz_h) || !(0..=59).contains(&tz_m) {
+            return None;
+        }
+        sign * (tz_h * 3_600 + tz_m * 60)
+    } else {
+        return None;
+    };
+    let total_secs = i128::from(days) * 86_400
+        + i128::from(hour) * 3_600
+        + i128::from(minute) * 60
+        + i128::from(second)
+        - i128::from(tz_offset_secs);
+    Some(total_secs * 1_000 + i128::from(millis))
+}
+
+fn updated_at_sort_key(raw: &str) -> (u8, i128, &str) {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("just now") {
+        return (2, i128::MAX, trimmed);
+    }
+    if !trimmed.is_empty() && trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        if let Ok(val) = trimmed.parse::<i128>() {
+            let epoch_ms = if val <= 99_999_999_999 {
+                val * 1_000
+            } else {
+                val
+            };
+            return (1, epoch_ms, trimmed);
+        }
+    }
+    if let Some(epoch_ms) = parse_iso8601_epoch_ms(trimmed) {
+        return (1, epoch_ms, trimmed);
+    }
+    (0, 0, trimmed)
 }
 
 fn opt_json_str(val: &JsonValue, keys: &[&str]) -> Option<String> {
@@ -1302,5 +1412,30 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn updated_at_sort_key_orders_just_now_iso8601_and_epoch_chronologically() {
+        let mut samples = vec![
+            ("epoch-2001", "999999999"),
+            ("iso-utc-older", "2024-01-01T00:00:00Z"),
+            ("epoch-2023", "1700000000"),
+            ("iso-offset-earlier", "2026-01-01T01:00:00+02:00"),
+            ("iso-utc-later", "2026-01-01T00:30:00Z"),
+            ("just-now", "Just now"),
+        ];
+        samples.sort_by(|a, b| updated_at_sort_key(b.1).cmp(&updated_at_sort_key(a.1)));
+        let ordered: Vec<&str> = samples.into_iter().map(|(label, _)| label).collect();
+        assert_eq!(
+            ordered,
+            vec![
+                "just-now",
+                "iso-utc-later",
+                "iso-offset-earlier",
+                "iso-utc-older",
+                "epoch-2023",
+                "epoch-2001",
+            ]
+        );
     }
 }
