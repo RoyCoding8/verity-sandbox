@@ -115,11 +115,14 @@ export function useDelegationWorkspace({
             }
             return { ...delegationTask(result), goal: old?.goal ?? result.task_id, parentSessionId };
           });
-          return current;
+          return [
+            ...current,
+            ...previous.filter(
+              (task) => Boolean(task.handoff) && !results.some((result) => result.task_id === task.taskId)
+            ),
+          ];
         });
-        setSelectedTaskId((previous) =>
-          previous && results.some((r) => r.task_id === previous) ? previous : results[0]?.task_id ?? null
-        );
+        setSelectedTaskId((previous) => previous ?? results[0]?.task_id ?? null);
       } catch (error) {
         if (!cancelled) setShellError(`Cannot refresh delegation results: ${String(error)}`);
       } finally {
