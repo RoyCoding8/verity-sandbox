@@ -304,3 +304,121 @@ export function parseRunLogLines(rawLines: readonly string[]): RunLogEntry[] {
   }
   return entries;
 }
+
+export interface SubagentTranscriptEntry {
+  readonly id: string;
+  readonly role: "user" | "assistant" | "tool" | "system";
+  readonly content: string;
+  readonly thinking?: string;
+  readonly thinkingDurationMs?: number;
+  readonly toolName?: string;
+  readonly toolStatus?: "running" | "done" | "error";
+  readonly timestamp?: string;
+}
+
+export interface SubagentTranscriptView {
+  readonly taskId: string;
+  readonly title: string;
+  readonly parentSessionId?: string | null;
+  readonly prompt: string;
+  readonly status: SubagentStatus;
+  readonly durationMs?: number | null;
+  readonly entries: readonly SubagentTranscriptEntry[];
+  readonly evidence: readonly string[];
+  readonly summary?: string | null;
+}
+
+export function isSubagentStatus(raw: unknown): raw is SubagentStatus {
+  return (
+    raw === "running" ||
+    raw === "awaiting_spec_review" ||
+    raw === "approved_for_merge" ||
+    raw === "merged" ||
+    raw === "rejected" ||
+    raw === "completed_readonly" ||
+    raw === "completed" ||
+    raw === "failed"
+  );
+}
+
+export function parseSubagentTranscriptView(
+  raw: unknown,
+  fallbackTaskId: string
+): SubagentTranscriptView {
+  if (!isRecord(raw)) {
+    return {
+      taskId: fallbackTaskId,
+      title: fallbackTaskId,
+      prompt: "",
+      status: "completed",
+      entries: [],
+      evidence: [],
+    };
+  }
+  const str = (...keys: string[]): string | undefined => {
+    for (const k of keys) {
+      const val = raw[k];
+      if (typeof val === "string") return val;
+    }
+    return undefined;
+  };
+  const num = (...keys: string[]): number | null => {
+    for (const k of keys) {
+      const val = raw[k];
+      if (typeof val === "number" && Number.isFinite(val)) return val;
+    }
+    return null;
+  };
+  const rawEntries = Array.isArray(raw.entries) ? raw.entries : [];
+  const entries: SubagentTranscriptEntry[] = rawEntries
+    .filter(isRecord)
+    .map((entry, idx) => {
+      const roleRaw = entry.role;
+      const role: SubagentTranscriptEntry["role"] =
+        roleRaw === "user" || roleRaw === "assistant" || roleRaw === "tool" || roleRaw === "system"
+          ? roleRaw
+          : "assistant";
+      const toolStatusRaw = entry.toolStatus ?? entry.tool_status;
+      const toolStatus: SubagentTranscriptEntry["toolStatus"] =
+        toolStatusRaw === "running" || toolStatusRaw === "done" || toolStatusRaw === "error"
+          ? toolStatusRaw
+          : undefined;
+      const thinkingDuration =
+        typeof entry.thinkingDurationMs === "number"
+          ? entry.thinkingDurationMs
+          : typeof entry.thinking_duration_ms === "number"
+            ? entry.thinking_duration_ms
+            : undefined;
+      return {
+        id: typeof entry.id === "string" && entry.id.trim() ? entry.id : `entry-${idx}`,
+        role,
+        content: typeof entry.content === "string" ? entry.content : "",
+        thinking: typeof entry.thinking === "string" ? entry.thinking : undefined,
+        thinkingDurationMs: thinkingDuration,
+        toolName:
+          typeof entry.toolName === "string"
+            ? entry.toolName
+            : typeof entry.tool_name === "string"
+              ? entry.tool_name
+              : undefined,
+        toolStatus,
+        timestamp: typeof entry.timestamp === "string" ? entry.timestamp : undefined,
+      };
+    });
+  const evidence = Array.isArray(raw.evidence)
+    ? raw.evidence.filter((item): item is string => typeof item === "string")
+    : [];
+  const statusRaw = raw.status;
+  const status: SubagentStatus = isSubagentStatus(statusRaw) ? statusRaw : "completed";
+  return {
+    taskId: str("taskId", "task_id") ?? fallbackTaskId,
+    title: str("title", "goal") ?? str("taskId", "task_id") ?? fallbackTaskId,
+    parentSessionId: str("parentSessionId", "parent_session_id") ?? null,
+    prompt: str("prompt", "goal") ?? "",
+    status,
+    durationMs: num("durationMs", "duration_ms", "elapsed_ms"),
+    entries,
+    evidence,
+    summary: str("summary") ?? null,
+  };
+}

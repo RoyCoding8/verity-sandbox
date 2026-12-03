@@ -330,3 +330,41 @@ export type RevertTurnReport = Pick<RevertTurnResult, "codeReverted" | "reverted
 export interface RedoRevertResult {
   readonly restoredFiles: readonly string[];
 }
+
+export type ThinkingDisplayMode = "concise" | "verbose";
+
+export function isThinkingDisplayMode(raw: unknown): raw is ThinkingDisplayMode {
+  return raw === "concise" || raw === "verbose";
+}
+
+export interface UiSettings {
+  readonly autoBackgroundAfterSecs: number;
+  readonly thinkingDisplayMode: ThinkingDisplayMode;
+}
+
+export const DEFAULT_UI_SETTINGS: UiSettings = {
+  autoBackgroundAfterSecs: 120,
+  thinkingDisplayMode: "concise",
+};
+
+export interface GitRepoStatus {
+  readonly isGitRepo: boolean;
+  readonly branch: string | null;
+  readonly detached: boolean;
+  readonly dirtyCount: number;
+  readonly stagedCount: number;
+  readonly untrackedCount: number;
+  readonly ahead: number;
+  readonly behind: number;
+}
+
+export const EMPTY_GIT_REPO_STATUS: GitRepoStatus = {
+  isGitRepo: false,
+  branch: null,
+  detached: false,
+  dirtyCount: 0,
+  stagedCount: 0,
+  untrackedCount: 0,
+  ahead: 0,
+  behind: 0,
+};

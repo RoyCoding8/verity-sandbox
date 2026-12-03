@@ -1,6 +1,8 @@
 import { useMemo, useState, type FormEvent, type KeyboardEvent } from "react";
 import "./Sidebar.css";
 import type { PiProject, PiSessionSummary } from "../api/tauri";
+import { subagentTabId } from "../state/piStore";
+import type { SubagentTaskItem } from "../types/verity";
 import type { ThemeMode } from "../theme/md3";
 import {
   ArchiveIcon,
@@ -46,6 +48,9 @@ export interface SidebarProps {
   readonly onExportHtml: () => void;
   readonly onOpenProviders: () => void;
   readonly onToggleTheme: () => void;
+  readonly subagents?: readonly SubagentTaskItem[];
+  readonly activeTabId?: string;
+  readonly onOpenSubagentTab?: (task: SubagentTaskItem) => void;
 }
 
 export function Sidebar({
@@ -70,6 +75,9 @@ export function Sidebar({
   onExportHtml,
   onOpenProviders,
   onToggleTheme,
+  subagents = [],
+  activeTabId = "",
+  onOpenSubagentTab,
 }: SidebarProps) {
   const [expanded, setExpanded] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
@@ -278,6 +286,52 @@ export function Sidebar({
             >
               <TrashIcon size={12} />
             </button>
+          </div>
+        )}
+      </div>
+    );
+  }
+
+  function renderSessionWithChildren(session: PiSessionSummary) {
+    const showChildren =
+      session.id === activeSessionId && subagents.length > 0 && Boolean(onOpenSubagentTab);
+    return (
+      <div key={session.id} className="verity-session-branch">
+        {renderSessionRow(session, false)}
+        {showChildren && (
+          <div className="verity-sidebar-subagents" role="list" aria-label="Child subagents">
+            {subagents.map((task) => {
+              const isTabActive = activeTabId === subagentTabId(task.taskId);
+              const tone =
+                task.status === "running"
+                  ? "running"
+                  : task.status === "failed" || task.status === "rejected"
+                    ? "danger"
+                    : task.status === "awaiting_spec_review"
+                      ? "warning"
+                      : "success";
+              const label = task.goal.trim() || task.taskId;
+              return (
+                <button
+                  key={task.taskId}
+                  type="button"
+                  role="listitem"
+                  className={
+                    isTabActive
+                      ? "verity-sidebar-subagent-item active"
+                      : "verity-sidebar-subagent-item"
+                  }
+                  title={label}
+                  onClick={() => onOpenSubagentTab?.(task)}
+                >
+                  <span
+                    className={`verity-sidebar-subagent-dot verity-sidebar-subagent-dot--${tone}`}
+                    aria-hidden="true"
+                  />
+                  <span className="verity-sidebar-subagent-title">{label}</span>
+                </button>
+              );
+            })}
           </div>
         )}
       </div>
@@ -550,7 +604,7 @@ export function Sidebar({
                       {projectChats.length === 0 ? (
                         <div className="verity-session-empty">No chats yet</div>
                       ) : (
-                        projectChats.map((session) => renderSessionRow(session, false))
+                        projectChats.map((session) => renderSessionWithChildren(session))
                       )}
                     </div>
                   )}
