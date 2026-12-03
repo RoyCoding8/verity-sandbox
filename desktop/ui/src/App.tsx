@@ -241,6 +241,20 @@ function ProjectShell({ workspace }: { workspace: ReturnType<typeof usePiWorkspa
     />
   );
 
+  const handleDeleteSession = useCallback(
+    async (sessionId: string) => {
+      const activeProjectSessions = state.sessions.filter(
+        (item) => item.projectId === state.activeProjectId && !item.archived
+      );
+      const isLastActiveChat =
+        activeProjectSessions.length <= 1 &&
+        activeProjectSessions.every((item) => item.id === sessionId);
+      await actions.deleteSession(sessionId);
+      delegation.handleSessionDeleted(sessionId, isLastActiveChat);
+    },
+    [actions, delegation, state.activeProjectId, state.sessions]
+  );
+
   return (
     <div
       className={
@@ -273,7 +287,7 @@ function ProjectShell({ workspace }: { workspace: ReturnType<typeof usePiWorkspa
         onCreateSession={(projectPath) => void actions.createSession(projectPath)}
         onRenameSession={(id, name) => void actions.renameSession(id, name)}
         onArchiveSession={(id, archived) => void actions.archiveSession(id, archived)}
-        onDeleteSession={(id) => void actions.deleteSession(id)}
+        onDeleteSession={(id) => void handleDeleteSession(id)}
         onOpenHistoryTree={() => void actions.openHistoryTree()}
         onOpenFork={() => void actions.openForkModal()}
         onCloneSession={() => void actions.cloneCurrentSession()}
@@ -686,7 +700,7 @@ function ProjectShell({ workspace }: { workspace: ReturnType<typeof usePiWorkspa
         sessions={state.sessions}
         projects={state.projects}
         onArchiveSession={(id, archived) => void actions.archiveSession(id, archived)}
-        onDeleteSession={(id) => void actions.deleteSession(id)}
+        onDeleteSession={(id) => void handleDeleteSession(id)}
       />
       <MergeQueueModal
         open={mergeQueueOpen}

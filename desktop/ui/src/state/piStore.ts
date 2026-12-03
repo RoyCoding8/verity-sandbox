@@ -261,6 +261,7 @@ export function usePiWorkspace() {
   const deleteSession = useCallback(
     (sessionId: string) => runWorkspaceOp("Failed to delete chat", async (gen) => {
       const data = await tauriApi.piDeleteSession(sessionId, gen);
+      dispatch({ type: "close_session_subagent_tabs", sessionId });
       if (data) hydrateBootstrap(data);
       pushToast("Chat deleted.");
     }),

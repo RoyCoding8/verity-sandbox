@@ -523,7 +523,8 @@ export type PiAction =
       readonly status: SubagentStatus;
     }
   | { readonly type: "select_tab"; readonly tabId: string }
-  | { readonly type: "close_tab"; readonly tabId: string };
+  | { readonly type: "close_tab"; readonly tabId: string }
+  | { readonly type: "close_session_subagent_tabs"; readonly sessionId: string };
 
 export function nowTimeLabel(): string {
   return new Date().toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
@@ -1714,6 +1715,20 @@ function piReducerCore(state: PiWorkspaceState, action: PiAction): PiWorkspaceSt
       return {
         ...state,
         activeTabId: action.tabId,
+      };
+    }
+
+    case "close_session_subagent_tabs": {
+      const remaining = state.openTabs.filter(
+        (tab) => !(tab.kind === "subagent" && tab.parentSessionId === action.sessionId)
+      );
+      if (remaining.length === state.openTabs.length) return state;
+      const stillActive = remaining.some((tab) => workspaceTabId(tab) === state.activeTabId);
+      const fallback = remaining.find((tab) => tab.kind === "main") ?? remaining[0];
+      return {
+        ...state,
+        openTabs: remaining,
+        activeTabId: stillActive ? state.activeTabId : (fallback ? workspaceTabId(fallback) : ""),
       };
     }
 

@@ -30,6 +30,7 @@ fn main() {
             verity_bridge::list_handoffs,
             verity_bridge::approve_and_merge_handoff,
             verity_bridge::verity_read_subagent_transcript,
+            verity_bridge::verity_list_session_links,
             pi_ipc::pi_bootstrap,
             pi_ipc::pi_pick_project_folder,
             pi_ipc::pi_add_project,

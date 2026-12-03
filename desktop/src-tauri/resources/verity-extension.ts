@@ -1,5 +1,5 @@
 import * as path from "node:path";
-import { mkdtemp, readFile, writeFile, unlink, rmdir } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, writeFile, unlink, rmdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import {
   truncateTail,
@@ -256,7 +256,35 @@ function parseCliJson(stdout: string): unknown {
   catch { throw new Error("Verity CLI returned malformed JSON; no verdict is available"); }
 }
 
-export async function readAutoBackgroundAfterSecs(repo: string): Promise<number> {
+export 
+async function recordParentSessionLink(repo: string, taskId: string, ctx: unknown): Promise<void> {
+  try {
+    const rec = ctx as { sessionId?: unknown; sessionManager?: { getSessionId?: () => unknown } } | null | undefined;
+    const rawId = typeof rec?.sessionManager?.getSessionId === "function"
+      ? rec.sessionManager.getSessionId()
+      : rec?.sessionId;
+    if (typeof rawId !== "string" || !rawId.trim()) return;
+    const verityDir = path.join(repo, ".verity");
+    const linksPath = path.join(verityDir, "session-links.json");
+    let links: Record<string, string> = {};
+    try {
+      const existing = await readFile(linksPath, "utf8");
+      const parsed = JSON.parse(existing);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        links = parsed as Record<string, string>;
+      }
+    } catch {
+      // missing or unreadable; start fresh
+    }
+    links[taskId] = rawId.trim();
+    await mkdir(verityDir, { recursive: true });
+    await writeFile(linksPath, JSON.stringify(links, null, 2), "utf8");
+  } catch {
+    // best-effort metadata; never block delegation
+  }
+}
+
+async function readAutoBackgroundAfterSecs(repo: string): Promise<number> {
   try {
     const raw = await readFile(path.join(repo, ".verity", "ui-settings.json"), "utf8");
     const parsed: unknown = JSON.parse(raw);
@@ -472,6 +500,7 @@ function registerVeritySubagentTools(pi: ExtensionAPI): void {
       const repo = path.resolve(ctx.cwd, params.repo_path?.trim() || ".");
       const startedAt = Date.now();
       const autoBackgroundAfterSecs = await readAutoBackgroundAfterSecs(repo);
+      await recordParentSessionLink(repo, params.task_id, ctx);
       const request = {
         repo_path: repo, task_id: params.task_id, goal: params.goal, retry_of: params.retry_of,
         execution: { provider: ctx.model.provider, model: ctx.model.id, thinking: ctx.thinkingLevel ?? pi.getThinkingLevel(), timeout_secs: params.timeout_secs, max_tool_calls: params.max_tool_calls },

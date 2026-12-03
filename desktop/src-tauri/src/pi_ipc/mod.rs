@@ -1626,12 +1626,28 @@ impl PiAppState {
                 }
             }
             if !target_path.trim().is_empty() {
-                delete_session_file_with_root(
+                let removed = delete_session_file_with_root(
                     &target_path,
                     default_pi_sessions_root().as_deref(),
                     Some(&registry),
                 )?;
+                if !removed && target_disk.is_some() {
+                    return Err(format!(
+                        "Session file was not found on disk: {}",
+                        target_path
+                    ));
+                }
+            } else if target_disk.is_some() {
+                return Err(format!(
+                    "Session '{}' has no file path to delete.",
+                    session_id
+                ));
             }
+            crate::verity_bridge::purge_session_subagents(
+                Path::new(&active_project.path),
+                &session_id,
+                false,
+            );
             set_session_archived_at(&self.inner.session_meta_path, &session_id, false)?;
             return self.bootstrap_with_sink(event_sink);
         }
@@ -1679,6 +1695,11 @@ impl PiAppState {
                     Some(&registry),
                 )?;
             }
+            crate::verity_bridge::purge_session_subagents(
+                Path::new(&active_project.path),
+                &session_id,
+                replacement.is_none(),
+            );
             *self
                 .inner
                 .active_session_id
@@ -1772,6 +1793,11 @@ impl PiAppState {
                 .active_session_id
                 .lock()
                 .expect("active_session_id lock poisoned") = Some(next_id.clone());
+            crate::verity_bridge::purge_session_subagents(
+                Path::new(&active_project.path),
+                &session_id,
+                false,
+            );
             self.register_session_supervisor(&next_id, &active_project.id, &next_sup);
             set_session_archived_at(&self.inner.session_meta_path, &session_id, false)?;
             return self.bootstrap_with_sink(event_sink);
@@ -1810,17 +1836,65 @@ impl PiAppState {
         }
 
         if !target_path.trim().is_empty() {
-            if let Err(err) = delete_session_file_with_root(
+            let first_attempt = delete_session_file_with_root(
                 &target_path,
                 default_pi_sessions_root().as_deref(),
                 Some(&registry),
-            ) {
-                let _ = sup.rpc(PiRpcCommand::SwitchSession {
-                    session_path: target_path.clone(),
-                });
-                return Err(err);
+            );
+            if let Err(first_err) = first_attempt {
+                // On Windows, the running Pi process can still hold an open file handle on the
+                // old session JSONL even after SwitchSession/NewSession. Shut down the supervisor
+                // cleanly, retry unlink once, and let bootstrap respawn on demand.
+                {
+                    let _transition = self.inner.lock_supervisors()?;
+                    let mut active_slot = self
+                        .inner
+                        .supervisor
+                        .lock()
+                        .expect("supervisor lock poisoned");
+                    if active_slot
+                        .as_ref()
+                        .is_some_and(|cur| Arc::ptr_eq(cur, sup))
+                    {
+                        active_slot.take();
+                    }
+                    let mut pool = self
+                        .inner
+                        .session_pool
+                        .lock()
+                        .expect("session_pool lock poisoned");
+                    pool.take(&session_id);
+                    pool.remove_ptr(sup);
+                }
+                sup.shutdown();
+                if let Err(retry_err) = delete_session_file_with_root(
+                    &target_path,
+                    default_pi_sessions_root().as_deref(),
+                    Some(&registry),
+                ) {
+                    return Err(format!(
+                        "{first_err}; retry after shutdown failed: {retry_err}"
+                    ));
+                }
+                crate::verity_bridge::purge_session_subagents(
+                    Path::new(&active_project.path),
+                    &session_id,
+                    replacement.is_none(),
+                );
+                *self
+                    .inner
+                    .active_session_id
+                    .lock()
+                    .expect("active_session_id lock poisoned") = None;
+                set_session_archived_at(&self.inner.session_meta_path, &session_id, false)?;
+                return self.bootstrap_with_sink(event_sink);
             }
         }
+        crate::verity_bridge::purge_session_subagents(
+            Path::new(&active_project.path),
+            &session_id,
+            replacement.is_none(),
+        );
         *self
             .inner
             .active_session_id
