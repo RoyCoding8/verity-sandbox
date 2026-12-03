@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { useEscapeKey } from "../hooks/useEscapeKey";
-import type { PiQueueMode, PiSessionStats, SessionSettingsTab, SlashOrSkillCommand } from "../types/pi";
+import type { PiQueueMode, PiSessionStats, SessionSettingsTab, SlashOrSkillCommand, ThinkingDisplayMode } from "../types/pi";
 import { displaySlashName, mergeSlashCommands, normalizeCommandSource, sourceBadgeMeta } from "../lib/slashCommands";
 import {
   CheckIcon,
@@ -37,6 +37,10 @@ export interface SessionSettingsModalProps {
   onRefreshStats: () => void;
   commands: readonly SlashOrSkillCommand[];
   onInsertCommand: (commandText: string) => void;
+  autoBackgroundAfterSecs?: number;
+  thinkingDisplayMode?: ThinkingDisplayMode;
+  onChangeAutoBackgroundAfterSecs?: (secs: number) => void;
+  onChangeThinkingDisplayMode?: (mode: ThinkingDisplayMode) => void;
 }
 
 type CommandSourceFilter = "all" | "skill" | "prompt" | "extension" | "builtin";
@@ -52,6 +56,11 @@ const SOURCE_FILTERS: readonly { readonly id: CommandSourceFilter; readonly labe
 const MODE_OPTIONS: readonly { readonly value: PiQueueMode; readonly label: string }[] = [
   { value: "all", label: "All" },
   { value: "one-at-a-time", label: "One at a time" },
+];
+
+const THINKING_DISPLAY_OPTIONS: readonly { readonly value: ThinkingDisplayMode; readonly label: string }[] = [
+  { value: "concise", label: "Concise" },
+  { value: "verbose", label: "Verbose" },
 ];
 
 const NUMBER_FORMAT = new Intl.NumberFormat();
@@ -119,18 +128,20 @@ function SwitchRow({
   );
 }
 
-function SegmentedControl({
+function SegmentedControl<T extends string>({
   labelId,
   title,
   description,
   value,
+  options,
   onChange,
 }: {
   labelId: string;
   title: string;
   description: string;
-  value: PiQueueMode;
-  onChange: (next: PiQueueMode) => void;
+  value: T;
+  options: readonly { readonly value: T; readonly label: string }[];
+  onChange: (next: T) => void;
 }) {
   return (
     <div className="ssm-setting-row">
@@ -139,7 +150,7 @@ function SegmentedControl({
         <span className="ssm-setting-desc">{description}</span>
       </div>
       <div className="ssm-segmented" role="radiogroup" aria-labelledby={labelId}>
-        {MODE_OPTIONS.map((option) => {
+        {options.map((option) => {
           const active = value === option.value;
           return (
             <button
@@ -189,6 +200,10 @@ export function SessionSettingsModal({
   onRefreshStats,
   commands,
   onInsertCommand,
+  autoBackgroundAfterSecs = 120,
+  thinkingDisplayMode = "concise",
+  onChangeAutoBackgroundAfterSecs,
+  onChangeThinkingDisplayMode,
 }: SessionSettingsModalProps) {
   const [activeTab, setActiveTab] = useState<SessionSettingsTab>(initialTab);
   const [searchQuery, setSearchQuery] = useState("");
@@ -330,6 +345,50 @@ export function SessionSettingsModal({
                 </div>
               </section>
 
+
+              <section className="ssm-section">
+                <h3 className="ssm-section-label">Display &amp; Backgrounding</h3>
+                <div className="ssm-setting-list">
+                  <div className="ssm-setting-row">
+                    <div className="ssm-setting-copy">
+                      <label htmlFor="ssm-auto-bg-secs" className="ssm-setting-title">
+                        Auto-background after (seconds)
+                      </label>
+                      <span className="ssm-setting-desc">
+                        Long-running commands and subagents move to the background after this threshold and notify the main agent on completion. Set to 0 to disable.
+                      </span>
+                    </div>
+                    <div className="ssm-number-input-wrap">
+                      <input
+                        id="ssm-auto-bg-secs"
+                        type="number"
+                        min={0}
+                        step={10}
+                        className="md3-input ssm-number-input"
+                        value={autoBackgroundAfterSecs}
+                        onChange={(e) => {
+                          const parsed = Number.parseInt(e.target.value, 10);
+                          onChangeAutoBackgroundAfterSecs?.(
+                            Number.isFinite(parsed) && parsed >= 0 ? parsed : 0
+                          );
+                        }}
+                      />
+                      <span className="ssm-number-unit">
+                        {autoBackgroundAfterSecs === 0 ? "off" : "sec"}
+                      </span>
+                    </div>
+                  </div>
+                  <SegmentedControl
+                    labelId="ssm-thinking-display-label"
+                    title="Thinking display mode"
+                    description="Concise keeps reasoning collapsed by default; Verbose expands reasoning turns automatically. Both support manual per-turn toggle."
+                    value={thinkingDisplayMode}
+                    options={THINKING_DISPLAY_OPTIONS}
+                    onChange={(mode) => onChangeThinkingDisplayMode?.(mode)}
+                  />
+                </div>
+              </section>
+
               <section className="ssm-section">
                 <h3 className="ssm-section-label">Queue Dispatch</h3>
                 <div className="ssm-setting-list">
@@ -338,6 +397,7 @@ export function SessionSettingsModal({
                     title="Steering Mode"
                     description="Deliver queued steering messages together or one at a time during an active turn."
                     value={steeringMode}
+                    options={MODE_OPTIONS}
                     onChange={onChangeSteeringMode}
                   />
                   <SegmentedControl
@@ -345,6 +405,7 @@ export function SessionSettingsModal({
                     title="Follow-Up Mode"
                     description="Dispatch queued follow-up prompts all at once or one at a time after a turn finishes."
                     value={followUpMode}
+                    options={MODE_OPTIONS}
                     onChange={onChangeFollowUpMode}
                   />
                 </div>

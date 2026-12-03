@@ -7,7 +7,7 @@ import {
   type MouseEvent,
   type ReactNode,
 } from "react";
-import { isAllowedRasterMime, tauriApi, type PiChatMessage, type PiToolCallState } from "../api/tauri";
+import { isAllowedRasterMime, tauriApi, type PiChatMessage, type PiToolCallState, type ThinkingDisplayMode } from "../api/tauri";
 import {
   isAllowedExternalUrl,
   parseInlineMarkdown,
@@ -16,12 +16,15 @@ import {
   type ListBlock,
 } from "../lib/markdown";
 import { tokenizeCode } from "../lib/syntaxHighlight";
-import type { RetryBannerState } from "../state/piStore";
+import { isThinkingExpanded, type RetryBannerState } from "../state/piStore";
+import { formatDurationSecs, type SubagentStatus, type SubagentTaskItem } from "../types/verity";
 import {
   AlertIcon,
   CheckIcon,
   ChevronRightIcon,
   CopyIcon,
+  CpuIcon,
+  ExternalLinkIcon,
   GitBranchIcon,
   InfoIcon,
   RevertArrowIcon,
@@ -51,6 +54,11 @@ export interface ChatTranscriptProps {
     userTurnIndex?: number
   ) => void;
   readonly onRedoRevert?: () => void;
+  readonly thinkingDisplayMode?: ThinkingDisplayMode;
+  readonly thinkingExpandedOverrides?: Readonly<Record<string, boolean>>;
+  readonly onToggleThinkingExpanded?: (messageId: string) => void;
+  readonly subagents?: readonly SubagentTaskItem[];
+  readonly onOpenSubagentTab?: (task: SubagentTaskItem) => void;
 }
 
 // ============================================================
@@ -477,37 +485,51 @@ function ThinkingIndicator() {
   );
 }
 
+export function formatWorkedDuration(durationMs?: number | null): string {
+  if (typeof durationMs !== "number" || !Number.isFinite(durationMs) || durationMs < 0) {
+    return "Worked";
+  }
+  const secs = durationMs / 1000;
+  if (secs < 10) {
+    const rounded = Math.max(0.1, Math.round(secs * 10) / 10);
+    return `Worked for ${Number.isInteger(rounded) ? `${rounded}s` : `${rounded.toFixed(1)}s`}`;
+  }
+  if (secs < 60) {
+    return `Worked for ${Math.round(secs)}s`;
+  }
+  return `Worked for ${formatDurationSecs(secs)}`;
+}
+
 function ThinkingPanel({
+  messageId,
   thinking,
   streaming,
   hasContent,
   thinkingStreaming,
   thinkingDurationMs,
+  timestamp,
+  thinkingDisplayMode,
+  thinkingExpandedOverrides,
+  onToggleThinkingExpanded,
 }: {
+  readonly messageId: string;
   readonly thinking: string;
   readonly streaming: boolean;
   readonly hasContent: boolean;
   readonly thinkingStreaming?: boolean;
   readonly thinkingDurationMs?: number;
+  readonly timestamp?: string;
+  readonly thinkingDisplayMode: ThinkingDisplayMode;
+  readonly thinkingExpandedOverrides: Readonly<Record<string, boolean>>;
+  readonly onToggleThinkingExpanded?: (messageId: string) => void;
 }) {
   const isThinkingActive = streaming && (thinkingStreaming ?? !hasContent);
-  const [expanded, setExpanded] = useState(() => isThinkingActive);
-  const userToggledRef = useRef(false);
-  const prevThinkingActiveRef = useRef(isThinkingActive);
+  const [localOverride, setLocalOverride] = useState<boolean | undefined>(undefined);
   const bodyRef = useRef<HTMLDivElement | null>(null);
 
-  useEffect(() => {
-    const thinkingJustFinished = prevThinkingActiveRef.current && !isThinkingActive;
-    prevThinkingActiveRef.current = isThinkingActive;
-
-    if (userToggledRef.current) return;
-
-    if (isThinkingActive) {
-      setExpanded(true);
-    } else if (thinkingJustFinished || !streaming) {
-      setExpanded(false);
-    }
-  }, [isThinkingActive, streaming]);
+  const expanded = onToggleThinkingExpanded
+    ? isThinkingExpanded(thinkingDisplayMode, thinkingExpandedOverrides, messageId)
+    : (localOverride ?? thinkingDisplayMode === "verbose");
 
   useEffect(() => {
     if (isThinkingActive && expanded && bodyRef.current) {
@@ -515,39 +537,36 @@ function ThinkingPanel({
     }
   }, [isThinkingActive, expanded, thinking]);
 
-  const completedLabel =
-    thinkingDurationMs !== undefined && Number.isFinite(thinkingDurationMs)
-      ? `Thought for ${Math.max(1, Math.round(thinkingDurationMs / 1000))}s`
-      : "Thought";
+  const completedLabel = formatWorkedDuration(thinkingDurationMs);
 
   return (
     <div
-      className={`pi-thinking-panel${isThinkingActive ? " pi-thinking-panel--streaming" : ""}`}
+      className={`pi-thinking-panel${isThinkingActive ? " pi-thinking-panel--streaming" : ""}${
+        expanded ? " pi-thinking-panel--expanded" : ""
+      }`}
     >
       <button
         type="button"
         className="pi-thinking-header"
         aria-expanded={expanded}
         onClick={() => {
-          userToggledRef.current = true;
-          setExpanded((prev) => !prev);
+          if (onToggleThinkingExpanded) {
+            onToggleThinkingExpanded(messageId);
+          } else {
+            setLocalOverride((prev) => !(prev ?? thinkingDisplayMode === "verbose"));
+          }
         }}
       >
         <span className="pi-thinking-header-left">
-          {isThinkingActive ? (
-            <ThinkingConstellation animated />
-          ) : (
-            <span className="pi-thinking-done-icon" aria-hidden="true">
-              <CheckIcon size={13} />
-            </span>
-          )}
+          {isThinkingActive && <ThinkingConstellation animated />}
           <span className="pi-thinking-label">
             {isThinkingActive ? "Thinking..." : completedLabel}
           </span>
+          <span className={`pi-thinking-chevron${expanded ? " expanded" : ""}`}>
+            <ChevronRightIcon size={14} />
+          </span>
         </span>
-        <span className={`pi-thinking-chevron${expanded ? " expanded" : ""}`}>
-          <ChevronRightIcon size={14} />
-        </span>
+        {timestamp && <span className="pi-thinking-time">{timestamp}</span>}
       </button>
 
       {expanded && (
@@ -558,6 +577,119 @@ function ThinkingPanel({
               <span className="pi-streaming-caret" aria-hidden="true" />
             )}
           </pre>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function subagentStatusMeta(status: SubagentStatus): { label: string; tone: "running" | "success" | "warning" | "danger" } {
+  switch (status) {
+    case "running":
+      return { label: "Running", tone: "running" };
+    case "awaiting_spec_review":
+      return { label: "Review", tone: "warning" };
+    case "approved_for_merge":
+      return { label: "Approved", tone: "success" };
+    case "merged":
+      return { label: "Merged", tone: "success" };
+    case "completed":
+    case "completed_readonly":
+      return { label: "Finished", tone: "success" };
+    case "rejected":
+      return { label: "Rejected", tone: "danger" };
+    case "failed":
+      return { label: "Failed", tone: "danger" };
+    default: {
+      const _exhaustive: never = status;
+      return _exhaustive;
+    }
+  }
+}
+
+function InlineSubagentCard({
+  task,
+  onOpenTab,
+}: {
+  readonly task: SubagentTaskItem;
+  readonly onOpenTab?: (task: SubagentTaskItem) => void;
+}) {
+  const [expanded, setExpanded] = useState(false);
+  const statusInfo = subagentStatusMeta(task.status);
+  const title = task.goal.trim() || task.taskId;
+  const fullSummary =
+    task.result?.summary?.trim() ||
+    task.handoff?.verdict.reason?.trim() ||
+    task.result?.reason?.trim() ||
+    "Delegated task recorded.";
+  const snippet = fullSummary.replace(/\s+/g, " ").trim();
+  const durationLabel =
+    task.budget && task.budget.wallClockSecsUsed > 0
+      ? formatDurationSecs(task.budget.wallClockSecsUsed)
+      : task.mode;
+
+  return (
+    <div className={`pi-subagent-card pi-subagent-card--${statusInfo.tone}`}>
+      <div className="pi-subagent-card-row">
+        <button
+          type="button"
+          className="pi-subagent-card-toggle"
+          aria-expanded={expanded}
+          onClick={() => setExpanded((prev) => !prev)}
+        >
+          <span className="pi-subagent-avatar" aria-hidden="true">
+            <CpuIcon size={14} />
+            <span className={`pi-subagent-status-dot pi-subagent-status-dot--${statusInfo.tone}`} />
+          </span>
+          <span className="pi-subagent-copy">
+            <span className="pi-subagent-headline">
+              <span className="pi-subagent-title">{title}</span>
+              <span className={`pi-subagent-status-pill pi-subagent-status-pill--${statusInfo.tone}`}>
+                {statusInfo.label}
+              </span>
+            </span>
+            <span className="pi-subagent-snippet">{snippet}</span>
+          </span>
+          <span className="pi-subagent-meta-right">
+            <span className="pi-subagent-time">{durationLabel}</span>
+            <span className={`pi-subagent-chevron${expanded ? " expanded" : ""}`}>
+              <ChevronRightIcon size={14} />
+            </span>
+          </span>
+        </button>
+
+        {onOpenTab && (
+          <button
+            type="button"
+            className="pi-subagent-open-btn"
+            onClick={() => onOpenTab(task)}
+            title={`Open ${title} in a dedicated tab`}
+          >
+            <ExternalLinkIcon size={12} />
+            <span>Open tab</span>
+          </button>
+        )}
+      </div>
+
+      {expanded && (
+        <div className="pi-subagent-card-body">
+          <p className="pi-subagent-summary">{fullSummary}</p>
+          <div className="pi-subagent-meta-chips">
+            <span className="pi-subagent-chip">{task.taskId}</span>
+            <span className="pi-subagent-chip">mode: {task.mode}</span>
+            {task.budget && (
+              <span className="pi-subagent-chip">
+                {task.budget.toolCallsUsed} tool calls · {formatDurationSecs(task.budget.wallClockSecsUsed)}
+              </span>
+            )}
+          </div>
+          {task.result && task.result.evidence.length > 0 && (
+            <ul className="pi-subagent-evidence">
+              {task.result.evidence.slice(0, 4).map((line, idx) => (
+                <li key={idx}>{line}</li>
+              ))}
+            </ul>
+          )}
         </div>
       )}
     </div>
@@ -581,6 +713,11 @@ export function ChatTranscript({
   onExternalLinkError,
   onRevertTurn,
   onRedoRevert,
+  thinkingDisplayMode = "concise",
+  thinkingExpandedOverrides = {},
+  onToggleThinkingExpanded,
+  subagents = [],
+  onOpenSubagentTab,
 }: ChatTranscriptProps) {
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const isPinnedToBottomRef = useRef(true);
@@ -785,11 +922,16 @@ export function ChatTranscript({
                         <>
                           {hasThinking ? (
                             <ThinkingPanel
+                              messageId={message.id}
                               thinking={message.thinking ?? ""}
                               streaming={isAssistantStreaming}
                               hasContent={hasContent}
                               thinkingStreaming={message.thinkingStreaming}
                               thinkingDurationMs={message.thinkingDurationMs}
+                              timestamp={message.timestamp}
+                              thinkingDisplayMode={thinkingDisplayMode}
+                              thinkingExpandedOverrides={thinkingExpandedOverrides}
+                              onToggleThinkingExpanded={onToggleThinkingExpanded}
                             />
                           ) : (
                             isAssistantStreaming && !hasContent && <ThinkingIndicator />
@@ -965,6 +1107,19 @@ export function ChatTranscript({
             <div className="pi-message-row assistant">
               <ToolCallList tools={visibleLiveTools} />
             </div>
+          )}
+
+
+          {subagents.length > 0 && (
+            <section className="pi-subagent-list" aria-label="Delegated subagents">
+              {subagents.map((task) => (
+                <InlineSubagentCard
+                  key={task.taskId}
+                  task={task}
+                  onOpenTab={onOpenSubagentTab}
+                />
+              ))}
+            </section>
           )}
 
           <div ref={bottomRef} />

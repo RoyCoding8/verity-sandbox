@@ -4,6 +4,9 @@ import {
   validateExternalSignInUrl,
   validateProviderBaseUrl,
   type ExportHtmlResult,
+  type GitRepoStatus,
+  type SubagentTranscriptView,
+  type UiSettings,
   type ExtensionUiAnswer,
   type ForkCandidate,
   type HistoryTreeNode,
@@ -78,6 +81,13 @@ export class BrowserPreviewRuntime {
 
   private selectedModel: ModelOption = this.models[0];
   private thinkingLevel: ThinkingLevel = "medium";
+  private uiSettings: UiSettings = { autoBackgroundAfterSecs: 120, thinkingDisplayMode: "concise" };
+  private gitStatusByPath = new Map<string, GitRepoStatus>([
+    [
+      "/workspace/verity",
+      { isGitRepo: true, branch: "main", detached: false, dirtyCount: 2, stagedCount: 1, untrackedCount: 1, ahead: 1, behind: 0 },
+    ],
+  ]);
 
   private providers: PublicProviderProfile[] = [
     { id: "anthropic", name: "Anthropic", api: "anthropic-messages", base_url: "https://api.anthropic.com/v1", sign_in_url: "https://console.anthropic.com", models: ["claude-sonnet-5-5", "claude-opus-5"], has_api_key: true },
@@ -355,7 +365,13 @@ export class BrowserPreviewRuntime {
 
   getSessionStats(): PiSessionStats {
     const msgs = this.activeMessages();
-    return { sessionId: this.activeSessionId || null, totalMessages: msgs.length };
+    return {
+      sessionId: this.activeSessionId || null,
+      totalMessages: msgs.length,
+      contextTokens: 20480,
+      contextWindow: 320000,
+      contextUsagePercent: 6.4,
+    };
   }
 
   getLastAssistantText(): string | null {
@@ -442,5 +458,79 @@ export class BrowserPreviewRuntime {
     const before = this.providers.length;
     this.providers = this.providers.filter((p) => p.id !== id);
     return this.providers.length < before;
+  }
+
+  getUiSettings(): UiSettings {
+    return { ...this.uiSettings };
+  }
+
+  setUiSettings(settings: UiSettings): UiSettings {
+    this.uiSettings = {
+      autoBackgroundAfterSecs: Math.max(0, Math.floor(settings.autoBackgroundAfterSecs)),
+      thinkingDisplayMode: settings.thinkingDisplayMode,
+    };
+    return { ...this.uiSettings };
+  }
+
+  openInFileExplorer(path: string): void {
+    this.emit({
+      type: "extension_snackbar",
+      id: `sb-${++this.seq}`,
+      message: `Preview: would open "${path}" in File Explorer`,
+      tone: "info",
+    });
+  }
+
+  gitRepoStatus(repoPath: string): GitRepoStatus {
+    return (
+      this.gitStatusByPath.get(repoPath) ?? {
+        isGitRepo: false,
+        branch: null,
+        detached: false,
+        dirtyCount: 0,
+        stagedCount: 0,
+        untrackedCount: 0,
+        ahead: 0,
+        behind: 0,
+      }
+    );
+  }
+
+  gitInitRepo(repoPath: string): GitRepoStatus {
+    const initialized: GitRepoStatus = {
+      isGitRepo: true,
+      branch: "main",
+      detached: false,
+      dirtyCount: 0,
+      stagedCount: 0,
+      untrackedCount: 0,
+      ahead: 0,
+      behind: 0,
+    };
+    this.gitStatusByPath.set(repoPath, initialized);
+    return initialized;
+  }
+
+  readSubagentTranscript(repoPath: string, taskId: string): SubagentTranscriptView {
+    return {
+      taskId,
+      title: taskId,
+      parentSessionId: this.activeSessionId || null,
+      prompt: `Delegated task ${taskId} in ${repoPath}.`,
+      status: "completed",
+      durationMs: 4400,
+      entries: [
+        {
+          id: `${taskId}-entry-1`,
+          role: "assistant",
+          thinking: "Checked workspace layout and verified constraints.",
+          thinkingDurationMs: 4400,
+          content: `Subagent ${taskId} completed its check in \`${repoPath}\`.`,
+          timestamp: this.nowLabel(),
+        },
+      ],
+      evidence: [`Verified workspace state in ${repoPath}`],
+      summary: `Subagent ${taskId} completed cleanly.`,
+    };
   }
 }

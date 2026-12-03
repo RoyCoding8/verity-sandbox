@@ -3,6 +3,7 @@ import "./md3-tokens.css";
 import "./components/AppShell.css";
 import {
   isTauriRuntime,
+  tauriApi,
   type ExtensionUiAnswer,
 } from "./api/tauri";
 import { ChatTranscript, STARTER_SUGGESTIONS } from "./components/ChatTranscript";
@@ -16,11 +17,16 @@ import {
   AlertIcon,
   CloseIcon,
   CopyIcon,
+  CpuIcon,
   GitMergeIcon,
+  MessageIcon,
+  PanelRightIcon,
+  PlusIcon,
   SettingsIcon,
   ShieldCheckIcon,
   TerminalIcon,
 } from "./components/Icons";
+import { InspectorPanel } from "./components/InspectorPanel";
 import { MergeQueueModal } from "./components/MergeQueueModal";
 import { ProviderSettingsModal } from "./components/ProviderSettingsModal";
 import { RunLogDrawer } from "./components/RunLogDrawer";
@@ -28,8 +34,14 @@ import { SessionSettingsModal } from "./components/SessionSettingsModal";
 import { Sidebar } from "./components/Sidebar";
 import { SpecReviewDrawer } from "./components/SpecReviewDrawer";
 import { SubagentRail } from "./components/SubagentRail";
+import { SubagentTabView } from "./components/SubagentTabView";
 import { useDelegationWorkspace } from "./hooks/useDelegationWorkspace";
-import { usePiWorkspace } from "./state/piStore";
+import {
+  mainTabId,
+  usePiWorkspace,
+  workspaceTabId,
+} from "./state/piStore";
+import type { SubagentTaskItem } from "./types/verity";
 
 export function App() {
   const workspace = usePiWorkspace();
@@ -40,6 +52,7 @@ function ProjectShell({ workspace }: { workspace: ReturnType<typeof usePiWorkspa
   const { state, activeSession, actions } = workspace;
   const desktopRuntime = isTauriRuntime();
 
+  const [inspectorOpen, setInspectorOpen] = useState(false);
   const [verityPanelOpen, setVerityPanelOpen] = useState(false);
   const [mergeQueueOpen, setMergeQueueOpen] = useState(false);
   const [runLogOpen, setRunLogOpen] = useState(false);
@@ -55,6 +68,12 @@ function ProjectShell({ workspace }: { workspace: ReturnType<typeof usePiWorkspa
       setDismissedStoreError(null);
     }
   }, [state.error]);
+
+  useEffect(() => {
+    if (inspectorOpen && state.connectionState === "connected" && state.sessionStats === null) {
+      void actions.refreshSessionStats();
+    }
+  }, [inspectorOpen, state.connectionState, state.sessionStats, actions.refreshSessionStats]);
 
   const activeProject = useMemo(
     () => state.projects.find((p) => p.id === state.activeProjectId) ?? null,
@@ -75,6 +94,72 @@ function ProjectShell({ workspace }: { workspace: ReturnType<typeof usePiWorkspa
     thinkingLevel: state.thinkingLevel,
     onSpecApproved: handleOpenMergeQueueOnApprove,
   });
+
+  const activeTab = useMemo(
+    () =>
+      state.openTabs.find((tab) => workspaceTabId(tab) === state.activeTabId) ??
+      state.openTabs[0] ??
+      null,
+    [state.openTabs, state.activeTabId]
+  );
+
+  const activeSubagentTask = useMemo(
+    () =>
+      activeTab?.kind === "subagent"
+        ? delegation.subagents.find((t) => t.taskId === activeTab.taskId) ?? null
+        : null,
+    [activeTab, delegation.subagents]
+  );
+
+  const activeParentTitle = useMemo(() => {
+    if (activeTab?.kind !== "subagent") return null;
+    const parentTab = state.openTabs.find(
+      (t) => t.kind === "main" && t.sessionId === activeTab.parentSessionId
+    );
+    if (parentTab) return parentTab.title;
+    const parentSession = state.sessions.find((s) => s.id === activeTab.parentSessionId);
+    return parentSession?.name ?? activeSession?.name ?? "Main chat";
+  }, [activeTab, state.openTabs, state.sessions, activeSession]);
+
+  const handleOpenSubagentTab = useCallback(
+    (task: SubagentTaskItem) => {
+      delegation.setSelectedTaskId(task.taskId);
+      actions.openSubagentTab({
+        taskId: task.taskId,
+        parentSessionId: state.activeSessionId,
+        title: task.goal.trim() || task.taskId,
+        status: task.status,
+      });
+    },
+    [delegation.setSelectedTaskId, actions.openSubagentTab, state.activeSessionId]
+  );
+
+  const handleJumpToParent = useCallback(() => {
+    if (activeTab?.kind === "subagent") {
+      actions.selectTab(mainTabId(activeTab.parentSessionId));
+    }
+  }, [activeTab, actions.selectTab]);
+
+  const handleOpenSpecReview = useCallback(
+    (taskId?: string) => {
+      if (taskId) delegation.setSelectedTaskId(taskId);
+      setInspectorOpen(true);
+      setVerityPanelOpen(true);
+    },
+    [delegation.setSelectedTaskId]
+  );
+
+  const handleOpenInFileExplorer = useCallback(
+    (path: string) => {
+      void tauriApi.openInFileExplorer(path).catch((err: unknown) => {
+        actions.notify(
+          `Failed to open File Explorer: ${err instanceof Error ? err.message : String(err)}`,
+          "error"
+        );
+      });
+    },
+    [actions.notify]
+  );
 
   const contextUsagePercent = useMemo(() => {
     const raw = state.sessionStats?.contextUsagePercent;
@@ -131,7 +216,9 @@ function ProjectShell({ workspace }: { workspace: ReturnType<typeof usePiWorkspa
 
   const hasMessages = state.messages.length > 0;
   const isHeroEmpty = !hasMessages && state.liveTools.length === 0;
-  const rightRailOpen = verityPanelOpen || runLogOpen;
+  const rightRailOpen = inspectorOpen || verityPanelOpen || runLogOpen;
+  const activeTabTitle =
+    activeTab?.title ?? state.extensionTitle ?? activeSession?.name ?? "Verity";
 
   const composerElement = (variant: "hero" | "docked") => (
     state.connectionState === "disconnected" ? (
@@ -181,6 +268,9 @@ function ProjectShell({ workspace }: { workspace: ReturnType<typeof usePiWorkspa
         activeSessionId={state.activeSessionId}
         theme={state.theme}
         isDesktop={desktopRuntime}
+        subagents={delegation.subagents}
+        activeTabId={state.activeTabId}
+        onOpenSubagentTab={handleOpenSubagentTab}
         onSelectProject={(path) => void actions.selectProject(path)}
         onPickAndAddProject={() => void actions.pickAndAddProject()}
         onAddProject={(path) => void actions.addProject(path)}
@@ -201,18 +291,86 @@ function ProjectShell({ workspace }: { workspace: ReturnType<typeof usePiWorkspa
       <main className="verity-main">
         <header className="verity-topbar">
           <div className="verity-topbar-left">
-            {hasMessages && (
-              <>
+            {state.openTabs.length > 0 ? (
+              <div className="verity-tabbar" role="tablist" aria-label="Workspace tabs">
+                {state.openTabs.map((tab) => {
+                  const id = workspaceTabId(tab);
+                  const isActive = id === (activeTab ? workspaceTabId(activeTab) : "");
+                  const subTone =
+                    tab.kind === "subagent"
+                      ? tab.status === "running"
+                        ? "running"
+                        : tab.status === "failed" || tab.status === "rejected"
+                          ? "danger"
+                          : tab.status === "awaiting_spec_review"
+                            ? "warning"
+                            : "success"
+                      : null;
+                  return (
+                    <div
+                      key={id}
+                      role="tab"
+                      tabIndex={0}
+                      aria-selected={isActive}
+                      className={isActive ? "verity-tab verity-tab--active" : "verity-tab"}
+                      title={tab.title}
+                      onClick={() => actions.selectTab(id)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" || e.key === " ") {
+                          e.preventDefault();
+                          actions.selectTab(id);
+                        }
+                      }}
+                    >
+                      {tab.kind === "main" ? (
+                        <MessageIcon size={13} />
+                      ) : (
+                        <>
+                          <CpuIcon size={13} />
+                          {subTone && (
+                            <span className={`verity-tab-dot verity-tab-dot--${subTone}`} aria-hidden="true" />
+                          )}
+                        </>
+                      )}
+                      <span className="verity-tab-label">{tab.title}</span>
+                      {tab.kind === "subagent" && (
+                        <button
+                          type="button"
+                          className="verity-tab-close"
+                          aria-label={`Close ${tab.title}`}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            actions.closeTab(id);
+                          }}
+                        >
+                          <CloseIcon size={11} />
+                        </button>
+                      )}
+                    </div>
+                  );
+                })}
+                <button
+                  type="button"
+                  className="verity-tab-new-btn"
+                  title="New chat"
+                  aria-label="New chat"
+                  onClick={() => void actions.createSession()}
+                >
+                  <PlusIcon size={15} />
+                </button>
+              </div>
+            ) : (
+              hasMessages && (
                 <h1 className="verity-topbar-title">
                   {state.extensionTitle ?? activeSession?.name ?? "Verity"}
                 </h1>
-                {state.isStreaming && (
-                  <span className="verity-status-pill" role="status">
-                    <span className="verity-status-dot" aria-hidden="true" />
-                    Running
-                  </span>
-                )}
-              </>
+              )
+            )}
+            {state.isStreaming && (
+              <span className="verity-status-pill" role="status">
+                <span className="verity-status-dot" aria-hidden="true" />
+                Running
+              </span>
             )}
             {state.isCompacting && isHeroEmpty && (
               <span className="verity-status-pill verity-status-pill--compacting" role="status">
@@ -336,6 +494,21 @@ function ProjectShell({ workspace }: { workspace: ReturnType<typeof usePiWorkspa
                 )
               )}
             </button>
+
+            <button
+              type="button"
+              className={
+                inspectorOpen
+                  ? "verity-topbar-pill verity-topbar-pill--icon verity-topbar-pill--active"
+                  : "verity-topbar-pill verity-topbar-pill--icon"
+              }
+              aria-pressed={inspectorOpen}
+              aria-label={inspectorOpen ? "Hide inspector panel" : "Show inspector panel"}
+              onClick={() => setInspectorOpen((v) => !v)}
+              title={inspectorOpen ? "Hide inspector panel" : "Show inspector panel"}
+            >
+              <PanelRightIcon size={15} />
+            </button>
           </div>
         </header>
 
@@ -362,6 +535,21 @@ function ProjectShell({ workspace }: { workspace: ReturnType<typeof usePiWorkspa
               <span className="verity-loading-dot" aria-hidden="true" />
               <span>Loading workspace...</span>
             </div>
+          </div>
+        ) : activeTab?.kind === "subagent" ? (
+          <div className="verity-transcript-stage">
+            <SubagentTabView
+              taskId={activeTab.taskId}
+              title={activeTab.title}
+              parentTitle={activeParentTitle ?? "Main chat"}
+              repoPath={activeProjectPath}
+              task={activeSubagentTask}
+              thinkingDisplayMode={state.thinkingDisplayMode}
+              thinkingExpandedOverrides={state.thinkingExpandedOverrides}
+              onToggleThinkingExpanded={actions.toggleThinkingExpanded}
+              onJumpToParent={handleJumpToParent}
+              onOpenSpecReview={handleOpenSpecReview}
+            />
           </div>
         ) : isHeroEmpty ? (
           <div className="verity-hero-stage">
@@ -420,6 +608,11 @@ function ProjectShell({ workspace }: { workspace: ReturnType<typeof usePiWorkspa
                 isCompacting={state.isCompacting}
                 canRedoRevert={state.canRedoRevert}
                 lastRevertedFiles={state.lastRevertedFiles}
+                thinkingDisplayMode={state.thinkingDisplayMode}
+                thinkingExpandedOverrides={state.thinkingExpandedOverrides}
+                onToggleThinkingExpanded={actions.toggleThinkingExpanded}
+                subagents={delegation.subagents}
+                onOpenSubagentTab={handleOpenSubagentTab}
                 onAbortRetry={() => void actions.abortRetry()}
                 onRevertTurn={(entryId, revertCode, fallbackPromptText) =>
                   void actions.revertTurn(entryId, revertCode, fallbackPromptText)
@@ -437,9 +630,38 @@ function ProjectShell({ workspace }: { workspace: ReturnType<typeof usePiWorkspa
         <aside
           className="verity-right-rail"
           aria-label={
-            verityPanelOpen ? "Verification workspace" : "Run log"
+            inspectorOpen
+              ? "Workspace inspector"
+              : verityPanelOpen
+                ? "Verification workspace"
+                : "Run log"
           }
         >
+          {inspectorOpen && (
+            <InspectorPanel
+              activeTitle={activeTabTitle}
+              projectName={activeProject?.name ?? "Workspace"}
+              projectPath={activeProjectPath}
+              stats={state.sessionStats}
+              isCompacting={state.isCompacting}
+              onCompactContext={() => void actions.compactSession()}
+              onOpenInFileExplorer={handleOpenInFileExplorer}
+              subagents={delegation.subagents}
+              activeTab={activeTab}
+              parentTitle={activeParentTitle}
+              parentRunning={state.isStreaming}
+              onJumpToParent={handleJumpToParent}
+              onOpenSubagentTab={handleOpenSubagentTab}
+              onOpenSpecReview={handleOpenSpecReview}
+              onOpenMergeQueue={() => setMergeQueueOpen(true)}
+              mergeQueueCount={delegation.mergeEntries.length}
+              onToggleRunLog={handleToggleRunLog}
+              runLogOpen={runLogOpen}
+              verificationOpen={verityPanelOpen}
+              onToggleVerification={() => setVerityPanelOpen((v) => !v)}
+              pendingHandoffCount={delegation.pendingHandoffCount}
+            />
+          )}
           {runLogOpen && (
             <RunLogDrawer
               rawLines={delegation.rawLogLines}
@@ -528,10 +750,18 @@ function ProjectShell({ workspace }: { workspace: ReturnType<typeof usePiWorkspa
         autoRetryEnabled={state.autoRetryEnabled}
         steeringMode={state.steeringMode}
         followUpMode={state.followUpMode}
+        autoBackgroundAfterSecs={state.autoBackgroundAfterSecs}
+        thinkingDisplayMode={state.thinkingDisplayMode}
         onToggleAutoCompaction={(enabled) => void actions.setAutoCompaction(enabled)}
         onToggleAutoRetry={(enabled) => void actions.setAutoRetry(enabled)}
         onChangeSteeringMode={(mode) => void actions.setSteeringMode(mode)}
         onChangeFollowUpMode={(mode) => void actions.setFollowUpMode(mode)}
+        onChangeAutoBackgroundAfterSecs={(secs) =>
+          void actions.setUiSettings({ autoBackgroundAfterSecs: secs })
+        }
+        onChangeThinkingDisplayMode={(mode) =>
+          void actions.setUiSettings({ thinkingDisplayMode: mode })
+        }
         onCycleModel={() => void actions.cycleModel()}
         onCycleThinkingLevel={() => void actions.cycleThinkingLevel()}
         stats={state.sessionStats}
@@ -546,6 +776,7 @@ function ProjectShell({ workspace }: { workspace: ReturnType<typeof usePiWorkspa
         onInspectSpec={(id) => {
           delegation.setSelectedTaskId(id);
           setMergeQueueOpen(false);
+          setInspectorOpen(true);
           setVerityPanelOpen(true);
         }}
         onClose={() => setMergeQueueOpen(false)}

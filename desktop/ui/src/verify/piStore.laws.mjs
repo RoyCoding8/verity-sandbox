@@ -248,7 +248,7 @@ async function main() {
     const slashMod = await server.ssrLoadModule("/src/lib/slashCommands.ts");
 
     const { parsePiUiEventPayload, parsePiBashResult, tauriApi } = tauriMod;
-    const { createInitialPiState, piReducer, resolveCycledModel, resolveCycledThinkingLevel, formatChatTranscriptMarkdown } = storeMod;
+    const { createInitialPiState, piReducer, resolveCycledModel, resolveCycledThinkingLevel, formatChatTranscriptMarkdown, isThinkingExpanded, mainTabId, subagentTabId, workspaceTabId } = storeMod;
     const {
       normalizeSlashName,
       displaySlashName,
@@ -1290,6 +1290,66 @@ async function main() {
           { cmd: "pi_discard_interrupted_restore", args: { expectedGeneration: "7", projectDir: "/tmp/proj" } },
         ]);
       });
+    }]);
+
+    
+    // Scenario: Thinking display modes, per-turn toggle isolation, and tab open/close parent fallback
+    scenarios.push(["thinking display modes, per-turn toggle isolation, and tab open/close parent fallback", () => {
+      let s = createInitialPiState();
+      assert.equal(s.thinkingDisplayMode, "concise");
+      assert.equal(s.autoBackgroundAfterSecs, 120);
+      assert.equal(isThinkingExpanded(s.thinkingDisplayMode, s.thinkingExpandedOverrides, "m1"), false);
+      assert.equal(isThinkingExpanded(s.thinkingDisplayMode, s.thinkingExpandedOverrides, "m2"), false);
+
+      // Manual toggle in concise mode affects only the targeted turn
+      s = dispatchAction(s, { type: "toggle_thinking_expanded", messageId: "m1" }, "thinking.toggle_m1_concise");
+      assert.equal(isThinkingExpanded(s.thinkingDisplayMode, s.thinkingExpandedOverrides, "m1"), true);
+      assert.equal(isThinkingExpanded(s.thinkingDisplayMode, s.thinkingExpandedOverrides, "m2"), false);
+
+      // Switching to verbose defaults untouched turns to expanded while preserving explicit overrides
+      s = dispatchAction(s, { type: "set_ui_settings", settings: { thinkingDisplayMode: "verbose", autoBackgroundAfterSecs: -5 } }, "ui_settings.verbose");
+      assert.equal(s.thinkingDisplayMode, "verbose");
+      assert.equal(s.autoBackgroundAfterSecs, 0);
+      assert.equal(isThinkingExpanded(s.thinkingDisplayMode, s.thinkingExpandedOverrides, "m2"), true);
+      s = dispatchAction(s, { type: "toggle_thinking_expanded", messageId: "m2" }, "thinking.toggle_m2_verbose");
+      assert.equal(isThinkingExpanded(s.thinkingDisplayMode, s.thinkingExpandedOverrides, "m2"), false);
+      assert.equal(isThinkingExpanded(s.thinkingDisplayMode, s.thinkingExpandedOverrides, "m1"), true);
+
+      // Tab open/select/close parent fallback
+      s = dispatchAction(s, {
+        type: "session_switched",
+        session: { id: "sess-main", projectId: "proj-1", name: "Launch test subagent", path: "/tmp/s.jsonl", updatedAt: "now", messageCount: 1 },
+        messages: [],
+      }, "tabs.switch_main");
+      assert.equal(s.activeTabId, mainTabId("sess-main"));
+      assert.equal(s.openTabs.length, 1);
+
+      s = dispatchAction(s, {
+        type: "open_subagent_tab",
+        taskId: "sub-1",
+        parentSessionId: "sess-main",
+        title: "Test subagent",
+        status: "completed",
+      }, "tabs.open_sub");
+      assert.equal(s.activeTabId, subagentTabId("sub-1"));
+      assert.equal(s.openTabs.length, 2);
+
+      // Selecting parent tab works without closing subagent tab
+      s = dispatchAction(s, { type: "select_tab", tabId: mainTabId("sess-main") }, "tabs.select_main");
+      assert.equal(s.activeTabId, mainTabId("sess-main"));
+      s = dispatchAction(s, { type: "select_tab", tabId: subagentTabId("sub-1") }, "tabs.select_sub");
+      assert.equal(s.activeTabId, subagentTabId("sub-1"));
+
+      // Closing active subagent tab falls back cleanly to its parent main tab
+      s = dispatchAction(s, { type: "close_tab", tabId: subagentTabId("sub-1") }, "tabs.close_sub");
+      assert.equal(s.openTabs.length, 1);
+      assert.equal(s.activeTabId, mainTabId("sess-main"));
+      assert.equal(workspaceTabId(s.openTabs[0]), mainTabId("sess-main"));
+
+      // Closing the sole remaining main tab is a safe no-op
+      s = dispatchAction(s, { type: "close_tab", tabId: mainTabId("sess-main") }, "tabs.close_sole_main");
+      assert.equal(s.openTabs.length, 1);
+      assert.equal(s.activeTabId, mainTabId("sess-main"));
     }]);
 
     let scenariosPassed = 0;

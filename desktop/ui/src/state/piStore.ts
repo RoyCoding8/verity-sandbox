@@ -13,7 +13,9 @@ import {
   type ProviderProfileInput,
   type SessionWithMessages,
   type ThinkingLevel,
+  type UiSettings,
 } from "../api/tauri";
+import type { SubagentStatus } from "../types/verity";
 import { parseBashPrefix, parseBuiltinSlashInvocation } from "../lib/slashCommands";
 import { applyMd3Theme } from "../theme/md3";
 import {
@@ -49,6 +51,21 @@ export function usePiWorkspace() {
   const submittingRef = useRef(false);
   const slashExecutingRef = useRef(false);
   const changingWorkspaceRef = useRef(false);
+
+
+  // Hydrate persisted UI settings on mount
+  useEffect(() => {
+    let active = true;
+    void tauriApi
+      .getUiSettings()
+      .then((settings) => {
+        if (active) dispatch({ type: "set_ui_settings", settings });
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, []);
 
   // Sync dynamic MD3 tokens and persist theme preference whenever theme changes
   useEffect(() => {
@@ -805,6 +822,64 @@ export function usePiWorkspace() {
   const dismissSnackbar = useCallback((id: string) => dispatch({ type: "dismiss_snackbar", id }), []);
   const dismissWidget = useCallback((id: string) => dispatch({ type: "dismiss_widget", id }), []);
 
+
+  const setUiSettings = useCallback(
+    async (patch: Partial<UiSettings>) => {
+      const next: UiSettings = {
+        autoBackgroundAfterSecs:
+          patch.autoBackgroundAfterSecs ?? stateRef.current.autoBackgroundAfterSecs,
+        thinkingDisplayMode:
+          patch.thinkingDisplayMode ?? stateRef.current.thinkingDisplayMode,
+      };
+      dispatch({ type: "set_ui_settings", settings: next });
+      try {
+        const saved = await tauriApi.setUiSettings(next);
+        dispatch({ type: "set_ui_settings", settings: saved });
+      } catch (err: unknown) {
+        notify(`Failed to save UI settings: ${formatErrorMessage(err)}`, "error");
+      }
+    },
+    [notify]
+  );
+
+  const toggleThinkingExpanded = useCallback(
+    (messageId: string) => dispatch({ type: "toggle_thinking_expanded", messageId }),
+    []
+  );
+
+  const openSubagentTab = useCallback(
+    (args: {
+      readonly taskId: string;
+      readonly parentSessionId?: string;
+      readonly title: string;
+      readonly status: SubagentStatus;
+    }) => {
+      dispatch({
+        type: "open_subagent_tab",
+        taskId: args.taskId,
+        parentSessionId: args.parentSessionId ?? stateRef.current.activeSessionId,
+        title: args.title,
+        status: args.status,
+      });
+    },
+    []
+  );
+
+  const selectTab = useCallback((tabId: string) => {
+    const matched = stateRef.current.openTabs.find(
+      (tab) => (tab.kind === "main" ? `main:${tab.sessionId}` : `subagent:${tab.taskId}`) === tabId
+    );
+    dispatch({ type: "select_tab", tabId });
+    if (matched?.kind === "main" && matched.sessionId !== stateRef.current.activeSessionId) {
+      const targetSession = stateRef.current.sessions.find((s) => s.id === matched.sessionId);
+      if (targetSession) void switchSession(targetSession);
+    }
+  }, [switchSession]);
+
+  const closeTab = useCallback((tabId: string) => {
+    dispatch({ type: "close_tab", tabId });
+  }, []);
+
   const actions = useMemo(
     () => ({
       toggleTheme,
@@ -862,6 +937,11 @@ export function usePiWorkspace() {
       consumeEditorPrefill,
       dismissSnackbar,
       dismissWidget,
+      setUiSettings,
+      toggleThinkingExpanded,
+      openSubagentTab,
+      selectTab,
+      closeTab,
     }),
     [
       toggleTheme,
@@ -919,6 +999,11 @@ export function usePiWorkspace() {
       consumeEditorPrefill,
       dismissSnackbar,
       dismissWidget,
+      setUiSettings,
+      toggleThinkingExpanded,
+      openSubagentTab,
+      selectTab,
+      closeTab,
     ]
   );
 
