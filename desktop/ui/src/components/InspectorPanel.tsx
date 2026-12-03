@@ -9,6 +9,7 @@ import type { WorkspaceTab } from "../state/piStore";
 import type { SubagentStatus, SubagentTaskItem } from "../types/verity";
 import {
   ChevronRightIcon,
+  CopyIcon,
   CornerDownRightIcon,
   FolderIcon,
   GitBranchIcon,
@@ -42,6 +43,8 @@ export interface InspectorPanelProps {
   readonly verificationOpen: boolean;
   readonly onToggleVerification: () => void;
   readonly pendingHandoffCount: number;
+  readonly canCopyChat?: boolean;
+  readonly onCopyChat?: () => void;
 }
 
 function formatCompactTokens(tokens: number | null | undefined): string {
@@ -122,6 +125,8 @@ export function InspectorPanel({
   verificationOpen,
   onToggleVerification,
   pendingHandoffCount,
+  canCopyChat = false,
+  onCopyChat,
 }: InspectorPanelProps) {
   const [gitStatus, setGitStatus] = useState<GitRepoStatus>(EMPTY_GIT_REPO_STATUS);
   const [gitBusy, setGitBusy] = useState(false);
@@ -399,46 +404,64 @@ export function InspectorPanel({
         )}
       </div>
 
-      {/* 5. Verity Verification Access */}
-      <div className="ip-section ip-verity-tools">
-        <button
-          type="button"
-          className={`ip-tool-pill${verificationOpen ? " is-active" : ""}`}
-          aria-pressed={verificationOpen}
-          onClick={() => {
-            if (!verificationOpen) {
-              onOpenSpecReview(activeTab?.kind === "subagent" ? activeTab.taskId : undefined);
-            } else {
-              onToggleVerification();
-            }
-          }}
-        >
-          <ShieldCheckIcon size={13} />
-          <span>Spec Review</span>
-          {pendingHandoffCount > 0 && (
-            <span className="ip-pill-badge">{pendingHandoffCount}</span>
-          )}
-        </button>
-        <button
-          type="button"
-          className="ip-tool-pill"
-          onClick={onOpenMergeQueue}
-        >
-          <GitMergeIcon size={13} />
-          <span>Merge Queue</span>
-          {mergeQueueCount > 0 && (
-            <span className="ip-pill-badge">{mergeQueueCount}</span>
-          )}
-        </button>
-        <button
-          type="button"
-          className={`ip-tool-pill${runLogOpen ? " is-active" : ""}`}
-          aria-pressed={runLogOpen}
-          onClick={onToggleRunLog}
-        >
-          <TerminalIcon size={13} />
-          <span>Run Log</span>
-        </button>
+      {/* 5. Workspace Actions */}
+      <div className="ip-section">
+        <span className="ip-section-title">Workspace Actions</span>
+        <div className="ip-verity-tools">
+          <button
+            type="button"
+            className="ip-tool-pill"
+            disabled={!canCopyChat || !onCopyChat}
+            onClick={() => onCopyChat?.()}
+            title="Copy full chat as Markdown"
+          >
+            <CopyIcon size={13} />
+            <span>Copy chat</span>
+          </button>
+          <button
+            type="button"
+            className="ip-tool-pill"
+            onClick={onOpenMergeQueue}
+            title="Open merge queue"
+          >
+            <GitMergeIcon size={13} />
+            <span>Merge Queue</span>
+            {mergeQueueCount > 0 && (
+              <span className="ip-pill-badge">{mergeQueueCount}</span>
+            )}
+          </button>
+          <button
+            type="button"
+            className={`ip-tool-pill${runLogOpen ? " is-active" : ""}`}
+            aria-pressed={runLogOpen}
+            onClick={onToggleRunLog}
+            title={runLogOpen ? "Hide run log" : "Show run log"}
+          >
+            <TerminalIcon size={13} />
+            <span>Run Log</span>
+          </button>
+          <button
+            type="button"
+            className={`ip-tool-pill${verificationOpen ? " is-active" : ""}`}
+            aria-pressed={verificationOpen}
+            onClick={() => {
+              if (!verificationOpen) {
+                onOpenSpecReview(activeTab?.kind === "subagent" ? activeTab.taskId : undefined);
+              } else {
+                onToggleVerification();
+              }
+            }}
+            title={verificationOpen ? "Hide verification panel" : "Show verification panel"}
+          >
+            <ShieldCheckIcon size={13} />
+            <span>Verification</span>
+            {pendingHandoffCount > 0 ? (
+              <span className="ip-pill-badge">{pendingHandoffCount}</span>
+            ) : (
+              subagents.length > 0 && <span className="ip-pill-dot" aria-hidden="true" />
+            )}
+          </button>
+        </div>
       </div>
     </section>
   );

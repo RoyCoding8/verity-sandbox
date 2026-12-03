@@ -112,11 +112,11 @@ test("verification views display decisions made from persisted handoff and merge
   assert.match(log, /Unparseable line from a prior run/);
 });
 
-test("InspectorPanel, SubagentTabView, and SessionSettingsModal render Deep-Code controls cleanly", async (t) => {
+test("InspectorPanel, SubagentTabView, and unified SettingsModal render cleanly", async (t) => {
   const server = await createVerifyServer(t);
   const { InspectorPanel } = await server.ssrLoadModule("/src/components/InspectorPanel.tsx");
   const { SubagentTabView } = await server.ssrLoadModule("/src/components/SubagentTabView.tsx");
-  const { SessionSettingsModal } = await server.ssrLoadModule("/src/components/SessionSettingsModal.tsx");
+  const { SettingsModal } = await server.ssrLoadModule("/src/components/settings/SettingsModal.tsx");
 
   const doneTask = {
     taskId: "sub-1",
@@ -146,12 +146,14 @@ test("InspectorPanel, SubagentTabView, and SessionSettingsModal render Deep-Code
     onOpenSubagentTab: noop,
     onOpenSpecReview: noop,
     onOpenMergeQueue: noop,
-    mergeQueueCount: 0,
+    mergeQueueCount: 2,
     onToggleRunLog: noop,
     runLogOpen: false,
     verificationOpen: false,
     onToggleVerification: noop,
     pendingHandoffCount: 0,
+    canCopyChat: true,
+    onCopyChat: noop,
   });
   assert.match(inspectorHtml, /Open in File Explorer/);
   assert.match(inspectorHtml, /Initialize Git/);
@@ -160,6 +162,12 @@ test("InspectorPanel, SubagentTabView, and SessionSettingsModal render Deep-Code
   assert.match(inspectorHtml, /Launch test subagent/);
   assert.match(inspectorHtml, /Previous agents \(1\)/);
   assert.match(inspectorHtml, /aria-expanded="false"/);
+  assert.match(inspectorHtml, /Workspace Actions/);
+  assert.match(inspectorHtml, /Copy chat/);
+  assert.match(inspectorHtml, /Merge Queue/);
+  assert.match(inspectorHtml, /Run Log/);
+  assert.match(inspectorHtml, /Verification/);
+  assert.match(inspectorHtml, /ip-pill-dot/);
 
   const subagentHtml = render(SubagentTabView, {
     taskId: "sub-1",
@@ -178,16 +186,20 @@ test("InspectorPanel, SubagentTabView, and SessionSettingsModal render Deep-Code
   assert.match(subagentHtml, /Worked for 4\.4s/);
   assert.match(subagentHtml, /Open Spec Review/);
 
-  const settingsHtml = render(SessionSettingsModal, {
+  const baseSettingsProps = {
     open: true,
-    initialTab: "behavior",
     onClose: noop,
+    autoBackgroundAfterSecs: 120,
+    thinkingDisplayMode: "concise",
+    theme: "dark",
+    onToggleTheme: noop,
+    providers: [{ id: "local", name: "Local LLM", api: "openai-completions", base_url: "http://127.0.0.1:8000/v1", models: ["llama3"], sign_in_url: null, has_api_key: true }],
+    onSaveProvider: async () => {},
+    onDeleteProvider: async () => {},
     autoCompactionEnabled: true,
     autoRetryEnabled: true,
     steeringMode: "one-at-a-time",
     followUpMode: "one-at-a-time",
-    autoBackgroundAfterSecs: 120,
-    thinkingDisplayMode: "concise",
     onToggleAutoCompaction: noop,
     onToggleAutoRetry: noop,
     onChangeSteeringMode: noop,
@@ -198,9 +210,30 @@ test("InspectorPanel, SubagentTabView, and SessionSettingsModal render Deep-Code
     onRefreshStats: noop,
     commands: [],
     onInsertCommand: noop,
-  });
-  assert.match(settingsHtml, /Auto-background after \(seconds\)/);
-  assert.match(settingsHtml, /Thinking display mode/);
-  assert.match(settingsHtml, /Concise/);
-  assert.match(settingsHtml, /Verbose/);
+    canRedoRevert: true,
+    lastRevertedFiles: ["src/App.tsx"],
+    onRedoRevert: noop,
+    onOpenHistoryTree: noop,
+    onOpenFork: noop,
+    onCompactContext: noop,
+    sessions: [{ id: "arch-1", name: "Archived thread", archived: true, projectId: "proj-1" }],
+    projects: [{ id: "proj-1", name: "verity", path: "/workspace/verity" }],
+    onArchiveSession: noop,
+    onDeleteSession: noop,
+  };
+
+  const sectionCases = [
+    ["general", [/Settings/, /placeholder="Search"/, /Auto-background after \(seconds\)/, /Thinking display mode/, /Concise/, /Verbose/]],
+    ["appearance", [/Color theme/, /Dark/, /Light/]],
+    ["providers", [/Local LLM/, /Key saved/, /Scan for models/]],
+    ["session", [/Auto-Compaction/, /Auto-Retry/, /Steering Mode/, /Follow-Up Mode/, /Session Stats/, /Slash Commands/]],
+    ["snapshots", [/History Tree/, /Fork from Checkpoint/, /Redo revert/, /src\/App\.tsx/]],
+    ["archive", [/Archived thread/, /Restore/, /Delete/]],
+  ];
+  for (const [section, patterns] of sectionCases) {
+    const html = render(SettingsModal, { ...baseSettingsProps, initialSection: section });
+    for (const pattern of patterns) {
+      assert.match(html, pattern, `section=${section} missing ${pattern}`);
+    }
+  }
 });
