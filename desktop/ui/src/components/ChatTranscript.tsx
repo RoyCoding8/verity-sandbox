@@ -8,6 +8,7 @@ import {
   type ReactNode,
 } from "react";
 import { isAllowedRasterMime, tauriApi, type PiChatMessage, type PiToolCallState, type ThinkingDisplayMode } from "../api/tauri";
+import { parseStructuredSegments, type VerityHandoffPayload } from "../lib/formatStructured";
 import {
   isAllowedExternalUrl,
   parseInlineMarkdown,
@@ -21,6 +22,7 @@ import { formatDurationSecs, type SubagentStatus, type SubagentTaskItem } from "
 import {
   AlertIcon,
   CheckIcon,
+  ChevronDownIcon,
   ChevronRightIcon,
   CopyIcon,
   CpuIcon,
@@ -59,6 +61,30 @@ export interface ChatTranscriptProps {
   readonly onToggleThinkingExpanded?: (messageId: string) => void;
   readonly subagents?: readonly SubagentTaskItem[];
   readonly onOpenSubagentTab?: (task: SubagentTaskItem) => void;
+}
+
+// ============================================================
+// Brain Icon (for Deep-Code muted thinking rows)
+// ============================================================
+
+export function BrainIcon({ size = 14, className }: { readonly size?: number; readonly className?: string }) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.7}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+      className={className}
+    >
+      <path d="M9.5 2A2.5 2.5 0 0 1 12 4.5v15a2.5 2.5 0 0 1-4.96.44 2.5 2.5 0 0 1-2.96-3.08 3 3 0 0 1-.34-5.58 2.5 2.5 0 0 1 1.32-4.24 2.5 2.5 0 0 1 4.44-1.54Z" />
+      <path d="M14.5 2A2.5 2.5 0 0 0 12 4.5v15a2.5 2.5 0 0 0 4.96.44 2.5 2.5 0 0 0 2.96-3.08 3 3 0 0 0 .34-5.58 2.5 2.5 0 0 0-1.32-4.24 2.5 2.5 0 0 0-4.44-1.54Z" />
+    </svg>
+  );
 }
 
 // ============================================================
@@ -317,95 +343,248 @@ const MarkdownView = memo(function MarkdownView({
 });
 
 // ============================================================
-// Expandable Tool-Call Pills
+// Structured JSON & Verity Handoff Renderer
 // ============================================================
 
-function formatToolDetail(detail: string): string {
-  const trimmed = detail.trim();
-  if (
-    (trimmed.startsWith("{") && trimmed.endsWith("}")) ||
-    (trimmed.startsWith("[") && trimmed.endsWith("]"))
-  ) {
-    try {
-      const parsed: unknown = JSON.parse(trimmed);
-      return JSON.stringify(parsed, null, 2);
-    } catch {
-      return detail;
-    }
-  }
-  return detail;
-}
-
-function toolStatusLabel(status: PiToolCallState["status"]): string {
-  switch (status) {
-    case "running":
-      return "Running";
-    case "done":
-      return "Done";
-    case "error":
-      return "Failed";
-    default: {
-      const _exhaustive: never = status;
-      return _exhaustive;
-    }
-  }
-}
-
-function ToolCallCard({ tool }: { readonly tool: PiToolCallState }) {
-  const [expanded, setExpanded] = useState(false);
-  const detailText = tool.detail && tool.detail.trim().length > 0 ? tool.detail : undefined;
-  const partialText =
-    tool.partialOutput && tool.partialOutput.trim().length > 0
-      ? tool.partialOutput
-      : undefined;
-  const effectiveOutput = detailText ?? partialText;
-  const singleLinePreview = effectiveOutput
-    ? effectiveOutput.replace(/\s+/g, " ").trim()
-    : "";
-  const showLivePartial =
-    !expanded && tool.status === "running" && partialText !== undefined && !detailText;
+const CollapsibleJsonBlock = memo(function CollapsibleJsonBlock({
+  formatted,
+  summary,
+  defaultOpen = false,
+}: {
+  readonly formatted: string;
+  readonly summary: string;
+  readonly defaultOpen?: boolean;
+}) {
+  const [open, setOpen] = useState(defaultOpen);
+  const tokens = useMemo(() => (open ? tokenizeCode(formatted, "json") : []), [open, formatted]);
 
   return (
-    <div className="pi-tool-card">
+    <div className="pi-json-block">
       <button
         type="button"
-        className="pi-tool-card-header"
+        className="pi-json-toggle"
+        aria-expanded={open}
+        onClick={() => setOpen((prev) => !prev)}
+      >
+        <span className="pi-json-badge">JSON</span>
+        <span className="pi-json-summary">{summary}</span>
+        <span className={`pi-row-chevron${open ? " expanded" : ""}`}>
+          <ChevronRightIcon size={13} />
+        </span>
+      </button>
+      {open && (
+        <pre className="pi-json-pre">
+          <code>
+            {tokens.map((tok, idx) =>
+              tok.kind === "plain" ? (
+                tok.text
+              ) : (
+                <span key={idx} className={`pi-tok-${tok.kind}`}>
+                  {tok.text}
+                </span>
+              )
+            )}
+          </code>
+        </pre>
+      )}
+    </div>
+  );
+});
+
+function VerityHandoffView({
+  handoff,
+  onExternalLinkError,
+}: {
+  readonly handoff: VerityHandoffPayload;
+  readonly onExternalLinkError: ExternalLinkError;
+}) {
+  const [showRaw, setShowRaw] = useState(false);
+  const formattedRaw = useMemo(() => {
+    try {
+      return JSON.stringify(JSON.parse(handoff.rawJson), null, 2);
+    } catch {
+      return handoff.rawJson;
+    }
+  }, [handoff.rawJson]);
+
+  return (
+    <div className="pi-handoff-block">
+      {handoff.summary && (
+        <MarkdownView
+          content={handoff.summary}
+          onExternalLinkError={onExternalLinkError}
+        />
+      )}
+      <div className="pi-handoff-meta">
+        <span
+          className="pi-handoff-commit"
+          title={`Candidate commit ${handoff.candidateCommit}`}
+        >
+          <GitBranchIcon size={11} />
+          <span>{handoff.shortCommit}</span>
+        </span>
+        <button
+          type="button"
+          className="pi-handoff-raw-btn"
+          aria-expanded={showRaw}
+          onClick={() => setShowRaw((prev) => !prev)}
+        >
+          {showRaw ? "Hide JSON" : "View JSON"}
+        </button>
+      </div>
+      {showRaw && (
+        <CollapsibleJsonBlock formatted={formattedRaw} summary="handoff payload" defaultOpen />
+      )}
+    </div>
+  );
+}
+
+const NOOP_LINK_ERROR: ExternalLinkError = () => {};
+
+export const StructuredContent = memo(function StructuredContent({
+  content,
+  streaming,
+  mode = "markdown",
+  onExternalLinkError = NOOP_LINK_ERROR,
+}: {
+  readonly content: string;
+  readonly streaming?: boolean;
+  readonly mode?: "markdown" | "plain";
+  readonly onExternalLinkError?: ExternalLinkError;
+}) {
+  const segments = useMemo(() => parseStructuredSegments(content), [content]);
+
+  if (segments.length === 1 && segments[0].kind === "text") {
+    return mode === "markdown" ? (
+      <MarkdownView
+        content={segments[0].text}
+        streaming={streaming}
+        onExternalLinkError={onExternalLinkError}
+      />
+    ) : (
+      <pre className="pi-tool-output-pre">{segments[0].text}</pre>
+    );
+  }
+
+  return (
+    <div className="pi-structured-content">
+      {segments.map((seg, idx) => {
+        const isLast = idx === segments.length - 1;
+        switch (seg.kind) {
+          case "handoff":
+            return (
+              <VerityHandoffView
+                key={`h-${idx}`}
+                handoff={seg.handoff}
+                onExternalLinkError={onExternalLinkError}
+              />
+            );
+          case "json":
+            return (
+              <CollapsibleJsonBlock
+                key={`j-${idx}`}
+                formatted={seg.formatted}
+                summary={seg.summary}
+              />
+            );
+          case "text":
+            return mode === "markdown" ? (
+              <MarkdownView
+                key={`t-${idx}`}
+                content={seg.text}
+                streaming={Boolean(streaming && isLast)}
+                onExternalLinkError={onExternalLinkError}
+              />
+            ) : (
+              <pre key={`t-${idx}`} className="pi-tool-output-pre">
+                {seg.text}
+              </pre>
+            );
+          default: {
+            const _exhaustive: never = seg;
+            return _exhaustive;
+          }
+        }
+      })}
+    </div>
+  );
+});
+
+// ============================================================
+// Clean Single-Line Tool-Call Hairline Row (Deep-Code style)
+// ============================================================
+
+function formatToolRowSummary(tool: PiToolCallState): string {
+  const raw = (tool.detail?.trim() || tool.partialOutput?.trim() || "").replace(/\s+/g, " ").trim();
+  const isShell = tool.name === "bash" || tool.name === "shell" || tool.name === "run_command";
+  if (isShell && raw) return raw;
+  return raw ? `${tool.name}  ${raw}` : tool.name;
+}
+
+export function ToolCallRow({
+  tool,
+  onExternalLinkError = NOOP_LINK_ERROR,
+}: {
+  readonly tool: PiToolCallState;
+  readonly onExternalLinkError?: ExternalLinkError;
+}) {
+  const [expanded, setExpanded] = useState(false);
+  const outputText =
+    tool.partialOutput && tool.partialOutput.trim().length > 0
+      ? tool.partialOutput
+      : tool.detail && tool.detail.trim().length > 0
+        ? tool.detail
+        : undefined;
+  const summary = formatToolRowSummary(tool);
+  const showDot = tool.status === "running" || tool.status === "error";
+  const showLivePartial =
+    !expanded &&
+    tool.status === "running" &&
+    Boolean(tool.partialOutput && tool.partialOutput.trim().length > 0);
+
+  return (
+    <div className={`pi-tool-row${expanded ? " pi-tool-row--expanded" : ""}`}>
+      <button
+        type="button"
+        className="pi-tool-row-btn"
         aria-expanded={expanded}
         onClick={() => setExpanded((prev) => !prev)}
       >
-        <span className={`pi-tool-status-dot ${tool.status}`} aria-hidden="true" />
-        <span className="pi-tool-name">{tool.name}</span>
-        <span className="pi-tool-preview">{singleLinePreview}</span>
-        <span className={`pi-tool-status-label ${tool.status}`}>
-          {toolStatusLabel(tool.status)}
+        <span className="pi-tool-prompt" aria-hidden="true">
+          &gt;_
         </span>
-        <span className={`pi-tool-chevron${expanded ? " expanded" : ""}`}>
-          <ChevronRightIcon size={14} />
+        {showDot && (
+          <span
+            className={`pi-tool-status-dot ${tool.status}`}
+            aria-label={tool.status === "running" ? "Running" : "Failed"}
+          />
+        )}
+        <span className="pi-tool-summary" title={summary}>
+          {summary}
+        </span>
+        <span className={`pi-row-chevron${expanded ? " expanded" : ""}`}>
+          <ChevronRightIcon size={13} />
         </span>
       </button>
 
-      {showLivePartial && (
-        <div className="pi-tool-card-live-output">
-          <pre className="pi-tool-card-pre pi-tool-card-pre--streaming">
-            {partialText}
+      {showLivePartial && tool.partialOutput && (
+        <div className="pi-tool-row-live">
+          <pre className="pi-tool-output-pre pi-tool-output-pre--streaming">
+            {tool.partialOutput}
           </pre>
         </div>
       )}
 
       {expanded && (
-        <div className="pi-tool-card-body">
-          <div className="pi-tool-card-meta">
-            <span>id: {tool.id}</span>
-            <span>status: {tool.status}</span>
-          </div>
-          {detailText ? (
-            <pre className="pi-tool-card-pre">{formatToolDetail(detailText)}</pre>
-          ) : partialText ? (
-            <pre className="pi-tool-card-pre pi-tool-card-pre--streaming">
-              {partialText}
-            </pre>
+        <div className="pi-tool-row-body">
+          {outputText ? (
+            <StructuredContent
+              content={outputText}
+              mode="plain"
+              onExternalLinkError={onExternalLinkError}
+            />
           ) : (
-            <div className="pi-tool-card-meta">No additional output recorded.</div>
+            <div className="pi-tool-empty-note">No output recorded.</div>
           )}
         </div>
       )}
@@ -413,19 +592,136 @@ function ToolCallCard({ tool }: { readonly tool: PiToolCallState }) {
   );
 }
 
-function ToolCallList({ tools }: { readonly tools: readonly PiToolCallState[] }) {
-  if (tools.length === 0) return null;
+// ============================================================
+// Borderless Muted Single-Line Thinking Row (Deep-Code style)
+// ============================================================
+
+export function ThinkingRow({
+  thinking,
+  streaming = false,
+  defaultExpanded = false,
+}: {
+  readonly thinking: string;
+  readonly streaming?: boolean;
+  readonly defaultExpanded?: boolean;
+}) {
+  const [expanded, setExpanded] = useState(defaultExpanded);
+  const proseRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    setExpanded(defaultExpanded);
+  }, [defaultExpanded]);
+
+  useEffect(() => {
+    if (streaming && expanded && proseRef.current) {
+      proseRef.current.scrollTop = proseRef.current.scrollHeight;
+    }
+  }, [streaming, expanded, thinking]);
+
+  const preview = thinking.replace(/\s+/g, " ").trim();
+
   return (
-    <div className="pi-tool-list" aria-label="Tool executions">
-      {tools.map((tool) => (
-        <ToolCallCard key={tool.id} tool={tool} />
-      ))}
+    <div className={`pi-thinking-row${streaming ? " pi-thinking-row--streaming" : ""}`}>
+      <button
+        type="button"
+        className="pi-thinking-row-btn"
+        aria-expanded={expanded}
+        onClick={() => setExpanded((prev) => !prev)}
+      >
+        <span className="pi-thinking-row-icon" aria-hidden="true">
+          {streaming ? <ThinkingConstellation animated /> : <BrainIcon size={14} />}
+        </span>
+        <span className="pi-thinking-row-preview">
+          {preview || (streaming ? "Thinking..." : "Reasoning")}
+        </span>
+        <span className={`pi-row-chevron${expanded ? " expanded" : ""}`}>
+          <ChevronRightIcon size={13} />
+        </span>
+      </button>
+
+      {expanded && (
+        <div ref={proseRef} className="pi-thinking-row-prose">
+          {thinking}
+          {streaming && <span className="pi-streaming-caret" aria-hidden="true" />}
+        </div>
+      )}
     </div>
   );
 }
 
 // ============================================================
-// Quiet Starter Prompt Lines (shared fallback)
+// Single "Worked for Xs v" Collapsible Turn Header
+// ============================================================
+
+export function formatWorkedDuration(durationMs?: number | null): string {
+  if (typeof durationMs !== "number" || !Number.isFinite(durationMs) || durationMs < 0) {
+    return "Worked";
+  }
+  const secs = durationMs / 1000;
+  if (secs < 10) {
+    const rounded = Math.max(0.1, Math.round(secs * 10) / 10);
+    return `Worked for ${Number.isInteger(rounded) ? `${rounded}s` : `${rounded.toFixed(1)}s`}`;
+  }
+  if (secs < 60) {
+    return `Worked for ${Math.round(secs)}s`;
+  }
+  return `Worked for ${formatDurationSecs(secs)}`;
+}
+
+export function WorkedSection({
+  turnId,
+  durationMs,
+  timestamp,
+  thinkingDisplayMode,
+  thinkingExpandedOverrides,
+  onToggleThinkingExpanded,
+  children,
+}: {
+  readonly turnId: string;
+  readonly durationMs?: number | null;
+  readonly timestamp?: string;
+  readonly thinkingDisplayMode: ThinkingDisplayMode;
+  readonly thinkingExpandedOverrides: Readonly<Record<string, boolean>>;
+  readonly onToggleThinkingExpanded?: (id: string) => void;
+  readonly children: ReactNode;
+}) {
+  const [localOverride, setLocalOverride] = useState<boolean | undefined>(undefined);
+  const expanded = onToggleThinkingExpanded
+    ? isThinkingExpanded(thinkingDisplayMode, thinkingExpandedOverrides, turnId)
+    : (localOverride ?? thinkingDisplayMode === "verbose");
+
+  const label = formatWorkedDuration(durationMs);
+
+  return (
+    <div className={`pi-worked-section${expanded ? " pi-worked-section--expanded" : ""}`}>
+      <button
+        type="button"
+        className="pi-worked-header"
+        aria-expanded={expanded}
+        onClick={() => {
+          if (onToggleThinkingExpanded) {
+            onToggleThinkingExpanded(turnId);
+          } else {
+            setLocalOverride((prev) => !(prev ?? thinkingDisplayMode === "verbose"));
+          }
+        }}
+      >
+        <span className="pi-worked-header-left">
+          <span className="pi-worked-label">{label}</span>
+          <span className={`pi-worked-chevron${expanded ? " expanded" : ""}`}>
+            <ChevronDownIcon size={13} />
+          </span>
+        </span>
+        {timestamp && <span className="pi-thinking-time">{timestamp}</span>}
+      </button>
+
+      {expanded && <div className="pi-worked-body">{children}</div>}
+    </div>
+  );
+}
+
+// ============================================================
+// Quiet Starter Prompt Lines & Thinking Indicator
 // ============================================================
 
 export interface StarterSuggestion {
@@ -459,10 +755,6 @@ export const STARTER_SUGGESTIONS: readonly StarterSuggestion[] = [
   },
 ];
 
-// ============================================================
-// Thinking Indicator (3-Dot Constellation) & Thinking Panel
-// ============================================================
-
 function ThinkingConstellation({ animated }: { readonly animated: boolean }) {
   return (
     <span
@@ -485,103 +777,9 @@ function ThinkingIndicator() {
   );
 }
 
-export function formatWorkedDuration(durationMs?: number | null): string {
-  if (typeof durationMs !== "number" || !Number.isFinite(durationMs) || durationMs < 0) {
-    return "Worked";
-  }
-  const secs = durationMs / 1000;
-  if (secs < 10) {
-    const rounded = Math.max(0.1, Math.round(secs * 10) / 10);
-    return `Worked for ${Number.isInteger(rounded) ? `${rounded}s` : `${rounded.toFixed(1)}s`}`;
-  }
-  if (secs < 60) {
-    return `Worked for ${Math.round(secs)}s`;
-  }
-  return `Worked for ${formatDurationSecs(secs)}`;
-}
-
-function ThinkingPanel({
-  messageId,
-  thinking,
-  streaming,
-  hasContent,
-  thinkingStreaming,
-  thinkingDurationMs,
-  timestamp,
-  thinkingDisplayMode,
-  thinkingExpandedOverrides,
-  onToggleThinkingExpanded,
-}: {
-  readonly messageId: string;
-  readonly thinking: string;
-  readonly streaming: boolean;
-  readonly hasContent: boolean;
-  readonly thinkingStreaming?: boolean;
-  readonly thinkingDurationMs?: number;
-  readonly timestamp?: string;
-  readonly thinkingDisplayMode: ThinkingDisplayMode;
-  readonly thinkingExpandedOverrides: Readonly<Record<string, boolean>>;
-  readonly onToggleThinkingExpanded?: (messageId: string) => void;
-}) {
-  const isThinkingActive = streaming && (thinkingStreaming ?? !hasContent);
-  const [localOverride, setLocalOverride] = useState<boolean | undefined>(undefined);
-  const bodyRef = useRef<HTMLDivElement | null>(null);
-
-  const expanded = onToggleThinkingExpanded
-    ? isThinkingExpanded(thinkingDisplayMode, thinkingExpandedOverrides, messageId)
-    : (localOverride ?? thinkingDisplayMode === "verbose");
-
-  useEffect(() => {
-    if (isThinkingActive && expanded && bodyRef.current) {
-      bodyRef.current.scrollTop = bodyRef.current.scrollHeight;
-    }
-  }, [isThinkingActive, expanded, thinking]);
-
-  const completedLabel = formatWorkedDuration(thinkingDurationMs);
-
-  return (
-    <div
-      className={`pi-thinking-panel${isThinkingActive ? " pi-thinking-panel--streaming" : ""}${
-        expanded ? " pi-thinking-panel--expanded" : ""
-      }`}
-    >
-      <button
-        type="button"
-        className="pi-thinking-header"
-        aria-expanded={expanded}
-        onClick={() => {
-          if (onToggleThinkingExpanded) {
-            onToggleThinkingExpanded(messageId);
-          } else {
-            setLocalOverride((prev) => !(prev ?? thinkingDisplayMode === "verbose"));
-          }
-        }}
-      >
-        <span className="pi-thinking-header-left">
-          {isThinkingActive && <ThinkingConstellation animated />}
-          <span className="pi-thinking-label">
-            {isThinkingActive ? "Thinking..." : completedLabel}
-          </span>
-          <span className={`pi-thinking-chevron${expanded ? " expanded" : ""}`}>
-            <ChevronRightIcon size={14} />
-          </span>
-        </span>
-        {timestamp && <span className="pi-thinking-time">{timestamp}</span>}
-      </button>
-
-      {expanded && (
-        <div ref={bodyRef} className="pi-thinking-body">
-          <pre className="pi-thinking-content">
-            {thinking}
-            {isThinkingActive && (
-              <span className="pi-streaming-caret" aria-hidden="true" />
-            )}
-          </pre>
-        </div>
-      )}
-    </div>
-  );
-}
+// ============================================================
+// Inline Subagent Card
+// ============================================================
 
 function subagentStatusMeta(status: SubagentStatus): { label: string; tone: "running" | "success" | "warning" | "danger" } {
   switch (status) {
@@ -610,9 +808,11 @@ function subagentStatusMeta(status: SubagentStatus): { label: string; tone: "run
 function InlineSubagentCard({
   task,
   onOpenTab,
+  onExternalLinkError,
 }: {
   readonly task: SubagentTaskItem;
   readonly onOpenTab?: (task: SubagentTaskItem) => void;
+  readonly onExternalLinkError: ExternalLinkError;
 }) {
   const [expanded, setExpanded] = useState(false);
   const statusInfo = subagentStatusMeta(task.status);
@@ -673,7 +873,12 @@ function InlineSubagentCard({
 
       {expanded && (
         <div className="pi-subagent-card-body">
-          <p className="pi-subagent-summary">{fullSummary}</p>
+          <div className="pi-subagent-summary">
+            <StructuredContent
+              content={fullSummary}
+              onExternalLinkError={onExternalLinkError}
+            />
+          </div>
           <div className="pi-subagent-meta-chips">
             <span className="pi-subagent-chip">{task.taskId}</span>
             <span className="pi-subagent-chip">mode: {task.mode}</span>
@@ -694,6 +899,146 @@ function InlineSubagentCard({
       )}
     </div>
   );
+}
+
+// ============================================================
+// Turn Grouping & Subagent Anchoring (Pure Helpers)
+// ============================================================
+
+type TranscriptBlock =
+  | { readonly kind: "user"; readonly message: PiChatMessage; readonly userTurnIndex: number }
+  | { readonly kind: "system"; readonly message: PiChatMessage }
+  | { readonly kind: "assistant_turn"; readonly id: string; readonly messages: readonly PiChatMessage[] };
+
+function groupTranscriptBlocks(messages: readonly PiChatMessage[]): readonly TranscriptBlock[] {
+  const blocks: TranscriptBlock[] = [];
+  let userTurnIndex = 0;
+  let pendingAssistant: PiChatMessage[] = [];
+
+  const flushAssistant = () => {
+    if (pendingAssistant.length === 0) return;
+    blocks.push({
+      kind: "assistant_turn",
+      id: `turn:${pendingAssistant[0].id}`,
+      messages: pendingAssistant,
+    });
+    pendingAssistant = [];
+  };
+
+  for (const msg of messages) {
+    if (msg.role === "assistant") {
+      pendingAssistant.push(msg);
+    } else if (msg.role === "user") {
+      flushAssistant();
+      blocks.push({ kind: "user", message: msg, userTurnIndex });
+      userTurnIndex += 1;
+    } else {
+      const hasContent = msg.content.trim().length > 0;
+      const hasAttachments = Boolean(msg.attachments && msg.attachments.length > 0);
+      if (hasContent || hasAttachments) {
+        flushAssistant();
+        blocks.push({ kind: "system", message: msg });
+      }
+    }
+  }
+  flushAssistant();
+  return blocks;
+}
+
+function isDelegateToolName(name: string): boolean {
+  const lower = name.toLowerCase();
+  return lower.includes("delegate") || lower.includes("subagent");
+}
+
+function anchorSubagentsToTurns(
+  blocks: readonly TranscriptBlock[],
+  subagents: readonly SubagentTaskItem[]
+): {
+  readonly byTurnId: ReadonlyMap<string, readonly SubagentTaskItem[]>;
+  readonly orphans: readonly SubagentTaskItem[];
+} {
+  if (subagents.length === 0) {
+    return { byTurnId: new Map(), orphans: [] };
+  }
+
+  const assistantTurns = blocks.filter(
+    (b): b is Extract<TranscriptBlock, { kind: "assistant_turn" }> => b.kind === "assistant_turn"
+  );
+  if (assistantTurns.length === 0) {
+    return { byTurnId: new Map(), orphans: subagents };
+  }
+
+  const byTurnId = new Map<string, SubagentTaskItem[]>();
+  const matchedTaskIds = new Set<string>();
+  const delegateSlots: { readonly turnId: string; used: boolean }[] = [];
+
+  for (const turn of assistantTurns) {
+    for (const msg of turn.messages) {
+      for (const tool of msg.toolCalls ?? []) {
+        if (isDelegateToolName(tool.name)) {
+          delegateSlots.push({ turnId: turn.id, used: false });
+        }
+      }
+    }
+  }
+
+  const attach = (turnId: string, task: SubagentTaskItem) => {
+    const list = byTurnId.get(turnId);
+    if (list) list.push(task);
+    else byTurnId.set(turnId, [task]);
+    matchedTaskIds.add(task.taskId);
+  };
+
+  // Pass 1: exact taskId match inside tool calls or assistant message text/thinking.
+  for (const task of subagents) {
+    for (const turn of assistantTurns) {
+      const matchesTurn = turn.messages.some((msg) => {
+        if (msg.content.includes(task.taskId) || msg.thinking?.includes(task.taskId)) {
+          return true;
+        }
+        return Boolean(
+          msg.toolCalls?.some(
+            (t) =>
+              t.id.includes(task.taskId) ||
+              t.detail?.includes(task.taskId) ||
+              t.partialOutput?.includes(task.taskId)
+          )
+        );
+      });
+      if (matchesTurn) {
+        attach(turn.id, task);
+        const slot = delegateSlots.find((s) => s.turnId === turn.id && !s.used);
+        if (slot) slot.used = true;
+        break;
+      }
+    }
+  }
+
+  // Pass 2: match remaining subagents chronologically to unmatched delegate tool call slots.
+  for (const task of subagents) {
+    if (matchedTaskIds.has(task.taskId)) continue;
+    const slot = delegateSlots.find((s) => !s.used);
+    if (slot) {
+      slot.used = true;
+      attach(slot.turnId, task);
+    }
+  }
+
+  // Remaining subagents with no matching turn stay in the orphan fallback section.
+  const orphans = subagents.filter((t) => !matchedTaskIds.has(t.taskId));
+  return { byTurnId, orphans };
+}
+
+function computeTurnDurationMs(messages: readonly PiChatMessage[]): number | null {
+  let total = 0;
+  let hasAny = false;
+  for (const msg of messages) {
+    if (typeof msg.thinkingDurationMs === "number" && Number.isFinite(msg.thinkingDurationMs)) {
+      total += Math.max(0, msg.thinkingDurationMs);
+      hasAny = true;
+    }
+  }
+  return hasAny ? total : null;
 }
 
 // ============================================================
@@ -774,24 +1119,13 @@ export function ChatTranscript({
       }, 1800);
     }
   }
+
   const lastMessage = messages.length > 0 ? messages[messages.length - 1] : null;
   const lastContentLength = lastMessage?.content.length ?? 0;
   const lastThinkingLength = lastMessage?.thinking?.length ?? 0;
   const hasStreamingAssistantMessage = messages.some(
     (m) => m.role === "assistant" && Boolean(m.streaming)
   );
-
-  const userTurnIndexById = useMemo(() => {
-    const map = new Map<string, number>();
-    let userIdx = 0;
-    for (const msg of messages) {
-      if (msg.role === "user") {
-        map.set(msg.id, userIdx);
-        userIdx += 1;
-      }
-    }
-    return map;
-  }, [messages]);
 
   const visibleLiveTools = useMemo(() => {
     if (liveTools.length === 0) return liveTools;
@@ -805,6 +1139,19 @@ export function ChatTranscript({
     }
     return liveTools.filter((tool) => !renderedToolIds.has(tool.id));
   }, [messages, liveTools]);
+
+  const blocks = useMemo(() => groupTranscriptBlocks(messages), [messages]);
+  const { byTurnId: anchoredSubagentsByTurn, orphans: orphanSubagents } = useMemo(
+    () => anchorSubagentsToTurns(blocks, subagents),
+    [blocks, subagents]
+  );
+
+  const lastAssistantBlockIdx = useMemo(() => {
+    for (let i = blocks.length - 1; i >= 0; i -= 1) {
+      if (blocks[i].kind === "assistant_turn") return i;
+    }
+    return -1;
+  }, [blocks]);
 
   useEffect(() => {
     isPinnedToBottomRef.current = true;
@@ -838,6 +1185,8 @@ export function ChatTranscript({
     lastThinkingLength,
   ]);
 
+  const liveToolsAttachedToTurn = lastAssistantBlockIdx === blocks.length - 1 && lastAssistantBlockIdx >= 0;
+
   return (
     <div className="pi-transcript-shell">
       <div
@@ -853,126 +1202,62 @@ export function ChatTranscript({
             </div>
           ) : (
             <>
-              {messages.map((message) => {
-                const hasThinking = Boolean(
-                  message.thinking && message.thinking.trim().length > 0
-                );
-                const hasContent = message.content.trim().length > 0;
-                const hasAttachments = Boolean(
-                  message.attachments && message.attachments.length > 0
-                );
-                if (message.role === "system" && !hasContent && !hasAttachments) {
-                  return null;
-                }
-                const errorText = message.errorMessage?.trim() ?? "";
-                const isErrorTurn =
-                  message.stopReason === "error" || errorText.length > 0;
-                const isAssistantStreaming =
-                  message.role === "assistant" &&
-                  Boolean(message.streaming) &&
-                  !isErrorTurn;
-
-                return (
-                  <article key={message.id} className={`pi-message-row ${message.role}`}>
-                    <div className="pi-message-header">
-                      {message.role === "assistant" ? (
-                        <span className="pi-role-avatar assistant" aria-hidden="true">
-                          <VerityLogoMark size={13} strokeWidth={2.1} />
+              {blocks.map((block, blockIdx) => {
+                if (block.kind === "user" || block.kind === "system") {
+                  const message = block.message;
+                  const hasContent = message.content.trim().length > 0;
+                  return (
+                    <article key={message.id} className={`pi-message-row ${message.role}`}>
+                      <div className="pi-message-header">
+                        {message.role === "user" ? (
+                          <span className="pi-role-avatar user" aria-hidden="true">
+                            U
+                          </span>
+                        ) : (
+                          <span className="pi-role-avatar system" aria-hidden="true">
+                            <InfoIcon size={12} />
+                          </span>
+                        )}
+                        <span className="pi-message-role">
+                          {message.role === "user" ? "You" : "System"}
                         </span>
-                      ) : message.role === "user" ? (
-                        <span className="pi-role-avatar user" aria-hidden="true">
-                          U
-                        </span>
-                      ) : (
-                        <span className="pi-role-avatar system" aria-hidden="true">
-                          <InfoIcon size={12} />
-                        </span>
-                      )}
-                      <span className="pi-message-role">
-                        {message.role === "user"
-                          ? "You"
-                          : message.role === "assistant"
-                            ? "Verity"
-                            : "System"}
-                      </span>
-                      <span className="pi-message-time">{message.timestamp}</span>
-                    </div>
+                        {message.queuedKind && (
+                          <span className="pi-queued-badge">
+                            {message.queuedKind === "steer" ? "Steer" : "Follow-up"}
+                          </span>
+                        )}
+                        <span className="pi-message-time">{message.timestamp}</span>
+                      </div>
 
-                    <div className={`pi-message-bubble ${message.role}`}>
-                      {message.attachments && message.attachments.length > 0 && (
-                        <div className="pi-message-attachments">
-                          {message.attachments.map((att, idx) => (
-                            <span
-                              key={`${att.filename}-${idx}`}
-                              className="pi-attachment-thumb"
-                            >
-                              {isAllowedRasterMime(att.mime_type) && (
-                                <img
-                                  src={`data:${att.mime_type.trim().toLowerCase()};base64,${att.base64_data}`}
-                                  alt={att.filename}
-                                />
-                              )}
-                              <span>{att.filename}</span>
-                            </span>
-                          ))}
-                        </div>
-                      )}
-
-                      {message.role === "assistant" ? (
-                        <>
-                          {hasThinking ? (
-                            <ThinkingPanel
-                              messageId={message.id}
-                              thinking={message.thinking ?? ""}
-                              streaming={isAssistantStreaming}
-                              hasContent={hasContent}
-                              thinkingStreaming={message.thinkingStreaming}
-                              thinkingDurationMs={message.thinkingDurationMs}
-                              timestamp={message.timestamp}
-                              thinkingDisplayMode={thinkingDisplayMode}
-                              thinkingExpandedOverrides={thinkingExpandedOverrides}
-                              onToggleThinkingExpanded={onToggleThinkingExpanded}
-                            />
-                          ) : (
-                            isAssistantStreaming && !hasContent && <ThinkingIndicator />
-                          )}
-
-                          {hasContent && (
-                            <MarkdownView
-                              content={message.content}
-                              streaming={isAssistantStreaming}
-                              onExternalLinkError={onExternalLinkError}
-                            />
-                          )}
-
-                          {isErrorTurn && (
-                            <div className="pi-turn-error-callout" role="alert">
-                              <span className="pi-turn-error-icon" aria-hidden="true">
-                                <AlertIcon size={15} />
+                      <div className={`pi-message-bubble ${message.role}`}>
+                        {message.attachments && message.attachments.length > 0 && (
+                          <div className="pi-message-attachments">
+                            {message.attachments.map((att, idx) => (
+                              <span
+                                key={`${att.filename}-${idx}`}
+                                className="pi-attachment-thumb"
+                              >
+                                {isAllowedRasterMime(att.mime_type) && (
+                                  <img
+                                    src={`data:${att.mime_type.trim().toLowerCase()};base64,${att.base64_data}`}
+                                    alt={att.filename}
+                                  />
+                                )}
+                                <span>{att.filename}</span>
                               </span>
-                              <span className="pi-turn-error-text">
-                                {errorText || "The response stopped due to an error."}
-                              </span>
-                            </div>
-                          )}
-                        </>
-                      ) : (
+                            ))}
+                          </div>
+                        )}
                         <MarkdownView
                           content={message.content}
                           streaming={message.streaming}
                           onExternalLinkError={onExternalLinkError}
                         />
-                      )}
-                    </div>
+                      </div>
 
-                    {message.toolCalls && message.toolCalls.length > 0 && (
-                      <ToolCallList tools={message.toolCalls} />
-                    )}
-
-                    {(message.role === "user" || message.role === "assistant") &&
-                      !isAssistantStreaming && (
+                      {message.role === "user" && (
                         <div
-                          className={`pi-message-actions ${message.role}${
+                          className={`pi-message-actions user${
                             revertPopoverMessageId === message.id
                               ? " pi-message-actions--open"
                               : ""
@@ -1001,7 +1286,7 @@ export function ChatTranscript({
                             </button>
                           )}
 
-                          {message.role === "user" && onRevertTurn && (
+                          {onRevertTurn && (
                             <button
                               type="button"
                               className={`pi-msg-action-btn${
@@ -1028,73 +1313,265 @@ export function ChatTranscript({
                         </div>
                       )}
 
-                    {message.role === "user" &&
-                      onRevertTurn &&
-                      revertPopoverMessageId === message.id && (
-                        <div
-                          className="pi-revert-popover"
-                          role="menu"
-                          aria-label="Revert turn options"
+                      {block.kind === "user" &&
+                        onRevertTurn &&
+                        revertPopoverMessageId === message.id && (
+                          <div
+                            className="pi-revert-popover"
+                            role="menu"
+                            aria-label="Revert turn options"
+                          >
+                            <button
+                              type="button"
+                              role="menuitem"
+                              className="pi-revert-option-btn"
+                              disabled={isStreaming}
+                              onClick={() => {
+                                setRevertPopoverMessageId(null);
+                                onRevertTurn(
+                                  message.id,
+                                  false,
+                                  message.content,
+                                  block.userTurnIndex
+                                );
+                              }}
+                            >
+                              Revert chat only
+                            </button>
+                            <button
+                              type="button"
+                              role="menuitem"
+                              className="pi-revert-option-btn pi-revert-option-btn--code"
+                              disabled={isStreaming}
+                              onClick={() => {
+                                setRevertPopoverMessageId(null);
+                                onRevertTurn(
+                                  message.id,
+                                  true,
+                                  message.content,
+                                  block.userTurnIndex
+                                );
+                              }}
+                            >
+                              Revert chat &amp; code
+                            </button>
+                            <button
+                              type="button"
+                              role="menuitem"
+                              className="pi-revert-cancel-btn"
+                              onClick={() => setRevertPopoverMessageId(null)}
+                            >
+                              Cancel
+                            </button>
+                          </div>
+                        )}
+                    </article>
+                  );
+                }
+
+                // Assistant turn block: single "Worked for Xs v" + intermediate steps + final answer + anchored subagents
+                const turnMsgs = block.messages;
+                const isLastAssistantTurn = blockIdx === lastAssistantBlockIdx;
+                const isTurnStreaming =
+                  turnMsgs.some((m) => Boolean(m.streaming)) ||
+                  (isLastAssistantTurn && liveToolsAttachedToTurn && isStreaming);
+
+                const turnTools: PiToolCallState[] = [];
+                const seenToolIds = new Set<string>();
+                for (const m of turnMsgs) {
+                  for (const t of m.toolCalls ?? []) {
+                    if (!seenToolIds.has(t.id)) {
+                      seenToolIds.add(t.id);
+                      turnTools.push(t);
+                    }
+                  }
+                }
+                if (isLastAssistantTurn && liveToolsAttachedToTurn) {
+                  for (const t of visibleLiveTools) {
+                    if (!seenToolIds.has(t.id)) {
+                      seenToolIds.add(t.id);
+                      turnTools.push(t);
+                    }
+                  }
+                }
+
+                // Final answer message is the last assistant message in the turn with prose or error
+                let finalMsgIdx = -1;
+                for (let i = turnMsgs.length - 1; i >= 0; i -= 1) {
+                  const m = turnMsgs[i];
+                  if (
+                    m.content.trim().length > 0 ||
+                    m.stopReason === "error" ||
+                    Boolean(m.errorMessage?.trim())
+                  ) {
+                    finalMsgIdx = i;
+                    break;
+                  }
+                }
+                const finalMsg = finalMsgIdx >= 0 ? turnMsgs[finalMsgIdx] : turnMsgs[turnMsgs.length - 1];
+                const finalContent = finalMsg?.content.trim() ? finalMsg.content : "";
+                const finalErrorText = finalMsg?.errorMessage?.trim() ?? "";
+                const isErrorTurn =
+                  finalMsg?.stopReason === "error" || finalErrorText.length > 0;
+
+                const hasWorkSteps =
+                  turnMsgs.some((m) => Boolean(m.thinking?.trim())) ||
+                  turnTools.length > 0 ||
+                  turnMsgs.some((m, idx) => idx !== finalMsgIdx && m.content.trim().length > 0);
+
+                const turnDurationMs = computeTurnDurationMs(turnMsgs);
+                const turnTimestamp = turnMsgs[turnMsgs.length - 1]?.timestamp;
+                const anchoredSubagents = anchoredSubagentsByTurn.get(block.id) ?? [];
+
+                const renderWorkItems = () => (
+                  <div className="pi-work-items">
+                    {turnMsgs.map((m, idx) => {
+                      const hasThinking = Boolean(m.thinking && m.thinking.trim().length > 0);
+                      const isIntermediateProse = idx !== finalMsgIdx && m.content.trim().length > 0;
+                      const msgTools = m.toolCalls ?? [];
+                      const isMsgThinkingActive = Boolean(
+                        m.streaming && (m.thinkingStreaming ?? !m.content.trim())
+                      );
+                      return (
+                        <div key={m.id} className="pi-work-step-group">
+                          {hasThinking && (
+                            <ThinkingRow
+                              thinking={m.thinking ?? ""}
+                              streaming={isMsgThinkingActive}
+                              defaultExpanded={thinkingDisplayMode === "verbose" || isMsgThinkingActive}
+                            />
+                          )}
+                          {isIntermediateProse && (
+                            <div className="pi-intermediate-prose">
+                              <StructuredContent
+                                content={m.content}
+                                onExternalLinkError={onExternalLinkError}
+                              />
+                            </div>
+                          )}
+                          {msgTools.map((tool) => (
+                            <ToolCallRow
+                              key={tool.id}
+                              tool={tool}
+                              onExternalLinkError={onExternalLinkError}
+                            />
+                          ))}
+                        </div>
+                      );
+                    })}
+                    {isLastAssistantTurn &&
+                      liveToolsAttachedToTurn &&
+                      visibleLiveTools.map((tool) => (
+                        <ToolCallRow
+                          key={tool.id}
+                          tool={tool}
+                          onExternalLinkError={onExternalLinkError}
+                        />
+                      ))}
+                  </div>
+                );
+
+                return (
+                  <article key={block.id} className="pi-message-row assistant">
+                    <div className="pi-message-bubble assistant">
+                      {!isTurnStreaming && hasWorkSteps ? (
+                        <WorkedSection
+                          turnId={block.id}
+                          durationMs={turnDurationMs}
+                          timestamp={turnTimestamp}
+                          thinkingDisplayMode={thinkingDisplayMode}
+                          thinkingExpandedOverrides={thinkingExpandedOverrides}
+                          onToggleThinkingExpanded={onToggleThinkingExpanded}
                         >
-                          <button
-                            type="button"
-                            role="menuitem"
-                            className="pi-revert-option-btn"
-                            disabled={isStreaming}
-                            onClick={() => {
-                              setRevertPopoverMessageId(null);
-                              onRevertTurn(
-                                message.id,
-                                false,
-                                message.content,
-                                userTurnIndexById.get(message.id)
-                              );
-                            }}
-                          >
-                            Revert chat only
-                          </button>
-                          <button
-                            type="button"
-                            role="menuitem"
-                            className="pi-revert-option-btn pi-revert-option-btn--code"
-                            disabled={isStreaming}
-                            onClick={() => {
-                              setRevertPopoverMessageId(null);
-                              onRevertTurn(
-                                message.id,
-                                true,
-                                message.content,
-                                userTurnIndexById.get(message.id)
-                              );
-                            }}
-                          >
-                            Revert chat &amp; code
-                          </button>
-                          <button
-                            type="button"
-                            role="menuitem"
-                            className="pi-revert-cancel-btn"
-                            onClick={() => setRevertPopoverMessageId(null)}
-                          >
-                            Cancel
-                          </button>
+                          {renderWorkItems()}
+                        </WorkedSection>
+                      ) : isTurnStreaming ? (
+                        <>
+                          {hasWorkSteps ? renderWorkItems() : !finalContent && <ThinkingIndicator />}
+                        </>
+                      ) : (
+                        <div className="pi-message-header">
+                          <span className="pi-role-avatar assistant" aria-hidden="true">
+                            <VerityLogoMark size={13} strokeWidth={2.1} />
+                          </span>
+                          <span className="pi-message-role">Verity</span>
+                          {turnTimestamp && (
+                            <span className="pi-message-time">{turnTimestamp}</span>
+                          )}
                         </div>
                       )}
+
+                      {finalContent && (
+                        <div className="pi-final-answer">
+                          <StructuredContent
+                            content={finalContent}
+                            streaming={Boolean(finalMsg?.streaming && !isErrorTurn)}
+                            onExternalLinkError={onExternalLinkError}
+                          />
+                        </div>
+                      )}
+
+                      {isErrorTurn && (
+                        <div className="pi-turn-error-callout" role="alert">
+                          <span className="pi-turn-error-icon" aria-hidden="true">
+                            <AlertIcon size={15} />
+                          </span>
+                          <span className="pi-turn-error-text">
+                            {finalErrorText || "The response stopped due to an error."}
+                          </span>
+                        </div>
+                      )}
+
+                      {anchoredSubagents.length > 0 && (
+                        <section
+                          className="pi-subagent-list pi-subagent-list--anchored"
+                          aria-label="Delegated subagents"
+                        >
+                          {anchoredSubagents.map((task) => (
+                            <InlineSubagentCard
+                              key={task.taskId}
+                              task={task}
+                              onOpenTab={onOpenSubagentTab}
+                              onExternalLinkError={onExternalLinkError}
+                            />
+                          ))}
+                        </section>
+                      )}
+                    </div>
+
+                    {!isTurnStreaming && finalContent && finalMsg && (
+                      <div className="pi-message-actions assistant">
+                        <button
+                          type="button"
+                          className={`pi-msg-action-btn${
+                            copiedMessageId === finalMsg.id ? " copied" : ""
+                          }`}
+                          onClick={() => void handleCopyMessage(finalMsg.id, finalContent)}
+                          aria-label={
+                            copiedMessageId === finalMsg.id
+                              ? "Copied message"
+                              : "Copy message"
+                          }
+                          title="Copy message markdown"
+                        >
+                          {copiedMessageId === finalMsg.id ? (
+                            <CheckIcon size={13} />
+                          ) : (
+                            <CopyIcon size={13} />
+                          )}
+                          <span>{copiedMessageId === finalMsg.id ? "Copied" : "Copy"}</span>
+                        </button>
+                      </div>
+                    )}
                   </article>
                 );
               })}
 
-              {isStreaming && !hasStreamingAssistantMessage && (
+              {isStreaming && !hasStreamingAssistantMessage && !liveToolsAttachedToTurn && (
                 <article
                   className="pi-message-row assistant pi-message-row--pending"
                   aria-busy="true"
                 >
-                  <div className="pi-message-header">
-                    <span className="pi-role-avatar assistant" aria-hidden="true">
-                      <VerityLogoMark size={13} strokeWidth={2.1} />
-                    </span>
-                    <span className="pi-message-role">Verity</span>
-                  </div>
                   <div className="pi-message-bubble assistant">
                     <ThinkingIndicator />
                   </div>
@@ -1103,20 +1580,28 @@ export function ChatTranscript({
             </>
           )}
 
-          {visibleLiveTools.length > 0 && (
+          {visibleLiveTools.length > 0 && !liveToolsAttachedToTurn && (
             <div className="pi-message-row assistant">
-              <ToolCallList tools={visibleLiveTools} />
+              <div className="pi-work-items">
+                {visibleLiveTools.map((tool) => (
+                  <ToolCallRow
+                    key={tool.id}
+                    tool={tool}
+                    onExternalLinkError={onExternalLinkError}
+                  />
+                ))}
+              </div>
             </div>
           )}
 
-
-          {subagents.length > 0 && (
+          {orphanSubagents.length > 0 && (
             <section className="pi-subagent-list" aria-label="Delegated subagents">
-              {subagents.map((task) => (
+              {orphanSubagents.map((task) => (
                 <InlineSubagentCard
                   key={task.taskId}
                   task={task}
                   onOpenTab={onOpenSubagentTab}
+                  onExternalLinkError={onExternalLinkError}
                 />
               ))}
             </section>

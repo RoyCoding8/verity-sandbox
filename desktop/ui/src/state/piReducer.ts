@@ -31,9 +31,29 @@ import type { SubagentStatus } from "../types/verity";
 import { detectPreferredTheme, type ThemeMode } from "../theme/md3";
 import { isRecord } from "../types/delegation";
 
+declare module "../types/pi" {
+  interface PiChatMessage {
+    readonly queuedKind?: "steer" | "followUp";
+  }
+}
+
 // ============================================================
 // Pure State Types
 // ============================================================
+
+export interface SessionBuffer {
+  readonly messages: readonly PiChatMessage[];
+  readonly isStreaming: boolean;
+  readonly liveTools: readonly PiToolCallState[];
+  readonly retryBanner: RetryBannerState | null;
+  readonly pendingQueueCount: number;
+}
+
+export function displaySessionName(name?: string | null): string {
+  const trimmed = (name ?? "").trim();
+  if (!trimmed || trimmed === "Current session") return "Untitled";
+  return trimmed;
+}
 
 export type ConnectionState = "connecting" | "connected" | "degraded" | "disconnected";
 
@@ -157,6 +177,8 @@ export interface PiWorkspaceState {
   readonly thinkingExpandedOverrides: Readonly<Record<string, boolean>>;
   readonly openTabs: readonly WorkspaceTab[];
   readonly activeTabId: string;
+  readonly sessionBuffers: Readonly<Record<string, SessionBuffer>>;
+  readonly streamingSessionIds: readonly string[];
 }
 
 const THEME_STORAGE_KEY = "verity.desktop.theme";
@@ -399,6 +421,8 @@ export function createInitialPiState(): PiWorkspaceState {
     thinkingExpandedOverrides: {},
     openTabs: [],
     activeTabId: "",
+    sessionBuffers: {},
+    streamingSessionIds: [],
   };
 }
 
@@ -455,6 +479,8 @@ export type PiAction =
   | { readonly type: "remove_attachment"; readonly filename: string }
   | { readonly type: "prompt_submitted"; readonly message: PiChatMessage }
   | { readonly type: "prompt_failed"; readonly generation?: string; readonly composerEdit?: number; readonly messageId?: string; readonly draft?: string; readonly attachments?: readonly PendingAttachment[] }
+  | { readonly type: "queued_prompt_submitted"; readonly message: PiChatMessage }
+  | { readonly type: "queued_prompt_failed"; readonly generation?: string; readonly composerEdit: number; readonly messageId: string; readonly draft: string; readonly attachments: readonly PendingAttachment[] }
   | { readonly type: "turn_aborted" }
   | { readonly type: "model_selected"; readonly model: ModelOption }
   | { readonly type: "thinking_selected"; readonly level: ThinkingLevel }
@@ -812,6 +838,44 @@ export function applyPiEvent(state: PiWorkspaceState, event: PiUiEvent): PiWorks
     }
 
     case "message_end": {
+      if (event.role === "user") {
+        const userText = (event.text ?? "").trim();
+        if (!userText) return state;
+        const incomingId = event.message_id;
+        if (incomingId && state.messages.some((m) => m.id === incomingId)) {
+          return state;
+        }
+        // Deduplicate against recent optimistic or queued user messages with identical text.
+        for (let i = state.messages.length - 1; i >= 0; i -= 1) {
+          const msg = state.messages[i];
+          if (msg.role !== "user") continue;
+          if (msg.content.trim() === userText) {
+            if (msg.queuedKind !== undefined) {
+              return {
+                ...state,
+                messages: state.messages.map((m, idx) =>
+                  idx === i ? { ...m, queuedKind: undefined } : m
+                ),
+              };
+            }
+            return state;
+          }
+          // Stop scanning once we pass the most recent non-queued user message.
+          if (msg.queuedKind === undefined) break;
+        }
+        return {
+          ...state,
+          messages: [
+            ...state.messages,
+            {
+              id: incomingId ?? nextClientId("user"),
+              role: "user",
+              content: userText,
+              timestamp: nowTimeLabel(),
+            },
+          ],
+        };
+      }
       if (isNonAssistantMessageRole(event.role)) return state;
       const nowMs = Date.now();
       const finalText = event.text ?? null;
@@ -1091,7 +1155,7 @@ function upsertMainTab(
   title?: string
 ): readonly WorkspaceTab[] {
   if (!sessionId) return openTabs;
-  const resolvedTitle = (title ?? "").trim() || "Main chat";
+  const resolvedTitle = displaySessionName(title);
   const existingIdx = openTabs.findIndex(
     (tab) => tab.kind === "main" && tab.sessionId === sessionId
   );
@@ -1132,7 +1196,47 @@ function resetWorkspaceEffects() {
   };
 }
 
-export function piReducer(state: PiWorkspaceState, action: PiAction): PiWorkspaceState {
+function syncStreamingSessionIds(
+  ids: readonly string[],
+  sessionId: string,
+  isStreaming: boolean
+): readonly string[] {
+  if (!sessionId) return ids;
+  const has = ids.includes(sessionId);
+  if (isStreaming) return has ? ids : [...ids, sessionId];
+  return has ? ids.filter((id) => id !== sessionId) : ids;
+}
+
+function snapshotActiveSession(state: PiWorkspaceState): {
+  readonly sessionBuffers: Readonly<Record<string, SessionBuffer>>;
+  readonly streamingSessionIds: readonly string[];
+} {
+  if (!state.activeSessionId) {
+    return {
+      sessionBuffers: state.sessionBuffers,
+      streamingSessionIds: state.streamingSessionIds,
+    };
+  }
+  return {
+    sessionBuffers: {
+      ...state.sessionBuffers,
+      [state.activeSessionId]: {
+        messages: state.messages,
+        isStreaming: state.isStreaming,
+        liveTools: state.liveTools,
+        retryBanner: state.retryBanner,
+        pendingQueueCount: state.pendingQueueCount,
+      },
+    },
+    streamingSessionIds: syncStreamingSessionIds(
+      state.streamingSessionIds,
+      state.activeSessionId,
+      state.isStreaming
+    ),
+  };
+}
+
+function piReducerCore(state: PiWorkspaceState, action: PiAction): PiWorkspaceState {
   switch (action.type) {
     case "workspace_event": {
       const { event } = action;
@@ -1183,8 +1287,25 @@ export function piReducer(state: PiWorkspaceState, action: PiAction): PiWorkspac
     case "bootstrap_loaded": {
       const listenerAlreadyFailed = state.connectionState === "disconnected" && state.error !== null;
       const changed = state.activeSessionId !== action.data.activeSessionId || state.activeProjectId !== action.data.activeProjectId;
-      const activeSessionName =
-        action.data.sessions.find((s) => s.id === action.data.activeSessionId)?.name ?? "Main chat";
+      const snapshot = changed
+        ? snapshotActiveSession(state)
+        : { sessionBuffers: state.sessionBuffers, streamingSessionIds: state.streamingSessionIds };
+      const validIds = new Set(action.data.sessions.map((s) => s.id));
+      const nextBuffers: Record<string, SessionBuffer> = {};
+      for (const [id, buf] of Object.entries(snapshot.sessionBuffers)) {
+        if (validIds.size === 0 || validIds.has(id)) nextBuffers[id] = buf;
+      }
+      const nextStreamingIds = snapshot.streamingSessionIds.filter((id) => validIds.size === 0 || validIds.has(id));
+      const targetBuffer = action.data.activeSessionId ? nextBuffers[action.data.activeSessionId] : undefined;
+      const restoreBufferedStream = Boolean(
+        changed &&
+        !listenerAlreadyFailed &&
+        targetBuffer?.isStreaming &&
+        action.data.messages.length <= targetBuffer.messages.length
+      );
+      const activeSessionName = displaySessionName(
+        action.data.sessions.find((s) => s.id === action.data.activeSessionId)?.name
+      );
       const baseTabs = state.activeProjectId !== action.data.activeProjectId ? [] : state.openTabs;
       const nextOpenTabs = upsertMainTab(baseTabs, action.data.activeSessionId, activeSessionName);
       const nextActiveTabId =
@@ -1198,16 +1319,16 @@ export function piReducer(state: PiWorkspaceState, action: PiAction): PiWorkspac
         loading: false,
         error: listenerAlreadyFailed ? state.error : null,
         connectionState: listenerAlreadyFailed ? "disconnected" : "connected",
-        isStreaming: false,
+        isStreaming: restoreBufferedStream ? true : false,
         ignoreStaleTurnEvents: false,
-        liveTools: [],
-        retryBanner: null,
-        pendingQueueCount: 0,
+        liveTools: restoreBufferedStream && targetBuffer ? targetBuffer.liveTools : [],
+        retryBanner: restoreBufferedStream && targetBuffer ? targetBuffer.retryBanner : null,
+        pendingQueueCount: restoreBufferedStream && targetBuffer ? targetBuffer.pendingQueueCount : 0,
         projects: action.data.projects,
         sessions: action.data.sessions,
         activeProjectId: action.data.activeProjectId,
         activeSessionId: action.data.activeSessionId,
-        messages: action.data.messages,
+        messages: restoreBufferedStream && targetBuffer ? targetBuffer.messages : action.data.messages,
         models: normalizeModels(action.data.models, action.data.selectedModel, action.data.providers),
         selectedModel: action.data.selectedModel,
         thinkingLevels: normalizeThinkingLevels(action.data.thinkingLevels, action.data.thinkingLevel),
@@ -1219,6 +1340,8 @@ export function piReducer(state: PiWorkspaceState, action: PiAction): PiWorkspac
         ...(changed ? { thinkingExpandedOverrides: {} } : {}),
         openTabs: nextOpenTabs,
         activeTabId: nextActiveTabId,
+        sessionBuffers: nextBuffers,
+        streamingSessionIds: nextStreamingIds,
       };
     }
 
@@ -1259,6 +1382,11 @@ export function piReducer(state: PiWorkspaceState, action: PiAction): PiWorkspac
     case "session_switched":
     case "session_created": {
       const { session } = action;
+      const snapshot = state.activeSessionId !== session.id
+        ? snapshotActiveSession(state)
+        : { sessionBuffers: state.sessionBuffers, streamingSessionIds: state.streamingSessionIds };
+      const targetBuffer = action.type === "session_switched" ? snapshot.sessionBuffers[session.id] : undefined;
+      const restoreBufferedStream = Boolean(targetBuffer?.isStreaming);
       const updateExisting = action.type === "session_switched" && state.sessions.some((s) => s.id === session.id);
       const sessions = updateExisting
         ? state.sessions.map((s) => (s.id === session.id ? session : s))
@@ -1270,17 +1398,21 @@ export function piReducer(state: PiWorkspaceState, action: PiAction): PiWorkspac
         sessions,
         activeProjectId: session.projectId,
         activeSessionId: session.id,
-        messages: action.messages,
-        isStreaming: false,
-        ignoreStaleTurnEvents: true,
-        liveTools: [],
-        retryBanner: null,
-        pendingQueueCount: 0,
+        messages: restoreBufferedStream && targetBuffer
+          ? (action.messages.length > targetBuffer.messages.length ? action.messages : targetBuffer.messages)
+          : action.messages,
+        isStreaming: restoreBufferedStream,
+        ignoreStaleTurnEvents: !restoreBufferedStream,
+        liveTools: restoreBufferedStream && targetBuffer ? targetBuffer.liveTools : [],
+        retryBanner: restoreBufferedStream && targetBuffer ? targetBuffer.retryBanner : null,
+        pendingQueueCount: restoreBufferedStream && targetBuffer ? targetBuffer.pendingQueueCount : 0,
         canRedoRevert: false,
         lastRevertedFiles: [],
         thinkingExpandedOverrides: {},
-        openTabs: upsertMainTab(state.openTabs, session.id, session.name),
+        openTabs: upsertMainTab(state.openTabs, session.id, displaySessionName(session.name)),
         activeTabId: mainTabId(session.id),
+        sessionBuffers: snapshot.sessionBuffers,
+        streamingSessionIds: snapshot.streamingSessionIds,
       };
     }
 
@@ -1353,6 +1485,32 @@ export function piReducer(state: PiWorkspaceState, action: PiAction): PiWorkspac
         messages: filteredMessages.map((m) => finalizeMessageThinking(m, nowMs)),
         ...(action.composerEdit === state.composerEdit
           ? { draft: action.draft ?? state.draft, attachments: action.attachments ?? state.attachments }
+          : {}),
+      };
+    }
+
+    case "queued_prompt_submitted": {
+      const trimmed = action.message.content.trim();
+      const nextHistory =
+        trimmed && state.recall.history[state.recall.history.length - 1] !== trimmed
+          ? [...state.recall.history.slice(-49), trimmed]
+          : state.recall.history;
+      return {
+        ...state,
+        messages: [...state.messages, action.message],
+        draft: "",
+        attachments: [],
+        recall: { history: nextHistory, index: null, draftSnapshot: "" },
+      };
+    }
+
+    case "queued_prompt_failed": {
+      if (action.generation !== undefined && action.generation !== state.generation) return state;
+      return {
+        ...state,
+        messages: state.messages.filter((m) => m.id !== action.messageId),
+        ...(action.composerEdit === state.composerEdit
+          ? { draft: action.draft, attachments: action.attachments, recall: { ...state.recall, index: null } }
           : {}),
       };
     }
@@ -1525,8 +1683,9 @@ export function piReducer(state: PiWorkspaceState, action: PiAction): PiWorkspac
     }
 
     case "open_subagent_tab": {
-      const parentTitle =
-        state.sessions.find((s) => s.id === action.parentSessionId)?.name ?? "Main chat";
+      const parentTitle = displaySessionName(
+        state.sessions.find((s) => s.id === action.parentSessionId)?.name
+      );
       const tabsWithParent = upsertMainTab(state.openTabs, action.parentSessionId, parentTitle);
       const nextSubTab: WorkspaceTab = {
         kind: "subagent",
@@ -1598,5 +1757,18 @@ export function piReducer(state: PiWorkspaceState, action: PiAction): PiWorkspac
       return _exhaustive;
     }
   }
+}
+
+export function piReducer(state: PiWorkspaceState, action: PiAction): PiWorkspaceState {
+  const next = piReducerCore(state, action);
+  if (!next.activeSessionId) return next;
+  const syncedIds = syncStreamingSessionIds(
+    next.streamingSessionIds,
+    next.activeSessionId,
+    next.isStreaming
+  );
+  return syncedIds === next.streamingSessionIds
+    ? next
+    : { ...next, streamingSessionIds: syncedIds };
 }
 

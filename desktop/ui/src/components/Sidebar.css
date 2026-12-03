@@ -509,6 +509,22 @@
   gap: 1px;
 }
 
+.verity-session-title-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.verity-session-streaming-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--md-sys-color-primary);
+  flex-shrink: 0;
+  animation: pi-pulse 1.1s ease-in-out infinite;
+}
+
 .verity-session-title {
   font-size: var(--text-sm);
   font-weight: 500;
@@ -516,6 +532,7 @@
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+  min-width: 0;
 }
 
 .verity-session-subtitle {
@@ -698,6 +715,7 @@
   display: flex;
   flex-direction: column;
   gap: 2px;
+  margin-top: 6px;
   margin-left: 12px;
   padding-left: 10px;
   border-left: 1px solid var(--verity-hairline);
