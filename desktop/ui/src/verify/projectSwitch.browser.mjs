@@ -71,8 +71,9 @@ async function selectProject(project) {
   expect(element(selector).getAttribute("aria-current"), "true");
 }
 
-const openRunLog = async () => { if (button("Show run log")) await click(button("Show run log")); return runLogText(); };
-const showVerification = async () => { const show = document.querySelector('button[title="Show verification panel"]'); if (show) await click(show); };
+const showInspector = async () => { const show = document.querySelector('button[title="Show inspector panel"]'); if (show) await click(show); };
+const openRunLog = async () => { await showInspector(); if (button("Show run log")) await click(button("Show run log")); return runLogText(); };
+const showVerification = async () => { await showInspector(); const show = document.querySelector('button[title="Show verification panel"]'); if (show) await click(show); };
 
 async function prepareSpawn(taskId) {
   await showVerification();
