@@ -256,7 +256,6 @@ function parseCliJson(stdout: string): unknown {
   catch { throw new Error("Verity CLI returned malformed JSON; no verdict is available"); }
 }
 
-export 
 async function recordParentSessionLink(repo: string, taskId: string, ctx: unknown): Promise<void> {
   try {
     const rec = ctx as { sessionId?: unknown; sessionManager?: { getSessionId?: () => unknown } } | null | undefined;
@@ -284,7 +283,7 @@ async function recordParentSessionLink(repo: string, taskId: string, ctx: unknow
   }
 }
 
-async function readAutoBackgroundAfterSecs(repo: string): Promise<number> {
+export async function readAutoBackgroundAfterSecs(repo: string): Promise<number> {
   try {
     const raw = await readFile(path.join(repo, ".verity", "ui-settings.json"), "utf8");
     const parsed: unknown = JSON.parse(raw);
