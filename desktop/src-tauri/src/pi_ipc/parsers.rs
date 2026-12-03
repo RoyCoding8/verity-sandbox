@@ -288,6 +288,27 @@ pub fn parse_chat_messages(val: &JsonValue) -> Vec<PiChatMessage> {
         .collect()
 }
 
+/// Returns the next unused `"Untitled"` session title (case-insensitive):
+/// `"Untitled"`, `"Untitled 2"`, `"Untitled 3"`, ...
+pub fn next_untitled_session_name(existing_names: &[String]) -> String {
+    let taken: HashSet<String> = existing_names
+        .iter()
+        .map(|name| name.trim().to_ascii_lowercase())
+        .filter(|name| !name.is_empty())
+        .collect();
+    if !taken.contains("untitled") {
+        return "Untitled".to_string();
+    }
+    let mut index = 2usize;
+    loop {
+        let candidate = format!("Untitled {index}");
+        if !taken.contains(&candidate.to_ascii_lowercase()) {
+            return candidate;
+        }
+        index += 1;
+    }
+}
+
 pub fn parse_session_summary(
     val: &JsonValue,
     fallback_project_id: &str,
