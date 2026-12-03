@@ -100,20 +100,26 @@ export function useDelegationWorkspace({
       const confirmedCleanups = new Set<string>();
       cleanupsDuringPollRef.current = confirmedCleanups;
       try {
-        const results = await tauriApi.listDelegationResults(activeProjectPath);
+        const [results, links] = await Promise.all([
+          tauriApi.listDelegationResults(activeProjectPath),
+          tauriApi.listSessionLinks(activeProjectPath).catch(() => ({} as Record<string, string>)),
+        ]);
         if (cancelled) return;
         setSubagents((previous) => {
           const current = results.map((result) => {
             const old = previous.find((task) => task.taskId === result.task_id);
-            if (old && confirmedCleanups.has(result.task_id)) return old;
+            const parentSessionId = links[result.task_id] ?? old?.parentSessionId ?? null;
+            if (old && confirmedCleanups.has(result.task_id)) return { ...old, parentSessionId };
             if (old?.result && old.result.lifecycle !== "running" && result.lifecycle === "running") {
-              return old;
+              return { ...old, parentSessionId };
             }
-            return { ...delegationTask(result), goal: old?.goal ?? result.task_id };
+            return { ...delegationTask(result), goal: old?.goal ?? result.task_id, parentSessionId };
           });
           return [
             ...current,
-            ...previous.filter((task) => !results.some((result) => result.task_id === task.taskId)),
+            ...previous.filter(
+              (task) => Boolean(task.handoff) && !results.some((result) => result.task_id === task.taskId)
+            ),
           ];
         });
         setSelectedTaskId((previous) => previous ?? results[0]?.task_id ?? null);
@@ -338,6 +344,18 @@ export function useDelegationWorkspace({
     [activeProjectPath]
   );
 
+  const handleSessionDeleted = useCallback((sessionId: string, purgeUnlinked: boolean) => {
+    setSubagents((prev) =>
+      prev.filter((task) => {
+        if (task.parentSessionId === sessionId) return false;
+        if (purgeUnlinked && !task.parentSessionId) return false;
+        return true;
+      })
+    );
+    setSelectedTaskId(null);
+    void latestRefreshRef.current?.();
+  }, []);
+
   return {
     subagents,
     selectedTaskId,
@@ -356,6 +374,7 @@ export function useDelegationWorkspace({
     handleCancelManualTask,
     handleCancelTask,
     handleCleanupTask,
+    handleSessionDeleted,
     handleApproveSpec,
     handleRejectSpec,
     handleTriggerMerge,

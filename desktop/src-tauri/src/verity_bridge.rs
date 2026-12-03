@@ -325,6 +325,151 @@ pub async fn cancel_delegation(
     .await
 }
 
+const SESSION_LINKS_REL_PATH: &str = ".verity/session-links.json";
+
+/// Loads the `<repo>/.verity/session-links.json` map (`task_id -> parent_session_id`).
+pub fn load_session_subagent_links(repo_dir: &Path) -> std::collections::BTreeMap<String, String> {
+    let path = repo_dir.join(SESSION_LINKS_REL_PATH);
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return std::collections::BTreeMap::new();
+    };
+    serde_json::from_str::<std::collections::BTreeMap<String, String>>(&raw).unwrap_or_default()
+}
+
+fn save_session_subagent_links(
+    repo_dir: &Path,
+    links: &std::collections::BTreeMap<String, String>,
+) -> Result<(), String> {
+    let path = repo_dir.join(SESSION_LINKS_REL_PATH);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create .verity directory: {e}"))?;
+    }
+    let body = serde_json::to_string_pretty(links)
+        .map_err(|e| format!("failed to serialize session links: {e}"))?;
+    let tmp = path.with_extension("json.tmp");
+    fs::write(&tmp, body).map_err(|e| format!("failed to write session links temp file: {e}"))?;
+    if fs::rename(&tmp, &path).is_err() {
+        let _ = fs::remove_file(&path);
+        fs::rename(&tmp, &path).map_err(|e| format!("failed to commit session links file: {e}"))?;
+    }
+    Ok(())
+}
+
+/// Records `task_id -> parent_session_id` in `<repo>/.verity/session-links.json`.
+pub fn record_session_subagent_link(repo_dir: &Path, task_id: &str, parent_session_id: &str) {
+    let tid = task_id.trim();
+    let sid = parent_session_id.trim();
+    if tid.is_empty() || sid.is_empty() {
+        return;
+    }
+    let mut links = load_session_subagent_links(repo_dir);
+    links.insert(tid.to_string(), sid.to_string());
+    let _ = save_session_subagent_links(repo_dir, &links);
+}
+
+fn resolve_git_dir_for_purge(repo_dir: &Path) -> Option<PathBuf> {
+    let dot_git = repo_dir.join(".git");
+    if dot_git.is_dir() {
+        return Some(dot_git);
+    }
+    let raw = fs::read_to_string(&dot_git).ok()?;
+    let rel = raw.trim().strip_prefix("gitdir:")?.trim();
+    let candidate = PathBuf::from(rel);
+    Some(if candidate.is_absolute() {
+        candidate
+    } else {
+        repo_dir.join(candidate)
+    })
+}
+
+/// Cancels and removes all subagent delegation records and worktrees owned by `session_id`.
+/// When `include_unlinked_legacy` is true (e.g. deleting the last non-archived chat in a project),
+/// also removes legacy delegations that have no recorded parent session link.
+pub fn purge_session_subagents(
+    repo_dir: &Path,
+    session_id: &str,
+    include_unlinked_legacy: bool,
+) -> Vec<String> {
+    let sid = session_id.trim();
+    if sid.is_empty() || !repo_dir.is_dir() {
+        return Vec::new();
+    }
+    let mut links = load_session_subagent_links(repo_dir);
+    let mut target_ids: std::collections::BTreeSet<String> = links
+        .iter()
+        .filter(|(_, owner)| owner.as_str() == sid)
+        .map(|(tid, _)| tid.clone())
+        .collect();
+
+    let git_dir = resolve_git_dir_for_purge(repo_dir);
+    let delegations_root = git_dir.as_ref().map(|g| g.join("verity-delegations"));
+
+    if include_unlinked_legacy {
+        if let Some(ref root) = delegations_root {
+            if let Ok(entries) = fs::read_dir(root) {
+                for entry in entries.flatten() {
+                    if !entry.path().is_dir() {
+                        continue;
+                    }
+                    let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+                        continue;
+                    };
+                    if !links.contains_key(&name) {
+                        target_ids.insert(name);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut purged = Vec::new();
+    for tid in &target_ids {
+        // Best-effort cancel if the worker is still running.
+        let _ = delegation::cancel(repo_dir, tid);
+
+        // Best-effort remove any retained git worktree under `.verity/worktrees/<tid>`.
+        let worktree_dir = repo_dir.join(".verity").join("worktrees").join(tid);
+        if worktree_dir.exists() {
+            let mut cmd = std::process::Command::new("git");
+            cmd.current_dir(repo_dir)
+                .args(["worktree", "remove", "--force"])
+                .arg(&worktree_dir);
+            let _ = cmd.output();
+            if worktree_dir.exists() {
+                let _ = fs::remove_dir_all(&worktree_dir);
+            }
+        }
+
+        // Remove the persisted delegation record directory `.git/verity-delegations/<tid>`.
+        if let Some(ref root) = delegations_root {
+            let task_dir = root.join(tid);
+            if task_dir.exists() {
+                let _ = fs::remove_dir_all(&task_dir);
+            }
+        }
+
+        links.remove(tid);
+        purged.push(tid.clone());
+    }
+
+    if !purged.is_empty() {
+        let mut prune = std::process::Command::new("git");
+        prune.current_dir(repo_dir).args(["worktree", "prune"]);
+        let _ = prune.output();
+        let _ = save_session_subagent_links(repo_dir, &links);
+    }
+
+    purged
+}
+
+#[tauri::command]
+pub async fn verity_list_session_links(
+    repo_path: String,
+) -> Result<std::collections::BTreeMap<String, String>, String> {
+    run_blocking(move || Ok(load_session_subagent_links(Path::new(repo_path.trim())))).await
+}
+
 #[tauri::command]
 pub async fn list_delegation_results(repo_path: String) -> Result<Vec<DelegationResult>, String> {
     run_blocking(move || delegation::list_results(Path::new(&repo_path))).await
@@ -1010,6 +1155,34 @@ mod tests {
         assert!(token.load(Ordering::Acquire));
         assert!(active.closing.load(Ordering::Acquire));
         assert!(start.elapsed() < Duration::from_secs(2));
+
+        let _ = fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn purge_session_subagents_removes_owned_and_optional_legacy_delegations() {
+        let repo = unique_temp_dir("bridge-purge-session-subagents");
+        let deleg_root = repo.join(".git").join("verity-delegations");
+        fs::create_dir_all(deleg_root.join("task-owned")).unwrap();
+        fs::create_dir_all(deleg_root.join("task-other")).unwrap();
+        fs::create_dir_all(deleg_root.join("task-legacy")).unwrap();
+        record_session_subagent_link(&repo, "task-owned", "sess-a");
+        record_session_subagent_link(&repo, "task-other", "sess-b");
+
+        let purged_scoped = purge_session_subagents(&repo, "sess-a", false);
+        assert_eq!(purged_scoped, vec!["task-owned".to_string()]);
+        assert!(!deleg_root.join("task-owned").exists());
+        assert!(deleg_root.join("task-other").exists());
+        assert!(deleg_root.join("task-legacy").exists());
+
+        let purged_last = purge_session_subagents(&repo, "sess-b", true);
+        assert_eq!(
+            purged_last,
+            vec!["task-legacy".to_string(), "task-other".to_string()]
+        );
+        assert!(!deleg_root.join("task-other").exists());
+        assert!(!deleg_root.join("task-legacy").exists());
+        assert!(load_session_subagent_links(&repo).is_empty());
 
         let _ = fs::remove_dir_all(&repo);
     }

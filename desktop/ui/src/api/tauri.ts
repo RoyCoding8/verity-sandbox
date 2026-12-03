@@ -311,6 +311,9 @@ export const tauriApi = {
     }));
   },
 
+  listSessionLinks: (repoPath: string): Promise<Record<string, string>> =>
+    ipc<Record<string, string>>("verity_list_session_links", { repoPath }, () => ({})),
+
   async listDelegationResults(repoPath: string): Promise<DelegationResult[]> {
     const results = await ipc<unknown>("list_delegation_results", { repoPath }, () => []);
     if (!Array.isArray(results)) throw new Error("Invalid delegation result list");

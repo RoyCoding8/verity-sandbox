@@ -320,14 +320,16 @@ export function Sidebar({
   }
 
   function renderSessionWithChildren(session: PiSessionSummary) {
-    const showChildren =
-      session.id === activeSessionId && subagents.length > 0 && Boolean(onOpenSubagentTab);
+    const childSubagents = subagents.filter((task) =>
+      task.parentSessionId ? task.parentSessionId === session.id : session.id === activeSessionId
+    );
+    const showChildren = childSubagents.length > 0 && Boolean(onOpenSubagentTab);
     return (
       <div key={session.id} className="verity-session-branch">
         {renderSessionRow(session, false)}
         {showChildren && (
           <div className="verity-sidebar-subagents" role="list" aria-label="Child subagents">
-            {subagents.map((task) => {
+            {childSubagents.map((task) => {
               const isTabActive = activeTabId === subagentTabId(task.taskId);
               const tone =
                 task.status === "running"
