@@ -1,5 +1,5 @@
 import * as path from "node:path";
-import { mkdtemp, writeFile, unlink, rmdir } from "node:fs/promises";
+import { mkdtemp, readFile, writeFile, unlink, rmdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import {
   truncateTail,
@@ -17,6 +17,7 @@ const DEFAULT_COST = Object.freeze({
 });
 const KEYLESS_FALLBACK_API_KEY = "verity-no-key";
 const VERITY_TOOLS = new Set(["verity_delegate", "verity_list_results", "verity_cleanup", "verity_cancel"]);
+const DEFAULT_AUTO_BACKGROUND_AFTER_SECS = 120;
 
 const API_MAP: Readonly<Record<string, string>> = Object.freeze({
   "openai-completions": "openai-completions",
@@ -255,6 +256,52 @@ function parseCliJson(stdout: string): unknown {
   catch { throw new Error("Verity CLI returned malformed JSON; no verdict is available"); }
 }
 
+export async function readAutoBackgroundAfterSecs(repo: string): Promise<number> {
+  try {
+    const raw = await readFile(path.join(repo, ".verity", "ui-settings.json"), "utf8");
+    const parsed: unknown = JSON.parse(raw);
+    if (
+      isRecord(parsed) &&
+      typeof parsed.autoBackgroundAfterSecs === "number" &&
+      Number.isFinite(parsed.autoBackgroundAfterSecs) &&
+      parsed.autoBackgroundAfterSecs >= 0
+    ) {
+      return parsed.autoBackgroundAfterSecs;
+    }
+  } catch {}
+  return DEFAULT_AUTO_BACKGROUND_AFTER_SECS;
+}
+
+interface BackgroundJob {
+  taskId: string;
+  repo: string;
+  mode: string;
+  startedAt: number;
+  notified: boolean;
+}
+
+interface CompletedWake {
+  taskId: string;
+  mode: string;
+  elapsedSecs: number;
+  status: string;
+  checking?: string;
+  summary: string;
+  isError: boolean;
+}
+
+function formatWakeBatch(batch: readonly CompletedWake[]): string {
+  const header =
+    batch.length === 1
+      ? `[verity-subagent-complete] Background delegation finished (${batch[0].taskId})`
+      : `[verity-subagent-complete] ${batch.length} background delegations finished`;
+  const lines = batch.map((item) => {
+    const checkingPart = item.checking ? `, checking=${item.checking}` : "";
+    return `- ${item.taskId} (${item.mode}, status=${item.status}${checkingPart}, ${item.elapsedSecs}s): ${item.summary}`;
+  });
+  return `${header}\n${lines.join("\n")}`;
+}
+
 function registerVeritySubagentTools(pi: ExtensionAPI): void {
   if (process.env.VERITY_DISABLE_SUBAGENT_TOOLS === "1") return;
   const verityBin = process.env.VERITY_MCP_BIN?.trim();
@@ -288,6 +335,120 @@ function registerVeritySubagentTools(pi: ExtensionAPI): void {
   });
   if (!verityBin) return;
 
+  const backgroundJobs = new Map<string, BackgroundJob>();
+  const completionQueue: CompletedWake[] = [];
+  let flushScheduled = false;
+  let flushing = false;
+
+  const flushCompletions = (ctx: { isIdle?: () => boolean }): void => {
+    if (flushing || completionQueue.length === 0) return;
+    if (typeof pi.sendMessage !== "function") {
+      completionQueue.length = 0;
+      return;
+    }
+    flushing = true;
+    const batch = completionQueue.splice(0, completionQueue.length);
+    const content = formatWakeBatch(batch);
+    const isIdle = typeof ctx.isIdle === "function" ? Boolean(ctx.isIdle()) : false;
+    void isIdle;
+    const finish = () => {
+      flushing = false;
+      if (completionQueue.length > 0 && !flushScheduled) {
+        flushScheduled = true;
+        queueMicrotask(() => {
+          flushScheduled = false;
+          flushCompletions(ctx);
+        });
+      }
+    };
+    try {
+      const maybePromise: unknown = pi.sendMessage(
+        {
+          customType: "verity-subagent-complete",
+          content,
+          display: true,
+        },
+        {
+          deliverAs: "followUp",
+          triggerTurn: true,
+        },
+      );
+      if (
+        maybePromise !== null &&
+        typeof maybePromise === "object" &&
+        "then" in maybePromise &&
+        typeof (maybePromise as { then: unknown }).then === "function"
+      ) {
+        Promise.resolve(maybePromise)
+          .catch((error) => {
+            console.error("[verity-subagent] failed to deliver completion wake:", error);
+          })
+          .finally(finish);
+        return;
+      }
+    } catch (error) {
+      console.error("[verity-subagent] failed to deliver completion wake:", error);
+    }
+    finish();
+  };
+
+  const enqueueCompletion = (
+    job: BackgroundJob,
+    wake: CompletedWake,
+    ctx: { isIdle?: () => boolean },
+  ): void => {
+    if (job.notified) return;
+    job.notified = true;
+    backgroundJobs.delete(job.taskId);
+    completionQueue.push(wake);
+    if (!flushScheduled && !flushing) {
+      flushScheduled = true;
+      queueMicrotask(() => {
+        flushScheduled = false;
+        flushCompletions(ctx);
+      });
+    }
+  };
+
+  const finalizeDelegationResult = (
+    result: Awaited<ReturnType<ExtensionAPI["exec"]>>,
+    params: { task_id: string; mode: { kind: string } },
+    cancellationError: string | undefined,
+  ) => {
+    if (result.killed) {
+      return {
+        isError: true,
+        content: [{ type: "text" as const, text: formatSubagentOutput(result.stdout, result.stderr, result.code) }],
+        details: { exitCode: result.code, killed: result.killed, verdictAvailable: false },
+      };
+    }
+    let delegated: unknown;
+    try { delegated = parseCliJson(result.stdout); }
+    catch (error) {
+      if (result.code === 0) throw error;
+      return {
+        isError: true,
+        content: [{ type: "text" as const, text: formatSubagentOutput(result.stdout, result.stderr, result.code) }],
+        details: { exitCode: result.code, killed: false, verdictAvailable: false },
+      };
+    }
+    if (!isRecord(delegated) || delegated.schema_version !== 1 || delegated.task_id !== params.task_id ||
+      delegated.mode !== params.mode.kind || typeof delegated.reason !== "string" ||
+      !["completed", "failed", "cancelled", "timed_out"].includes(String(delegated.lifecycle)) ||
+      !["passed", "failed", "not_checked"].includes(String(delegated.checking)) ||
+      ((params.mode.kind === "tested" || params.mode.kind === "formal") && delegated.checking === "not_checked")) {
+      throw new Error("Verity returned an invalid delegation identity or result");
+    }
+    return {
+      isError: Boolean(cancellationError) || delegated.lifecycle !== "completed" || delegated.checking === "failed",
+      content: [
+        { type: "text" as const, text: JSON.stringify(delegated, null, 2) },
+        ...(cancellationError ? [{ type: "text" as const, text: `Cancellation failed: ${cancellationError}` }] : []),
+      ],
+      details: { result: delegated, ...(cancellationError ? { cancellationError } : {}) },
+    };
+  };
+
   pi.registerTool({
     name: "verity_delegate", label: "Verity Delegate",
     description: "Delegate a native audit, tested, formal, or explicitly discouraged unchecked task. The runtime creates every writable worktree and independently checks submissions. No automatic merge or fallback.",
@@ -303,11 +464,14 @@ function registerVeritySubagentTools(pi: ExtensionAPI): void {
     parameters: Type.Object({
       task_id: Type.String({ minLength: 1 }), goal: Type.String({ minLength: 1 }),
       repo_path: Type.Optional(Type.String()), retry_of: Type.Optional(Type.String()),
+      background: Type.Optional(Type.Boolean()),
       timeout_secs: Type.Integer({ minimum: 1, maximum: 86400 }), max_tool_calls: Type.Integer({ minimum: 1 }), mode: modeSchema,
     }, { additionalProperties: false }),
     async execute(_id, params, signal, onUpdate, ctx) {
       if (!ctx.model) throw new Error("Select a provider and model before delegation");
       const repo = path.resolve(ctx.cwd, params.repo_path?.trim() || ".");
+      const startedAt = Date.now();
+      const autoBackgroundAfterSecs = await readAutoBackgroundAfterSecs(repo);
       const request = {
         repo_path: repo, task_id: params.task_id, goal: params.goal, retry_of: params.retry_of,
         execution: { provider: ctx.model.provider, model: ctx.model.id, thinking: ctx.thinkingLevel ?? pi.getThinkingLevel(), timeout_secs: params.timeout_secs, max_tool_calls: params.max_tool_calls },
@@ -319,6 +483,7 @@ function registerVeritySubagentTools(pi: ExtensionAPI): void {
       const directory = await mkdtemp(path.join(tmpdir(), "verity-request-"));
       const requestFile = path.join(directory, "request.json");
       let settled = false;
+      let handedOff = false;
       let cancellation: Promise<void> | undefined;
       let cancellationError: string | undefined;
       const cancel = () => {
@@ -326,7 +491,8 @@ function registerVeritySubagentTools(pi: ExtensionAPI): void {
           for (let attempt = 0; attempt < 50 && !settled; attempt++) {
             const response = await pi.exec(verityBin, ["cancel", repo, params.task_id], { cwd: repo, timeout: 5_000 });
             if (response.code === 0) return;
-            if (!`${response.stdout}\n${response.stderr}`.includes("task is not active")) {
+            if (!`${response.stdout}
+${response.stderr}`.includes("task is not active")) {
               throw new Error(formatSubagentOutput(response.stdout, response.stderr, response.code));
             }
             await new Promise(resolve => setTimeout(resolve, 100));
@@ -338,54 +504,161 @@ function registerVeritySubagentTools(pi: ExtensionAPI): void {
             details: { cancellationError, taskId: params.task_id } });
         });
       };
-      let result: Awaited<ReturnType<ExtensionAPI["exec"]>>;
-      let deadline: ReturnType<typeof setTimeout> | undefined;
-      let primaryFailed = false;
-      try {
-        await writeFile(requestFile, JSON.stringify(request), { flag: "wx", mode: 0o600 });
-        const running = pi.exec(verityBin, ["delegate", `@${requestFile}`], { cwd: repo });
-        signal?.addEventListener("abort", cancel, { once: true });
-        if (signal?.aborted) cancel();
-        deadline = setTimeout(cancel, Math.min((params.timeout_secs + 120) * 1000, 2_147_483_647));
-        result = await running;
-      } catch (error) {
-        primaryFailed = true;
-        throw error;
-      } finally {
-        settled = true;
-        signal?.removeEventListener("abort", cancel);
-        clearTimeout(deadline);
-        await cancellation;
+      const cleanupTempFiles = async (suppressUnlinkError: boolean) => {
         let unlinkError: unknown;
         try { await unlink(requestFile); }
         catch (error) {
           if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") unlinkError = error;
         }
         try { await rmdir(directory); } catch {}
-        if (!primaryFailed && unlinkError !== undefined) throw unlinkError;
+        if (!suppressUnlinkError && unlinkError !== undefined) throw unlinkError;
+      };
+      let result: Awaited<ReturnType<ExtensionAPI["exec"]>>;
+      let deadline: ReturnType<typeof setTimeout> | undefined;
+      let handoffTimer: ReturnType<typeof setTimeout> | undefined;
+      let primaryFailed = false;
+
+      const transitionToBackground = (
+        running: Promise<Awaited<ReturnType<ExtensionAPI["exec"]>>>,
+      ) => {
+        handedOff = true;
+        // One-way handoff: detach parent abort listener so Esc in parent chat does not kill the backgrounded worker.
+        signal?.removeEventListener("abort", cancel);
+        const job: BackgroundJob = {
+          taskId: params.task_id,
+          repo,
+          mode: params.mode.kind,
+          startedAt,
+          notified: false,
+        };
+        backgroundJobs.set(params.task_id, job);
+        void running.then(
+          (bgResult) => {
+            settled = true;
+            clearTimeout(deadline);
+            void Promise.resolve(cancellation).finally(() => cleanupTempFiles(true));
+            const elapsedSecs = Math.round(((Date.now() - startedAt) / 1000) * 1000) / 1000;
+            try {
+              const finalized = finalizeDelegationResult(bgResult, params, cancellationError);
+              const delegated = isRecord(finalized.details?.result) ? finalized.details.result : undefined;
+              enqueueCompletion(
+                job,
+                {
+                  taskId: params.task_id,
+                  mode: params.mode.kind,
+                  elapsedSecs,
+                  status: typeof delegated?.lifecycle === "string"
+                    ? delegated.lifecycle
+                    : (finalized.isError ? "failed" : "completed"),
+                  checking: typeof delegated?.checking === "string" ? delegated.checking : undefined,
+                  summary: typeof delegated?.summary === "string" && delegated.summary.trim()
+                    ? delegated.summary.trim()
+                    : (typeof delegated?.reason === "string" ? delegated.reason : finalized.content[0]?.text ?? "completed"),
+                  isError: Boolean(finalized.isError),
+                },
+                ctx,
+              );
+            } catch (error) {
+              enqueueCompletion(
+                job,
+                {
+                  taskId: params.task_id,
+                  mode: params.mode.kind,
+                  elapsedSecs,
+                  status: "failed",
+                  summary: String(error),
+                  isError: true,
+                },
+                ctx,
+              );
+            }
+          },
+          (error) => {
+            settled = true;
+            clearTimeout(deadline);
+            void Promise.resolve(cancellation).finally(() => cleanupTempFiles(true));
+            const elapsedSecs = Math.round(((Date.now() - startedAt) / 1000) * 1000) / 1000;
+            enqueueCompletion(
+              job,
+              {
+                taskId: params.task_id,
+                mode: params.mode.kind,
+                elapsedSecs,
+                status: "failed",
+                summary: String(error),
+                isError: true,
+              },
+              ctx,
+            );
+          },
+        );
+        const elapsedSecs = Math.round(((Date.now() - startedAt) / 1000) * 1000) / 1000;
+        const receipt = {
+          task_id: params.task_id,
+          status: "backgrounded" as const,
+          elapsed_secs: elapsedSecs,
+        };
+        onUpdate?.({
+          content: [{ type: "text", text: JSON.stringify(receipt) }],
+          details: { backgrounded: true, ...receipt },
+        });
+        return {
+          content: [{ type: "text" as const, text: JSON.stringify(receipt, null, 2) }],
+          details: { backgrounded: true, ...receipt },
+        };
+      };
+
+      try {
+        await writeFile(requestFile, JSON.stringify(request), { flag: "wx", mode: 0o600 });
+        const running = pi.exec(verityBin, ["delegate", `@${requestFile}`], { cwd: repo });
+        deadline = setTimeout(cancel, Math.min((params.timeout_secs + 120) * 1000, 2_147_483_647));
+        if (params.background === true) {
+          return transitionToBackground(running);
+        }
+        signal?.addEventListener("abort", cancel, { once: true });
+        if (signal?.aborted) cancel();
+        if (autoBackgroundAfterSecs > 0) {
+          const outcome = await Promise.race([
+            running.then(
+              (value) => ({ kind: "settled" as const, value }),
+              (error) => ({ kind: "rejected" as const, error }),
+            ),
+            new Promise<{ kind: "backgrounded" }>((resolve) => {
+              handoffTimer = setTimeout(
+                () => resolve({ kind: "backgrounded" }),
+                Math.min(Math.round(autoBackgroundAfterSecs * 1000), 2_147_483_647),
+              );
+            }),
+          ]);
+          clearTimeout(handoffTimer);
+          if (outcome.kind === "backgrounded") {
+            return transitionToBackground(running);
+          }
+          if (outcome.kind === "rejected") {
+            throw outcome.error;
+          }
+          result = outcome.value;
+        } else {
+          result = await running;
+        }
+      } catch (error) {
+        primaryFailed = true;
+        throw error;
+      } finally {
+        clearTimeout(handoffTimer);
+        if (!handedOff) {
+          settled = true;
+          signal?.removeEventListener("abort", cancel);
+          clearTimeout(deadline);
+          await cancellation;
+          await cleanupTempFiles(primaryFailed);
+        }
       }
-      if (result.killed) {
-        return { isError: true, content: [{ type: "text", text: formatSubagentOutput(result.stdout, result.stderr, result.code) }],
-          details: { exitCode: result.code, killed: result.killed, verdictAvailable: false } };
+      const finalized = finalizeDelegationResult(result, params, cancellationError);
+      if (isRecord(finalized.details?.result)) {
+        onUpdate?.({ content: [{ type: "text", text: JSON.stringify(finalized.details.result) }], details: { result: finalized.details.result } });
       }
-      let delegated: unknown;
-      try { delegated = parseCliJson(result.stdout); }
-      catch (error) {
-        if (result.code === 0) throw error;
-        return { isError: true, content: [{ type: "text", text: formatSubagentOutput(result.stdout, result.stderr, result.code) }],
-          details: { exitCode: result.code, killed: false, verdictAvailable: false } };
-      }
-      if (!isRecord(delegated) || delegated.schema_version !== 1 || delegated.task_id !== params.task_id ||
-        delegated.mode !== params.mode.kind || typeof delegated.reason !== "string" ||
-        !["completed", "failed", "cancelled", "timed_out"].includes(String(delegated.lifecycle)) ||
-        !["passed", "failed", "not_checked"].includes(String(delegated.checking)) ||
-        ((params.mode.kind === "tested" || params.mode.kind === "formal") && delegated.checking === "not_checked")) {
-        throw new Error("Verity returned an invalid delegation identity or result");
-      }
-      onUpdate?.({ content: [{ type: "text", text: JSON.stringify(delegated) }], details: { result: delegated } });
-      return { isError: Boolean(cancellationError) || delegated.lifecycle !== "completed" || delegated.checking === "failed",
-        content: [{ type: "text", text: JSON.stringify(delegated, null, 2) }, ...(cancellationError ? [{ type: "text" as const, text: `Cancellation failed: ${cancellationError}` }] : [])],
-        details: { result: delegated, ...(cancellationError ? { cancellationError } : {}) } };
+      return finalized;
     },
   });
   pi.registerTool({
