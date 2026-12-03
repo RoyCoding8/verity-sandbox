@@ -8,7 +8,7 @@ The formal workflow installs checksum-pinned `tla2tools` 1.7.4. Commands below u
 | `formal/tla/approval` | `java -jar "$TLC_JAR" -workers 1 -config Competing.cfg Approval.tla` and `RepeatTask.cfg` | `java -jar "$TLC_JAR" -workers 1 -config Inductive.cfg ApprovalInduction.tla` | Two attempts, two branches, three evidence verdicts, six abstract OIDs, one external action (`"none"`, `"advance"`, `"switch"`, or `"edit"`), and `UseExpectedOid = TRUE` |
 | `formal/tla/restore` | `java -jar "$TLC_JAR" -workers 1 -config Restore.cfg Restore.tla` | `java -jar "$TLC_JAR" -workers 1 -config Inductive.cfg RestoreInduction.tla` | Two affected file positions, one sibling, two session identities, zero or one old redo record, at most one crash, and `SkipStaleCheck = FALSE` |
 | `formal/tla/restore` journal | `java -jar "$TLC_JAR" -workers 1 -config RestoreJournal.cfg RestoreJournal.tla` | No separate induction check | Two affected file positions, one sibling, repeated crashes during recovery, edits while stopped, journal corruption, and explicit discard from `Refused` |
-| `formal/tla/delegation` | `java -jar "$TLC_JAR" -workers 1 -config Delegation.cfg Delegation.tla` | No separate induction check | Bounded delegation task lifecycle covering worktree ownership, controller crash and abandoned-owner recovery, cleanup refusal on active/dirty/moved targets, and idempotent cleanup retry |
+| `formal/tla/delegation` | `java -jar "$TLC_JAR" -workers 1 -config Delegation.cfg Delegation.tla` | No separate induction check | Bounded delegation task lifecycle covering worktree ownership, one-way background handoff and batched completion wake delivery, controller crash and abandoned-owner recovery, cleanup refusal on active/dirty/moved targets, and idempotent cleanup retry |
 
 ## Session v3
 
@@ -35,7 +35,7 @@ The strengthening relates the backend state to the result of consuming the pendi
 
 ## Delegation
 
-`formal/tla/delegation/Delegation.tla` models delegation cleanup and ownership recovery under `Delegation.cfg`. It checks that cleanup refuses active owners, moved HEAD or candidate refs, redirected worktrees, and dirty worker trees, while allowing abandoned ownership after a controller crash to be recovered and guaranteeing that a clean inactive cleanup retains the persisted result and stays idempotent across retries. The `NotIdempotentCleanupAfterCrash` witness verifies reachability of an idempotent cleanup retry after a partial crash. Filesystem atomicity and OS-level process/lock probes remain model assumptions exercised separately by native tests in `crates/verity-runtime/src/delegation/mod.rs` and `crates/verity-runtime/tests/delegation.rs`.
+`formal/tla/delegation/Delegation.tla` models delegation lifecycle, background handoff (`BackgroundTask`), batched completion wake delivery (`DrainWakeBatch`), cleanup, and ownership recovery under `Delegation.cfg`. It checks `AtMostOnceNotification` (`wakeCount <= 1`) and `NoLostCompletion` (every committed result is either pending in the wake queue or notified once) alongside `NoCleanupWhileActive`, `CleanedUpImpliesGone`, and `NoReuseOfCommittedTask`. The `NotIdempotentCleanupAfterCrash` witness verifies reachability of an idempotent cleanup retry after a partial crash, and `NotBackgroundedWakeDelivered` verifies reachability of completing and notifying a backgrounded task. Filesystem atomicity and OS-level process/lock probes remain model assumptions exercised separately by native tests in `crates/verity-runtime/src/delegation/mod.rs` and `crates/verity-runtime/tests/delegation.rs`.
 
 ## Restore
 
@@ -51,7 +51,7 @@ The fast `tla-restore` CI job runs `RestoreJournal.tla` directly with `RestoreJo
 
 ## Kani
 
-The formal workflow runs `cargo kani -p verity-formal` using Kani 0.68.0 across all 19 `#[kani::proof]` harnesses in `formal/src/*.rs`.
+The formal workflow runs `cargo kani -p verity-formal` using Kani 0.68.0 across all 22 `#[kani::proof]` harnesses in `formal/src/*.rs`.
 
 | File | Harness | Domain | Property verified |
 |---|---|---|---|
@@ -70,9 +70,12 @@ The formal workflow runs `cargo kani -p verity-formal` using Kani 0.68.0 across 
 | `formal/src/runtime_core_laws.rs` | `prove_git_raw_diff_mode_laws` | All 6-byte `(old_mode, new_mode)` pairs | `is_regular_git_mode` accepts only `000000`, `100644`, `100755` (rejecting symlinks `120000`, gitlinks `160000`, trees `040000`); `raw_diff_header_is_regular` accepts iff both sides are regular. |
 | `formal/src/runtime_core_laws.rs` | `prove_check_record_depth_laws` | Symbolic `max_depth <= 3` and 4-byte JSON structural/string sequences | `check_record_depth_bytes` never panics/underflows, ignores brackets inside quoted/escaped strings, and accepts unquoted nesting iff depth `<= max_depth`. |
 | `formal/src/runtime_core_laws.rs` | `prove_mcp_id_validation_laws` | Symbolic `Null`, `Bool`, safe `i64` in `[-2^53+1, 2^53-1]`, and non-finite/unsafe floats | `validate_jsonrpc_id` rejects `Null`/`Bool` and `is_valid_jsonrpc_number_id` accepts only finite safe integers. |
+| `formal/src/runtime_core_laws.rs` | `prove_background_handoff_and_abort_detachment_laws` | All 4 `TaskRunState` variants and symbolic `u64` thresholds/elapsed times | `BackgroundThreshold { secs: 0 }` disables auto-backgrounding, `transition_to_background` is strictly one-way (`Foreground -> Backgrounded`), `parent_abort_cancels` is false after handoff/completion, and `record_completion` is idempotent. |
+| `formal/src/runtime_core_laws.rs` | `prove_wake_queue_at_most_once_and_fifo_laws` | Symbolic 3-event task ID sequences and batch sizes `<= 3` | `BoundedWakeQueue` delivers each task ID at most once across pre-drain and post-drain re-enqueues and preserves strict FIFO ordering across batched drains. |
+| `formal/src/runtime_core_laws.rs` | `prove_watchdog_monotonicity_and_hard_cap_laws` | Symbolic `u64` config budgets, start/activity timestamps, and `now1 <= now2` | `evaluate_watchdog` never panics/underflows/overflows, progresses monotonically with `now`, and enforces `HardCapTimeout` dominance over inactivity resets. |
 | `formal/src/types_laws.rs` | `prove_task_id_and_hex_digest_laws` | Symbolic task IDs up to 8 bytes and hex digests | `validate_task_id_bytes` rejects empty, `.`, `..`, and disallowed characters; hex digest validation enforces exact length and hex digits. |
 | `formal/src/types_laws.rs` | `prove_rel_path_traversal_and_windows_laws` | Symbolic paths up to 8 bytes | `validate_rel_path_bytes` rejects absolute paths, parent traversal, backslashes, and Windows-reserved path forms. |
 | `formal/src/verdict_gate.rs` | `prove_verdict_and_hygiene_gate` | Up to 3 checks and 2 required probes across all report flags | Verdict classification and hygiene gating fail closed on missing probes, failed checks, or hygiene violations. |
 | `formal/src/verdict_gate.rs` | `prove_kani_export_summary_gate_laws` | Symbolic `exit_ok`, `total_properties`, `checks_len`, breakdown counts, and assertion/unwind flags | `validate_kani_export_summary_core` fails closed on non-zero exit, count mismatch/overflow, failed/undetermined properties, unwind/recursion failures, zero verified, or no passing assertion. |
 
-The table records all 19 harnesses checked against production code in `verity-core`. Solver `kani::cover!` witnesses verify non-vacuity where declared. TLAPS and production-code refinement are outside these checks.
+The table records all 22 harnesses checked against production code in `verity-core`. Solver `kani::cover!` witnesses verify non-vacuity where declared. TLAPS and production-code refinement are outside these checks.

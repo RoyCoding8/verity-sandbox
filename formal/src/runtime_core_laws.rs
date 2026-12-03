@@ -1,9 +1,14 @@
+use verity_core::background::{
+    parent_abort_cancels, record_completion, transition_to_background, BackgroundThreshold,
+    BoundedWakeQueue, TaskRunState,
+};
 use verity_core::git_parse::{
     is_regular_git_mode, normalize_branch_ref_bytes, raw_diff_header_is_regular, BRANCH_REF_PREFIX,
 };
 use verity_core::json::JsonValue;
 use verity_core::mcp::{is_valid_jsonrpc_number_id, validate_jsonrpc_id, MAX_SAFE_JSONRPC_ID};
 use verity_core::pi_wire::check_record_depth_bytes;
+use verity_core::watchdog::{evaluate_watchdog, WatchdogConfig, WatchdogVerdict};
 
 /// Zero-allocation branch ref normalization laws:
 /// - `normalize_branch_ref_bytes` always starts with `"refs/heads/"`, is idempotent,
@@ -183,4 +188,200 @@ pub fn prove_mcp_id_validation_laws() {
     let frac_base: i16 = kani::any();
     let frac = (frac_base as f64) + 0.5;
     assert!(!is_valid_jsonrpc_number_id(frac));
+}
+
+/// Background handoff and parent abort detachment laws:
+/// - `BackgroundThreshold { secs: 0 }` never auto-backgrounds.
+/// - `transition_to_background` is strictly one-way (`Foreground -> Backgrounded`).
+/// - `parent_abort_cancels` is true ONLY for `Foreground` and false after handoff or completion.
+/// - `record_completion` is idempotent on completed states and never re-attaches parent abort.
+#[kani::proof]
+pub fn prove_background_handoff_and_abort_detachment_laws() {
+    let threshold_secs: u64 = kani::any();
+    let elapsed_secs: u64 = kani::any();
+    assert!(!BackgroundThreshold::disabled().should_auto_background(elapsed_secs));
+    assert_eq!(
+        BackgroundThreshold::new(threshold_secs).should_auto_background(elapsed_secs),
+        threshold_secs > 0 && elapsed_secs >= threshold_secs
+    );
+
+    let state = crate::pick(&[
+        TaskRunState::Foreground,
+        TaskRunState::Backgrounded,
+        TaskRunState::CompletedPendingWake,
+        TaskRunState::Notified,
+    ]);
+    assert_eq!(
+        parent_abort_cancels(state),
+        state == TaskRunState::Foreground
+    );
+
+    match transition_to_background(state) {
+        Ok(next) => {
+            assert_eq!(state, TaskRunState::Foreground);
+            assert_eq!(next, TaskRunState::Backgrounded);
+            assert!(!parent_abort_cancels(next));
+            assert!(transition_to_background(next).is_err());
+
+            let pending = record_completion(next);
+            assert_eq!(pending, TaskRunState::CompletedPendingWake);
+            assert!(!parent_abort_cancels(pending));
+            assert_eq!(record_completion(pending), pending);
+            assert!(transition_to_background(pending).is_err());
+        }
+        Err(_) => {
+            assert_ne!(state, TaskRunState::Foreground);
+            assert!(!parent_abort_cancels(state));
+        }
+    }
+
+    let done = record_completion(state);
+    assert!(!parent_abort_cancels(done));
+    assert_eq!(record_completion(done), done);
+
+    kani::cover!(
+        state == TaskRunState::Foreground,
+        "bg_handoff_from_foreground_reachable"
+    );
+    kani::cover!(
+        state == TaskRunState::Backgrounded,
+        "bg_handoff_already_backgrounded_rejected"
+    );
+}
+
+/// WakeQueue at-most-once delivery and FIFO ordering laws over symbolic 3-event sequences:
+/// - Each task ID wakes the parent at most once, even if re-enqueued before or after draining.
+/// - Batched drains return task IDs in strict FIFO arrival order without dropping remaining items.
+#[kani::proof]
+#[kani::unwind(5)]
+pub fn prove_wake_queue_at_most_once_and_fifo_laws() {
+    let ids = [1u8, 2u8, 3u8];
+    let seq = [crate::pick(&ids), crate::pick(&ids), crate::pick(&ids)];
+    let first_batch_cap: usize = kani::any();
+    kani::assume(first_batch_cap <= 3);
+
+    let mut queue: BoundedWakeQueue<u8, 3> = BoundedWakeQueue::new();
+    let mut expected: [u8; 3] = [0; 3];
+    let mut expected_len = 0usize;
+
+    let mut i = 0;
+    while i < 3 {
+        let id = seq[i];
+        let mut already_seen = false;
+        let mut k = 0;
+        while k < expected_len {
+            if expected[k] == id {
+                already_seen = true;
+            }
+            k += 1;
+        }
+        let accepted = queue.enqueue_once(id);
+        assert_eq!(accepted, !already_seen);
+        if !already_seen {
+            expected[expected_len] = id;
+            expected_len += 1;
+        }
+        i += 1;
+    }
+
+    // Re-enqueuing any already-accepted ID before drain must be rejected.
+    if expected_len > 0 {
+        assert!(!queue.enqueue_once(expected[0]));
+    }
+
+    let mut batch1 = [0u8; 3];
+    let b1_len = queue.drain_batch(first_batch_cap, &mut batch1);
+    let expected_b1 = if first_batch_cap < expected_len {
+        first_batch_cap
+    } else {
+        expected_len
+    };
+    assert_eq!(b1_len, expected_b1);
+    let mut j = 0;
+    while j < expected_b1 {
+        assert_eq!(batch1[j], expected[j]);
+        // Re-enqueuing after drain must still be rejected (at-most-once delivery).
+        assert!(!queue.enqueue_once(expected[j]));
+        j += 1;
+    }
+
+    let mut batch2 = [0u8; 3];
+    let b2_len = queue.drain_batch(3, &mut batch2);
+    assert_eq!(b1_len + b2_len, expected_len);
+    let mut m = 0;
+    while m < b2_len {
+        assert_eq!(batch2[m], expected[expected_b1 + m]);
+        m += 1;
+    }
+    assert!(queue.is_empty());
+
+    kani::cover!(
+        expected_len == 3 && expected_b1 == 1,
+        "wake_queue_split_batch_fifo"
+    );
+    kani::cover!(expected_len < 3, "wake_queue_duplicate_suppressed");
+}
+
+/// Watchdog budget monotonicity, saturating-arithmetic safety, and hard-cap dominance laws:
+/// - `evaluate_watchdog` never panics, underflows, or overflows for any `u64` inputs.
+/// - For fixed config/start/activity and `now1 <= now2`, verdicts progress monotonically
+///   (`Continue` -> `InactivityTimeout` -> `HardCapTimeout`, never backwards).
+/// - Once `now.saturating_sub(started_at) >= hard_cap_secs`, `HardCapTimeout` dominates
+///   even an immediate activity reset (`last_activity == now`).
+#[kani::proof]
+pub fn prove_watchdog_monotonicity_and_hard_cap_laws() {
+    let cfg = WatchdogConfig {
+        inactivity_secs: kani::any(),
+        hard_cap_secs: kani::any(),
+    };
+    let started_at_secs: u64 = kani::any();
+    let last_activity_secs: u64 = kani::any();
+    let now1: u64 = kani::any();
+    let now2: u64 = kani::any();
+    kani::assume(now1 <= now2);
+
+    let v1 = evaluate_watchdog(cfg, started_at_secs, last_activity_secs, now1);
+    let v2 = evaluate_watchdog(cfg, started_at_secs, last_activity_secs, now2);
+
+    match v1 {
+        WatchdogVerdict::HardCapTimeout => {
+            assert_eq!(v2, WatchdogVerdict::HardCapTimeout);
+        }
+        WatchdogVerdict::InactivityTimeout => {
+            assert!(matches!(
+                v2,
+                WatchdogVerdict::InactivityTimeout | WatchdogVerdict::HardCapTimeout
+            ));
+        }
+        WatchdogVerdict::Continue { next_deadline_secs } => {
+            assert!(next_deadline_secs <= started_at_secs.saturating_add(cfg.hard_cap_secs));
+            assert!(next_deadline_secs >= now1);
+        }
+    }
+
+    // Hard-cap dominance over arbitrary activity reset (including `last_activity == now2`).
+    let reset_activity: u64 = kani::any();
+    if now2.saturating_sub(started_at_secs) >= cfg.hard_cap_secs {
+        assert_eq!(
+            evaluate_watchdog(cfg, started_at_secs, reset_activity, now2),
+            WatchdogVerdict::HardCapTimeout
+        );
+        assert_eq!(
+            evaluate_watchdog(cfg, started_at_secs, now2, now2),
+            WatchdogVerdict::HardCapTimeout
+        );
+    }
+
+    kani::cover!(
+        matches!(v1, WatchdogVerdict::Continue { .. }),
+        "watchdog_continue_reachable"
+    );
+    kani::cover!(
+        v1 == WatchdogVerdict::InactivityTimeout,
+        "watchdog_inactivity_timeout_reachable"
+    );
+    kani::cover!(
+        v2 == WatchdogVerdict::HardCapTimeout && cfg.inactivity_secs > 0,
+        "watchdog_hard_cap_dominance_reachable"
+    );
 }
