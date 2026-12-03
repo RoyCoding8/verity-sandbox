@@ -22,6 +22,7 @@ import {
   createInitialPiState,
   formatChatTranscriptMarkdown,
   formatErrorMessage,
+  mainTabId,
   nextClientId,
   nowTimeLabel,
   persistTheme,
@@ -147,8 +148,7 @@ export function usePiWorkspace() {
   }, [notify]);
 
   const runWorkspaceOp = useCallback(async (errorPrefix: string, op: (gen: string) => Promise<void>) => {
-    if (changingWorkspaceRef.current || (submittingRef.current && !slashExecutingRef.current) || stateRef.current.isStreaming) {
-      notify("Wait for the current chat operation to finish.", "error");
+    if (changingWorkspaceRef.current || (submittingRef.current && !slashExecutingRef.current)) {
       return;
     }
     changingWorkspaceRef.current = true;
@@ -215,10 +215,16 @@ export function usePiWorkspace() {
   }, [hydrateBootstrap]);
 
   const switchSession = useCallback(
-    (session: PiSessionSummary) => runWorkspaceOp("Failed to switch session", async (gen) => {
-      const result = await tauriApi.switchSession(session, gen);
-      if (result && !tauriApi.isDesktop()) await activateSession("session_switched", result);
-    }),
+    (session: PiSessionSummary) => {
+      if (session.id === stateRef.current.activeSessionId) {
+        dispatch({ type: "select_tab", tabId: mainTabId(session.id) });
+        return Promise.resolve();
+      }
+      return runWorkspaceOp("Failed to switch session", async (gen) => {
+        const result = await tauriApi.switchSession(session, gen);
+        if (result && !tauriApi.isDesktop()) await activateSession("session_switched", result);
+      });
+    },
     [activateSession, runWorkspaceOp]
   );
 
@@ -585,17 +591,36 @@ export function usePiWorkspace() {
   }, []);
 
   const submitQueuedPrompt = useCallback(
-    async (send: (text: string, attachments: readonly PendingAttachment[], gen: string) => Promise<void>, errorPrefix: string) => {
+    async (
+      kind: "steer" | "followUp",
+      send: (text: string, attachments: readonly PendingAttachment[], gen: string) => Promise<void>,
+      errorPrefix: string
+    ) => {
       if (submittingRef.current || changingWorkspaceRef.current) return;
       const { draft: prevDraft, attachments: prevAttachments, composerEdit, generation: gen } = stateRef.current;
       const text = prevDraft.trim();
       if (!text) return;
       submittingRef.current = true;
-      dispatch({ type: "clear_composer" });
+      const optimisticMsg: PiChatMessage = {
+        id: nextClientId(kind),
+        role: "user",
+        content: text,
+        timestamp: nowTimeLabel(),
+        attachments: prevAttachments.length > 0 ? prevAttachments : undefined,
+        queuedKind: kind,
+      };
+      dispatch({ type: "queued_prompt_submitted", message: optimisticMsg });
       try {
         await send(text, prevAttachments, gen);
       } catch (err: unknown) {
-        dispatch({ type: "restore_composer", generation: gen, composerEdit, draft: prevDraft, attachments: prevAttachments });
+        dispatch({
+          type: "queued_prompt_failed",
+          generation: gen,
+          composerEdit,
+          messageId: optimisticMsg.id,
+          draft: prevDraft,
+          attachments: prevAttachments,
+        });
         if (stateRef.current.generation === gen) {
           notify(`${errorPrefix}: ${formatErrorMessage(err)}`, "error");
         }
@@ -606,8 +631,8 @@ export function usePiWorkspace() {
     [notify]
   );
 
-  const steerPrompt = useCallback(() => submitQueuedPrompt(tauriApi.steer, "Failed to send steering instruction"), [submitQueuedPrompt]);
-  const followUpPrompt = useCallback(() => submitQueuedPrompt(tauriApi.followUp, "Failed to queue follow-up"), [submitQueuedPrompt]);
+  const steerPrompt = useCallback(() => submitQueuedPrompt("steer", tauriApi.steer, "Failed to send steering instruction"), [submitQueuedPrompt]);
+  const followUpPrompt = useCallback(() => submitQueuedPrompt("followUp", tauriApi.followUp, "Failed to queue follow-up"), [submitQueuedPrompt]);
   const clearQueue = useCallback(() => runGuardedOp("Failed to clear queue", tauriApi.clearQueue), [runGuardedOp]);
 
   const abortTurn = useCallback(async () => {

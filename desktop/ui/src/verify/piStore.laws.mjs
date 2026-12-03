@@ -246,9 +246,11 @@ async function main() {
     const tauriMod = await server.ssrLoadModule("/src/api/tauri.ts");
     const storeMod = await server.ssrLoadModule("/src/state/piStore.ts");
     const slashMod = await server.ssrLoadModule("/src/lib/slashCommands.ts");
+    const structuredMod = await server.ssrLoadModule("/src/lib/formatStructured.ts");
 
     const { parsePiUiEventPayload, parsePiBashResult, tauriApi } = tauriMod;
-    const { createInitialPiState, piReducer, resolveCycledModel, resolveCycledThinkingLevel, formatChatTranscriptMarkdown, isThinkingExpanded, mainTabId, subagentTabId, workspaceTabId } = storeMod;
+    const { createInitialPiState, piReducer, resolveCycledModel, resolveCycledThinkingLevel, formatChatTranscriptMarkdown, isThinkingExpanded, mainTabId, subagentTabId, workspaceTabId, displaySessionName } = storeMod;
+    const { parseStructuredSegments } = structuredMod;
     const {
       normalizeSlashName,
       displaySlashName,
@@ -1350,6 +1352,114 @@ async function main() {
       s = dispatchAction(s, { type: "close_tab", tabId: mainTabId("sess-main") }, "tabs.close_sole_main");
       assert.equal(s.openTabs.length, 1);
       assert.equal(s.activeTabId, mainTabId("sess-main"));
+    }]);
+
+    // Scenario: Steer & follow-up optimistic user message visibility, rollback, and echo deduplication
+    scenarios.push(["steer and follow-up optimistic user messages stay visible, deduplicate echoes, and roll back on failure", () => {
+      let s = streamTurn(createInitialPiState(), "First turn", "a-1", ["Working..."], "steer.t1", "u-1");
+      s = dispatchAction(s, { type: "set_draft", draft: "Actually focus on scope.rs" }, "steer.draft");
+      const edit = s.composerEdit;
+      s = dispatchAction(s, {
+        type: "queued_prompt_submitted",
+        message: userMsg("steer-1", "Actually focus on scope.rs", "10:01", { queuedKind: "steer" }),
+      }, "steer.submit");
+      assert.equal(s.isStreaming, true);
+      assert.equal(s.draft, "");
+      assert.equal(s.messages.filter((m) => m.role === "user").length, 2);
+      assert.equal(findMsg(s, "steer-1")?.queuedKind, "steer");
+
+      // Echoed message_end(user) with identical text deduplicates and clears queuedKind without adding a 3rd user message
+      s = dispatchEvent(s, {
+        type: "message_end",
+        message_id: "srv-u2",
+        role: "user",
+        text: "Actually focus on scope.rs",
+      }, "steer.echo_dedup");
+      assert.equal(s.messages.filter((m) => m.role === "user").length, 2);
+      assert.equal(findMsg(s, "steer-1")?.queuedKind, undefined);
+
+      // Non-duplicate echoed user message is accepted rather than dropped
+      s = dispatchEvent(s, {
+        type: "message_end",
+        message_id: "srv-u3",
+        role: "user",
+        text: "External follow-up instruction",
+      }, "steer.echo_new");
+      assert.equal(s.messages.filter((m) => m.role === "user").length, 3);
+      assert.equal(findMsg(s, "srv-u3")?.content, "External follow-up instruction");
+
+      // Failed queued prompt rolls back optimistic message and restores draft when composerEdit matches
+      const draft2 = "Queued follow-up that fails";
+      s = dispatchAction(s, { type: "set_draft", draft: draft2 }, "steer.draft2");
+      const edit2 = s.composerEdit;
+      s = dispatchAction(s, {
+        type: "queued_prompt_submitted",
+        message: userMsg("followUp-2", draft2, "10:02", { queuedKind: "followUp" }),
+      }, "steer.submit2");
+      assert.ok(findMsg(s, "followUp-2"));
+      s = dispatchAction(s, {
+        type: "queued_prompt_failed",
+        generation: s.generation,
+        composerEdit: edit2,
+        messageId: "followUp-2",
+        draft: draft2,
+        attachments: [],
+      }, "steer.fail2");
+      assert.equal(findMsg(s, "followUp-2"), undefined);
+      assert.equal(s.draft, draft2);
+      assert.equal(s.isStreaming, true);
+      assert.notEqual(edit, edit2);
+    }]);
+
+    // Scenario: Multi-chat switching while streaming buffers per-session state and tracks streamingSessionIds
+    scenarios.push(["multi-chat switching while streaming isolates buffers, tracks streamingSessionIds, and uses Untitled fallback", () => {
+      const sessA = { id: "sess-a", projectId: "proj-1", name: "Current session", path: "/tmp/a.jsonl", updatedAt: "now", messageCount: 0 };
+      const sessB = { id: "sess-b", projectId: "proj-1", name: "   ", path: "/tmp/b.jsonl", updatedAt: "now", messageCount: 0 };
+      let s = dispatchAction(createInitialPiState(), { type: "session_switched", session: sessA, messages: [] }, "mc.initA");
+      assert.equal(s.openTabs[0]?.title, "Untitled");
+      assert.equal(displaySessionName("Current session"), "Untitled");
+      assert.equal(displaySessionName(""), "Untitled");
+      assert.equal(displaySessionName("Real title"), "Real title");
+
+      s = streamTurn(s, "Long task in A", "a-stream", ["Partial A"], "mc.streamA", "u-a1");
+      s = dispatchEvent(s, toolEvent("start", "tc-a1", "bash"), "mc.toolA");
+      assert.deepEqual(s.streamingSessionIds, ["sess-a"]);
+
+      // Switch to idle Session B while Session A is still streaming
+      s = dispatchAction(s, { type: "session_switched", session: sessB, messages: [userMsg("u-b1", "B prompt")] }, "mc.switchB");
+      assert.equal(s.activeSessionId, "sess-b");
+      assert.equal(s.isStreaming, false);
+      assert.deepEqual(s.streamingSessionIds, ["sess-a"]);
+      assert.equal(s.openTabs.find((t) => t.kind === "main" && t.sessionId === "sess-b")?.title, "Untitled");
+
+      // Switch back to Session A: buffered streaming transcript and live tools are restored immediately
+      s = dispatchAction(s, { type: "session_switched", session: sessA, messages: [] }, "mc.backA");
+      assert.equal(s.activeSessionId, "sess-a");
+      assert.equal(s.isStreaming, true);
+      assert.equal(findMsg(s, "a-stream")?.content, "Partial A");
+      assert.equal(s.liveTools.length, 1);
+      assert.deepEqual(s.streamingSessionIds, ["sess-a"]);
+
+      // Settling Session A clears it from streamingSessionIds
+      s = dispatchEvent(s, { type: "agent_settled", summary: "done" }, "mc.settleA");
+      assert.equal(s.isStreaming, false);
+      assert.deepEqual(s.streamingSessionIds, []);
+    }]);
+
+    // Scenario: Structured JSON & Verity handoff detection
+    scenarios.push(["parseStructuredSegments classifies Verity handoff JSON, arbitrary JSON, and preserves code fences", () => {
+      const handoff = parseStructuredSegments('{"candidate_commit":"abcdef1234567890","summary":"Verified scope bounds."}');
+      assert.equal(handoff.length, 1);
+      assert.equal(handoff[0].kind, "handoff");
+      assert.equal(handoff[0].handoff.shortCommit, "abcdef12");
+      assert.equal(handoff[0].handoff.summary, "Verified scope bounds.");
+
+      const embedded = parseStructuredSegments('Result:\n{"ok":true,"count":3}\nDone.');
+      assert.equal(embedded.map((seg) => seg.kind).join(","), "text,json,text");
+
+      const fenced = parseStructuredSegments('```json\n{"keep":"fenced"}\n```');
+      assert.equal(fenced.length, 1);
+      assert.equal(fenced[0].kind, "text");
     }]);
 
     let scenariosPassed = 0;

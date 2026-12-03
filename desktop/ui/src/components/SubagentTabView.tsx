@@ -1,14 +1,13 @@
-import { useEffect, useState } from "react";
-import { tauriApi, type ThinkingDisplayMode } from "../api/tauri";
-import { isThinkingExpanded } from "../state/piStore";
+import { useEffect, useMemo, useState } from "react";
+import { tauriApi, type PiToolCallState, type ThinkingDisplayMode } from "../api/tauri";
 import type { SubagentTaskItem, SubagentTranscriptView } from "../types/verity";
-import { formatWorkedDuration } from "./ChatTranscript";
 import {
-  ChevronRightIcon,
-  CpuIcon,
-  ShieldCheckIcon,
-  TerminalIcon,
-} from "./Icons";
+  StructuredContent,
+  ThinkingRow,
+  ToolCallRow,
+  WorkedSection,
+} from "./ChatTranscript";
+import { CpuIcon, ShieldCheckIcon } from "./Icons";
 import "./SubagentTabView.css";
 
 export interface SubagentTabViewProps {
@@ -87,12 +86,39 @@ export function SubagentTabView({
     task?.handoff?.verdict.reason?.trim() ||
     null;
 
-  const summaryThinkingId = `subagent:${taskId}:summary`;
-  const summaryExpanded = isThinkingExpanded(
-    thinkingDisplayMode,
-    thinkingExpandedOverrides,
-    summaryThinkingId
-  );
+  // Identify the single final assistant answer entry; everything else collapses under ONE "Worked for Xs v" header.
+  const { finalEntryIdx, finalAnswer, lastTimestamp, hasWorkSteps } = useMemo(() => {
+    let idx = -1;
+    for (let i = entries.length - 1; i >= 0; i -= 1) {
+      const entry = entries[i];
+      if (entry.role !== "tool" && entry.content.trim().length > 0) {
+        idx = i;
+        break;
+      }
+    }
+    const answer = idx >= 0 ? entries[idx].content : (fallbackSummary ?? "");
+    let ts: string | undefined;
+    for (let i = entries.length - 1; i >= 0; i -= 1) {
+      if (entries[i].timestamp) {
+        ts = entries[i].timestamp;
+        break;
+      }
+    }
+    const workExists = entries.some(
+      (entry, i) =>
+        Boolean(entry.thinking?.trim()) ||
+        entry.role === "tool" ||
+        (i !== idx && entry.content.trim().length > 0)
+    );
+    return {
+      finalEntryIdx: idx,
+      finalAnswer: answer,
+      lastTimestamp: ts,
+      hasWorkSteps: workExists,
+    };
+  }, [entries, fallbackSummary]);
+
+  const turnId = `subagent:${taskId}:work`;
 
   return (
     <div className="stv-shell">
@@ -125,92 +151,65 @@ export function SubagentTabView({
             </div>
           ) : (
             <>
-              {entries.length > 0 ? (
-                <div className="stv-entries">
-                  {entries.map((entry) => {
-                    const entryThinkingKey = `subagent:${taskId}:${entry.id}`;
-                    const thinkingOpen = isThinkingExpanded(
-                      thinkingDisplayMode,
-                      thinkingExpandedOverrides,
-                      entryThinkingKey
-                    );
-                    return (
-                      <article key={entry.id} className={`stv-entry stv-entry--${entry.role}`}>
-                        {entry.thinking && entry.thinking.trim().length > 0 && (
-                          <div className="stv-thinking">
-                            <button
-                              type="button"
-                              className="stv-worked-btn"
-                              aria-expanded={thinkingOpen}
-                              onClick={() => onToggleThinkingExpanded(entryThinkingKey)}
-                            >
-                              <span className="stv-worked-left">
-                                <span>{formatWorkedDuration(entry.thinkingDurationMs ?? effectiveDurationMs)}</span>
-                                <ChevronRightIcon
-                                  size={14}
-                                  className={`stv-chevron${thinkingOpen ? " expanded" : ""}`}
-                                />
-                              </span>
-                              {entry.timestamp && (
-                                <span className="stv-entry-time">{entry.timestamp}</span>
-                              )}
-                            </button>
-                            {thinkingOpen && (
-                              <pre className="stv-thinking-pre">{entry.thinking}</pre>
-                            )}
-                          </div>
-                        )}
+              {(hasWorkSteps || effectiveDurationMs !== null) && (
+                <WorkedSection
+                  turnId={turnId}
+                  durationMs={effectiveDurationMs}
+                  timestamp={lastTimestamp}
+                  thinkingDisplayMode={thinkingDisplayMode}
+                  thinkingExpandedOverrides={thinkingExpandedOverrides}
+                  onToggleThinkingExpanded={onToggleThinkingExpanded}
+                >
+                  {hasWorkSteps ? (
+                    <div className="pi-work-items">
+                      {entries.map((entry, idx) => {
+                        const hasThinking = Boolean(entry.thinking && entry.thinking.trim().length > 0);
+                        const isIntermediateProse =
+                          idx !== finalEntryIdx &&
+                          entry.role !== "tool" &&
+                          entry.content.trim().length > 0;
+                        const toolState: PiToolCallState | null =
+                          entry.role === "tool"
+                            ? {
+                                id: entry.id,
+                                name: entry.toolName ?? "tool",
+                                status: entry.toolStatus ?? "done",
+                                detail: entry.content.trim().split(/\r?\n/)[0]?.slice(0, 120) || undefined,
+                                partialOutput: entry.content || undefined,
+                              }
+                            : null;
 
-                        {entry.role === "tool" ? (
-                          <div className="stv-tool-row">
-                            <TerminalIcon size={13} />
-                            <span className="stv-tool-name">{entry.toolName ?? "tool"}</span>
-                            {entry.toolStatus && (
-                              <span className={`stv-tool-status stv-tool-status--${entry.toolStatus}`}>
-                                {entry.toolStatus}
-                              </span>
+                        return (
+                          <div key={entry.id} className="pi-work-step-group">
+                            {hasThinking && (
+                              <ThinkingRow
+                                thinking={entry.thinking ?? ""}
+                                defaultExpanded={thinkingDisplayMode === "verbose"}
+                              />
                             )}
-                            {entry.content && (
-                              <pre className="stv-tool-output">{entry.content}</pre>
+                            {toolState && <ToolCallRow tool={toolState} />}
+                            {isIntermediateProse && (
+                              <div className="pi-intermediate-prose">
+                                <StructuredContent content={entry.content} />
+                              </div>
                             )}
                           </div>
-                        ) : (
-                          entry.content.trim().length > 0 && (
-                            <div className="stv-entry-body">{entry.content}</div>
-                          )
-                        )}
-                      </article>
-                    );
-                  })}
-                </div>
-              ) : (
-                <div className="stv-fallback">
-                  <div className="stv-thinking">
-                    <button
-                      type="button"
-                      className="stv-worked-btn"
-                      aria-expanded={summaryExpanded}
-                      onClick={() => onToggleThinkingExpanded(summaryThinkingId)}
-                    >
-                      <span className="stv-worked-left">
-                        <span>{formatWorkedDuration(effectiveDurationMs)}</span>
-                        <ChevronRightIcon
-                          size={14}
-                          className={`stv-chevron${summaryExpanded ? " expanded" : ""}`}
-                        />
-                      </span>
-                    </button>
-                    {summaryExpanded && (
-                      <pre className="stv-thinking-pre">
-                        {loadError
-                          ? `Transcript unavailable (${loadError}). Showing recorded summary.`
-                          : "No detailed reasoning trace recorded for this subagent run."}
-                      </pre>
-                    )}
-                  </div>
-                  {fallbackSummary && (
-                    <div className="stv-entry-body">{fallbackSummary}</div>
+                        );
+                      })}
+                    </div>
+                  ) : (
+                    <div className="stv-empty-trace">
+                      {loadError
+                        ? `Transcript unavailable (${loadError}). Showing recorded summary.`
+                        : "No detailed reasoning trace recorded for this subagent run."}
+                    </div>
                   )}
+                </WorkedSection>
+              )}
+
+              {finalAnswer.trim().length > 0 && (
+                <div className="stv-entry-body">
+                  <StructuredContent content={finalAnswer} />
                 </div>
               )}
 
