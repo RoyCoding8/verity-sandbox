@@ -434,6 +434,7 @@ export function InspectorPanel({
             type="button"
             className={`ip-tool-pill${runLogOpen ? " is-active" : ""}`}
             aria-pressed={runLogOpen}
+            aria-label={runLogOpen ? "Hide run log" : "Show run log"}
             onClick={onToggleRunLog}
             title={runLogOpen ? "Hide run log" : "Show run log"}
           >

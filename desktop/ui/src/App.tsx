@@ -575,7 +575,7 @@ function ProjectShell({ workspace }: { workspace: ReturnType<typeof usePiWorkspa
             />
           )}
           {verityPanelOpen && (
-            <>
+            <section aria-label="Verification workspace">
               <SubagentRail
                 tasks={delegation.subagents}
                 selectedTaskId={delegation.selectedTaskId}
@@ -619,7 +619,7 @@ function ProjectShell({ workspace }: { workspace: ReturnType<typeof usePiWorkspa
                   onReject={delegation.handleRejectSpec}
                 />
               )}
-            </>
+            </section>
           )}
         </aside>
       )}
