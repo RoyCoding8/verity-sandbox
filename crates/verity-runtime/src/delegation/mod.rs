@@ -9,7 +9,7 @@ use std::sync::Arc;
 use verity_core::TaskId;
 
 pub use run::delegate_with_options;
-pub use storage::{cancel, cleanup, list_results, load_result, try_load_result};
+pub use storage::{cancel, cleanup, list_results, load_result, load_transcript, try_load_result};
 
 #[derive(Clone, Default)]
 pub struct DelegateOptions {
@@ -199,5 +199,40 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn worker_transcript_extracts_prompt_thinking_messages_tool_calls_and_duration() {
+        let jsonl = [
+            r#"{"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","delta":"plan "}}"#,
+            r#"{"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","delta":"step"}}"#,
+            r#"{"type":"tool_call","toolCallId":"tc-1","name":"read","arguments":{"path":"src/lib.rs"}}"#,
+            r#"{"type":"tool_execution_start","toolCallId":"tc-1","toolName":"read","args":{"path":"src/lib.rs"}}"#,
+            r#"{"type":"message_end","message":{"role":"assistant","content":[{"type":"thinking","thinking":"final thought"},{"type":"text","text":"all done"}]}}"#,
+        ]
+        .join("
+");
+        let raw = super::storage::build_worker_transcript("task-1", "fix bug", &jsonl, 12.3456);
+        let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(parsed["task_id"], "task-1");
+        assert_eq!(parsed["prompt"], "fix bug");
+        assert_eq!(parsed["worked_duration_secs"], 12.346);
+        let entries = parsed["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), 4);
+        assert_eq!(
+            entries[0],
+            serde_json::json!({"kind": "thinking", "text": "plan step"})
+        );
+        assert_eq!(entries[1]["kind"], "tool_call");
+        assert_eq!(entries[1]["id"], "tc-1");
+        assert_eq!(entries[1]["name"], "read");
+        assert_eq!(
+            entries[2],
+            serde_json::json!({"kind": "thinking", "text": "final thought"})
+        );
+        assert_eq!(
+            entries[3],
+            serde_json::json!({"kind": "assistant", "text": "all done"})
+        );
     }
 }

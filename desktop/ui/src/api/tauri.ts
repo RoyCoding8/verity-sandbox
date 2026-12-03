@@ -11,8 +11,13 @@ import {
   type DelegationRequest,
   type DelegationResult,
 } from "../types/delegation";
-import type {
-  ExportHtmlResult,
+import {
+  DEFAULT_UI_SETTINGS,
+  EMPTY_GIT_REPO_STATUS,
+  isThinkingDisplayMode,
+  type ExportHtmlResult,
+  type GitRepoStatus,
+  type UiSettings,
   ExtensionUiAnswer,
   ForkCandidate,
   HistoryTreeNode,
@@ -36,15 +41,19 @@ import type {
   SessionWithMessages,
   ThinkingLevel,
 } from "../types/pi";
-import type {
-  HandoffView,
-  HygieneViolationView,
-  MergeResponse,
-  VerdictView,
+import {
+  isRecord,
+  parseSubagentTranscriptView,
+  type HandoffView,
+  type HygieneViolationView,
+  type MergeResponse,
+  type SubagentTranscriptEntry,
+  type SubagentTranscriptView,
+  type VerdictView,
 } from "../types/verity";
 import { BrowserPreviewRuntime } from "./browserPreview";
 
-export type { HandoffView, HygieneViolationView, MergeResponse, VerdictView };
+export type { HandoffView, HygieneViolationView, MergeResponse, SubagentTranscriptEntry, SubagentTranscriptView, VerdictView };
 export * from "../types/pi";
 export {
   parsePiBashResult,
@@ -83,6 +92,42 @@ async function ipcAsyncNull<T>(
 }
 
 const noop = () => undefined;
+
+function parseNonNegInt(raw: unknown, fallback: number): number {
+  if (typeof raw === "number" && Number.isFinite(raw) && raw >= 0) {
+    return Math.floor(raw);
+  }
+  return fallback;
+}
+
+export function parseUiSettings(raw: unknown): UiSettings {
+  if (!isRecord(raw)) return DEFAULT_UI_SETTINGS;
+  const secsRaw = raw.autoBackgroundAfterSecs ?? raw.auto_background_after_secs;
+  const modeRaw = raw.thinkingDisplayMode ?? raw.thinking_display_mode;
+  return {
+    autoBackgroundAfterSecs: parseNonNegInt(secsRaw, DEFAULT_UI_SETTINGS.autoBackgroundAfterSecs),
+    thinkingDisplayMode: isThinkingDisplayMode(modeRaw)
+      ? modeRaw
+      : DEFAULT_UI_SETTINGS.thinkingDisplayMode,
+  };
+}
+
+export function parseGitRepoStatus(raw: unknown): GitRepoStatus {
+  if (!isRecord(raw)) return EMPTY_GIT_REPO_STATUS;
+  const isGitRepo = Boolean(raw.isGitRepo ?? raw.is_git_repo);
+  const branchRaw = raw.branch;
+  return {
+    isGitRepo,
+    branch: typeof branchRaw === "string" && branchRaw.trim().length > 0 ? branchRaw : null,
+    detached: Boolean(raw.detached),
+    dirtyCount: parseNonNegInt(raw.dirtyCount ?? raw.dirty_count, 0),
+    stagedCount: parseNonNegInt(raw.stagedCount ?? raw.staged_count, 0),
+    untrackedCount: parseNonNegInt(raw.untrackedCount ?? raw.untracked_count, 0),
+    ahead: parseNonNegInt(raw.ahead, 0),
+    behind: parseNonNegInt(raw.behind, 0),
+  };
+}
+
 
 // ============================================================
 // Typed Tauri IPC Client (with Seamless Browser Preview Mode)
@@ -299,4 +344,49 @@ export const tauriApi = {
     ipc("approve_and_merge_handoff", { ...args }, () => {
       throw new Error("Merge approval requires the native runtime");
     }),
+
+  // --- UI Settings, Explorer, Git & Subagent Transcripts ---
+  async getUiSettings(): Promise<UiSettings> {
+    return parseUiSettings(await ipc<unknown>("get_ui_settings", undefined, () => previewRuntime.getUiSettings()));
+  },
+
+  async setUiSettings(settings: UiSettings, projectPath?: string | null): Promise<UiSettings> {
+    const normalized: UiSettings = {
+      autoBackgroundAfterSecs: parseNonNegInt(settings.autoBackgroundAfterSecs, DEFAULT_UI_SETTINGS.autoBackgroundAfterSecs),
+      thinkingDisplayMode: isThinkingDisplayMode(settings.thinkingDisplayMode)
+        ? settings.thinkingDisplayMode
+        : DEFAULT_UI_SETTINGS.thinkingDisplayMode,
+    };
+    return parseUiSettings(
+      await ipc<unknown>(
+        "set_ui_settings",
+        { settings: normalized, projectPath: projectPath ?? null },
+        () => previewRuntime.setUiSettings(normalized)
+      )
+    );
+  },
+
+  openInFileExplorer: (projectPath: string): Promise<void> =>
+    ipc("open_in_file_explorer", { projectPath }, () => previewRuntime.openInFileExplorer(projectPath)),
+
+  async gitRepoStatus(projectPath: string): Promise<GitRepoStatus> {
+    return parseGitRepoStatus(
+      await ipc<unknown>("git_repo_status", { projectPath }, () => previewRuntime.gitRepoStatus(projectPath))
+    );
+  },
+
+  async gitInitRepo(projectPath: string): Promise<GitRepoStatus> {
+    return parseGitRepoStatus(
+      await ipc<unknown>("git_init_repo", { projectPath }, () => previewRuntime.gitInitRepo(projectPath))
+    );
+  },
+
+  async readSubagentTranscript(projectPath: string, taskId: string): Promise<SubagentTranscriptView> {
+    return parseSubagentTranscriptView(
+      await ipc<unknown>("verity_read_subagent_transcript", { projectPath, taskId }, () =>
+        previewRuntime.readSubagentTranscript(projectPath, taskId)
+      ),
+      taskId
+    );
+  },
 };

@@ -1,6 +1,8 @@
 //! Pure Git output parsers, branch ref normalization, and merge decision logic.
 
 use crate::types::{CommitOid, RelPath};
+#[cfg(not(verus_only))]
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 #[cfg(verus_only)]
 use vstd::prelude::*;
@@ -210,6 +212,69 @@ pub fn parse_cat_file_batch(
     Ok(contents)
 }
 
+/// Parsed summary of `git status --porcelain=v2 --branch`.
+///
+/// - `dirty_count`: tracked entries with unstaged worktree changes (`Y != '.'` on
+///   `1`/`2` records) plus unmerged conflict entries (`u` records).
+/// - `staged_count`: tracked entries with staged index changes (`X != '.'` on
+///   `1`/`2` records).
+/// - `untracked_count`: untracked entries (`? <path>`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[cfg_attr(not(verus_only), derive(Serialize, Deserialize))]
+pub struct GitPorcelainSummary {
+    pub branch: Option<String>,
+    pub detached: bool,
+    pub dirty_count: usize,
+    pub staged_count: usize,
+    pub untracked_count: usize,
+    pub ahead: usize,
+    pub behind: usize,
+}
+
+/// Parses `git status --porcelain=v2 --branch` stdout into a [`GitPorcelainSummary`].
+pub fn parse_porcelain_v2_branch(stdout: &str) -> GitPorcelainSummary {
+    let mut summary = GitPorcelainSummary::default();
+
+    for raw_line in stdout.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        if let Some(head) = line.strip_prefix("# branch.head ") {
+            if head == "(detached)" {
+                summary.detached = true;
+                summary.branch = None;
+            } else if !head.is_empty() {
+                summary.detached = false;
+                summary.branch = Some(head.to_string());
+            }
+        } else if let Some(ab) = line.strip_prefix("# branch.ab ") {
+            let mut parts = ab.split_whitespace();
+            if let Some(ahead) = parts.next().and_then(|s| s.strip_prefix('+')) {
+                summary.ahead = ahead.parse().unwrap_or(0);
+            }
+            if let Some(behind) = parts.next().and_then(|s| s.strip_prefix('-')) {
+                summary.behind = behind.parse().unwrap_or(0);
+            }
+        } else if let Some(rest) = line.strip_prefix("1 ").or_else(|| line.strip_prefix("2 ")) {
+            if let Some(xy) = rest.split_whitespace().next() {
+                let bytes = xy.as_bytes();
+                if bytes.len() == 2 {
+                    if bytes[0] != b'.' {
+                        summary.staged_count += 1;
+                    }
+                    if bytes[1] != b'.' {
+                        summary.dirty_count += 1;
+                    }
+                }
+            }
+        } else if line.starts_with("u ") {
+            summary.dirty_count += 1;
+        } else if line.starts_with("? ") {
+            summary.untracked_count += 1;
+        }
+    }
+
+    summary
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -303,5 +368,46 @@ mod tests {
         assert!(parse_cat_file_batch(b"oid1 blob 5\nhello\n", 4)
             .unwrap_err()
             .contains("exceeds supported limit"));
+    }
+
+    #[test]
+    fn parse_porcelain_v2_branch_parses_headers_counts_and_detached_head() {
+        let attached = "# branch.oid 0123456789abcdef0123456789abcdef01234567
+# branch.head main
+# branch.upstream origin/main
+# branch.ab +3 -2
+1 M. N... 100644 100644 100644 aaa bbb src/staged.rs
+1 .M N... 100644 100644 100644 aaa bbb src/dirty.rs
+2 RM N... 100644 100644 100644 aaa bbb R100 src/new.rs\tsrc/old.rs
+u UU N... 100644 100644 100644 100644 aaa bbb ccc src/conflict.rs
+? untracked.txt
+! ignored.log
+";
+        assert_eq!(
+            parse_porcelain_v2_branch(attached),
+            GitPorcelainSummary {
+                branch: Some("main".to_string()),
+                detached: false,
+                dirty_count: 3,
+                staged_count: 2,
+                untracked_count: 1,
+                ahead: 3,
+                behind: 2,
+            }
+        );
+
+        let detached = "# branch.oid (initial)\r\n# branch.head (detached)\r\n";
+        assert_eq!(
+            parse_porcelain_v2_branch(detached),
+            GitPorcelainSummary {
+                branch: None,
+                detached: true,
+                dirty_count: 0,
+                staged_count: 0,
+                untracked_count: 0,
+                ahead: 0,
+                behind: 0,
+            }
+        );
     }
 }

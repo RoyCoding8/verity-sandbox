@@ -1,6 +1,7 @@
 use super::locks::{with_cleanup_git, CancellationMonitor, CheckerTree};
 use super::storage::{
-    atomic_write, private_directory, repository, reserve_task_directory, task_dir,
+    atomic_write, build_worker_transcript, private_directory, repository, reserve_task_directory,
+    task_dir,
 };
 use super::{candidate_ref_for, ge, io, DelegateOptions};
 use crate::checks::{self, CheckContext};
@@ -117,7 +118,12 @@ pub fn delegate_with_options(
             });
         }
     }
-    for name in ["worker.jsonl", "worker.stderr", "baseline.json"] {
+    for name in [
+        "worker.jsonl",
+        "worker.stderr",
+        "transcript.json",
+        "baseline.json",
+    ] {
         let path = directory.join(name);
         let text = path.to_string_lossy().into_owned();
         if path.is_file() && !result.evidence.contains(&text) {
@@ -470,18 +476,28 @@ fn execute(
         };
         format!("{warning}Assigned worktree: {}\nWork and commit ONLY in this exact worktree. Do not create another worktree. Do not edit shared Git/controller metadata. Dedicated edit/write tools are restricted to this tree; native shell commands remain cooperative. The fixed main-owned request follows. Do not weaken baseline tests, configuration or formal artifacts. Commit all intended files. Your FINAL answer must be a JSON object {{\"candidate_commit\":\"<full HEAD SHA>\",\"summary\":\"what changed\"}}. The controller independently checks the committed candidate; never report a checker verdict.\n\n{}\n\n{}", cwd.display(), request.to_json(), request.goal)
     };
-    let worker = run_selected_pi_prompt(
+    let worker_started = Instant::now();
+    let worker_outcome = run_selected_pi_prompt(
         &cfg,
         &request.execution,
         &environment,
         &prompt,
         &options.cancelled,
         &directory.join("worker"),
-    )
-    .map_err(|error| match error {
+    );
+    let worked_duration_secs = worker_started.elapsed().as_secs_f64();
+    let raw_jsonl = fs::read_to_string(directory.join("worker.jsonl")).unwrap_or_default();
+    let transcript_json =
+        build_worker_transcript(task.as_str(), &prompt, &raw_jsonl, worked_duration_secs);
+    let _ = atomic_write(&directory.join("transcript.json"), &transcript_json);
+    let worker = worker_outcome.map_err(|error| match error {
         PiRpcError::Timeout => {
             *worker_timed_out = true;
             "worker timed out".to_string()
+        }
+        PiRpcError::InactivityTimeout => {
+            *worker_timed_out = true;
+            "worker timed out due to inactivity".to_string()
         }
         other => other.to_string(),
     })?;

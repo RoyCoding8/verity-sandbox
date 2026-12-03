@@ -1,6 +1,6 @@
 use crate::pi_ipc::{run_blocking, PiAppState};
-use crate::projects::normalize_project_path;
-use serde::Serialize;
+use crate::projects::{normalize_project_path, validate_project_dir};
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -363,6 +363,403 @@ pub async fn approve_and_merge_handoff(
     .await
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubagentTranscriptEntry {
+    pub id: String,
+    pub role: String,
+    pub text: String,
+    pub thinking: Option<String>,
+    pub tool_name: Option<String>,
+    pub timestamp_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubagentTranscriptView {
+    pub task_id: String,
+    pub prompt: String,
+    pub summary: String,
+    pub worked_duration_secs: Option<f64>,
+    pub entries: Vec<SubagentTranscriptEntry>,
+}
+
+fn json_u64_field(value: &serde_json::Value, keys: &[&str]) -> Option<u64> {
+    keys.iter()
+        .find_map(|key| value.get(*key).and_then(serde_json::Value::as_u64))
+}
+
+fn json_non_empty_str(value: &serde_json::Value, keys: &[&str]) -> Option<String> {
+    keys.iter()
+        .find_map(|key| value.get(*key).and_then(serde_json::Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+}
+
+fn extract_content_parts(content: &serde_json::Value) -> (String, Option<String>, Option<String>) {
+    match content {
+        serde_json::Value::String(s) => (s.clone(), None, None),
+        serde_json::Value::Array(blocks) => {
+            let mut texts = Vec::new();
+            let mut thinkings = Vec::new();
+            let mut tool_name = None;
+            for block in blocks {
+                let kind = block
+                    .get("type")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default();
+                match kind {
+                    "text" => {
+                        if let Some(t) = block.get("text").and_then(serde_json::Value::as_str) {
+                            if !t.is_empty() {
+                                texts.push(t.to_string());
+                            }
+                        }
+                    }
+                    "thinking" => {
+                        if let Some(t) = block
+                            .get("thinking")
+                            .or_else(|| block.get("text"))
+                            .and_then(serde_json::Value::as_str)
+                        {
+                            if !t.is_empty() {
+                                thinkings.push(t.to_string());
+                            }
+                        }
+                    }
+                    "toolCall" | "tool_use" if tool_name.is_none() => {
+                        tool_name = json_non_empty_str(block, &["name", "toolName", "tool_name"]);
+                    }
+                    _ => {}
+                }
+            }
+            let text = texts.join("\n");
+            let thinking = if thinkings.is_empty() {
+                None
+            } else {
+                Some(thinkings.join("\n"))
+            };
+            (text, thinking, tool_name)
+        }
+        _ => (String::new(), None, None),
+    }
+}
+
+pub fn parse_subagent_transcript_jsonl(raw: &str, task_id: &str) -> Vec<SubagentTranscriptEntry> {
+    let mut entries = Vec::new();
+    for (idx, line) in raw.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+            continue;
+        };
+
+        if let Ok(direct) = serde_json::from_value::<SubagentTranscriptEntry>(val.clone()) {
+            if !direct.text.trim().is_empty()
+                || direct
+                    .thinking
+                    .as_deref()
+                    .is_some_and(|t| !t.trim().is_empty())
+                || direct.tool_name.is_some()
+            {
+                entries.push(direct);
+            }
+            continue;
+        }
+
+        let event_type = val
+            .get("type")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+        if matches!(event_type, "message_end" | "message") {
+            let Some(msg) = val.get("message") else {
+                continue;
+            };
+            let Some(role) = json_non_empty_str(msg, &["role"]) else {
+                continue;
+            };
+            let (text, thinking, block_tool) = msg
+                .get("content")
+                .map(extract_content_parts)
+                .unwrap_or_else(|| (String::new(), None, None));
+            let tool_name = json_non_empty_str(msg, &["toolName", "tool_name"]).or(block_tool);
+            if text.trim().is_empty()
+                && thinking.as_deref().is_none_or(|t| t.trim().is_empty())
+                && tool_name.is_none()
+            {
+                continue;
+            }
+            let id = json_non_empty_str(&val, &["id"])
+                .or_else(|| json_non_empty_str(msg, &["id"]))
+                .unwrap_or_else(|| format!("{task_id}-entry-{idx}"));
+            let timestamp_ms = json_u64_field(msg, &["timestampMs", "timestamp_ms", "timestamp"])
+                .or_else(|| json_u64_field(&val, &["timestampMs", "timestamp_ms", "timestamp"]));
+            entries.push(SubagentTranscriptEntry {
+                id,
+                role,
+                text,
+                thinking,
+                tool_name,
+                timestamp_ms,
+            });
+        }
+    }
+    entries
+}
+
+pub fn read_subagent_transcript(
+    project_dir: &Path,
+    task_id: &str,
+) -> Result<SubagentTranscriptView, String> {
+    let dir = validate_project_dir(project_dir)?;
+    let parsed_id = TaskId::parse(task_id.trim()).map_err(|e| e.to_string())?;
+    let tid = parsed_id.as_str();
+
+    let mut delegation_result = delegation::try_load_result(&dir, tid).ok().flatten();
+    let mut prompt = String::new();
+    let mut summary = String::new();
+    let mut reason = String::new();
+    let mut worked_duration_secs: Option<f64> = None;
+    let mut entries: Vec<SubagentTranscriptEntry> = Vec::new();
+    let mut found_any = delegation_result.is_some();
+
+    let verity_dir = dir.join(".verity");
+    let result_candidates = [
+        verity_dir.join("delegations").join(tid).join("result.json"),
+        verity_dir.join("subagents").join(tid).join("result.json"),
+        verity_dir.join("delegations").join(format!("{tid}.json")),
+        verity_dir.join("subagents").join(format!("{tid}.json")),
+    ];
+
+    if delegation_result.is_none() {
+        for candidate in &result_candidates {
+            let Ok(raw) = fs::read_to_string(candidate) else {
+                continue;
+            };
+            found_any = true;
+            if let Ok(parsed) = DelegationResult::from_json(&raw) {
+                delegation_result = Some(parsed);
+                break;
+            }
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+                if let Some(p) = json_non_empty_str(&val, &["prompt", "goal"]) {
+                    prompt = p;
+                }
+                if let Some(s) = json_non_empty_str(&val, &["summary"]) {
+                    summary = s;
+                }
+                if let Some(r) = json_non_empty_str(&val, &["reason"]) {
+                    reason = r;
+                }
+                if let Some(secs) = val
+                    .get("workedDurationSecs")
+                    .or_else(|| val.get("worked_duration_secs"))
+                    .and_then(serde_json::Value::as_f64)
+                {
+                    worked_duration_secs = Some(secs);
+                } else if let Some(ms) = json_u64_field(&val, &["elapsedMs", "elapsed_ms"]) {
+                    worked_duration_secs = Some(ms as f64 / 1000.0);
+                }
+                if let Some(raw_entries) = val.get("entries") {
+                    if let Ok(parsed_entries) =
+                        serde_json::from_value::<Vec<SubagentTranscriptEntry>>(raw_entries.clone())
+                    {
+                        entries = parsed_entries;
+                    }
+                }
+                break;
+            }
+        }
+    }
+
+    let mut request_candidates: Vec<PathBuf> = Vec::new();
+    let mut transcript_candidates: Vec<PathBuf> = Vec::new();
+
+    if let Some(result) = &delegation_result {
+        if summary.is_empty() {
+            summary = result.summary.clone();
+        }
+        if reason.is_empty() {
+            reason = result.reason.clone();
+        }
+        if worked_duration_secs.is_none() {
+            worked_duration_secs = Some(result.elapsed_ms as f64 / 1000.0);
+        }
+        for evidence in &result.evidence {
+            let path = PathBuf::from(evidence);
+            if path.file_name().and_then(|n| n.to_str()) == Some("request.json") {
+                request_candidates.push(path);
+            } else if path.extension().and_then(|ext| ext.to_str()) == Some("jsonl") {
+                transcript_candidates.push(path);
+            }
+        }
+    }
+
+    request_candidates.extend([
+        verity_dir
+            .join("delegations")
+            .join(tid)
+            .join("request.json"),
+        verity_dir.join("subagents").join(tid).join("request.json"),
+    ]);
+
+    if prompt.is_empty() {
+        for candidate in &request_candidates {
+            let Ok(raw) = fs::read_to_string(candidate) else {
+                continue;
+            };
+            found_any = true;
+            if let Ok(req) = serde_json::from_str::<serde_json::Value>(&raw) {
+                if let Some(p) = json_non_empty_str(&req, &["goal", "prompt"]) {
+                    prompt = p;
+                    break;
+                }
+            }
+        }
+    }
+
+    let runtime_transcript_json = verity_dir
+        .join("delegations")
+        .join(tid)
+        .join("transcript.json");
+    if entries.is_empty() {
+        if let Ok(raw) = fs::read_to_string(&runtime_transcript_json) {
+            if let Ok(doc) = serde_json::from_str::<serde_json::Value>(&raw) {
+                found_any = true;
+                if prompt.is_empty() {
+                    if let Some(p) = json_non_empty_str(&doc, &["prompt", "goal"]) {
+                        prompt = p;
+                    }
+                }
+                if worked_duration_secs.is_none() {
+                    worked_duration_secs = doc
+                        .get("worked_duration_secs")
+                        .or_else(|| doc.get("workedDurationSecs"))
+                        .and_then(|v| v.as_f64());
+                }
+                if let Some(arr) = doc.get("entries").and_then(|v| v.as_array()) {
+                    for (idx, item) in arr.iter().enumerate() {
+                        let kind = item
+                            .get("kind")
+                            .or_else(|| item.get("role"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("assistant");
+                        let text = item
+                            .get("text")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        let tool_name = item
+                            .get("tool")
+                            .or_else(|| item.get("toolName"))
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.to_string());
+                        let (role, thinking) = match kind {
+                            "thinking" => ("assistant".to_string(), Some(text.clone())),
+                            "tool_call" | "tool_result" | "tool" => ("tool".to_string(), None),
+                            "prompt" => ("prompt".to_string(), None),
+                            "system" => ("system".to_string(), None),
+                            _ => ("assistant".to_string(), None),
+                        };
+                        let body = if kind == "thinking" {
+                            String::new()
+                        } else {
+                            text
+                        };
+                        if !body.is_empty() || thinking.is_some() || tool_name.is_some() {
+                            entries.push(SubagentTranscriptEntry {
+                                id: format!("{tid}-json-{idx}"),
+                                role,
+                                text: body,
+                                thinking,
+                                tool_name,
+                                timestamp_ms: item.get("timestampMs").and_then(|v| v.as_u64()),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    transcript_candidates.extend([
+        verity_dir
+            .join("delegations")
+            .join(tid)
+            .join("worker.jsonl"),
+        verity_dir
+            .join("delegations")
+            .join(tid)
+            .join("transcript.jsonl"),
+        verity_dir.join("subagents").join(tid).join("worker.jsonl"),
+        verity_dir
+            .join("subagents")
+            .join(tid)
+            .join("transcript.jsonl"),
+        verity_dir.join("transcripts").join(format!("{tid}.jsonl")),
+        verity_dir.join("subagents").join(format!("{tid}.jsonl")),
+    ]);
+
+    if entries.is_empty() {
+        for candidate in &transcript_candidates {
+            let Ok(raw) = fs::read_to_string(candidate) else {
+                continue;
+            };
+            found_any = true;
+            let parsed = parse_subagent_transcript_jsonl(&raw, tid);
+            if !parsed.is_empty() {
+                entries = parsed;
+                break;
+            }
+        }
+    }
+
+    if !found_any {
+        return Err(format!("subagent transcript not found for task '{tid}'"));
+    }
+
+    if summary.is_empty() && !reason.is_empty() {
+        summary = reason.clone();
+    }
+
+    if entries.is_empty() {
+        let fallback_text = if !summary.is_empty() {
+            summary.clone()
+        } else {
+            reason
+        };
+        if !fallback_text.is_empty() {
+            entries.push(SubagentTranscriptEntry {
+                id: format!("{tid}-summary"),
+                role: "assistant".to_string(),
+                text: fallback_text,
+                thinking: None,
+                tool_name: None,
+                timestamp_ms: None,
+            });
+        }
+    }
+
+    Ok(SubagentTranscriptView {
+        task_id: tid.to_string(),
+        prompt,
+        summary,
+        worked_duration_secs,
+        entries,
+    })
+}
+
+#[tauri::command]
+pub async fn verity_read_subagent_transcript(
+    project_path: String,
+    task_id: String,
+) -> Result<SubagentTranscriptView, String> {
+    run_blocking(move || read_subagent_transcript(Path::new(project_path.trim()), &task_id)).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -613,6 +1010,63 @@ mod tests {
         assert!(token.load(Ordering::Acquire));
         assert!(active.closing.load(Ordering::Acquire));
         assert!(start.elapsed() < Duration::from_secs(2));
+
+        let _ = fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn reads_subagent_transcript_jsonl_and_synthesizes_summary_fallback() {
+        let repo = unique_temp_dir("bridge-subagent-transcript");
+        let task_dir = repo.join(".verity").join("delegations").join("task-alpha");
+        fs::create_dir_all(&task_dir).unwrap();
+        fs::write(
+            task_dir.join("request.json"),
+            r#"{"goal":"Audit parser edge cases"}"#,
+        )
+        .unwrap();
+        fs::write(
+            task_dir.join("result.json"),
+            r#"{"summary":"Found 2 edge cases","elapsedMs":4500}"#,
+        )
+        .unwrap();
+
+        // Without a transcript file, synthesizes a summary entry from result.json.
+        let fallback = read_subagent_transcript(&repo, "task-alpha").unwrap();
+        assert_eq!(fallback.task_id, "task-alpha");
+        assert_eq!(fallback.prompt, "Audit parser edge cases");
+        assert_eq!(fallback.summary, "Found 2 edge cases");
+        assert_eq!(fallback.worked_duration_secs, Some(4.5));
+        assert_eq!(fallback.entries.len(), 1);
+        assert_eq!(fallback.entries[0].role, "assistant");
+        assert_eq!(fallback.entries[0].text, "Found 2 edge cases");
+
+        // With a worker.jsonl transcript, parses structured entries.
+        fs::write(
+            task_dir.join("worker.jsonl"),
+            concat!(
+                r#"{"type":"message_end","id":"e1","message":{"role":"assistant","timestamp":1700000001000,"content":[{"type":"thinking","thinking":"Checking bounds"},{"type":"toolCall","name":"read"},{"type":"text","text":"Inspecting parser.rs"}]}}"#,
+                "\n",
+                r#"{"id":"e2","role":"toolResult","text":"ok","thinking":null,"toolName":"read","timestampMs":1700000002000}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+        let detailed = read_subagent_transcript(&repo, "task-alpha").unwrap();
+        assert_eq!(detailed.entries.len(), 2);
+        assert_eq!(detailed.entries[0].id, "e1");
+        assert_eq!(detailed.entries[0].role, "assistant");
+        assert_eq!(detailed.entries[0].text, "Inspecting parser.rs");
+        assert_eq!(
+            detailed.entries[0].thinking.as_deref(),
+            Some("Checking bounds")
+        );
+        assert_eq!(detailed.entries[0].tool_name.as_deref(), Some("read"));
+        assert_eq!(detailed.entries[0].timestamp_ms, Some(1700000001000));
+        assert_eq!(detailed.entries[1].role, "toolResult");
+        assert_eq!(detailed.entries[1].tool_name.as_deref(), Some("read"));
+
+        // Missing task returns an error.
+        assert!(read_subagent_transcript(&repo, "missing-task").is_err());
 
         let _ = fs::remove_dir_all(&repo);
     }

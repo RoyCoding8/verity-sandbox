@@ -1,4 +1,6 @@
 import {
+  DEFAULT_UI_SETTINGS,
+  isThinkingDisplayMode,
   isThinkingLevel,
   modelKey,
   type DialogKind,
@@ -21,8 +23,11 @@ import {
   type PublicProviderProfile,
   type SessionSettingsTab,
   type SlashOrSkillCommand,
+  type ThinkingDisplayMode,
   type ThinkingLevel,
+  type UiSettings,
 } from "../types/pi";
+import type { SubagentStatus } from "../types/verity";
 import { detectPreferredTheme, type ThemeMode } from "../theme/md3";
 import { isRecord } from "../types/delegation";
 
@@ -68,6 +73,37 @@ export interface ComposerRecallState {
   /** `null` when editing fresh draft; `0..history.length-1` when browsing recalled entries. */
   readonly index: number | null;
   readonly draftSnapshot: string;
+}
+
+
+export type WorkspaceTab =
+  | { readonly kind: "main"; readonly sessionId: string; readonly title: string }
+  | {
+      readonly kind: "subagent";
+      readonly taskId: string;
+      readonly parentSessionId: string;
+      readonly title: string;
+      readonly status: SubagentStatus;
+    };
+
+export function mainTabId(sessionId: string): string {
+  return `main:${sessionId}`;
+}
+
+export function subagentTabId(taskId: string): string {
+  return `subagent:${taskId}`;
+}
+
+export function workspaceTabId(tab: WorkspaceTab): string {
+  return tab.kind === "main" ? mainTabId(tab.sessionId) : subagentTabId(tab.taskId);
+}
+
+export function isThinkingExpanded(
+  mode: ThinkingDisplayMode,
+  overrides: Readonly<Record<string, boolean>>,
+  messageId: string
+): boolean {
+  return overrides[messageId] ?? (mode === "verbose");
 }
 
 export interface PiWorkspaceState {
@@ -116,6 +152,11 @@ export interface PiWorkspaceState {
   readonly settingsModalTab: SettingsModalTab;
   readonly canRedoRevert: boolean;
   readonly lastRevertedFiles: readonly string[];
+  readonly thinkingDisplayMode: ThinkingDisplayMode;
+  readonly autoBackgroundAfterSecs: number;
+  readonly thinkingExpandedOverrides: Readonly<Record<string, boolean>>;
+  readonly openTabs: readonly WorkspaceTab[];
+  readonly activeTabId: string;
 }
 
 const THEME_STORAGE_KEY = "verity.desktop.theme";
@@ -353,6 +394,11 @@ export function createInitialPiState(): PiWorkspaceState {
     settingsModalTab: "behavior",
     canRedoRevert: false,
     lastRevertedFiles: [],
+    thinkingDisplayMode: DEFAULT_UI_SETTINGS.thinkingDisplayMode,
+    autoBackgroundAfterSecs: DEFAULT_UI_SETTINGS.autoBackgroundAfterSecs,
+    thinkingExpandedOverrides: {},
+    openTabs: [],
+    activeTabId: "",
   };
 }
 
@@ -440,7 +486,18 @@ export type PiAction =
       readonly canRedo: boolean;
       readonly revertedFiles: readonly string[];
     }
-  | { readonly type: "revert_redone" };
+  | { readonly type: "revert_redone" }
+  | { readonly type: "set_ui_settings"; readonly settings: Partial<UiSettings> }
+  | { readonly type: "toggle_thinking_expanded"; readonly messageId: string }
+  | {
+      readonly type: "open_subagent_tab";
+      readonly taskId: string;
+      readonly parentSessionId: string;
+      readonly title: string;
+      readonly status: SubagentStatus;
+    }
+  | { readonly type: "select_tab"; readonly tabId: string }
+  | { readonly type: "close_tab"; readonly tabId: string };
 
 export function nowTimeLabel(): string {
   return new Date().toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
@@ -969,7 +1026,11 @@ export function applyPiEvent(state: PiWorkspaceState, event: PiUiEvent): PiWorks
       const nextName = event.name?.trim();
       const targetId = event.session_id ?? state.activeSessionId;
       if (!nextName || !targetId) return state;
-      return { ...state, sessions: state.sessions.map((s) => (s.id === targetId ? { ...s, name: nextName } : s)) };
+      return {
+        ...state,
+        sessions: state.sessions.map((s) => (s.id === targetId ? { ...s, name: nextName } : s)),
+        openTabs: renameMainTab(state.openTabs, targetId, nextName),
+      };
     }
 
     case "thinking_level_changed":
@@ -1021,6 +1082,41 @@ export function applyPiEvent(state: PiWorkspaceState, event: PiUiEvent): PiWorks
       return _exhaustive;
     }
   }
+}
+
+
+function upsertMainTab(
+  openTabs: readonly WorkspaceTab[],
+  sessionId: string,
+  title?: string
+): readonly WorkspaceTab[] {
+  if (!sessionId) return openTabs;
+  const resolvedTitle = (title ?? "").trim() || "Main chat";
+  const existingIdx = openTabs.findIndex(
+    (tab) => tab.kind === "main" && tab.sessionId === sessionId
+  );
+  if (existingIdx >= 0) {
+    const existing = openTabs[existingIdx];
+    if (existing.title === resolvedTitle) return openTabs;
+    return openTabs.map((tab, idx) =>
+      idx === existingIdx ? { kind: "main", sessionId, title: resolvedTitle } : tab
+    );
+  }
+  return [{ kind: "main", sessionId, title: resolvedTitle }, ...openTabs];
+}
+
+function renameMainTab(
+  openTabs: readonly WorkspaceTab[],
+  sessionId: string,
+  title?: string
+): readonly WorkspaceTab[] {
+  const resolvedTitle = (title ?? "").trim();
+  if (!sessionId || !resolvedTitle) return openTabs;
+  return openTabs.map((tab) =>
+    tab.kind === "main" && tab.sessionId === sessionId
+      ? { ...tab, title: resolvedTitle }
+      : tab
+  );
 }
 
 function resetWorkspaceEffects() {
@@ -1087,6 +1183,14 @@ export function piReducer(state: PiWorkspaceState, action: PiAction): PiWorkspac
     case "bootstrap_loaded": {
       const listenerAlreadyFailed = state.connectionState === "disconnected" && state.error !== null;
       const changed = state.activeSessionId !== action.data.activeSessionId || state.activeProjectId !== action.data.activeProjectId;
+      const activeSessionName =
+        action.data.sessions.find((s) => s.id === action.data.activeSessionId)?.name ?? "Main chat";
+      const baseTabs = state.activeProjectId !== action.data.activeProjectId ? [] : state.openTabs;
+      const nextOpenTabs = upsertMainTab(baseTabs, action.data.activeSessionId, activeSessionName);
+      const nextActiveTabId =
+        changed || !state.activeTabId
+          ? (action.data.activeSessionId ? mainTabId(action.data.activeSessionId) : "")
+          : state.activeTabId;
       return {
         ...state,
         ...(changed ? resetWorkspaceEffects() : {}),
@@ -1112,6 +1216,9 @@ export function piReducer(state: PiWorkspaceState, action: PiAction): PiWorkspac
         providers: action.data.providers,
         canRedoRevert: false,
         lastRevertedFiles: [],
+        ...(changed ? { thinkingExpandedOverrides: {} } : {}),
+        openTabs: nextOpenTabs,
+        activeTabId: nextActiveTabId,
       };
     }
 
@@ -1171,11 +1278,18 @@ export function piReducer(state: PiWorkspaceState, action: PiAction): PiWorkspac
         pendingQueueCount: 0,
         canRedoRevert: false,
         lastRevertedFiles: [],
+        thinkingExpandedOverrides: {},
+        openTabs: upsertMainTab(state.openTabs, session.id, session.name),
+        activeTabId: mainTabId(session.id),
       };
     }
 
     case "session_renamed":
-      return { ...state, sessions: state.sessions.map((s) => (s.id === action.session.id ? action.session : s)) };
+      return {
+        ...state,
+        sessions: state.sessions.map((s) => (s.id === action.session.id ? action.session : s)),
+        openTabs: renameMainTab(state.openTabs, action.session.id, action.session.name),
+      };
 
     case "set_draft":
       return { ...state, draft: action.draft, composerEdit: state.composerEdit + 1, recall: { ...state.recall, index: null } };
@@ -1375,6 +1489,109 @@ export function piReducer(state: PiWorkspaceState, action: PiAction): PiWorkspac
 
     case "revert_redone":
       return { ...state, canRedoRevert: false, lastRevertedFiles: [] };
+
+
+    case "set_ui_settings": {
+      const nextSecs =
+        action.settings.autoBackgroundAfterSecs !== undefined &&
+        Number.isFinite(action.settings.autoBackgroundAfterSecs)
+          ? Math.max(0, Math.floor(action.settings.autoBackgroundAfterSecs))
+          : state.autoBackgroundAfterSecs;
+      const nextMode =
+        action.settings.thinkingDisplayMode !== undefined &&
+        isThinkingDisplayMode(action.settings.thinkingDisplayMode)
+          ? action.settings.thinkingDisplayMode
+          : state.thinkingDisplayMode;
+      return {
+        ...state,
+        autoBackgroundAfterSecs: nextSecs,
+        thinkingDisplayMode: nextMode,
+      };
+    }
+
+    case "toggle_thinking_expanded": {
+      const current = isThinkingExpanded(
+        state.thinkingDisplayMode,
+        state.thinkingExpandedOverrides,
+        action.messageId
+      );
+      return {
+        ...state,
+        thinkingExpandedOverrides: {
+          ...state.thinkingExpandedOverrides,
+          [action.messageId]: !current,
+        },
+      };
+    }
+
+    case "open_subagent_tab": {
+      const parentTitle =
+        state.sessions.find((s) => s.id === action.parentSessionId)?.name ?? "Main chat";
+      const tabsWithParent = upsertMainTab(state.openTabs, action.parentSessionId, parentTitle);
+      const nextSubTab: WorkspaceTab = {
+        kind: "subagent",
+        taskId: action.taskId,
+        parentSessionId: action.parentSessionId,
+        title: action.title.trim() || action.taskId,
+        status: action.status,
+      };
+      const existingIdx = tabsWithParent.findIndex(
+        (tab) => tab.kind === "subagent" && tab.taskId === action.taskId
+      );
+      const nextTabs =
+        existingIdx >= 0
+          ? tabsWithParent.map((tab, idx) => (idx === existingIdx ? nextSubTab : tab))
+          : [...tabsWithParent, nextSubTab];
+      return {
+        ...state,
+        openTabs: nextTabs,
+        activeTabId: subagentTabId(action.taskId),
+      };
+    }
+
+    case "select_tab": {
+      const matched = state.openTabs.find((tab) => workspaceTabId(tab) === action.tabId);
+      if (!matched) return state;
+      return {
+        ...state,
+        activeTabId: action.tabId,
+      };
+    }
+
+    case "close_tab": {
+      const closingTab = state.openTabs.find((tab) => workspaceTabId(tab) === action.tabId);
+      if (!closingTab) return state;
+      if (closingTab.kind === "main") {
+        const remainingMainTabs = state.openTabs.filter(
+          (tab) => tab.kind === "main" && workspaceTabId(tab) !== action.tabId
+        );
+        if (remainingMainTabs.length === 0) return state;
+      }
+      const nextTabs = state.openTabs.filter((tab) => workspaceTabId(tab) !== action.tabId);
+      if (state.activeTabId !== action.tabId) {
+        return { ...state, openTabs: nextTabs };
+      }
+      let nextActiveTabId = "";
+      if (closingTab.kind === "subagent") {
+        const parentId = mainTabId(closingTab.parentSessionId);
+        if (nextTabs.some((tab) => workspaceTabId(tab) === parentId)) {
+          nextActiveTabId = parentId;
+        }
+      }
+      if (!nextActiveTabId) {
+        const fallbackMain = nextTabs.find((tab) => tab.kind === "main");
+        nextActiveTabId = fallbackMain
+          ? workspaceTabId(fallbackMain)
+          : nextTabs[0]
+            ? workspaceTabId(nextTabs[0])
+            : "";
+      }
+      return {
+        ...state,
+        openTabs: nextTabs,
+        activeTabId: nextActiveTabId,
+      };
+    }
 
     default: {
       const _exhaustive: never = action;

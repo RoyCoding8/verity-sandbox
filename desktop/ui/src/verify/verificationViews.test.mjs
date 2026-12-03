@@ -111,3 +111,96 @@ test("verification views display decisions made from persisted handoff and merge
   assert.match(log, /Merge completed/);
   assert.match(log, /Unparseable line from a prior run/);
 });
+
+test("InspectorPanel, SubagentTabView, and SessionSettingsModal render Deep-Code controls cleanly", async (t) => {
+  const server = await createVerifyServer(t);
+  const { InspectorPanel } = await server.ssrLoadModule("/src/components/InspectorPanel.tsx");
+  const { SubagentTabView } = await server.ssrLoadModule("/src/components/SubagentTabView.tsx");
+  const { SessionSettingsModal } = await server.ssrLoadModule("/src/components/SessionSettingsModal.tsx");
+
+  const doneTask = {
+    taskId: "sub-1",
+    goal: "Test subagent",
+    mode: "formal",
+    status: "completed",
+    verifier: "kani",
+    worktreePath: null,
+    writeScope: [],
+    budget: { toolCallsUsed: 2, toolCallsLimit: 10, wallClockSecsUsed: 4.4, wallClockSecsLimit: 60 },
+    handoff: cleanHandoff,
+  };
+
+  const inspectorHtml = render(InspectorPanel, {
+    activeTitle: "Test subagent",
+    projectName: "verity",
+    projectPath: "/workspace/verity",
+    stats: { contextTokens: 20480, contextWindow: 320000, contextUsagePercent: 6.4 },
+    isCompacting: false,
+    onCompactContext: noop,
+    onOpenInFileExplorer: noop,
+    subagents: [doneTask],
+    activeTab: { kind: "subagent", taskId: "sub-1", parentSessionId: "sess-1", title: "Test subagent", status: "completed" },
+    parentTitle: "Launch test subagent",
+    parentRunning: false,
+    onJumpToParent: noop,
+    onOpenSubagentTab: noop,
+    onOpenSpecReview: noop,
+    onOpenMergeQueue: noop,
+    mergeQueueCount: 0,
+    onToggleRunLog: noop,
+    runLogOpen: false,
+    verificationOpen: false,
+    onToggleVerification: noop,
+    pendingHandoffCount: 0,
+  });
+  assert.match(inspectorHtml, /Open in File Explorer/);
+  assert.match(inspectorHtml, /Initialize Git/);
+  assert.match(inspectorHtml, /6\.4% · 20k\/320k/);
+  assert.match(inspectorHtml, /Compact context/);
+  assert.match(inspectorHtml, /Launch test subagent/);
+  assert.match(inspectorHtml, /Previous agents \(1\)/);
+  assert.match(inspectorHtml, /aria-expanded="false"/);
+
+  const subagentHtml = render(SubagentTabView, {
+    taskId: "sub-1",
+    title: "Test subagent",
+    parentTitle: "Launch test subagent",
+    repoPath: null,
+    task: doneTask,
+    thinkingDisplayMode: "concise",
+    thinkingExpandedOverrides: {},
+    onToggleThinkingExpanded: noop,
+    onJumpToParent: noop,
+    onOpenSpecReview: noop,
+  });
+  assert.match(subagentHtml, /Subagent of/);
+  assert.match(subagentHtml, /Sent by another agent/);
+  assert.match(subagentHtml, /Worked for 4\.4s/);
+  assert.match(subagentHtml, /Open Spec Review/);
+
+  const settingsHtml = render(SessionSettingsModal, {
+    open: true,
+    initialTab: "behavior",
+    onClose: noop,
+    autoCompactionEnabled: true,
+    autoRetryEnabled: true,
+    steeringMode: "one-at-a-time",
+    followUpMode: "one-at-a-time",
+    autoBackgroundAfterSecs: 120,
+    thinkingDisplayMode: "concise",
+    onToggleAutoCompaction: noop,
+    onToggleAutoRetry: noop,
+    onChangeSteeringMode: noop,
+    onChangeFollowUpMode: noop,
+    onCycleModel: noop,
+    onCycleThinkingLevel: noop,
+    stats: null,
+    onRefreshStats: noop,
+    commands: [],
+    onInsertCommand: noop,
+  });
+  assert.match(settingsHtml, /Auto-background after \(seconds\)/);
+  assert.match(settingsHtml, /Thinking display mode/);
+  assert.match(settingsHtml, /Concise/);
+  assert.match(settingsHtml, /Verbose/);
+});
