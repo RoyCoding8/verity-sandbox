@@ -248,3 +248,204 @@ test("result listing executes the staged runtime CLI without inventing checked o
   assert.deepEqual(result.listing.details.results, []);
   assert.deepEqual(JSON.parse(result.listing.content[0].text), []);
 });
+
+test("autoBackgroundAfterSecs settings, one-way background handoff, and idempotent batched wakes", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "verity-pi-bg-test-"));
+  const probe = join(dir, "probe-bg.ts");
+  const resultPath = join(dir, "bg-results.json");
+  try {
+    await writeFile(probe, `
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import verityExtension, { readAutoBackgroundAfterSecs } from ${JSON.stringify(extension.replaceAll("\\", "/"))};
+
+export default function probe(pi) {
+  pi.on("session_start", async () => {
+    const out = { settings: [], handoff: [] };
+    // 1. Table-driven ui-settings.json checks (default 120, 0 disables, custom value)
+    const settingCases = [
+      { name: "missing", content: null, expected: 120 },
+      { name: "disabled_zero", content: JSON.stringify({ autoBackgroundAfterSecs: 0 }), expected: 0 },
+      { name: "custom_value", content: JSON.stringify({ autoBackgroundAfterSecs: 0.05 }), expected: 0.05 },
+      { name: "invalid_json", content: "{bad", expected: 120 },
+    ];
+    for (const sc of settingCases) {
+      const repo = join(${JSON.stringify(dir.replaceAll("\\", "/"))}, "repo-" + sc.name);
+      mkdirSync(join(repo, ".verity"), { recursive: true });
+      if (sc.content !== null) writeFileSync(join(repo, ".verity", "ui-settings.json"), sc.content);
+      out.settings.push({ name: sc.name, actual: await readAutoBackgroundAfterSecs(repo), expected: sc.expected });
+    }
+
+    // 2. Table-driven handoff + abort-detach + idempotent batched wake checks
+    const makeHarness = ({ sendThrows = false, idle = true } = {}) => {
+      const tools = new Map();
+      const pending = new Map();
+      const cancelCalls = [];
+      const wakes = [];
+      const mockPi = {
+        ...pi,
+        on() {},
+        registerProvider() {},
+        registerTool(tool) { tools.set(tool.name, tool); },
+        getThinkingLevel() { return "off"; },
+        exec(_bin, args) {
+          if (args[0] === "cancel") {
+            cancelCalls.push(args[2]);
+            return Promise.resolve({ code: 0, stdout: "", stderr: "", killed: false });
+          }
+          let resolveExec;
+          const p = new Promise((resolve) => { resolveExec = resolve; });
+          pending.set(pending.size, { args, resolve: resolveExec });
+          return p;
+        },
+        sendMessage(msg, opts) {
+          wakes.push({ msg, opts });
+          if (sendThrows) throw new Error("transient sendMessage error");
+        },
+      };
+      verityExtension(mockPi);
+      const makeCtx = (cwd) => ({
+        cwd,
+        model: { provider: "verity-fixture", id: "fixture-model" },
+        thinkingLevel: "off",
+        isIdle: () => idle,
+      });
+      return { delegate: tools.get("verity_delegate"), pending, cancelCalls, wakes, makeCtx };
+    };
+
+    const okResult = (taskId, summary) => ({
+      code: 0,
+      killed: false,
+      stderr: "",
+      stdout: JSON.stringify({
+        schema_version: 1, task_id: taskId, mode: "audit", lifecycle: "completed",
+        checking: "not_checked", reason: "ok", summary,
+      }),
+    });
+
+    // Case A: timer-triggered one-way handoff detaches parent abort and wakes once on completion
+    {
+      const repo = join(${JSON.stringify(dir.replaceAll("\\", "/"))}, "repo-custom_value");
+      const h = makeHarness({ idle: true });
+      const ac = new AbortController();
+      const receipt = await h.delegate.execute("c1", {
+        task_id: "bg-timer", goal: "audit", timeout_secs: 60, max_tool_calls: 2, mode: { kind: "audit" },
+      }, ac.signal, undefined, h.makeCtx(repo));
+      ac.abort();
+      await new Promise((r) => setTimeout(r, 20));
+      h.pending.get(0).resolve(okResult("bg-timer", "timer done"));
+      await new Promise((r) => setTimeout(r, 30));
+      out.handoff.push({
+        name: "timer_handoff_detaches_abort",
+        receipt: JSON.parse(receipt.content[0].text),
+        cancelCalls: h.cancelCalls,
+        wakes: h.wakes,
+      });
+    }
+
+    // Case B: explicit background=true batches two FIFO completions into one idempotent wake (even when sendMessage throws)
+    {
+      const repo = join(${JSON.stringify(dir.replaceAll("\\", "/"))}, "repo-disabled_zero");
+      const h = makeHarness({ sendThrows: true, idle: true });
+      const r1 = await h.delegate.execute("c2", {
+        task_id: "bg-1", goal: "audit 1", background: true, timeout_secs: 60, max_tool_calls: 2, mode: { kind: "audit" },
+      }, undefined, undefined, h.makeCtx(repo));
+      const r2 = await h.delegate.execute("c3", {
+        task_id: "bg-2", goal: "audit 2", background: true, timeout_secs: 60, max_tool_calls: 2, mode: { kind: "audit" },
+      }, undefined, undefined, h.makeCtx(repo));
+      h.pending.get(0).resolve(okResult("bg-1", "first finished"));
+      h.pending.get(1).resolve(okResult("bg-2", "second finished"));
+      await new Promise((r) => setTimeout(r, 30));
+      out.handoff.push({
+        name: "explicit_bg_fifo_batched_wake",
+        receipts: [JSON.parse(r1.content[0].text), JSON.parse(r2.content[0].text)],
+        wakes: h.wakes,
+      });
+    }
+
+    // Case C: autoBackgroundAfterSecs=0 stays foreground and returns final result directly
+    {
+      const repo = join(${JSON.stringify(dir.replaceAll("\\", "/"))}, "repo-disabled_zero");
+      const h = makeHarness();
+      const execPromise = h.delegate.execute("c4", {
+        task_id: "fg-zero", goal: "audit fg", timeout_secs: 60, max_tool_calls: 2, mode: { kind: "audit" },
+      }, undefined, undefined, h.makeCtx(repo));
+      await new Promise((r) => setTimeout(r, 80));
+      h.pending.get(0).resolve(okResult("fg-zero", "fg done"));
+      const fgResult = await execPromise;
+      out.handoff.push({
+        name: "zero_disables_auto_background",
+        result: JSON.parse(fgResult.content[0].text),
+        wakes: h.wakes,
+      });
+    }
+
+    writeFileSync(process.env.VERITY_TEST_TOOL_RESULT, JSON.stringify(out));
+  });
+}
+`);
+    const child = spawn(process.execPath, [piCli, "--mode", "rpc", "--offline", "--no-session",
+      "--no-extensions", "--no-skills", "--no-prompt-templates", "--no-themes",
+      "-e", probe], {
+      cwd: dir,
+      env: {
+        PATH: process.env.PATH,
+        SystemRoot: process.env.SystemRoot,
+        HOME: dir,
+        USERPROFILE: dir,
+        TEMP: dir,
+        TMP: dir,
+        PI_CODING_AGENT_DIR: join(dir, "agent"),
+        PI_OFFLINE: "1",
+        VERITY_TEST_TOOL_RESULT: resultPath,
+        VERITY_MCP_BIN: stagedCli,
+        VERITY_DISABLE_SUBAGENT_TOOLS: "0",
+      },
+    });
+    const closed = new Promise((resolve) => child.once("close", resolve));
+    const lines = createInterface({ input: child.stdout });
+    try {
+      await new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error("Timed out waiting for bg probe")), 15_000);
+        lines.on("line", (line) => {
+          try {
+            const resp = JSON.parse(line);
+            if (resp.id === "bg-check") { clearTimeout(timer); resolve(resp); }
+          } catch {}
+        });
+        child.once("error", reject);
+        child.stdin.write(JSON.stringify({ type: "get_available_models", id: "bg-check" }) + "\n");
+      });
+      const out = JSON.parse(await readFile(resultPath, "utf8"));
+      for (const row of out.settings) {
+        assert.equal(row.actual, row.expected, `ui-settings case ${row.name}`);
+      }
+      const [timerCase, batchCase, fgCase] = out.handoff;
+      assert.equal(timerCase.receipt.task_id, "bg-timer");
+      assert.equal(timerCase.receipt.status, "backgrounded");
+      assert.equal(typeof timerCase.receipt.elapsed_secs, "number");
+      assert.deepEqual(timerCase.cancelCalls, []);
+      assert.equal(timerCase.wakes.length, 1);
+      assert.equal(timerCase.wakes[0].msg.customType, "verity-subagent-complete");
+      assert.equal(timerCase.wakes[0].msg.display, true);
+      assert.deepEqual(timerCase.wakes[0].opts, { deliverAs: "followUp", triggerTurn: true });
+      assert.match(timerCase.wakes[0].msg.content, /bg-timer.*timer done/);
+
+      assert.equal(batchCase.receipts[0].status, "backgrounded");
+      assert.equal(batchCase.receipts[1].status, "backgrounded");
+      assert.equal(batchCase.wakes.length, 1);
+      const batchContent = batchCase.wakes[0].msg.content;
+      assert.ok(batchContent.indexOf("bg-1") < batchContent.indexOf("bg-2"), "FIFO order preserved");
+
+      assert.equal(fgCase.result.task_id, "fg-zero");
+      assert.equal(fgCase.result.lifecycle, "completed");
+      assert.deepEqual(fgCase.wakes, []);
+    } finally {
+      lines.close();
+      child.kill();
+      await closed;
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

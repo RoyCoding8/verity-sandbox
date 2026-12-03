@@ -835,6 +835,7 @@ fn selected_rpc_fixture(
         ],
         cwd: repo.path().to_path_buf(),
         timeout,
+        inactivity_timeout: std::time::Duration::from_secs(120),
         max_tool_calls: 1,
     };
     let execution = Execution {

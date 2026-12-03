@@ -1,4 +1,5 @@
 use crate::process::{cleanup_deadline, join_until, Deadline, ProcessTree};
+use std::cell::Cell;
 use std::fmt;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
@@ -49,6 +50,7 @@ pub struct PiRpcConfig {
     pub args: Vec<String>,
     pub cwd: PathBuf,
     pub timeout: Duration,
+    pub inactivity_timeout: Duration,
     pub max_tool_calls: usize,
 }
 
@@ -58,7 +60,8 @@ impl PiRpcConfig {
             program: resolve_pi_program("pi"),
             args: Vec::new(),
             cwd,
-            timeout: Duration::from_secs(300),
+            timeout: Duration::from_secs(1800),
+            inactivity_timeout: Duration::from_secs(120),
             max_tool_calls: 64,
         }
     }
@@ -69,6 +72,7 @@ pub enum PiRpcError {
     SpawnFailed(String),
     Io(String),
     Timeout,
+    InactivityTimeout,
     ToolCallBudgetExceeded { used: usize, limit: usize },
     Protocol(String),
 }
@@ -90,6 +94,7 @@ impl fmt::Display for PiRpcError {
             PiRpcError::SpawnFailed(m) => write!(f, "failed to spawn pi rpc: {}", m),
             PiRpcError::Io(m) => write!(f, "pi rpc io error: {}", m),
             PiRpcError::Timeout => write!(f, "pi rpc worker exceeded wall-clock timeout"),
+            PiRpcError::InactivityTimeout => write!(f, "pi rpc worker exceeded inactivity timeout"),
             PiRpcError::ToolCallBudgetExceeded { used, limit } => {
                 write!(f, "tool call budget exceeded ({}/{})", used, limit)
             }
@@ -107,24 +112,53 @@ pub struct PiPromptResult {
     pub settled: bool,
 }
 
-fn remaining_budget(deadline: &Deadline, cancelled: &AtomicBool) -> Result<Duration, PiRpcError> {
-    deadline.remaining(cancelled).map_err(|_| {
-        if cancelled.load(Ordering::Relaxed) {
-            PiRpcError::Protocol("cancelled".into())
-        } else {
-            PiRpcError::Timeout
-        }
-    })
+struct Watchdog {
+    hard: Deadline,
+    inactivity_limit: Duration,
+    last_activity: Cell<Instant>,
 }
 
-fn recv_with_deadline<T>(
+impl Watchdog {
+    fn new(started: Instant, hard_timeout: Duration, inactivity_limit: Duration) -> Self {
+        Self {
+            hard: Deadline::new(started, hard_timeout),
+            inactivity_limit,
+            last_activity: Cell::new(started),
+        }
+    }
+
+    fn touch(&self) {
+        self.last_activity.set(Instant::now());
+    }
+
+    fn remaining(&self, cancelled: &AtomicBool) -> Result<Duration, PiRpcError> {
+        if cancelled.load(Ordering::Relaxed) {
+            return Err(PiRpcError::Protocol("cancelled".into()));
+        }
+        let hard_remaining = self
+            .hard
+            .remaining(cancelled)
+            .map_err(|_| PiRpcError::Timeout)?;
+        if self.inactivity_limit.is_zero() {
+            return Ok(hard_remaining);
+        }
+        let inactivity_remaining = self
+            .inactivity_limit
+            .checked_sub(self.last_activity.get().elapsed())
+            .filter(|remaining| !remaining.is_zero())
+            .ok_or(PiRpcError::InactivityTimeout)?;
+        Ok(hard_remaining.min(inactivity_remaining))
+    }
+}
+
+fn recv_with_watchdog<T>(
     receiver: &mpsc::Receiver<T>,
-    deadline: &Deadline,
+    watchdog: &Watchdog,
     cancelled: &AtomicBool,
     disconnected: PiRpcError,
 ) -> Result<T, PiRpcError> {
     loop {
-        let remaining = remaining_budget(deadline, cancelled)?;
+        let remaining = watchdog.remaining(cancelled)?;
         match receiver.recv_timeout(remaining.min(Duration::from_millis(100))) {
             Ok(value) => return Ok(value),
             Err(RecvTimeoutError::Timeout) => continue,
@@ -141,8 +175,8 @@ pub fn run_selected_pi_prompt(
     cancelled: &AtomicBool,
     evidence: &std::path::Path,
 ) -> Result<PiPromptResult, PiRpcError> {
-    let deadline = Deadline::new(Instant::now(), cfg.timeout);
-    remaining_budget(&deadline, cancelled)?;
+    let watchdog = Watchdog::new(Instant::now(), cfg.timeout, cfg.inactivity_timeout);
+    watchdog.remaining(cancelled)?;
     let mut cmd = Command::new(resolve_pi_program(&cfg.program));
     cmd.args(&cfg.args).current_dir(&cfg.cwd);
     crate::process::clean_environment(&mut cmd);
@@ -215,13 +249,14 @@ pub fn run_selected_pi_prompt(
         let mut bytes = 0usize;
         let mut receive = || -> Result<JsonValue, PiRpcError> {
             loop {
-                let line = recv_with_deadline(
+                let line = recv_with_watchdog(
                     &receiver,
-                    &deadline,
+                    &watchdog,
                     cancelled,
                     PiRpcError::Protocol("worker closed stdout before settling".into()),
                 )?
                 .map_err(PiRpcError::Io)?;
+                watchdog.touch();
                 if line.trim().is_empty() {
                     continue;
                 }
@@ -245,9 +280,9 @@ pub fn run_selected_pi_prompt(
             requests
                 .send(payload)
                 .map_err(|e| PiRpcError::Io(e.to_string()))?;
-            recv_with_deadline(
+            recv_with_watchdog(
                 &completions,
-                &deadline,
+                &watchdog,
                 cancelled,
                 PiRpcError::Io("RPC stdin writer stopped".into()),
             )?
@@ -361,6 +396,7 @@ printf '%s\n' '{{"type":"response","id":"verity-state","success":true,"data":{{"
             args: vec!["-c".into(), script.into()],
             cwd,
             timeout: Duration::from_secs(2),
+            inactivity_timeout: Duration::from_secs(120),
             max_tool_calls: 2,
         }
     }
@@ -474,6 +510,98 @@ printf '%s\n' '{"type":"agent_end","messages":[{"role":"assistant","content":[{"
         )
         .unwrap();
         assert_eq!(result.final_text, "final answer");
+    }
+
+    #[test]
+    fn inactivity_watchdog_table() {
+        struct Case {
+            name: &'static str,
+            timeout_ms: u64,
+            inactivity_ms: u64,
+            body: &'static str,
+            expected: Result<&'static str, PiRpcError>,
+        }
+        let cases = [
+            Case {
+                name: "active streaming survives past inactivity timeout",
+                timeout_ms: 2_500,
+                inactivity_ms: 150,
+                body: r#"read -r prompt
+for chunk in a b c d e; do
+  sleep 0.06
+  printf '{"type":"message_update","delta":"%s"}
+' "$chunk"
+done
+printf '%s
+' '{"type":"agent_settled","aborted":false}'"#,
+                expected: Ok("abcde"),
+            },
+            Case {
+                name: "silent worker hits inactivity timeout before hard cap",
+                timeout_ms: 2_500,
+                inactivity_ms: 150,
+                body: "read -r prompt
+sleep 2",
+                expected: Err(PiRpcError::InactivityTimeout),
+            },
+            Case {
+                name: "active worker still respects outer hard-cap timeout",
+                timeout_ms: 250,
+                inactivity_ms: 200,
+                body: r#"read -r prompt
+for i in 1 2 3 4 5 6 7 8 9 10; do
+  sleep 0.06
+  printf '{"type":"message_update","delta":"x"}
+'
+done"#,
+                expected: Err(PiRpcError::Timeout),
+            },
+        ];
+        for (idx, case) in cases.iter().enumerate() {
+            let dir = std::env::temp_dir().join(format!(
+                "verity-pirpc-wd-{}-{idx}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let script = selected_script(case.body);
+            let mut cfg = shell_config(std::env::current_dir().unwrap(), &script);
+            cfg.timeout = Duration::from_millis(case.timeout_ms);
+            cfg.inactivity_timeout = Duration::from_millis(case.inactivity_ms);
+            let started = Instant::now();
+            let cancelled = AtomicBool::new(false);
+            let result = run_selected_pi_prompt(
+                &cfg,
+                &test_execution(),
+                &[],
+                "watchdog test",
+                &cancelled,
+                &dir.join("worker"),
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+            match &case.expected {
+                Ok(expected_text) => {
+                    let out = result.unwrap_or_else(|e| panic!("{}: unexpected err {e}", case.name));
+                    assert_eq!(out.final_text, *expected_text, "{}", case.name);
+                    assert!(
+                        started.elapsed() >= Duration::from_millis(case.inactivity_ms),
+                        "{}: expected streaming duration >= inactivity_timeout",
+                        case.name
+                    );
+                }
+                Err(expected_err) => {
+                    assert_eq!(result, Err(expected_err.clone()), "{}", case.name);
+                    if *expected_err == PiRpcError::InactivityTimeout {
+                        assert!(
+                            started.elapsed() < Duration::from_millis(1_500),
+                            "{}: inactivity timeout waited too long: {:?}",
+                            case.name,
+                            started.elapsed()
+                        );
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -595,6 +723,7 @@ require("node:readline").createInterface({input:process.stdin}).on("line", (line
             ],
             cwd: dir.clone(),
             timeout: Duration::from_secs(4),
+            inactivity_timeout: Duration::from_secs(120),
             max_tool_calls: 2,
         };
         let evidence = dir.join("worker");
