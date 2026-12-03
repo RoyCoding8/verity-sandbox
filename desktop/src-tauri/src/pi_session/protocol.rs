@@ -376,6 +376,7 @@ pub enum PiUiEvent {
         raw_json: String,
     },
     TurnEnd {
+        summary: Option<String>,
         raw_json: String,
     },
     AgentStart {
@@ -383,6 +384,10 @@ pub enum PiUiEvent {
     },
     QueueUpdate {
         pending_count: Option<u64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        steering: Option<Vec<String>>,
+        #[serde(rename = "followUp", skip_serializing_if = "Option::is_none")]
+        follow_up: Option<Vec<String>>,
         raw_json: String,
     },
     AutoRetryStart {
@@ -431,10 +436,21 @@ pub fn parse_pi_ui_event(val: &JsonValue, raw_json: &str) -> Option<PiUiEvent> {
     let raw_json = raw_json.to_string();
 
     match event_type {
-        "agent_settled" | "agent_end" => Some(PiUiEvent::AgentSettled {
+        "agent_settled" => Some(PiUiEvent::AgentSettled {
             summary: opt_str(val, &["summary"]),
             raw_json,
         }),
+        "agent_end" => {
+            let will_retry = val
+                .get("willRetry")
+                .or_else(|| val.get("will_retry"))
+                .and_then(JsonValue::as_bool);
+            let summary = opt_str(val, &["summary"]);
+            match will_retry {
+                None => Some(PiUiEvent::AgentSettled { summary, raw_json }),
+                Some(_) => Some(PiUiEvent::TurnEnd { summary, raw_json }),
+            }
+        }
         "message_start" => Some(PiUiEvent::MessageStart {
             message_id: opt_str_or_nested(val, "message", &["messageId", "message_id", "id"]),
             role: opt_str_or_nested(val, "message", &["role"]),
@@ -578,12 +594,29 @@ pub fn parse_pi_ui_event(val: &JsonValue, raw_json: &str) -> Option<PiUiEvent> {
             raw_json,
         }),
         "turn_start" => Some(PiUiEvent::TurnStart { raw_json }),
-        "turn_end" => Some(PiUiEvent::TurnEnd { raw_json }),
-        "agent_start" => Some(PiUiEvent::AgentStart { raw_json }),
-        "queue_update" => Some(PiUiEvent::QueueUpdate {
-            pending_count: opt_u64(val, &["pendingCount", "pending_count", "count"]),
+        "turn_end" => Some(PiUiEvent::TurnEnd {
+            summary: opt_str(val, &["summary"]),
             raw_json,
         }),
+        "agent_start" => Some(PiUiEvent::AgentStart { raw_json }),
+        "queue_update" => {
+            let steering = opt_string_array(val, &["steering"]);
+            let follow_up = opt_string_array(val, &["followUp", "follow_up"]);
+            let pending_count =
+                opt_u64(val, &["pendingCount", "pending_count", "count"]).or_else(|| {
+                    (steering.is_some() || follow_up.is_some()).then(|| {
+                        let s_len = steering.as_ref().map_or(0, Vec::len);
+                        let f_len = follow_up.as_ref().map_or(0, Vec::len);
+                        (s_len + f_len) as u64
+                    })
+                });
+            Some(PiUiEvent::QueueUpdate {
+                pending_count,
+                steering,
+                follow_up,
+                raw_json,
+            })
+        }
         "auto_retry_start" => Some(PiUiEvent::AutoRetryStart {
             attempt: opt_u64(val, &["attempt"]),
             max_attempts: opt_u64(val, &["maxAttempts", "max_attempts"]),
@@ -915,6 +948,15 @@ fn opt_u64(val: &JsonValue, keys: &[&str]) -> Option<u64> {
         Some(JsonValue::Number(n)) if *n >= 0.0 && n.is_finite() => Some(*n as u64),
         _ => None,
     })
+}
+
+fn opt_string_array(val: &JsonValue, keys: &[&str]) -> Option<Vec<String>> {
+    let arr = keys.iter().find_map(|k| val.get(k)?.as_array())?;
+    Some(
+        arr.iter()
+            .filter_map(|item| item.as_str().map(ToString::to_string))
+            .collect(),
+    )
 }
 
 pub(super) fn parse_rpc_response(val: &JsonValue) -> Option<PiRpcResponse> {

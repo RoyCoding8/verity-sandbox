@@ -487,6 +487,21 @@ impl PiSessionSupervisor {
                                         }
                                     }
                                 }
+                                PiUiEvent::AgentStart { .. } | PiUiEvent::TurnStart { .. } => {
+                                    if *r_shutdown.lock().expect("shutdown lock poisoned")
+                                        == ShutdownState::Running
+                                    {
+                                        let mut act =
+                                            r_activity.lock().expect("activity lock poisoned");
+                                        if act.is_idle() {
+                                            if let Ok(tr) =
+                                                transition_session(*act, SessionCommand::SendPrompt)
+                                            {
+                                                *act = tr.activity;
+                                            }
+                                        }
+                                    }
+                                }
                                 PiUiEvent::AgentSettled { .. } => {
                                     let mut tasks =
                                         r_delegations.lock().expect("delegation lock poisoned");
@@ -2456,15 +2471,55 @@ done
             }
         );
 
-        // agent_end maps to AgentSettled.
-        let agent_end_raw = r#"{"type":"agent_end","messages":[]}"#;
-        assert_eq!(
-            parse_pi_ui_event(&parse_json(agent_end_raw).unwrap(), agent_end_raw).unwrap(),
-            PiUiEvent::AgentSettled {
-                summary: None,
-                raw_json: agent_end_raw.to_string(),
-            }
-        );
+        // agent_end settles only when willRetry/will_retry is absent; otherwise emits TurnEnd.
+        for (raw, expected) in [
+            (
+                r#"{"type":"agent_end","messages":[]}"#,
+                PiUiEvent::AgentSettled {
+                    summary: None,
+                    raw_json: r#"{"type":"agent_end","messages":[]}"#.to_string(),
+                },
+            ),
+            (
+                r#"{"type":"agent_end","willRetry":true,"summary":"retrying"}"#,
+                PiUiEvent::TurnEnd {
+                    summary: Some("retrying".to_string()),
+                    raw_json: r#"{"type":"agent_end","willRetry":true,"summary":"retrying"}"#
+                        .to_string(),
+                },
+            ),
+            (
+                r#"{"type":"agent_end","will_retry":false}"#,
+                PiUiEvent::TurnEnd {
+                    summary: None,
+                    raw_json: r#"{"type":"agent_end","will_retry":false}"#.to_string(),
+                },
+            ),
+            (
+                r#"{"type":"agent_settled","willRetry":true,"summary":"done"}"#,
+                PiUiEvent::AgentSettled {
+                    summary: Some("done".to_string()),
+                    raw_json: r#"{"type":"agent_settled","willRetry":true,"summary":"done"}"#
+                        .to_string(),
+                },
+            ),
+            (
+                r#"{"type":"queue_update","steering":["fix lint"],"followUp":["run tests","ship"]}"#,
+                PiUiEvent::QueueUpdate {
+                    pending_count: Some(3),
+                    steering: Some(vec!["fix lint".to_string()]),
+                    follow_up: Some(vec!["run tests".to_string(), "ship".to_string()]),
+                    raw_json: r#"{"type":"queue_update","steering":["fix lint"],"followUp":["run tests","ship"]}"#
+                        .to_string(),
+                },
+            ),
+        ] {
+            assert_eq!(
+                parse_pi_ui_event(&parse_json(raw).unwrap(), raw).unwrap(),
+                expected,
+                "mismatch for {raw}"
+            );
+        }
 
         // BOM-prefixed line and serde_json conversion fallback.
         let bom_val = parse_jsonl_line("\u{feff}{\"type\":\"message_update\",\"delta\":\"ok\"}")
@@ -2807,6 +2862,77 @@ sleep 0.2
                 .is_some(),
             "dialog must remain tracked when stdin write fails"
         );
+        sup.shutdown();
+    }
+
+    #[test]
+    fn agent_start_syncs_idle_to_streaming_and_will_retry_keeps_streaming_for_steer() {
+        let script = concat!(
+            r#"printf '{"type":"agent_start"}\n'"#,
+            "\n",
+            r#"printf '{"type":"agent_end","willRetry":true,"summary":"retry"}\n'"#,
+            "\n",
+            r#"while IFS= read -r line; do"#,
+            "\n",
+            r#"  id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')"#,
+            "\n",
+            r#"  case "$line" in"#,
+            "\n",
+            r#"    *'"type":"steer"'*)"#,
+            "\n",
+            r#"      printf '{"type":"response","id":"%s","command":"steer","success":true}\n' "$id""#,
+            "\n",
+            r#"      printf '{"type":"agent_settled","summary":"done"}\n'"#,
+            "\n",
+            r#"      ;;"#,
+            "\n",
+            r#"  esac"#,
+            "\n",
+            r#"done"#,
+            "\n",
+        );
+        let (tx, rx) = mpsc::channel();
+        let sup = PiSessionSupervisor::spawn(
+            mock_sh_config(script),
+            Arc::new(move |ev| {
+                let _ = tx.send(ev);
+            }),
+            Arc::new(|| {}),
+        )
+        .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut saw_turn_end = false;
+        while Instant::now() < deadline {
+            if let Ok(PiUiEvent::TurnEnd { .. }) = rx.recv_timeout(Duration::from_millis(50)) {
+                saw_turn_end = true;
+                break;
+            }
+        }
+        assert!(
+            saw_turn_end,
+            "expected agent_end with willRetry to emit TurnEnd"
+        );
+        assert!(
+            sup.activity().is_streaming(),
+            "activity must stay Streaming"
+        );
+
+        sup.rpc(PiRpcCommand::Steer {
+            message: "adjust course".into(),
+            images: vec![],
+        })
+        .expect("steer must succeed after agent_start sync");
+
+        let mut saw_settled = false;
+        while Instant::now() < deadline {
+            if let Ok(PiUiEvent::AgentSettled { .. }) = rx.recv_timeout(Duration::from_millis(50)) {
+                saw_settled = true;
+                break;
+            }
+        }
+        assert!(saw_settled, "expected agent_settled");
+        assert_eq!(sup.activity(), SessionActivity::Idle);
         sup.shutdown();
     }
 }

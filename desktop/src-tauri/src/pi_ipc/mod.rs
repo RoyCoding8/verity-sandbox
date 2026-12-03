@@ -2485,7 +2485,7 @@ impl PiAppState {
         session_id: String,
     ) -> Result<(), String> {
         validate_pending_attachments(&images)?;
-        let _workspace = self.lock_workspace();
+        let workspace = self.lock_workspace();
         let (_, current_project) = self.snapshot_projects();
         let sup = self.ensure_supervisor_with_sink(event_sink)?;
         let response = sup.rpc(PiRpcCommand::GetState).map_err(|e| e.to_string())?;
@@ -2503,6 +2503,8 @@ impl PiAppState {
                 images,
             })
             .map_err(|e| e.to_string())?;
+        // Release workspace lock before polling history so immediate steer/follow_up does not stall.
+        drop(workspace);
         let disposition = parse_data_json(&response).and_then(|v| opt_str(&v, &["disposition"]));
         if let (Some(tree_oid), Some(before)) = (tree_oid, history) {
             if !matches!(disposition.as_deref(), Some("queued" | "handled")) {
@@ -3465,6 +3467,55 @@ pi_sink_commands! {
     pi_cycle_thinking_level() -> serde_json::Value => cycle_thinking_level_with_sink;
 }
 
+impl PiAppState {
+    fn bootstrap_or_reconnect(
+        &self,
+        emitter: WorkspaceEmitter,
+        expected: u64,
+    ) -> Result<(), String> {
+        let (republish, mut switch_expected) = {
+            let mut stream = self.stream();
+            stream.emit = Some(emitter);
+            if expected == 0 && stream.generation != 0 {
+                match stream.phase {
+                    WorkspacePhase::Connected if stream.active_source.is_some() => {
+                        (true, stream.generation)
+                    }
+                    WorkspacePhase::Switching { .. } => {
+                        return Err("Pi is switching workspaces.".to_string());
+                    }
+                    WorkspacePhase::Connected | WorkspacePhase::Disconnected => {
+                        (false, stream.generation)
+                    }
+                }
+            } else {
+                (false, expected)
+            }
+        };
+        if republish {
+            recover_project_restore(&self.project_path())?;
+            let stream = self.stream();
+            if matches!(stream.phase, WorkspacePhase::Switching { .. }) {
+                return Err("Pi is switching workspaces.".to_string());
+            }
+            if matches!(stream.phase, WorkspacePhase::Connected) && stream.active_source.is_some() {
+                stream.publish();
+                return Ok(());
+            }
+            switch_expected = stream.generation;
+        }
+        self.workspace_switch(
+            switch_expected,
+            |sink| {
+                let _workspace = self.lock_workspace();
+                self.bootstrap_with_sink(sink)
+            },
+            |data| Some(Some(data.clone())),
+        )?;
+        Ok(())
+    }
+}
+
 #[tauri::command]
 pub async fn pi_bootstrap(
     app: AppHandle,
@@ -3473,31 +3524,8 @@ pub async fn pi_bootstrap(
 ) -> Result<(), String> {
     let app_state = state.inner().clone();
     let expected = parse_generation(&expected_generation)?;
-    run_blocking(move || {
-        let republish = {
-            let mut stream = app_state.stream();
-            stream.emit = Some(tauri_workspace_emitter(&app));
-            expected == 0 && stream.generation != 0
-        };
-        if republish {
-            if matches!(app_state.stream().phase, WorkspacePhase::Switching { .. }) {
-                return Err("Pi is switching workspaces.".to_string());
-            }
-            recover_project_restore(&app_state.project_path())?;
-            app_state.stream().publish();
-            return Ok(());
-        }
-        app_state.workspace_switch(
-            expected,
-            |sink| {
-                let _workspace = app_state.lock_workspace();
-                app_state.bootstrap_with_sink(sink)
-            },
-            |data| Some(Some(data.clone())),
-        )?;
-        Ok(())
-    })
-    .await
+    run_blocking(move || app_state.bootstrap_or_reconnect(tauri_workspace_emitter(&app), expected))
+        .await
 }
 
 #[tauri::command]
@@ -4971,6 +4999,58 @@ lines.on("line", (line) => {
         assert_eq!(msgs[1].content, "world");
         assert_eq!(msgs[1].timestamp, "1700000000000");
         assert_eq!(msgs[1].tool_calls.as_ref().unwrap()[0].name, "read");
+
+        let ordered_val = parse_json(
+            r#"{"messages":[
+                {"id":"u1","role":"user","content":"inspect"},
+                {"id":"a1","role":"assistant","content":[
+                    {"type":"thinking","thinking":"plan first"},
+                    {"type":"toolCall","id":"tc-1","name":"read","status":"running"},
+                    {"type":"text","text":"middle note"},
+                    {"type":"tool_use","id":"tc-2","name":"bash","status":"running"}
+                ]},
+                {"id":"tr1","role":"toolResult","toolCallId":"tc-1","content":[{"type":"text","text":"file body\nline 2"}],"isError":false},
+                {"id":"tr2","role":"tool_result","tool_call_id":"tc-2","content":"boom","is_error":true},
+                {"id":"tr3","role":"tool","toolCallId":"tc-orphan","content":"ignored"}
+            ]}"#,
+        )
+        .unwrap();
+        let ordered = parse_chat_messages(&ordered_val);
+        assert_eq!(
+            ordered.len(),
+            2,
+            "toolResult rows must never become chat messages"
+        );
+        assert_eq!(ordered[1].thinking.as_deref(), Some("plan first"));
+        assert_eq!(ordered[1].content, "middle note");
+        let tcs = ordered[1].tool_calls.as_ref().unwrap();
+        assert_eq!(tcs.len(), 2);
+        assert_eq!(tcs[0].status, "done");
+        assert_eq!(tcs[0].partial_output.as_deref(), Some("file body\nline 2"));
+        assert_eq!(tcs[0].detail.as_deref(), Some("file body"));
+        assert_eq!(tcs[1].status, "error");
+        assert_eq!(tcs[1].partial_output.as_deref(), Some("boom"));
+        assert_eq!(tcs[1].detail.as_deref(), Some("boom"));
+        let steps = ordered[1].steps.as_ref().unwrap();
+        let step_kinds: Vec<String> = steps
+            .iter()
+            .map(|s| {
+                serde_json::to_value(s).unwrap()["kind"]
+                    .as_str()
+                    .unwrap()
+                    .to_string()
+            })
+            .collect();
+        assert_eq!(
+            step_kinds,
+            vec!["thinking", "tool_call", "text", "tool_call"]
+        );
+        if let PiTurnStep::ToolCall { tool } = &steps[3] {
+            assert_eq!(tool.status, "error");
+            assert_eq!(tool.partial_output.as_deref(), Some("boom"));
+        } else {
+            panic!("expected fourth step to be tool_call");
+        }
 
         let sess_val =
             parse_json(r#"{"id":"s1","sessionFile":"/tmp/s1.jsonl","updatedAt":1700000000}"#)
@@ -7397,6 +7477,111 @@ printf '{"type":"response","id":"%s","command":"switch_session","success":true,"
                 .any(|s| s.id == after_active_delete.active_session_id && s.name == "Untitled"),
             "fresh replacement session should use Untitled fallback"
         );
+
+        state.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn workspace_stream_attaches_session_id_for_active_and_background_sessions() {
+        let emitted: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let emitted_clone = Arc::clone(&emitted);
+        let mut stream = WorkspaceStream {
+            emit: Some(Arc::new(move |val| {
+                emitted_clone.lock().unwrap().push(val);
+            })),
+            generation: 2,
+            phase: WorkspacePhase::Connected,
+            active_source: Some(1),
+            ..WorkspaceStream::default()
+        };
+        stream.bind_source_session(1, "sess-active");
+        stream.bind_source_session(2, "sess-bg");
+
+        stream.forward(
+            1,
+            PiUiEvent::AgentStart {
+                raw_json: r#"{"type":"agent_start"}"#.to_string(),
+            },
+        );
+        stream.forward(
+            2,
+            PiUiEvent::AgentStart {
+                raw_json: r#"{"type":"agent_start"}"#.to_string(),
+            },
+        );
+
+        let events = emitted.lock().unwrap();
+        assert_eq!(events.len(), 2);
+        for (ev, expected_sid) in events.iter().zip(["sess-active", "sess-bg"]) {
+            assert_eq!(ev["kind"], "pi");
+            assert_eq!(ev["sessionId"], expected_sid);
+            assert_eq!(ev["payload"]["sessionId"], expected_sid);
+        }
+    }
+
+    #[test]
+    fn bootstrap_or_reconnect_respawns_after_process_exited_with_zero_expected_generation() {
+        let dir = unique_test_dir("reconnect_respawn");
+        fs::create_dir_all(&dir).unwrap();
+        let canon = fs::canonicalize(&dir).unwrap();
+
+        let config = FakePiHarness::new()
+            .on(
+                "get_state",
+                r#"printf '{"type":"response","id":"%s","command":"get_state","success":true,"data":{"sessionId":"s-reconnected","sessionName":"Main"}}\n' "$id""#,
+            )
+            .on(
+                "get_messages",
+                r#"printf '{"type":"response","id":"%s","command":"get_messages","success":true,"data":{"messages":[]}}\n' "$id""#,
+            )
+            .on(
+                "get_available_models",
+                r#"printf '{"type":"response","id":"%s","command":"get_available_models","success":true,"data":{"models":[]}}\n' "$id""#,
+            )
+            .on(
+                "get_available_thinking_levels",
+                r#"printf '{"type":"response","id":"%s","command":"get_available_thinking_levels","success":true,"data":{"levels":["medium"]}}\n' "$id""#,
+            )
+            .on(
+                "get_commands",
+                r#"printf '{"type":"response","id":"%s","command":"get_commands","success":true,"data":{"commands":[]}}\n' "$id""#,
+            )
+            .build_config(canon.clone());
+
+        let state = PiAppState::with_config(canon.clone(), dir.join("providers.json"), config);
+        let emitted: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let emitted_clone = Arc::clone(&emitted);
+        let emitter: WorkspaceEmitter = Arc::new(move |val| {
+            emitted_clone.lock().unwrap().push(val);
+        });
+
+        state
+            .bootstrap_or_reconnect(Arc::clone(&emitter), 0)
+            .expect("initial bootstrap");
+        assert!(matches!(state.stream().phase, WorkspacePhase::Connected));
+        let gen1 = state.stream().generation;
+        assert!(gen1 > 0);
+
+        // Simulate ProcessExited transitioning stream to Disconnected.
+        let active_src = state.stream().active_source.expect("active source");
+        state.stream().forward(
+            active_src,
+            PiUiEvent::ProcessExited {
+                exit_code: Some(1),
+                stderr_tail: None,
+            },
+        );
+        assert!(matches!(state.stream().phase, WorkspacePhase::Disconnected));
+        assert!(state.stream().active_source.is_none());
+
+        // Reconnect with expected_generation == 0 must respawn, not republish Disconnected.
+        state
+            .bootstrap_or_reconnect(emitter, 0)
+            .expect("reconnect after ProcessExited must succeed");
+        assert!(matches!(state.stream().phase, WorkspacePhase::Connected));
+        assert!(state.stream().active_source.is_some());
+        assert!(state.stream().generation > gen1);
 
         state.shutdown();
         let _ = fs::remove_dir_all(&dir);

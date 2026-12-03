@@ -57,29 +57,37 @@ impl WorkspaceStream {
     }
 
     pub(super) fn send_pi(&self, event: PiUiEvent, session_id: Option<&str>) {
+        #[derive(Serialize)]
+        struct PiEventEnvelope<'a> {
+            kind: &'static str,
+            generation: String,
+            attempt: Option<u64>,
+            #[serde(rename = "sessionId", skip_serializing_if = "Option::is_none")]
+            session_id: Option<&'a str>,
+            payload: serde_json::Value,
+        }
+
         if let Some(emit) = &self.emit {
-            let mut envelope = serde_json::json!({
-                "kind": "pi",
-                "generation": self.generation.to_string(),
-                "attempt": match self.phase {
-                    WorkspacePhase::Switching { attempt, .. } => Some(attempt),
-                    _ => None,
-                },
-                "payload": event,
-            });
-            if let Some(sid) = session_id.filter(|s| !s.trim().is_empty()) {
-                if let Some(obj) = envelope.as_object_mut() {
-                    obj.insert("sessionId".to_string(), serde_json::json!(sid));
-                }
-                if let Some(payload_obj) = envelope
-                    .get_mut("payload")
-                    .and_then(serde_json::Value::as_object_mut)
-                {
+            let sid = session_id.map(str::trim).filter(|s| !s.is_empty());
+            let mut payload = serde_json::to_value(event).unwrap_or(serde_json::Value::Null);
+            if let Some(sid) = sid {
+                if let Some(payload_obj) = payload.as_object_mut() {
                     payload_obj
                         .entry("sessionId".to_string())
                         .or_insert_with(|| serde_json::json!(sid));
                 }
             }
+            let envelope = serde_json::to_value(PiEventEnvelope {
+                kind: "pi",
+                generation: self.generation.to_string(),
+                attempt: match self.phase {
+                    WorkspacePhase::Switching { attempt, .. } => Some(attempt),
+                    _ => None,
+                },
+                session_id: sid,
+                payload,
+            })
+            .unwrap_or(serde_json::Value::Null);
             emit(envelope);
         }
     }
