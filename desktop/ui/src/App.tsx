@@ -280,6 +280,11 @@ function ProjectShell({ workspace }: { workspace: ReturnType<typeof usePiWorkspa
         onExportHtml={() => void actions.exportSessionHtml()}
         onOpenProviders={() => void actions.openProvidersModal()}
         onToggleTheme={actions.toggleTheme}
+        streamingSessionIds={state.streamingSessionIds}
+        onSelectMainTab={() => {
+          const mainTab = state.openTabs.find((t) => t.kind === "main");
+          if (mainTab) actions.selectTab(workspaceTabId(mainTab));
+        }}
       />
 
       <main className="verity-main">
