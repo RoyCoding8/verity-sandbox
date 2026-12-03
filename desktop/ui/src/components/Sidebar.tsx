@@ -1,7 +1,7 @@
 import { useMemo, useState, type FormEvent, type KeyboardEvent } from "react";
 import "./Sidebar.css";
 import type { PiProject, PiSessionSummary } from "../api/tauri";
-import { subagentTabId } from "../state/piStore";
+import { displaySessionName, subagentTabId } from "../state/piStore";
 import type { SubagentTaskItem } from "../types/verity";
 import type { ThemeMode } from "../theme/md3";
 import {
@@ -16,10 +16,8 @@ import {
   GitBranchIcon,
   GitForkIcon,
   MessageIcon,
-  MoonIcon,
   PlusIcon,
   SettingsIcon,
-  SunIcon,
   TerminalIcon,
   TrashIcon,
   UnarchiveIcon,
@@ -31,7 +29,7 @@ export interface SidebarProps {
   readonly activeProjectId: string;
   readonly sessions: readonly PiSessionSummary[];
   readonly activeSessionId: string;
-  readonly theme: ThemeMode;
+  readonly theme?: ThemeMode;
   readonly isDesktop: boolean;
   readonly onSelectProject: (projectPath: string) => void;
   readonly onPickAndAddProject: () => void;
@@ -47,10 +45,12 @@ export interface SidebarProps {
   readonly onCloneSession: () => void;
   readonly onExportHtml: () => void;
   readonly onOpenProviders: () => void;
-  readonly onToggleTheme: () => void;
+  readonly onToggleTheme?: () => void;
   readonly subagents?: readonly SubagentTaskItem[];
   readonly activeTabId?: string;
   readonly onOpenSubagentTab?: (task: SubagentTaskItem) => void;
+  readonly onSelectMainTab?: (sessionId: string) => void;
+  readonly streamingSessionIds?: readonly string[];
 }
 
 export function Sidebar({
@@ -58,7 +58,6 @@ export function Sidebar({
   activeProjectId,
   sessions,
   activeSessionId,
-  theme,
   isDesktop,
   onSelectProject,
   onPickAndAddProject,
@@ -74,10 +73,11 @@ export function Sidebar({
   onCloneSession,
   onExportHtml,
   onOpenProviders,
-  onToggleTheme,
   subagents = [],
   activeTabId = "",
   onOpenSubagentTab,
+  onSelectMainTab,
+  streamingSessionIds = [],
 }: SidebarProps) {
   const [expanded, setExpanded] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
@@ -153,10 +153,28 @@ export function Sidebar({
   }
 
   function renderSessionRow(session: PiSessionSummary, isArchivedList: boolean) {
-    const isActive = session.id === activeSessionId;
+    const isSubagentTabActive = activeTabId.startsWith("subagent:");
+    const isCurrentSession = session.id === activeSessionId;
+    const isActive = isCurrentSession && !isSubagentTabActive;
+    const isStreamingInBackground = streamingSessionIds.includes(session.id);
     const isEditing = !isArchivedList && editingId === session.id;
     const isConfirmingDelete = confirmDeleteId === session.id;
     const projectLabel = isArchivedList ? projectNameById.get(session.projectId) : undefined;
+    const sessionTitle = displaySessionName(session.name);
+
+    const handleActivateSession = () => {
+      if (isCurrentSession && isSubagentTabActive) {
+        if (onSelectMainTab) {
+          onSelectMainTab(session.id);
+        } else {
+          onSelectSession(session);
+        }
+        return;
+      }
+      if (!isCurrentSession) {
+        onSelectSession(session);
+      }
+    };
 
     return (
       <div
@@ -173,15 +191,15 @@ export function Sidebar({
           .filter(Boolean)
           .join(" ")}
         onClick={() => {
-          if (!isEditing && !isConfirmingDelete && !isActive) {
-            onSelectSession(session);
+          if (!isEditing && !isConfirmingDelete) {
+            handleActivateSession();
           }
         }}
         onKeyDown={(e) => {
           if (isEditing || isConfirmingDelete || e.target !== e.currentTarget) return;
           if (e.key === "Enter" || e.key === " ") {
             e.preventDefault();
-            if (!isActive) onSelectSession(session);
+            handleActivateSession();
           }
         }}
         onDoubleClick={() => {
@@ -204,8 +222,17 @@ export function Sidebar({
             />
           ) : (
             <>
-              <div className="verity-session-title" title={session.name}>
-                {session.name}
+              <div className="verity-session-title-row">
+                {isStreamingInBackground && (
+                  <span
+                    className="verity-session-streaming-dot"
+                    title="Running"
+                    aria-label="Running"
+                  />
+                )}
+                <div className="verity-session-title" title={sessionTitle}>
+                  {sessionTitle}
+                </div>
               </div>
               {projectLabel && (
                 <div className="verity-session-subtitle">{projectLabel}</div>
@@ -337,9 +364,6 @@ export function Sidebar({
       </div>
     );
   }
-
-  const themeLabel =
-    theme === "dark" ? "Switch to light theme" : "Switch to dark theme";
 
   return (
     <aside
@@ -649,24 +673,14 @@ export function Sidebar({
         <button
           type="button"
           className="verity-rail-btn verity-footer-settings-btn"
-          title="Provider settings"
-          aria-label="Provider settings"
+          title="Settings"
+          aria-label="Settings"
           onClick={onOpenProviders}
         >
           <SettingsIcon size={17} />
           {expanded && (
-            <span className="verity-rail-btn-label">Provider settings</span>
+            <span className="verity-rail-btn-label">Settings</span>
           )}
-        </button>
-
-        <button
-          type="button"
-          className="verity-rail-btn verity-footer-theme-btn"
-          title={themeLabel}
-          aria-label={themeLabel}
-          onClick={onToggleTheme}
-        >
-          {theme === "dark" ? <SunIcon size={17} /> : <MoonIcon size={17} />}
         </button>
       </div>
     </aside>

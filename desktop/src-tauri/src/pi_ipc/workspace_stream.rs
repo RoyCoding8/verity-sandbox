@@ -1,7 +1,7 @@
 use super::parsers::PiBootstrapData;
 use crate::pi_session::{PiSessionSupervisor, PiUiEvent};
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Weak};
 
 pub(super) type WorkspaceEmitter = Arc<dyn Fn(serde_json::Value) + Send + Sync>;
@@ -17,6 +17,8 @@ pub(super) struct WorkspaceStream {
     pub(super) confirmed: Option<PiBootstrapData>,
     pub(super) active_source: Option<u64>,
     pub(super) children: HashMap<u64, Weak<PiSessionSupervisor>>,
+    pub(super) source_sessions: HashMap<u64, String>,
+    pub(super) streaming_sources: HashSet<u64>,
     pub(super) staged_effects: Vec<(u64, PiUiEvent)>,
     pub(super) dialogs: HashMap<String, WorkspaceDialog>,
     pub(super) streaming: bool,
@@ -54,6 +56,34 @@ impl WorkspaceStream {
         }
     }
 
+    pub(super) fn send_pi(&self, event: PiUiEvent, session_id: Option<&str>) {
+        if let Some(emit) = &self.emit {
+            let mut envelope = serde_json::json!({
+                "kind": "pi",
+                "generation": self.generation.to_string(),
+                "attempt": match self.phase {
+                    WorkspacePhase::Switching { attempt, .. } => Some(attempt),
+                    _ => None,
+                },
+                "payload": event,
+            });
+            if let Some(sid) = session_id.filter(|s| !s.trim().is_empty()) {
+                if let Some(obj) = envelope.as_object_mut() {
+                    obj.insert("sessionId".to_string(), serde_json::json!(sid));
+                }
+                if let Some(payload_obj) = envelope
+                    .get_mut("payload")
+                    .and_then(serde_json::Value::as_object_mut)
+                {
+                    payload_obj
+                        .entry("sessionId".to_string())
+                        .or_insert_with(|| serde_json::json!(sid));
+                }
+            }
+            emit(envelope);
+        }
+    }
+
     pub(super) fn publish(&self) {
         let (phase, attempt) = match self.phase {
             WorkspacePhase::Connected => ("connected", None),
@@ -87,14 +117,34 @@ impl WorkspaceStream {
         Ok(())
     }
 
+    pub(super) fn bind_source_session(&mut self, source: u64, session_id: &str) {
+        let trimmed = session_id.trim();
+        if !trimmed.is_empty() {
+            self.source_sessions.insert(source, trimmed.to_string());
+        }
+    }
+
+    pub(super) fn prune_dead_children(&mut self) {
+        self.children.retain(|_, child| child.upgrade().is_some());
+        self.source_sessions
+            .retain(|source, _| self.children.contains_key(source));
+        self.streaming_sources
+            .retain(|source| self.children.contains_key(source));
+        self.streaming = self
+            .active_source
+            .is_some_and(|source| self.streaming_sources.contains(&source));
+    }
+
     pub(super) fn forward(&mut self, source: u64, mut event: PiUiEvent) {
         let active = self.active_source == Some(source);
+        let pooled_background = !active && self.source_sessions.contains_key(&source);
         let attempt = match self.phase {
             WorkspacePhase::Switching {
                 attempt,
                 after_source,
             } if active || source > after_source => Some(attempt),
-            _ if !active => return,
+            WorkspacePhase::Switching { .. } => return,
+            _ if !active && !pooled_background => return,
             _ => None,
         };
         if let PiUiEvent::ExtensionUiRequest { id, .. } = &mut event {
@@ -115,17 +165,43 @@ impl WorkspaceStream {
             return;
         }
 
+        let session_id = self.source_sessions.get(&source).cloned().or_else(|| {
+            active
+                .then(|| {
+                    self.confirmed
+                        .as_ref()
+                        .map(|data| data.active_session_id.clone())
+                })
+                .flatten()
+                .filter(|id| !id.is_empty())
+        });
+
         match event {
-            PiUiEvent::AgentStart { .. } | PiUiEvent::TurnStart { .. } => self.streaming = true,
-            PiUiEvent::AgentSettled { .. } | PiUiEvent::Error { .. } => self.streaming = false,
+            PiUiEvent::AgentStart { .. } | PiUiEvent::TurnStart { .. } => {
+                self.streaming_sources.insert(source);
+                if active {
+                    self.streaming = true;
+                }
+            }
+            PiUiEvent::AgentSettled { .. } | PiUiEvent::Error { .. } => {
+                self.streaming_sources.remove(&source);
+                if active {
+                    self.streaming = false;
+                }
+            }
             PiUiEvent::ProcessExited { .. } => {
-                self.streaming = false;
-                self.active_source = None;
-                self.phase = WorkspacePhase::Disconnected;
-                self.publish();
+                self.streaming_sources.remove(&source);
+                self.source_sessions.remove(&source);
+                self.children.remove(&source);
+                if active {
+                    self.streaming = false;
+                    self.active_source = None;
+                    self.phase = WorkspacePhase::Disconnected;
+                    self.publish();
+                }
             }
             _ => {}
         }
-        self.send("pi", event);
+        self.send_pi(event, session_id.as_deref());
     }
 }

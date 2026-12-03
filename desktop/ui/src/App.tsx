@@ -16,21 +16,15 @@ import { HistoryTreeModal } from "./components/HistoryTreeModal";
 import {
   AlertIcon,
   CloseIcon,
-  CopyIcon,
   CpuIcon,
-  GitMergeIcon,
   MessageIcon,
   PanelRightIcon,
   PlusIcon,
-  SettingsIcon,
-  ShieldCheckIcon,
-  TerminalIcon,
 } from "./components/Icons";
 import { InspectorPanel } from "./components/InspectorPanel";
 import { MergeQueueModal } from "./components/MergeQueueModal";
-import { ProviderSettingsModal } from "./components/ProviderSettingsModal";
 import { RunLogDrawer } from "./components/RunLogDrawer";
-import { SessionSettingsModal } from "./components/SessionSettingsModal";
+import { SettingsModal, type SettingsSectionId } from "./components/settings/SettingsModal";
 import { Sidebar } from "./components/Sidebar";
 import { SpecReviewDrawer } from "./components/SpecReviewDrawer";
 import { SubagentRail } from "./components/SubagentRail";
@@ -161,12 +155,6 @@ function ProjectShell({ workspace }: { workspace: ReturnType<typeof usePiWorkspa
     [actions.notify]
   );
 
-  const contextUsagePercent = useMemo(() => {
-    const raw = state.sessionStats?.contextUsagePercent;
-    if (typeof raw !== "number" || !Number.isFinite(raw)) return null;
-    return Math.max(0, Math.min(100, Math.round(raw)));
-  }, [state.sessionStats]);
-
   const extensionStatusEntries = useMemo(
     () => Object.entries(state.extensionStatus),
     [state.extensionStatus]
@@ -275,7 +263,13 @@ function ProjectShell({ workspace }: { workspace: ReturnType<typeof usePiWorkspa
         onPickAndAddProject={() => void actions.pickAndAddProject()}
         onAddProject={(path) => void actions.addProject(path)}
         onRemoveProject={(path) => void actions.removeProject(path)}
-        onSelectSession={(s) => void actions.switchSession(s)}
+        onSelectSession={(s) => {
+          if (s.id === state.activeSessionId && activeTab?.kind === "subagent") {
+            actions.selectTab(mainTabId(s.id));
+          } else {
+            void actions.switchSession(s);
+          }
+        }}
         onCreateSession={(projectPath) => void actions.createSession(projectPath)}
         onRenameSession={(id, name) => void actions.renameSession(id, name)}
         onArchiveSession={(id, archived) => void actions.archiveSession(id, archived)}
@@ -286,6 +280,11 @@ function ProjectShell({ workspace }: { workspace: ReturnType<typeof usePiWorkspa
         onExportHtml={() => void actions.exportSessionHtml()}
         onOpenProviders={() => void actions.openProvidersModal()}
         onToggleTheme={actions.toggleTheme}
+        streamingSessionIds={state.streamingSessionIds}
+        onSelectMainTab={() => {
+          const mainTab = state.openTabs.find((t) => t.kind === "main");
+          if (mainTab) actions.selectTab(workspaceTabId(mainTab));
+        }}
       />
 
       <main className="verity-main">
@@ -395,106 +394,6 @@ function ProjectShell({ workspace }: { workspace: ReturnType<typeof usePiWorkspa
           </div>
 
           <div className="verity-topbar-actions">
-            {contextUsagePercent !== null && (
-              <button
-                type="button"
-                className="verity-topbar-pill verity-topbar-pill--context"
-                onClick={() => actions.openSettingsModal("stats")}
-                title="View session statistics and context usage"
-                aria-label={`Context usage ${contextUsagePercent}%`}
-              >
-                <span>{contextUsagePercent}% ctx</span>
-              </button>
-            )}
-
-            <button
-              type="button"
-              className="verity-topbar-pill"
-              disabled={state.messages.length === 0}
-              onClick={() => void actions.copyFullChat()}
-              title="Copy full chat as Markdown"
-            >
-              <CopyIcon size={15} />
-              <span className="verity-topbar-btn-label">Copy chat</span>
-            </button>
-
-            <button
-              type="button"
-              className={
-                state.settingsModalOpen
-                  ? "verity-topbar-pill verity-topbar-pill--active"
-                  : "verity-topbar-pill"
-              }
-              aria-pressed={state.settingsModalOpen}
-              onClick={() => actions.openSettingsModal("behavior")}
-              title="Open session settings, stats, and skills"
-            >
-              <SettingsIcon size={15} />
-              <span className="verity-topbar-btn-label">Session &amp; Skills</span>
-            </button>
-
-            <button
-              type="button"
-              className={
-                delegation.mergeEntries.length > 0
-                  ? "verity-topbar-pill verity-topbar-pill--highlighted"
-                  : "verity-topbar-pill"
-              }
-              onClick={() => setMergeQueueOpen(true)}
-              title="Open merge queue"
-            >
-              <GitMergeIcon size={15} />
-              <span className="verity-topbar-btn-label">Merge Queue</span>
-              {delegation.mergeEntries.length > 0 && (
-                <span className="verity-topbar-badge">
-                  {delegation.mergeEntries.length}
-                </span>
-              )}
-            </button>
-
-            <button
-              type="button"
-              className={
-                runLogOpen
-                  ? "verity-topbar-pill verity-topbar-pill--icon verity-topbar-pill--active"
-                  : "verity-topbar-pill verity-topbar-pill--icon"
-              }
-              aria-pressed={runLogOpen}
-              aria-label={runLogOpen ? "Hide run log" : "Show run log"}
-              onClick={handleToggleRunLog}
-              title={runLogOpen ? "Hide run log" : "Show run log"}
-            >
-              <TerminalIcon size={15} />
-            </button>
-
-            <button
-              type="button"
-              className={
-                verityPanelOpen
-                  ? "verity-topbar-pill verity-topbar-pill--active"
-                  : "verity-topbar-pill"
-              }
-              aria-pressed={verityPanelOpen}
-              onClick={() => setVerityPanelOpen((v) => !v)}
-              title={
-                verityPanelOpen
-                  ? "Hide verification panel"
-                  : "Show verification panel"
-              }
-            >
-              <ShieldCheckIcon size={15} />
-              <span className="verity-topbar-btn-label">Verification</span>
-              {delegation.pendingHandoffCount > 0 ? (
-                <span className="verity-topbar-badge">
-                  {delegation.pendingHandoffCount}
-                </span>
-              ) : (
-                delegation.subagents.length > 0 && (
-                  <span className="verity-topbar-dot" aria-hidden="true" />
-                )
-              )}
-            </button>
-
             <button
               type="button"
               className={
@@ -660,6 +559,8 @@ function ProjectShell({ workspace }: { workspace: ReturnType<typeof usePiWorkspa
               verificationOpen={verityPanelOpen}
               onToggleVerification={() => setVerityPanelOpen((v) => !v)}
               pendingHandoffCount={delegation.pendingHandoffCount}
+              canCopyChat={state.messages.length > 0}
+              onCopyChat={() => void actions.copyFullChat()}
             />
           )}
           {runLogOpen && (
@@ -674,7 +575,7 @@ function ProjectShell({ workspace }: { workspace: ReturnType<typeof usePiWorkspa
             />
           )}
           {verityPanelOpen && (
-            <>
+            <section aria-label="Verification workspace">
               <SubagentRail
                 tasks={delegation.subagents}
                 selectedTaskId={delegation.selectedTaskId}
@@ -718,7 +619,7 @@ function ProjectShell({ workspace }: { workspace: ReturnType<typeof usePiWorkspa
                   onReject={delegation.handleRejectSpec}
                 />
               )}
-            </>
+            </section>
           )}
         </aside>
       )}
@@ -735,39 +636,57 @@ function ProjectShell({ workspace }: { workspace: ReturnType<typeof usePiWorkspa
         onFork={actions.forkAtEntry}
         onClose={actions.closeModal}
       />
-      <ProviderSettingsModal
-        open={state.modal.kind === "providers"}
-        providers={state.providers}
-        onSave={actions.upsertProvider}
-        onDelete={actions.deleteProvider}
-        onClose={actions.closeModal}
-      />
-      <SessionSettingsModal
-        open={state.settingsModalOpen}
-        initialTab={state.settingsModalTab}
-        onClose={actions.closeSettingsModal}
-        autoCompactionEnabled={state.autoCompactionEnabled}
-        autoRetryEnabled={state.autoRetryEnabled}
-        steeringMode={state.steeringMode}
-        followUpMode={state.followUpMode}
+      <SettingsModal
+        open={state.settingsModalOpen || state.modal.kind === "providers"}
+        initialSection={
+          (state.modal.kind === "providers"
+            ? "providers"
+            : state.settingsModalTab === "stats" || state.settingsModalTab === "commands"
+              ? "session"
+              : "general") as SettingsSectionId
+        }
+        onClose={() => {
+          if (state.modal.kind === "providers") actions.closeModal();
+          if (state.settingsModalOpen) actions.closeSettingsModal();
+        }}
         autoBackgroundAfterSecs={state.autoBackgroundAfterSecs}
         thinkingDisplayMode={state.thinkingDisplayMode}
-        onToggleAutoCompaction={(enabled) => void actions.setAutoCompaction(enabled)}
-        onToggleAutoRetry={(enabled) => void actions.setAutoRetry(enabled)}
-        onChangeSteeringMode={(mode) => void actions.setSteeringMode(mode)}
-        onChangeFollowUpMode={(mode) => void actions.setFollowUpMode(mode)}
         onChangeAutoBackgroundAfterSecs={(secs) =>
           void actions.setUiSettings({ autoBackgroundAfterSecs: secs })
         }
         onChangeThinkingDisplayMode={(mode) =>
           void actions.setUiSettings({ thinkingDisplayMode: mode })
         }
+        theme={state.theme}
+        onToggleTheme={actions.toggleTheme}
+        providers={state.providers}
+        onSaveProvider={actions.upsertProvider}
+        onDeleteProvider={actions.deleteProvider}
+        autoCompactionEnabled={state.autoCompactionEnabled}
+        autoRetryEnabled={state.autoRetryEnabled}
+        steeringMode={state.steeringMode}
+        followUpMode={state.followUpMode}
+        onToggleAutoCompaction={(enabled) => void actions.setAutoCompaction(enabled)}
+        onToggleAutoRetry={(enabled) => void actions.setAutoRetry(enabled)}
+        onChangeSteeringMode={(mode) => void actions.setSteeringMode(mode)}
+        onChangeFollowUpMode={(mode) => void actions.setFollowUpMode(mode)}
         onCycleModel={() => void actions.cycleModel()}
         onCycleThinkingLevel={() => void actions.cycleThinkingLevel()}
         stats={state.sessionStats}
         onRefreshStats={() => void actions.refreshSessionStats()}
         commands={state.commands}
         onInsertCommand={handleInsertCommand}
+        canRedoRevert={state.canRedoRevert}
+        lastRevertedFiles={state.lastRevertedFiles}
+        isCompacting={state.isCompacting}
+        onRedoRevert={() => void actions.redoRevert()}
+        onOpenHistoryTree={() => void actions.openHistoryTree()}
+        onOpenFork={() => void actions.openForkModal()}
+        onCompactContext={() => void actions.compactSession()}
+        sessions={state.sessions}
+        projects={state.projects}
+        onArchiveSession={(id, archived) => void actions.archiveSession(id, archived)}
+        onDeleteSession={(id) => void actions.deleteSession(id)}
       />
       <MergeQueueModal
         open={mergeQueueOpen}
