@@ -220,6 +220,7 @@ function ProjectShell({ workspace }: { workspace: ReturnType<typeof usePiWorkspa
       thinkingLevel={state.thinkingLevel}
       commands={state.commands}
       isStreaming={state.isStreaming}
+      pendingQueue={state.pendingQueue}
       pendingQueueCount={state.pendingQueueCount}
       bashRunning={state.bashRunning}
       editorPrefillText={effectiveEditorPrefill}
@@ -516,6 +517,7 @@ function ProjectShell({ workspace }: { workspace: ReturnType<typeof usePiWorkspa
                 messages={state.messages}
                 isStreaming={state.isStreaming}
                 liveTools={state.liveTools}
+                activeTurnStartedAtMs={state.activeTurnStartedAtMs}
                 retryBanner={state.retryBanner}
                 onExternalLinkError={actions.notify}
                 isCompacting={state.isCompacting}

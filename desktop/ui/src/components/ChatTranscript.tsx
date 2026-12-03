@@ -7,7 +7,7 @@ import {
   type MouseEvent,
   type ReactNode,
 } from "react";
-import { isAllowedRasterMime, tauriApi, type PiChatMessage, type PiToolCallState, type ThinkingDisplayMode } from "../api/tauri";
+import { isAllowedRasterMime, tauriApi, type PiChatMessage, type PiToolCallState, type PiTurnStep, type ThinkingDisplayMode } from "../api/tauri";
 import { parseStructuredSegments, type VerityHandoffPayload } from "../lib/formatStructured";
 import {
   isAllowedExternalUrl,
@@ -43,6 +43,7 @@ export interface ChatTranscriptProps {
   readonly messages: readonly PiChatMessage[];
   readonly isStreaming: boolean;
   readonly liveTools: readonly PiToolCallState[];
+  readonly activeTurnStartedAtMs?: number | null;
   readonly retryBanner: RetryBannerState | null;
   readonly isCompacting?: boolean;
   readonly canRedoRevert?: boolean;
@@ -653,24 +654,80 @@ export function ThinkingRow({
 // Single "Worked for Xs v" Collapsible Turn Header
 // ============================================================
 
-export function formatWorkedDuration(durationMs?: number | null): string {
+export function formatWorkedDuration(durationMs?: number | null, stopped = false): string {
+  const prefix = stopped ? "Stopped after" : "Worked for";
   if (typeof durationMs !== "number" || !Number.isFinite(durationMs) || durationMs < 0) {
-    return "Worked";
+    return stopped ? "Stopped" : "Worked";
   }
   const secs = durationMs / 1000;
   if (secs < 10) {
     const rounded = Math.max(0.1, Math.round(secs * 10) / 10);
-    return `Worked for ${Number.isInteger(rounded) ? `${rounded}s` : `${rounded.toFixed(1)}s`}`;
+    return `${prefix} ${Number.isInteger(rounded) ? `${rounded}s` : `${rounded.toFixed(1)}s`}`;
   }
   if (secs < 60) {
-    return `Worked for ${Math.round(secs)}s`;
+    return `${prefix} ${Math.round(secs)}s`;
   }
-  return `Worked for ${formatDurationSecs(secs)}`;
+  return `${prefix} ${formatDurationSecs(secs)}`;
+}
+
+function formatLiveWorkingSecs(elapsedSecs: number): string {
+  const clamped = Math.max(0, Math.floor(elapsedSecs));
+  if (clamped < 60) return `Working for ${clamped}s`;
+  return `Working for ${formatDurationSecs(clamped)}`;
+}
+
+function LiveWorkingHeader({
+  startedAtMs,
+}: {
+  readonly startedAtMs: number | null;
+}) {
+  const nowPerf = () => (typeof performance !== "undefined" ? performance.now() : Date.now());
+  const computeInitialMs = (startMs: number | null): number =>
+    typeof startMs === "number" && Number.isFinite(startMs) && startMs > 0
+      ? Math.max(0, Date.now() - startMs)
+      : 0;
+
+  const baseElapsedMsRef = useRef<number>(computeInitialMs(startedAtMs));
+  const anchorPerfRef = useRef<number>(nowPerf());
+  const maxElapsedSecsRef = useRef<number>(Math.floor(baseElapsedMsRef.current / 1000));
+  const [elapsedSecs, setElapsedSecs] = useState<number>(maxElapsedSecsRef.current);
+
+  useEffect(() => {
+    const nextBase = Math.max(
+      maxElapsedSecsRef.current * 1000,
+      computeInitialMs(startedAtMs)
+    );
+    baseElapsedMsRef.current = nextBase;
+    anchorPerfRef.current = nowPerf();
+    const nextSecs = Math.max(maxElapsedSecsRef.current, Math.floor(nextBase / 1000));
+    maxElapsedSecsRef.current = nextSecs;
+    setElapsedSecs(nextSecs);
+  }, [startedAtMs]);
+
+  useEffect(() => {
+    const id = window.setInterval(() => {
+      const totalMs = baseElapsedMsRef.current + Math.max(0, nowPerf() - anchorPerfRef.current);
+      const nextSecs = Math.max(maxElapsedSecsRef.current, Math.floor(totalMs / 1000));
+      if (nextSecs !== maxElapsedSecsRef.current) {
+        maxElapsedSecsRef.current = nextSecs;
+        setElapsedSecs(nextSecs);
+      }
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, []);
+
+  return (
+    <div className="pi-working-header" role="status" aria-live="polite">
+      <ThinkingConstellation animated />
+      <span className="pi-working-label">{formatLiveWorkingSecs(elapsedSecs)}</span>
+    </div>
+  );
 }
 
 export function WorkedSection({
   turnId,
   durationMs,
+  stopped = false,
   timestamp,
   thinkingDisplayMode,
   thinkingExpandedOverrides,
@@ -679,6 +736,7 @@ export function WorkedSection({
 }: {
   readonly turnId: string;
   readonly durationMs?: number | null;
+  readonly stopped?: boolean;
   readonly timestamp?: string;
   readonly thinkingDisplayMode: ThinkingDisplayMode;
   readonly thinkingExpandedOverrides: Readonly<Record<string, boolean>>;
@@ -690,7 +748,7 @@ export function WorkedSection({
     ? isThinkingExpanded(thinkingDisplayMode, thinkingExpandedOverrides, turnId)
     : (localOverride ?? thinkingDisplayMode === "verbose");
 
-  const label = formatWorkedDuration(durationMs);
+  const label = formatWorkedDuration(durationMs, stopped);
 
   return (
     <div className={`pi-worked-section${expanded ? " pi-worked-section--expanded" : ""}`}>
@@ -765,15 +823,6 @@ function ThinkingConstellation({ animated }: { readonly animated: boolean }) {
       <span className="pi-constellation-dot pi-constellation-dot--2" />
       <span className="pi-constellation-dot pi-constellation-dot--3" />
     </span>
-  );
-}
-
-function ThinkingIndicator() {
-  return (
-    <div className="pi-thinking-indicator" role="status" aria-live="polite">
-      <ThinkingConstellation animated />
-      <span className="pi-thinking-label">Thinking...</span>
-    </div>
   );
 }
 
@@ -1030,6 +1079,20 @@ function anchorSubagentsToTurns(
 }
 
 function computeTurnDurationMs(messages: readonly PiChatMessage[]): number | null {
+  let earliestStart: number | null = null;
+  let latestEnd: number | null = null;
+  for (const msg of messages) {
+    if (typeof msg.turnStartedAtMs === "number" && Number.isFinite(msg.turnStartedAtMs) && msg.turnStartedAtMs > 0) {
+      earliestStart = earliestStart === null ? msg.turnStartedAtMs : Math.min(earliestStart, msg.turnStartedAtMs);
+    }
+    if (typeof msg.turnEndedAtMs === "number" && Number.isFinite(msg.turnEndedAtMs) && msg.turnEndedAtMs > 0) {
+      latestEnd = latestEnd === null ? msg.turnEndedAtMs : Math.max(latestEnd, msg.turnEndedAtMs);
+    }
+  }
+  if (earliestStart !== null && latestEnd !== null && latestEnd >= earliestStart) {
+    return latestEnd - earliestStart;
+  }
+
   let total = 0;
   let hasAny = false;
   for (const msg of messages) {
@@ -1041,6 +1104,62 @@ function computeTurnDurationMs(messages: readonly PiChatMessage[]): number | nul
   return hasAny ? total : null;
 }
 
+function collectTurnSteps(
+  turnMsgs: readonly PiChatMessage[],
+  extraLiveTools: readonly PiToolCallState[]
+): readonly PiTurnStep[] {
+  const steps: PiTurnStep[] = [];
+  const seenToolIds = new Set<string>();
+
+  for (const m of turnMsgs) {
+    if (m.steps !== undefined) {
+      for (const step of m.steps) {
+        if (step.kind === "tool_call") {
+          if (seenToolIds.has(step.tool.id)) continue;
+          seenToolIds.add(step.tool.id);
+          steps.push(step);
+        } else if (step.text.trim().length > 0) {
+          steps.push(step);
+        }
+      }
+      continue;
+    }
+
+    // Legacy fallback for messages without chronological steps
+    if (m.thinking && m.thinking.trim().length > 0) {
+      steps.push({
+        kind: "thinking",
+        id: `${m.id}:legacy-think`,
+        text: m.thinking,
+        streaming: Boolean(m.streaming && (m.thinkingStreaming ?? !m.content.trim())),
+        startedAtMs: m.thinkingStartedAtMs,
+        durationMs: m.thinkingDurationMs,
+      });
+    }
+    if (m.content.trim().length > 0) {
+      steps.push({
+        kind: "text",
+        id: `${m.id}:legacy-text`,
+        text: m.content,
+        streaming: Boolean(m.streaming),
+      });
+    }
+    for (const tool of m.toolCalls ?? []) {
+      if (seenToolIds.has(tool.id)) continue;
+      seenToolIds.add(tool.id);
+      steps.push({ kind: "tool_call", tool });
+    }
+  }
+
+  for (const tool of extraLiveTools) {
+    if (seenToolIds.has(tool.id)) continue;
+    seenToolIds.add(tool.id);
+    steps.push({ kind: "tool_call", tool });
+  }
+
+  return steps;
+}
+
 // ============================================================
 // ChatTranscript
 // ============================================================
@@ -1050,6 +1169,7 @@ export function ChatTranscript({
   messages,
   isStreaming,
   liveTools,
+  activeTurnStartedAtMs = null,
   retryBanner,
   isCompacting = false,
   canRedoRevert = false,
@@ -1221,11 +1341,6 @@ export function ChatTranscript({
                         <span className="pi-message-role">
                           {message.role === "user" ? "You" : "System"}
                         </span>
-                        {message.queuedKind && (
-                          <span className="pi-queued-badge">
-                            {message.queuedKind === "steer" ? "Steer" : "Follow-up"}
-                          </span>
-                        )}
                         <span className="pi-message-time">{message.timestamp}</span>
                       </div>
 
@@ -1369,126 +1484,103 @@ export function ChatTranscript({
                   );
                 }
 
-                // Assistant turn block: single "Worked for Xs v" + intermediate steps + final answer + anchored subagents
+                // Assistant turn block: live "Working for Xs" -> collapsible "Worked for Xs" + chronological steps + final answer
                 const turnMsgs = block.messages;
                 const isLastAssistantTurn = blockIdx === lastAssistantBlockIdx;
                 const isTurnStreaming =
                   turnMsgs.some((m) => Boolean(m.streaming)) ||
                   (isLastAssistantTurn && liveToolsAttachedToTurn && isStreaming);
 
-                const turnTools: PiToolCallState[] = [];
-                const seenToolIds = new Set<string>();
-                for (const m of turnMsgs) {
-                  for (const t of m.toolCalls ?? []) {
-                    if (!seenToolIds.has(t.id)) {
-                      seenToolIds.add(t.id);
-                      turnTools.push(t);
-                    }
-                  }
-                }
-                if (isLastAssistantTurn && liveToolsAttachedToTurn) {
-                  for (const t of visibleLiveTools) {
-                    if (!seenToolIds.has(t.id)) {
-                      seenToolIds.add(t.id);
-                      turnTools.push(t);
-                    }
-                  }
-                }
+                const allSteps = collectTurnSteps(
+                  turnMsgs,
+                  isLastAssistantTurn && liveToolsAttachedToTurn ? visibleLiveTools : []
+                );
 
-                // Final answer message is the last assistant message in the turn with prose or error
-                let finalMsgIdx = -1;
-                for (let i = turnMsgs.length - 1; i >= 0; i -= 1) {
-                  const m = turnMsgs[i];
-                  if (
-                    m.content.trim().length > 0 ||
-                    m.stopReason === "error" ||
-                    Boolean(m.errorMessage?.trim())
-                  ) {
-                    finalMsgIdx = i;
-                    break;
-                  }
-                }
-                const finalMsg = finalMsgIdx >= 0 ? turnMsgs[finalMsgIdx] : turnMsgs[turnMsgs.length - 1];
-                const finalContent = finalMsg?.content.trim() ? finalMsg.content : "";
-                const finalErrorText = finalMsg?.errorMessage?.trim() ?? "";
-                const isErrorTurn =
-                  finalMsg?.stopReason === "error" || finalErrorText.length > 0;
+                const lastStep = allSteps.length > 0 ? allSteps[allSteps.length - 1] : null;
+                const trailingFinalTextStep =
+                  lastStep && lastStep.kind === "text" && lastStep.text.trim().length > 0
+                    ? lastStep
+                    : null;
+                const workSteps = trailingFinalTextStep ? allSteps.slice(0, -1) : allSteps;
 
-                const hasWorkSteps =
-                  turnMsgs.some((m) => Boolean(m.thinking?.trim())) ||
-                  turnTools.length > 0 ||
-                  turnMsgs.some((m, idx) => idx !== finalMsgIdx && m.content.trim().length > 0);
+                const finalMsg = turnMsgs[turnMsgs.length - 1];
+                const finalContent = trailingFinalTextStep ? trailingFinalTextStep.text : "";
+                const errorMsg = [...turnMsgs]
+                  .reverse()
+                  .find((m) => m.stopReason === "error" || Boolean(m.errorMessage?.trim()));
+                const finalErrorText = errorMsg?.errorMessage?.trim() ?? "";
+                const isErrorTurn = Boolean(errorMsg);
+                const isStoppedTurn =
+                  isErrorTurn ||
+                  turnMsgs.some(
+                    (m) =>
+                      m.stopReason === "aborted" ||
+                      m.stopReason === "cancelled" ||
+                      m.stopReason === "canceled"
+                  );
 
+                const hasWorkSteps = workSteps.length > 0;
                 const turnDurationMs = computeTurnDurationMs(turnMsgs);
-                const turnTimestamp = turnMsgs[turnMsgs.length - 1]?.timestamp;
+                const turnTimestamp = finalMsg?.timestamp;
+                const liveStartedAtMs =
+                  activeTurnStartedAtMs ?? turnMsgs[0]?.turnStartedAtMs ?? null;
                 const anchoredSubagents = anchoredSubagentsByTurn.get(block.id) ?? [];
 
                 const renderWorkItems = () => (
                   <div className="pi-work-items">
-                    {turnMsgs.map((m, idx) => {
-                      const hasThinking = Boolean(m.thinking && m.thinking.trim().length > 0);
-                      const isIntermediateProse = idx !== finalMsgIdx && m.content.trim().length > 0;
-                      const msgTools = m.toolCalls ?? [];
-                      const isMsgThinkingActive = Boolean(
-                        m.streaming && (m.thinkingStreaming ?? !m.content.trim())
-                      );
-                      return (
-                        <div key={m.id} className="pi-work-step-group">
-                          {hasThinking && (
-                            <ThinkingRow
-                              thinking={m.thinking ?? ""}
-                              streaming={isMsgThinkingActive}
-                              defaultExpanded={thinkingDisplayMode === "verbose" || isMsgThinkingActive}
-                            />
-                          )}
-                          {isIntermediateProse && (
-                            <div className="pi-intermediate-prose">
-                              <StructuredContent
-                                content={m.content}
-                                onExternalLinkError={onExternalLinkError}
-                              />
-                            </div>
-                          )}
-                          {msgTools.map((tool) => (
-                            <ToolCallRow
-                              key={tool.id}
-                              tool={tool}
+                    {workSteps.map((step) => {
+                      if (step.kind === "thinking") {
+                        const activeThinking = Boolean(step.streaming && isTurnStreaming);
+                        return (
+                          <ThinkingRow
+                            key={step.id}
+                            thinking={step.text}
+                            streaming={activeThinking}
+                            defaultExpanded={thinkingDisplayMode === "verbose" || activeThinking}
+                          />
+                        );
+                      }
+                      if (step.kind === "text") {
+                        return (
+                          <div key={step.id} className="pi-intermediate-prose">
+                            <StructuredContent
+                              content={step.text}
                               onExternalLinkError={onExternalLinkError}
                             />
-                          ))}
-                        </div>
-                      );
-                    })}
-                    {isLastAssistantTurn &&
-                      liveToolsAttachedToTurn &&
-                      visibleLiveTools.map((tool) => (
+                          </div>
+                        );
+                      }
+                      return (
                         <ToolCallRow
-                          key={tool.id}
-                          tool={tool}
+                          key={step.tool.id}
+                          tool={step.tool}
                           onExternalLinkError={onExternalLinkError}
                         />
-                      ))}
+                      );
+                    })}
                   </div>
                 );
 
                 return (
                   <article key={block.id} className="pi-message-row assistant">
                     <div className="pi-message-bubble assistant">
-                      {!isTurnStreaming && hasWorkSteps ? (
+                      {isTurnStreaming ? (
+                        <>
+                          <LiveWorkingHeader startedAtMs={liveStartedAtMs} />
+                          {hasWorkSteps && renderWorkItems()}
+                        </>
+                      ) : hasWorkSteps || isStoppedTurn ? (
                         <WorkedSection
                           turnId={block.id}
                           durationMs={turnDurationMs}
+                          stopped={isStoppedTurn}
                           timestamp={turnTimestamp}
                           thinkingDisplayMode={thinkingDisplayMode}
                           thinkingExpandedOverrides={thinkingExpandedOverrides}
                           onToggleThinkingExpanded={onToggleThinkingExpanded}
                         >
-                          {renderWorkItems()}
+                          {hasWorkSteps ? renderWorkItems() : null}
                         </WorkedSection>
-                      ) : isTurnStreaming ? (
-                        <>
-                          {hasWorkSteps ? renderWorkItems() : !finalContent && <ThinkingIndicator />}
-                        </>
                       ) : (
                         <div className="pi-message-header">
                           <span className="pi-role-avatar assistant" aria-hidden="true">
@@ -1505,7 +1597,7 @@ export function ChatTranscript({
                         <div className="pi-final-answer">
                           <StructuredContent
                             content={finalContent}
-                            streaming={Boolean(finalMsg?.streaming && !isErrorTurn)}
+                            streaming={Boolean(trailingFinalTextStep?.streaming && isTurnStreaming && !isErrorTurn)}
                             onExternalLinkError={onExternalLinkError}
                           />
                         </div>
@@ -1573,7 +1665,7 @@ export function ChatTranscript({
                   aria-busy="true"
                 >
                   <div className="pi-message-bubble assistant">
-                    <ThinkingIndicator />
+                    <LiveWorkingHeader startedAtMs={activeTurnStartedAtMs} />
                   </div>
                 </article>
               )}

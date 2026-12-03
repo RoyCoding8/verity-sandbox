@@ -9,6 +9,7 @@ import {
   type HistoryTreeNode,
   type ModelOption,
   type PendingAttachment,
+  type PendingQueueItem,
   type PiBashResult,
   type PiBootstrapData,
   type PiChatMessage,
@@ -18,6 +19,7 @@ import {
   type PiSessionStats,
   type PiSessionSummary,
   type PiToolCallState,
+  type PiTurnStep,
   type PiUiEvent,
   type PiWorkspaceEvent,
   type PublicProviderProfile,
@@ -31,12 +33,6 @@ import type { SubagentStatus } from "../types/verity";
 import { detectPreferredTheme, type ThemeMode } from "../theme/md3";
 import { isRecord } from "../types/delegation";
 
-declare module "../types/pi" {
-  interface PiChatMessage {
-    readonly queuedKind?: "steer" | "followUp";
-  }
-}
-
 // ============================================================
 // Pure State Types
 // ============================================================
@@ -46,7 +42,10 @@ export interface SessionBuffer {
   readonly isStreaming: boolean;
   readonly liveTools: readonly PiToolCallState[];
   readonly retryBanner: RetryBannerState | null;
+  readonly pendingQueue: readonly PendingQueueItem[];
+  readonly serverPendingQueueCount: number;
   readonly pendingQueueCount: number;
+  readonly activeTurnStartedAtMs: number | null;
 }
 
 export function displaySessionName(name?: string | null): string {
@@ -95,7 +94,6 @@ export interface ComposerRecallState {
   readonly draftSnapshot: string;
 }
 
-
 export type WorkspaceTab =
   | { readonly kind: "main"; readonly sessionId: string; readonly title: string }
   | {
@@ -141,7 +139,10 @@ export interface PiWorkspaceState {
   readonly ignoreStaleTurnEvents: boolean;
   readonly liveTools: readonly PiToolCallState[];
   readonly retryBanner: RetryBannerState | null;
+  readonly pendingQueue: readonly PendingQueueItem[];
+  readonly serverPendingQueueCount: number;
   readonly pendingQueueCount: number;
+  readonly activeTurnStartedAtMs: number | null;
   readonly models: readonly ModelOption[];
   readonly selectedModel: ModelOption;
   readonly thinkingLevels: readonly ThinkingLevel[];
@@ -201,6 +202,19 @@ const DEFAULT_THINKING_LEVELS: readonly ThinkingLevel[] = [
 let clientIdCounter = 0;
 export function nextClientId(prefix: string): string {
   return `${prefix}-${++clientIdCounter}`;
+}
+
+function resolveNowMs(nowMs?: number): number {
+  return typeof nowMs === "number" && Number.isFinite(nowMs) ? nowMs : 0;
+}
+
+function derivePendingQueueCount(
+  isStreaming: boolean,
+  pendingQueue: readonly PendingQueueItem[],
+  serverPendingQueueCount: number
+): number {
+  if (!isStreaming) return 0;
+  return Math.max(pendingQueue.length, Math.max(0, serverPendingQueueCount));
 }
 
 function readStoredTheme(): ThemeMode {
@@ -385,7 +399,10 @@ export function createInitialPiState(): PiWorkspaceState {
     ignoreStaleTurnEvents: false,
     liveTools: [],
     retryBanner: null,
+    pendingQueue: [],
+    serverPendingQueueCount: 0,
     pendingQueueCount: 0,
+    activeTurnStartedAtMs: null,
     models: [FALLBACK_MODEL],
     selectedModel: FALLBACK_MODEL,
     thinkingLevels: DEFAULT_THINKING_LEVELS,
@@ -460,13 +477,13 @@ export function recallDown(
 // ============================================================
 
 export type PiAction =
-  | { readonly type: "workspace_event"; readonly event: PiWorkspaceEvent }
+  | { readonly type: "workspace_event"; readonly event: PiWorkspaceEvent; readonly nowMs?: number }
   | ({ readonly type: "workspace_modal"; readonly generation: string } &
       ({ readonly modal: ActiveModal } | { readonly snackbar: ExtensionSnackbar }))
   | { readonly type: "bootstrap_start" }
   | { readonly type: "bootstrap_loaded"; readonly data: PiBootstrapData }
-  | { readonly type: "set_error"; readonly error: string | null }
-  | { readonly type: "event_stream_failed"; readonly error: string }
+  | { readonly type: "set_error"; readonly error: string | null; readonly nowMs?: number }
+  | { readonly type: "event_stream_failed"; readonly error: string; readonly nowMs?: number }
   | { readonly type: "toggle_theme" }
   | { readonly type: "session_switched" | "session_created"; readonly session: PiSessionSummary; readonly messages: readonly PiChatMessage[] }
   | { readonly type: "session_renamed"; readonly session: PiSessionSummary }
@@ -477,16 +494,17 @@ export type PiAction =
   | { readonly type: "recall_down" }
   | { readonly type: "add_attachment"; readonly attachment: PendingAttachment }
   | { readonly type: "remove_attachment"; readonly filename: string }
-  | { readonly type: "prompt_submitted"; readonly message: PiChatMessage }
-  | { readonly type: "prompt_failed"; readonly generation?: string; readonly composerEdit?: number; readonly messageId?: string; readonly draft?: string; readonly attachments?: readonly PendingAttachment[] }
-  | { readonly type: "queued_prompt_submitted"; readonly message: PiChatMessage }
-  | { readonly type: "queued_prompt_failed"; readonly generation?: string; readonly composerEdit: number; readonly messageId: string; readonly draft: string; readonly attachments: readonly PendingAttachment[] }
-  | { readonly type: "turn_aborted" }
+  | { readonly type: "prompt_submitted"; readonly message: PiChatMessage; readonly nowMs?: number }
+  | { readonly type: "prompt_failed"; readonly generation?: string; readonly composerEdit?: number; readonly messageId?: string; readonly draft?: string; readonly attachments?: readonly PendingAttachment[]; readonly nowMs?: number }
+  | { readonly type: "queued_prompt_submitted"; readonly item: PendingQueueItem; readonly nowMs?: number }
+  | { readonly type: "queued_prompt_failed"; readonly generation?: string; readonly composerEdit: number; readonly itemId: string; readonly draft: string; readonly attachments: readonly PendingAttachment[] }
+  | { readonly type: "queue_cleared" }
+  | { readonly type: "turn_aborted"; readonly nowMs?: number }
   | { readonly type: "model_selected"; readonly model: ModelOption }
   | { readonly type: "thinking_selected"; readonly level: ThinkingLevel }
   | { readonly type: "set_modal"; readonly modal: ActiveModal }
   | { readonly type: "providers_updated"; readonly providers: readonly PublicProviderProfile[]; readonly refreshedModels?: readonly ModelOption[]; readonly deletedProviderId?: string }
-  | { readonly type: "pi_event"; readonly event: PiUiEvent }
+  | { readonly type: "pi_event"; readonly event: PiUiEvent; readonly nowMs?: number }
   | { readonly type: "shift_extension_dialog"; readonly dialogId: string }
   | { readonly type: "push_snackbar"; readonly snackbar: ExtensionSnackbar }
   | { readonly type: "dismiss_snackbar"; readonly id: string }
@@ -546,48 +564,140 @@ function isNonAssistantMessageRole(role: string | null | undefined): boolean {
   return Boolean(role && NON_ASSISTANT_ROLES.has(role));
 }
 
-function hasToolIdInMessages(messages: readonly PiChatMessage[], id: string): boolean {
-  return messages.some((m) => Boolean(m.toolCalls?.some((t) => t.id === id)));
+// ============================================================
+// Chronological Turn Steps & Tool Helpers
+// ============================================================
+
+function ensureMessageSteps(m: PiChatMessage): readonly PiTurnStep[] {
+  if (m.steps !== undefined) return m.steps;
+  const steps: PiTurnStep[] = [];
+  if (m.thinking && m.thinking.length > 0) {
+    steps.push({
+      kind: "thinking",
+      id: `${m.id}:think`,
+      text: m.thinking,
+      streaming: m.thinkingStreaming,
+      startedAtMs: m.thinkingStartedAtMs,
+      durationMs: m.thinkingDurationMs,
+    });
+  }
+  if (m.content.length > 0) {
+    steps.push({
+      kind: "text",
+      id: `${m.id}:text`,
+      text: m.content,
+      streaming: m.streaming,
+    });
+  }
+  for (const tool of m.toolCalls ?? []) {
+    steps.push({ kind: "tool_call", tool });
+  }
+  return steps;
 }
 
-function filterUniqueIncomingTools(
-  messages: readonly PiChatMessage[],
-  targetIdx: number,
-  incoming: readonly PiToolCallState[]
-): readonly PiToolCallState[] {
-  if (incoming.length === 0) return incoming;
-  const taken = new Set<string>();
-  messages.forEach((m, i) => {
-    if (i !== targetIdx) m.toolCalls?.forEach((t) => taken.add(t.id));
+function deriveFieldsFromSteps(steps: readonly PiTurnStep[]): {
+  readonly content: string;
+  readonly thinking: string | undefined;
+  readonly toolCalls: readonly PiToolCallState[];
+} {
+  const textParts: string[] = [];
+  const thinkingParts: string[] = [];
+  const toolCalls: PiToolCallState[] = [];
+  for (const step of steps) {
+    if (step.kind === "text") {
+      if (step.text.length > 0) textParts.push(step.text);
+    } else if (step.kind === "thinking") {
+      if (step.text.length > 0) thinkingParts.push(step.text);
+    } else {
+      toolCalls.push(step.tool);
+    }
+  }
+  const content = textParts.length <= 1 ? (textParts[0] ?? "") : textParts.join("\n\n");
+  const thinking = thinkingParts.length > 0 ? thinkingParts.join("\n") : undefined;
+  return { content, thinking, toolCalls };
+}
+
+function withSteps(m: PiChatMessage, steps: readonly PiTurnStep[]): PiChatMessage {
+  const derived = deriveFieldsFromSteps(steps);
+  return {
+    ...m,
+    steps,
+    content: derived.content,
+    thinking: derived.thinking ?? m.thinking,
+    toolCalls: derived.toolCalls,
+  };
+}
+
+function closeStreamingSteps(
+  steps: readonly PiTurnStep[],
+  nowMs: number,
+  settleTools = false
+): readonly PiTurnStep[] {
+  let changed = false;
+  const next = steps.map((step): PiTurnStep => {
+    if (step.kind === "thinking") {
+      const needsDuration = step.startedAtMs !== undefined && step.durationMs === undefined;
+      if (step.streaming !== true && !needsDuration) return step;
+      changed = true;
+      return {
+        ...step,
+        streaming: false,
+        ...(needsDuration && step.startedAtMs !== undefined
+          ? { durationMs: Math.max(0, nowMs - step.startedAtMs) }
+          : {}),
+      };
+    }
+    if (step.kind === "text") {
+      if (step.streaming !== true) return step;
+      changed = true;
+      return { ...step, streaming: false };
+    }
+    if (settleTools && step.tool.status === "running") {
+      changed = true;
+      return { kind: "tool_call", tool: { ...step.tool, status: "error" } };
+    }
+    return step;
   });
-  return taken.size === 0 ? incoming : incoming.filter((t) => !taken.has(t.id));
+  return changed ? next : steps;
 }
 
-function updateToolInMessages(
+function hasToolIdInMessages(messages: readonly PiChatMessage[], id: string): boolean {
+  return messages.some(
+    (m) =>
+      Boolean(m.toolCalls?.some((t) => t.id === id)) ||
+      Boolean(m.steps?.some((s) => s.kind === "tool_call" && s.tool.id === id))
+  );
+}
+
+function updateToolInMessage(
+  m: PiChatMessage,
+  predicate: (t: PiToolCallState) => boolean,
+  updater: (t: PiToolCallState) => PiToolCallState
+): PiChatMessage {
+  const steps = ensureMessageSteps(m);
+  let matched = false;
+  const nextSteps = steps.map((step): PiTurnStep => {
+    if (step.kind === "tool_call" && !matched && predicate(step.tool)) {
+      matched = true;
+      return { kind: "tool_call", tool: updater(step.tool) };
+    }
+    return step;
+  });
+  if (!matched) return m;
+  return withSteps(m, nextSteps);
+}
+
+function updateToolInMessagesById(
   messages: readonly PiChatMessage[],
   id: string,
   updater: (tool: PiToolCallState) => PiToolCallState
 ): readonly PiChatMessage[] {
-  return messages.map((m) =>
-    m.toolCalls?.some((t) => t.id === id)
-      ? { ...m, toolCalls: m.toolCalls.map((t) => (t.id === id ? updater(t) : t)) }
-      : m
-  );
-}
-
-function mergeToolCalls(
-  existing: readonly PiToolCallState[] | undefined,
-  incoming: readonly PiToolCallState[]
-): readonly PiToolCallState[] | undefined {
-  if (incoming.length === 0) return existing;
-  const byId = new Map<string, PiToolCallState>();
-  existing?.forEach((t) => byId.set(t.id, t));
-  incoming.forEach((t) => byId.set(t.id, t));
-  return Array.from(byId.values());
-}
-
-function settleRunningTools(tools: readonly PiToolCallState[]): readonly PiToolCallState[] {
-  return tools.map((t) => (t.status === "running" ? { ...t, status: "error" } : t));
+  return messages.map((m) => {
+    const hasInTools = m.toolCalls?.some((t) => t.id === id);
+    const hasInSteps = m.steps?.some((s) => s.kind === "tool_call" && s.tool.id === id);
+    if (!hasInTools && !hasInSteps) return m;
+    return updateToolInMessage(m, (t) => t.id === id, updater);
+  });
 }
 
 function findLatestAssistantIndexInCurrentTurn(messages: readonly PiChatMessage[]): number {
@@ -598,11 +708,38 @@ function findLatestAssistantIndexInCurrentTurn(messages: readonly PiChatMessage[
   return -1;
 }
 
-function finalizeMessageThinking(m: PiChatMessage, nowMs: number): PiChatMessage {
+function findCurrentTurnStartIndex(messages: readonly PiChatMessage[]): number {
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    if (messages[i].role === "user") return i + 1;
+  }
+  return 0;
+}
+
+function finalizeMessageThinking(
+  m: PiChatMessage,
+  nowMs: number,
+  settleTools = false
+): PiChatMessage {
   const needsDuration = m.thinkingStartedAtMs !== undefined && m.thinkingDurationMs === undefined;
-  if (m.streaming !== true && m.thinkingStreaming !== true && !needsDuration) return m;
+  const nextSteps = m.steps !== undefined ? closeStreamingSteps(m.steps, nowMs, settleTools) : undefined;
+  const nextToolCalls =
+    settleTools && m.toolCalls?.some((t) => t.status === "running")
+      ? m.toolCalls.map((t) => (t.status === "running" ? { ...t, status: "error" as const } : t))
+      : m.toolCalls;
+
+  if (
+    m.streaming !== true &&
+    m.thinkingStreaming !== true &&
+    !needsDuration &&
+    nextSteps === m.steps &&
+    nextToolCalls === m.toolCalls
+  ) {
+    return m;
+  }
   return {
     ...m,
+    ...(nextSteps !== undefined ? { steps: nextSteps } : {}),
+    ...(nextToolCalls !== undefined ? { toolCalls: nextToolCalls } : {}),
     streaming: false,
     ...(m.thinkingStreaming !== undefined ? { thinkingStreaming: false } : {}),
     ...(needsDuration && m.thinkingStartedAtMs !== undefined
@@ -611,46 +748,55 @@ function finalizeMessageThinking(m: PiChatMessage, nowMs: number): PiChatMessage
   };
 }
 
-function attachToolsAndClearStreaming(
+function finalizeActiveTurnMessages(
   messages: readonly PiChatMessage[],
-  toolsToAttach: readonly PiToolCallState[]
+  nowMs: number,
+  activeTurnStartedAtMs: number | null,
+  options?: { readonly markAborted?: boolean; readonly stampTurnEnd?: boolean }
 ): readonly PiChatMessage[] {
-  const nowMs = Date.now();
-  const latestIdx = toolsToAttach.length > 0 ? findLatestAssistantIndexInCurrentTurn(messages) : -1;
-  const uniqueTools = latestIdx >= 0 ? filterUniqueIncomingTools(messages, latestIdx, toolsToAttach) : [];
+  const turnStartIdx = findCurrentTurnStartIndex(messages);
+  const latestIdx = findLatestAssistantIndexInCurrentTurn(messages);
+  const stampEnd = options?.stampTurnEnd ?? true;
   return messages.map((m, idx) => {
-    const shouldAttach = idx === latestIdx && uniqueTools.length > 0;
-    const finalized = finalizeMessageThinking(m, nowMs);
-    if (finalized === m && !shouldAttach) return m;
+    const isInCurrentTurn = idx >= turnStartIdx && m.role === "assistant";
+    const finalized = finalizeMessageThinking(m, nowMs, isInCurrentTurn);
+    if (!isInCurrentTurn) return finalized;
+    const resolvedStart = finalized.turnStartedAtMs ?? activeTurnStartedAtMs ?? nowMs;
+    const resolvedEnd = stampEnd ? Math.max(resolvedStart, nowMs) : finalized.turnEndedAtMs;
+    const shouldMarkAborted = Boolean(options?.markAborted && idx === latestIdx);
     return {
       ...finalized,
-      toolCalls: shouldAttach ? mergeToolCalls(finalized.toolCalls, uniqueTools) : finalized.toolCalls,
+      turnStartedAtMs: resolvedStart,
+      ...(resolvedEnd !== undefined ? { turnEndedAtMs: resolvedEnd } : {}),
+      ...(shouldMarkAborted ? { stopReason: finalized.stopReason ?? "aborted" } : {}),
     };
   });
 }
 
 function attachErrorToActiveTurn(
   messages: readonly PiChatMessage[],
-  liveTools: readonly PiToolCallState[],
   isStreaming: boolean,
-  errorMessage: string
+  errorMessage: string,
+  nowMs: number,
+  activeTurnStartedAtMs: number | null
 ): readonly PiChatMessage[] {
-  const nowMs = Date.now();
-  const settledTools = settleRunningTools(liveTools);
   const latestIdx = findLatestAssistantIndexInCurrentTurn(messages);
   if (latestIdx >= 0 && (messages[latestIdx].streaming || isStreaming)) {
-    const uniqueTools = filterUniqueIncomingTools(messages, latestIdx, settledTools);
-    return messages.map((m, idx) => {
-      const finalized = finalizeMessageThinking(m, nowMs);
-      return idx === latestIdx
-        ? { ...finalized, streaming: false, stopReason: "error", errorMessage, toolCalls: mergeToolCalls(finalized.toolCalls, uniqueTools) }
-        : finalized;
+    const finalizedAll = finalizeActiveTurnMessages(messages, nowMs, activeTurnStartedAtMs, {
+      stampTurnEnd: true,
     });
+    return finalizedAll.map((m, idx) =>
+      idx === latestIdx
+        ? { ...m, streaming: false, stopReason: "error", errorMessage }
+        : m
+    );
   }
-  if (!isStreaming) return messages.map((m) => finalizeMessageThinking(m, nowMs));
-  const uniqueTools = filterUniqueIncomingTools(messages, -1, settledTools);
+  if (!isStreaming) {
+    return messages.map((m) => finalizeMessageThinking(m, nowMs, false));
+  }
+  const resolvedStart = activeTurnStartedAtMs ?? nowMs;
   return [
-    ...messages.map((m) => finalizeMessageThinking(m, nowMs)),
+    ...messages.map((m) => finalizeMessageThinking(m, nowMs, false)),
     {
       id: nextClientId("stream"),
       role: "assistant",
@@ -659,7 +805,10 @@ function attachErrorToActiveTurn(
       streaming: false,
       stopReason: "error",
       errorMessage,
-      toolCalls: uniqueTools.length > 0 ? uniqueTools : undefined,
+      steps: [],
+      toolCalls: [],
+      turnStartedAtMs: resolvedStart,
+      turnEndedAtMs: Math.max(resolvedStart, nowMs),
     },
   ];
 }
@@ -671,6 +820,7 @@ function isNonEmptyAssistantMessage(m: PiChatMessage): boolean {
     m.content.trim() ||
     m.thinking?.trim() ||
     m.toolCalls?.length ||
+    m.steps?.length ||
     m.stopReason === "error" ||
     m.errorMessage?.trim()
   );
@@ -695,32 +845,135 @@ function resolveAssistantTarget(messages: readonly PiChatMessage[], targetId: st
   return { kind: "none" };
 }
 
+function appendToolStepToCurrentTurn(
+  state: PiWorkspaceState,
+  tool: PiToolCallState,
+  nowMs: number
+): PiWorkspaceState {
+  const turnStart = state.activeTurnStartedAtMs ?? nowMs;
+  const latestIdx = findLatestAssistantIndexInCurrentTurn(state.messages);
+  if (latestIdx >= 0) {
+    const messages = state.messages.map((m, idx) => {
+      if (idx !== latestIdx) return m;
+      const baseSteps = closeStreamingSteps(ensureMessageSteps(m), nowMs, false);
+      const nextSteps: readonly PiTurnStep[] = [...baseSteps, { kind: "tool_call", tool }];
+      const nextMsg = withSteps(m, nextSteps);
+      return {
+        ...nextMsg,
+        streaming: true,
+        thinkingStreaming: m.thinkingStreaming ? false : m.thinkingStreaming,
+        thinkingDurationMs:
+          m.thinkingStreaming && m.thinkingStartedAtMs !== undefined && m.thinkingDurationMs === undefined
+            ? Math.max(0, nowMs - m.thinkingStartedAtMs)
+            : m.thinkingDurationMs,
+        turnStartedAtMs: m.turnStartedAtMs ?? turnStart,
+      };
+    });
+    return { ...state, isStreaming: true, activeTurnStartedAtMs: turnStart, messages, liveTools: [] };
+  }
+  return {
+    ...state,
+    isStreaming: true,
+    activeTurnStartedAtMs: turnStart,
+    liveTools: [],
+    messages: [
+      ...state.messages,
+      {
+        id: nextClientId("stream"),
+        role: "assistant",
+        content: "",
+        timestamp: nowTimeLabel(),
+        streaming: true,
+        steps: [{ kind: "tool_call", tool }],
+        toolCalls: [tool],
+        turnStartedAtMs: turnStart,
+      },
+    ],
+  };
+}
+
 function updateToolCall(
   state: PiWorkspaceState,
   id: string | null,
   matchFallback: (t: PiToolCallState) => boolean,
   updater: (t: PiToolCallState) => PiToolCallState,
+  nowMs: number,
   options?: { readonly createIfMissing?: PiToolCallState; readonly markStreaming?: boolean }
 ): PiWorkspaceState {
-  const streamingPatch = options?.markStreaming ? { isStreaming: true } : {};
+  const turnStart = options?.markStreaming ? (state.activeTurnStartedAtMs ?? nowMs) : state.activeTurnStartedAtMs;
+  const streamingPatch = options?.markStreaming
+    ? { isStreaming: true, activeTurnStartedAtMs: turnStart }
+    : {};
+
   if (id) {
-    if (state.liveTools.some((t) => t.id === id)) {
-      return { ...state, ...streamingPatch, liveTools: state.liveTools.map((t) => (t.id === id ? updater(t) : t)) };
-    }
     if (hasToolIdInMessages(state.messages, id)) {
-      return { ...state, ...streamingPatch, messages: updateToolInMessages(state.messages, id, updater) };
+      return {
+        ...state,
+        ...streamingPatch,
+        liveTools: [],
+        messages: updateToolInMessagesById(state.messages, id, updater),
+      };
     }
     return options?.createIfMissing
-      ? { ...state, ...streamingPatch, liveTools: [...state.liveTools, options.createIfMissing] }
+      ? appendToolStepToCurrentTurn(state, options.createIfMissing, nowMs)
       : state;
   }
-  const matchIdx = state.liveTools.findIndex(matchFallback);
-  if (matchIdx < 0) return state;
-  return {
-    ...state,
-    ...streamingPatch,
-    liveTools: state.liveTools.map((t, idx) => (idx === matchIdx ? updater(t) : t)),
+
+  // Fallback match when tool_call_id is null: scan current turn assistant messages from newest to oldest.
+  const turnStartIdx = findCurrentTurnStartIndex(state.messages);
+  for (let i = state.messages.length - 1; i >= turnStartIdx; i -= 1) {
+    const m = state.messages[i];
+    if (m.role !== "assistant") continue;
+    const steps = ensureMessageSteps(m);
+    if (steps.some((s) => s.kind === "tool_call" && matchFallback(s.tool))) {
+      const updatedMsg = updateToolInMessage(m, matchFallback, updater);
+      return {
+        ...state,
+        ...streamingPatch,
+        liveTools: [],
+        messages: state.messages.map((item, idx) => (idx === i ? updatedMsg : item)),
+      };
+    }
+  }
+  return state;
+}
+
+function insertPendingQueueItem(
+  queue: readonly PendingQueueItem[],
+  item: PendingQueueItem
+): readonly PendingQueueItem[] {
+  if (item.kind === "followUp") return [...queue, item];
+  // Place steering items after existing steering items and before follow-up items.
+  const firstFollowUpIdx = queue.findIndex((entry) => entry.kind === "followUp");
+  if (firstFollowUpIdx < 0) return [...queue, item];
+  return [...queue.slice(0, firstFollowUpIdx), item, ...queue.slice(firstFollowUpIdx)];
+}
+
+function reconcilePendingQueue(
+  existing: readonly PendingQueueItem[],
+  steering: readonly string[] | null | undefined,
+  followUp: readonly string[] | null | undefined,
+  nowMs: number
+): readonly PendingQueueItem[] {
+  const pool = [...existing];
+  const takeMatch = (kind: "steer" | "followUp", text: string): PendingQueueItem => {
+    const trimmed = text.trim();
+    const idx = pool.findIndex((item) => item.kind === kind && item.text.trim() === trimmed);
+    if (idx >= 0) {
+      const [matched] = pool.splice(idx, 1);
+      return matched;
+    }
+    return {
+      id: nextClientId(kind),
+      kind,
+      text: trimmed,
+      createdAtMs: nowMs,
+    };
   };
+  const next: PendingQueueItem[] = [];
+  for (const text of steering ?? []) next.push(takeMatch("steer", text));
+  for (const text of followUp ?? []) next.push(takeMatch("followUp", text));
+  return next;
 }
 
 function pushSnackbarState(state: PiWorkspaceState, snackbar: ExtensionSnackbar): readonly ExtensionSnackbar[] {
@@ -737,34 +990,64 @@ function upsertWidgetState(state: PiWorkspaceState, widget: ExtensionWidget): re
     : [...state.extensionWidgets, widget];
 }
 
-export function applyPiEvent(state: PiWorkspaceState, event: PiUiEvent): PiWorkspaceState {
+export function applyPiEvent(state: PiWorkspaceState, event: PiUiEvent, nowMsArg?: number): PiWorkspaceState {
   if (state.ignoreStaleTurnEvents && TURN_SCOPED_EVENTS.has(event.type)) return state;
+  const nowMs = resolveNowMs(nowMsArg);
 
   switch (event.type) {
     case "agent_start":
-    case "turn_start":
-      return state.isStreaming ? state : { ...state, isStreaming: true };
+    case "turn_start": {
+      const activeTurnStartedAtMs = state.activeTurnStartedAtMs ?? nowMs;
+      if (state.isStreaming && state.activeTurnStartedAtMs !== null) return state;
+      return {
+        ...state,
+        isStreaming: true,
+        activeTurnStartedAtMs,
+        pendingQueueCount: derivePendingQueueCount(true, state.pendingQueue, state.serverPendingQueueCount),
+      };
+    }
 
     case "message_start": {
+      const turnStart = state.activeTurnStartedAtMs ?? nowMs;
       if (isNonAssistantMessageRole(event.role)) {
-        return state.isStreaming ? state : { ...state, isStreaming: true };
+        return state.isStreaming && state.activeTurnStartedAtMs !== null
+          ? state
+          : { ...state, isStreaming: true, activeTurnStartedAtMs: turnStart };
       }
       const id = event.message_id ?? nextClientId("stream");
       const existingIdx = state.messages.findIndex((m) => m.id === id);
       if (existingIdx >= 0) {
         if (state.messages[existingIdx].role === "user") {
-          return state.isStreaming ? state : { ...state, isStreaming: true };
+          return state.isStreaming && state.activeTurnStartedAtMs !== null
+            ? state
+            : { ...state, isStreaming: true, activeTurnStartedAtMs: turnStart };
         }
         return {
           ...state,
           isStreaming: true,
-          messages: state.messages.map((m, idx) => (idx === existingIdx ? { ...m, streaming: true } : m)),
+          activeTurnStartedAtMs: turnStart,
+          messages: state.messages.map((m, idx) =>
+            idx === existingIdx ? { ...m, streaming: true, turnStartedAtMs: m.turnStartedAtMs ?? turnStart } : m
+          ),
         };
       }
       return {
         ...state,
         isStreaming: true,
-        messages: [...state.messages, { id, role: "assistant", content: "", timestamp: nowTimeLabel(), streaming: true, toolCalls: [] }],
+        activeTurnStartedAtMs: turnStart,
+        messages: [
+          ...state.messages,
+          {
+            id,
+            role: "assistant",
+            content: "",
+            timestamp: nowTimeLabel(),
+            streaming: true,
+            steps: [],
+            toolCalls: [],
+            turnStartedAtMs: turnStart,
+          },
+        ],
       };
     }
 
@@ -774,21 +1057,125 @@ export function applyPiEvent(state: PiWorkspaceState, event: PiUiEvent): PiWorks
       const textEndContent = event.content ?? "";
       const thinkingEndContent = event.thinking_content ?? "";
       const thinkingPhase = event.thinking_phase ?? null;
+      const turnStart = state.activeTurnStartedAtMs ?? nowMs;
+
       if (!delta && !thinkingDelta && !textEndContent && !thinkingEndContent && !thinkingPhase) {
-        return state.isStreaming ? state : { ...state, isStreaming: true };
+        return state.isStreaming && state.activeTurnStartedAtMs !== null
+          ? state
+          : { ...state, isStreaming: true, activeTurnStartedAtMs: turnStart };
       }
-      const nowMs = Date.now();
+
       const target = resolveAssistantTarget(state.messages, event.message_id);
       if (target.kind === "user_message") return state;
+
+      const applyUpdateToSteps = (baseSteps: readonly PiTurnStep[]): readonly PiTurnStep[] => {
+        let steps = [...baseSteps];
+
+        if (thinkingPhase === "start" || thinkingDelta.length > 0) {
+          // Close any open streaming text step before starting/continuing thinking.
+          if (steps.length > 0) {
+            const last = steps[steps.length - 1];
+            if (last.kind === "text" && last.streaming) {
+              steps[steps.length - 1] = { ...last, streaming: false };
+            }
+          }
+          const last = steps[steps.length - 1];
+          if (last && last.kind === "thinking" && last.streaming) {
+            steps[steps.length - 1] = { ...last, text: last.text + thinkingDelta };
+          } else {
+            steps.push({
+              kind: "thinking",
+              id: nextClientId("step-think"),
+              text: thinkingDelta,
+              streaming: true,
+              startedAtMs: nowMs,
+            });
+          }
+        }
+
+        if (thinkingPhase === "end") {
+          let lastThinkIdx = -1;
+          for (let i = steps.length - 1; i >= 0; i -= 1) {
+            if (steps[i].kind === "thinking") {
+              lastThinkIdx = i;
+              break;
+            }
+          }
+          if (lastThinkIdx >= 0) {
+            const prev = steps[lastThinkIdx] as Extract<PiTurnStep, { kind: "thinking" }>;
+            steps[lastThinkIdx] = {
+              ...prev,
+              text: prev.text || thinkingEndContent,
+              streaming: false,
+              durationMs:
+                prev.startedAtMs !== undefined
+                  ? Math.max(0, nowMs - prev.startedAtMs)
+                  : prev.durationMs,
+            };
+          } else if (thinkingEndContent) {
+            steps.push({
+              kind: "thinking",
+              id: nextClientId("step-think"),
+              text: thinkingEndContent,
+              streaming: false,
+              startedAtMs: nowMs,
+              durationMs: 0,
+            });
+          }
+        }
+
+        if (delta.length > 0) {
+          // Close any open streaming thinking step when text arrives.
+          steps = steps.map((step): PiTurnStep => {
+            if (step.kind === "thinking" && step.streaming) {
+              return {
+                ...step,
+                streaming: false,
+                durationMs:
+                  step.startedAtMs !== undefined
+                    ? Math.max(0, nowMs - step.startedAtMs)
+                    : step.durationMs,
+              };
+            }
+            return step;
+          });
+          const last = steps[steps.length - 1];
+          if (last && last.kind === "text") {
+            steps[steps.length - 1] = { ...last, text: last.text + delta, streaming: true };
+          } else {
+            steps.push({
+              kind: "text",
+              id: nextClientId("step-text"),
+              text: delta,
+              streaming: true,
+            });
+          }
+        } else if (textEndContent.length > 0) {
+          const last = steps[steps.length - 1];
+          if (last && last.kind === "text") {
+            steps[steps.length - 1] = {
+              ...last,
+              text: last.text || textEndContent,
+              streaming: false,
+            };
+          } else if (!steps.some((s) => s.kind === "text" && s.text.length > 0)) {
+            steps.push({
+              kind: "text",
+              id: nextClientId("step-text"),
+              text: textEndContent,
+              streaming: false,
+            });
+          }
+        }
+
+        return steps;
+      };
+
       if (target.kind === "found") {
         const messages = state.messages.map((m, idx) => {
           if (idx !== target.index) return m;
-          const nextContent = delta ? m.content + delta : !m.content && textEndContent ? textEndContent : m.content;
-          const nextThinking = thinkingDelta
-            ? (m.thinking ?? "") + thinkingDelta
-            : !m.thinking && thinkingEndContent
-              ? thinkingEndContent
-              : m.thinking;
+          const nextSteps = applyUpdateToSteps(ensureMessageSteps(m));
+          const updated = withSteps(m, nextSteps);
           let nextThinkingStreaming = m.thinkingStreaming;
           let nextThinkingStartedAtMs = m.thinkingStartedAtMs;
           let nextThinkingDurationMs = m.thinkingDurationMs;
@@ -803,36 +1190,44 @@ export function applyPiEvent(state: PiWorkspaceState, event: PiUiEvent): PiWorks
             }
           }
           return {
-            ...m,
-            content: nextContent,
-            thinking: nextThinking,
+            ...updated,
             thinkingStreaming: nextThinkingStreaming,
             thinkingStartedAtMs: nextThinkingStartedAtMs,
             thinkingDurationMs: nextThinkingDurationMs,
             streaming: true,
+            turnStartedAtMs: m.turnStartedAtMs ?? turnStart,
           };
         });
-        return { ...state, isStreaming: true, messages };
+        return { ...state, isStreaming: true, activeTurnStartedAtMs: turnStart, messages };
       }
+
       const startsThinking = thinkingPhase === "start" || thinkingDelta.length > 0;
       const endsThinking = thinkingPhase === "end" || (delta.length > 0 && startsThinking);
       const thinkingStartedAtMs = startsThinking ? nowMs : undefined;
+      const initialSteps = applyUpdateToSteps([]);
+      const derived = deriveFieldsFromSteps(initialSteps);
       return {
         ...state,
         isStreaming: true,
+        activeTurnStartedAtMs: turnStart,
         messages: [
           ...state.messages,
           {
             id: event.message_id ?? nextClientId("stream"),
             role: "assistant",
-            content: delta || textEndContent,
-            thinking: thinkingDelta || thinkingEndContent || undefined,
+            content: derived.content,
+            thinking: derived.thinking,
             thinkingStartedAtMs,
-            thinkingDurationMs: endsThinking && thinkingStartedAtMs !== undefined ? Math.max(0, nowMs - thinkingStartedAtMs) : undefined,
+            thinkingDurationMs:
+              endsThinking && thinkingStartedAtMs !== undefined
+                ? Math.max(0, nowMs - thinkingStartedAtMs)
+                : undefined,
             thinkingStreaming: endsThinking ? false : startsThinking ? true : undefined,
             timestamp: nowTimeLabel(),
             streaming: true,
-            toolCalls: [],
+            steps: initialSteps,
+            toolCalls: derived.toolCalls,
+            turnStartedAtMs: turnStart,
           },
         ],
       };
@@ -841,29 +1236,51 @@ export function applyPiEvent(state: PiWorkspaceState, event: PiUiEvent): PiWorks
     case "message_end": {
       if (event.role === "user") {
         const userText = (event.text ?? "").trim();
-        if (!userText) return state;
         const incomingId = event.message_id;
         if (incomingId && state.messages.some((m) => m.id === incomingId)) {
           return state;
         }
-        // Deduplicate against recent optimistic or queued user messages with identical text.
+
+        // First: promote matching item from pendingQueue into state.messages at true chronological position.
+        const queueIdx = state.pendingQueue.findIndex((item) => {
+          const itemText = item.text.trim();
+          if (userText.length > 0) return itemText === userText;
+          return itemText.length === 0 && Boolean(item.attachments?.length);
+        });
+        if (queueIdx >= 0) {
+          const promoted = state.pendingQueue[queueIdx];
+          const nextQueue = state.pendingQueue.filter((_, idx) => idx !== queueIdx);
+          const nextServerCount = Math.max(0, state.serverPendingQueueCount - 1);
+          return {
+            ...state,
+            pendingQueue: nextQueue,
+            serverPendingQueueCount: nextServerCount,
+            pendingQueueCount: derivePendingQueueCount(state.isStreaming, nextQueue, nextServerCount),
+            messages: [
+              ...state.messages,
+              {
+                id: incomingId ?? promoted.id,
+                role: "user",
+                content: userText || promoted.text,
+                attachments: promoted.attachments,
+                timestamp: nowTimeLabel(),
+              },
+            ],
+          };
+        }
+
+        if (!userText) return state;
+
+        // Deduplicate against the most recent user message with identical text (optimistic prompt_submitted echo).
         for (let i = state.messages.length - 1; i >= 0; i -= 1) {
           const msg = state.messages[i];
           if (msg.role !== "user") continue;
           if (msg.content.trim() === userText) {
-            if (msg.queuedKind !== undefined) {
-              return {
-                ...state,
-                messages: state.messages.map((m, idx) =>
-                  idx === i ? { ...m, queuedKind: undefined } : m
-                ),
-              };
-            }
             return state;
           }
-          // Stop scanning once we pass the most recent non-queued user message.
-          if (msg.queuedKind === undefined) break;
+          break;
         }
+
         return {
           ...state,
           messages: [
@@ -877,42 +1294,85 @@ export function applyPiEvent(state: PiWorkspaceState, event: PiUiEvent): PiWorks
           ],
         };
       }
+
       if (isNonAssistantMessageRole(event.role)) return state;
-      const nowMs = Date.now();
       const finalText = event.text ?? null;
       const finalThinking = event.thinking ?? null;
       const stopReason = event.stop_reason ?? null;
       const errorMessage = event.error_message ?? null;
       const isTerminalStop = stopReason !== null && TERMINAL_ASSISTANT_STOP_REASONS.has(stopReason);
-      const toolsToAttach = isTerminalStop ? settleRunningTools(state.liveTools) : state.liveTools;
       const target = resolveAssistantTarget(state.messages, event.message_id);
       if (target.kind === "user_message") return state;
+
       if (target.kind === "found") {
-        const uniqueTools = filterUniqueIncomingTools(state.messages, target.index, toolsToAttach);
         const messages = state.messages.map((m, idx) => {
-          if (idx !== target.index) return isTerminalStop ? finalizeMessageThinking(m, nowMs) : m;
-          const finalized = finalizeMessageThinking(m, nowMs);
+          if (idx !== target.index) {
+            return isTerminalStop ? finalizeMessageThinking(m, nowMs, true) : m;
+          }
+          const finalized = finalizeMessageThinking(m, nowMs, isTerminalStop);
+          let nextSteps = ensureMessageSteps(finalized);
+          if (!finalized.thinking && finalThinking) {
+            nextSteps = [
+              {
+                kind: "thinking",
+                id: nextClientId("step-think"),
+                text: finalThinking,
+                streaming: false,
+              },
+              ...nextSteps,
+            ];
+          }
+          if (!finalized.content && finalText) {
+            nextSteps = [
+              ...nextSteps,
+              {
+                kind: "text",
+                id: nextClientId("step-text"),
+                text: finalText,
+                streaming: false,
+              },
+            ];
+          }
+          const hydrated = withSteps(finalized, nextSteps);
           return {
-            ...finalized,
-            content: !m.content && finalText ? finalText : m.content,
-            thinking: !m.thinking && finalThinking ? finalThinking : m.thinking,
+            ...hydrated,
             streaming: false,
             thinkingStreaming: false,
             stopReason: stopReason ?? m.stopReason,
             errorMessage: errorMessage ?? m.errorMessage,
-            toolCalls: mergeToolCalls(m.toolCalls, uniqueTools),
           };
         });
         return { ...state, messages, liveTools: [] };
       }
+
       const hasError = stopReason === "error" || Boolean(errorMessage?.trim());
-      const uniqueTools = filterUniqueIncomingTools(state.messages, -1, toolsToAttach);
-      if (!finalText && !finalThinking && !hasError && uniqueTools.length === 0) {
+      if (!finalText && !finalThinking && !hasError) {
         return isTerminalStop
-          ? { ...state, liveTools: [], messages: state.messages.map((m) => finalizeMessageThinking(m, nowMs)) }
+          ? { ...state, liveTools: [], messages: state.messages.map((m) => finalizeMessageThinking(m, nowMs, true)) }
           : state;
       }
-      const baseMessages = isTerminalStop ? state.messages.map((m) => finalizeMessageThinking(m, nowMs)) : state.messages;
+
+      const hydratedSteps: PiTurnStep[] = [];
+      if (finalThinking) {
+        hydratedSteps.push({
+          kind: "thinking",
+          id: nextClientId("step-think"),
+          text: finalThinking,
+          streaming: false,
+        });
+      }
+      if (finalText) {
+        hydratedSteps.push({
+          kind: "text",
+          id: nextClientId("step-text"),
+          text: finalText,
+          streaming: false,
+        });
+      }
+      const turnStart = state.activeTurnStartedAtMs ?? nowMs;
+      const baseMessages = isTerminalStop
+        ? state.messages.map((m) => finalizeMessageThinking(m, nowMs, true))
+        : state.messages;
       return {
         ...state,
         liveTools: [],
@@ -928,7 +1388,9 @@ export function applyPiEvent(state: PiWorkspaceState, event: PiUiEvent): PiWorks
             streaming: false,
             stopReason,
             errorMessage,
-            toolCalls: uniqueTools.length > 0 ? uniqueTools : undefined,
+            steps: hydratedSteps,
+            toolCalls: [],
+            turnStartedAtMs: turnStart,
           },
         ],
       };
@@ -937,7 +1399,10 @@ export function applyPiEvent(state: PiWorkspaceState, event: PiUiEvent): PiWorks
     case "tool_execution_start": {
       const id = event.tool_call_id ?? nextClientId("tool");
       const nextTool: PiToolCallState = { id, name: event.tool_name ?? "tool", status: "running" };
-      return updateToolCall(state, id, () => false, () => nextTool, { createIfMissing: nextTool, markStreaming: true });
+      return updateToolCall(state, id, () => false, () => nextTool, nowMs, {
+        createIfMissing: nextTool,
+        markStreaming: true,
+      });
     }
 
     case "tool_execution_update": {
@@ -949,6 +1414,7 @@ export function applyPiEvent(state: PiWorkspaceState, event: PiUiEvent): PiWorks
         event.tool_call_id,
         (t) => (event.tool_name ? t.name === event.tool_name : true) && t.status === "running",
         (t) => ({ ...t, partialOutput: partial, detail: detail ?? t.detail }),
+        nowMs,
         {
           createIfMissing: event.tool_call_id
             ? { id: event.tool_call_id, name: event.tool_name ?? "tool", status: "running", detail, partialOutput: partial }
@@ -971,17 +1437,50 @@ export function applyPiEvent(state: PiWorkspaceState, event: PiUiEvent): PiWorks
           status: nextStatus,
           partialOutput: !t.partialOutput?.trim() && endResult !== null ? endResult : t.partialOutput,
           detail: !t.detail?.trim() && endDetail !== undefined ? endDetail : t.detail,
-        })
+        }),
+        nowMs
       );
     }
 
-    case "queue_update":
-      return { ...state, pendingQueueCount: state.isStreaming ? Math.max(0, event.pending_count ?? 0) : 0 };
+    case "queue_update": {
+      if (!state.isStreaming) {
+        return {
+          ...state,
+          pendingQueue: [],
+          serverPendingQueueCount: 0,
+          pendingQueueCount: 0,
+        };
+      }
+      if (event.steering !== undefined || event.follow_up !== undefined) {
+        const reconciled = reconcilePendingQueue(
+          state.pendingQueue,
+          event.steering,
+          event.follow_up,
+          nowMs
+        );
+        const serverCount = Math.max(reconciled.length, Math.max(0, event.pending_count ?? 0));
+        return {
+          ...state,
+          pendingQueue: reconciled,
+          serverPendingQueueCount: serverCount,
+          pendingQueueCount: derivePendingQueueCount(true, reconciled, serverCount),
+        };
+      }
+      const serverCount = Math.max(0, event.pending_count ?? 0);
+      const nextQueue = serverCount === 0 ? [] : state.pendingQueue;
+      return {
+        ...state,
+        pendingQueue: nextQueue,
+        serverPendingQueueCount: serverCount,
+        pendingQueueCount: derivePendingQueueCount(true, nextQueue, serverCount),
+      };
+    }
 
     case "auto_retry_start":
       return {
         ...state,
         isStreaming: true,
+        activeTurnStartedAtMs: state.activeTurnStartedAtMs ?? nowMs,
         retryBanner: {
           attempt: event.attempt ?? 1,
           maxAttempts: event.max_attempts ?? 3,
@@ -997,7 +1496,13 @@ export function applyPiEvent(state: PiWorkspaceState, event: PiUiEvent): PiWorks
         ...state,
         retryBanner: null,
         liveTools: [],
-        messages: attachErrorToActiveTurn(state.messages, state.liveTools, state.isStreaming, finalError),
+        messages: attachErrorToActiveTurn(
+          state.messages,
+          state.isStreaming,
+          finalError,
+          nowMs,
+          state.activeTurnStartedAtMs
+        ),
         extensionSnackbars: pushSnackbarState(state, { id: nextClientId("sb"), message: finalError, tone: "error" }),
       };
     }
@@ -1007,10 +1512,19 @@ export function applyPiEvent(state: PiWorkspaceState, event: PiUiEvent): PiWorks
       return {
         ...state,
         isStreaming: false,
+        pendingQueue: [],
+        serverPendingQueueCount: 0,
         pendingQueueCount: 0,
+        activeTurnStartedAtMs: null,
         retryBanner: null,
         liveTools: [],
-        messages: attachErrorToActiveTurn(state.messages, state.liveTools, state.isStreaming, errMessage),
+        messages: attachErrorToActiveTurn(
+          state.messages,
+          state.isStreaming,
+          errMessage,
+          nowMs,
+          state.activeTurnStartedAtMs
+        ),
         extensionSnackbars: pushSnackbarState(state, { id: nextClientId("sb"), message: errMessage, tone: "error" }),
       };
     }
@@ -1026,9 +1540,18 @@ export function applyPiEvent(state: PiWorkspaceState, event: PiUiEvent): PiWorks
         connectionState: "disconnected",
         isStreaming: false,
         retryBanner: null,
+        pendingQueue: [],
+        serverPendingQueueCount: 0,
         pendingQueueCount: 0,
+        activeTurnStartedAtMs: null,
         liveTools: [],
-        messages: attachErrorToActiveTurn(state.messages, state.liveTools, state.isStreaming, errMessage),
+        messages: attachErrorToActiveTurn(
+          state.messages,
+          state.isStreaming,
+          errMessage,
+          nowMs,
+          state.activeTurnStartedAtMs
+        ),
         extensionDialogs: [],
         extensionSnackbars: pushSnackbarState(state, { id: nextClientId("sb"), message: errMessage, tone: "error" }),
       };
@@ -1043,8 +1566,13 @@ export function applyPiEvent(state: PiWorkspaceState, event: PiUiEvent): PiWorks
         isStreaming: false,
         liveTools: [],
         retryBanner: null,
+        pendingQueue: [],
+        serverPendingQueueCount: 0,
         pendingQueueCount: 0,
-        messages: attachToolsAndClearStreaming(state.messages, settleRunningTools(state.liveTools)).filter(isNonEmptyAssistantMessage),
+        activeTurnStartedAtMs: null,
+        messages: finalizeActiveTurnMessages(state.messages, nowMs, state.activeTurnStartedAtMs, {
+          stampTurnEnd: true,
+        }).filter(isNonEmptyAssistantMessage),
       };
 
     case "extension_ui_request":
@@ -1149,7 +1677,6 @@ export function applyPiEvent(state: PiWorkspaceState, event: PiUiEvent): PiWorks
   }
 }
 
-
 function upsertMainTab(
   openTabs: readonly WorkspaceTab[],
   sessionId: string,
@@ -1208,6 +1735,17 @@ function syncStreamingSessionIds(
   return has ? ids.filter((id) => id !== sessionId) : ids;
 }
 
+const EMPTY_SESSION_BUFFER: SessionBuffer = {
+  messages: [],
+  isStreaming: false,
+  liveTools: [],
+  retryBanner: null,
+  pendingQueue: [],
+  serverPendingQueueCount: 0,
+  pendingQueueCount: 0,
+  activeTurnStartedAtMs: null,
+};
+
 function snapshotActiveSession(state: PiWorkspaceState): {
   readonly sessionBuffers: Readonly<Record<string, SessionBuffer>>;
   readonly streamingSessionIds: readonly string[];
@@ -1226,13 +1764,63 @@ function snapshotActiveSession(state: PiWorkspaceState): {
         isStreaming: state.isStreaming,
         liveTools: state.liveTools,
         retryBanner: state.retryBanner,
+        pendingQueue: state.pendingQueue,
+        serverPendingQueueCount: state.serverPendingQueueCount,
         pendingQueueCount: state.pendingQueueCount,
+        activeTurnStartedAtMs: state.activeTurnStartedAtMs,
       },
     },
     streamingSessionIds: syncStreamingSessionIds(
       state.streamingSessionIds,
       state.activeSessionId,
       state.isStreaming
+    ),
+  };
+}
+
+function applyBackgroundPiEvent(
+  state: PiWorkspaceState,
+  sessionId: string,
+  event: PiUiEvent,
+  nowMs?: number
+): PiWorkspaceState {
+  const existing = state.sessionBuffers[sessionId] ?? EMPTY_SESSION_BUFFER;
+  const projected: PiWorkspaceState = {
+    ...state,
+    activeSessionId: sessionId,
+    ignoreStaleTurnEvents: false,
+    messages: existing.messages,
+    isStreaming: existing.isStreaming,
+    liveTools: existing.liveTools,
+    retryBanner: existing.retryBanner,
+    pendingQueue: existing.pendingQueue,
+    serverPendingQueueCount: existing.serverPendingQueueCount,
+    pendingQueueCount: existing.pendingQueueCount,
+    activeTurnStartedAtMs: existing.activeTurnStartedAtMs,
+  };
+  const nextProjected = applyPiEvent(projected, event, nowMs);
+  const nextBuffer: SessionBuffer = {
+    messages: nextProjected.messages,
+    isStreaming: nextProjected.isStreaming,
+    liveTools: nextProjected.liveTools,
+    retryBanner: nextProjected.retryBanner,
+    pendingQueue: nextProjected.pendingQueue,
+    serverPendingQueueCount: nextProjected.serverPendingQueueCount,
+    pendingQueueCount: nextProjected.pendingQueueCount,
+    activeTurnStartedAtMs: nextProjected.activeTurnStartedAtMs,
+  };
+  return {
+    ...state,
+    sessions: nextProjected.sessions,
+    openTabs: nextProjected.openTabs,
+    sessionBuffers: {
+      ...state.sessionBuffers,
+      [sessionId]: nextBuffer,
+    },
+    streamingSessionIds: syncStreamingSessionIds(
+      state.streamingSessionIds,
+      sessionId,
+      nextBuffer.isStreaming
     ),
   };
 }
@@ -1248,21 +1836,37 @@ function piReducerCore(state: PiWorkspaceState, action: PiAction): PiWorkspaceSt
         const confirmed = data && (changed || state.projects.length === 0)
           ? piReducer(state, { type: "bootstrap_loaded", data })
           : state;
+        // Same-generation connected updates must not clobber optimistic isStreaming: true before agent_start arrives.
+        const nextIsStreaming = !changed && phase === "connected" ? (streaming || confirmed.isStreaming) : streaming;
+        const nextPendingQueue = nextIsStreaming ? confirmed.pendingQueue : [];
+        const nextServerCount = nextIsStreaming ? confirmed.serverPendingQueueCount : 0;
+        const nextActiveTurnStart = nextIsStreaming
+          ? (confirmed.activeTurnStartedAtMs ?? (action.nowMs !== undefined ? resolveNowMs(action.nowMs) : null))
+          : null;
         return {
           ...confirmed,
           ...(changed ? resetWorkspaceEffects() : {}),
           generation: event.generation,
           loading: false,
           connectionState: phase === "switching" ? "connecting" : phase,
-          isStreaming: streaming,
-          pendingQueueCount: streaming ? confirmed.pendingQueueCount : 0,
-          extensionDialogs: changed || phase === "disconnected" || (state.connectionState === "connecting" && phase !== "switching") ? [] : confirmed.extensionDialogs,
+          isStreaming: nextIsStreaming,
+          pendingQueue: nextPendingQueue,
+          serverPendingQueueCount: nextServerCount,
+          pendingQueueCount: derivePendingQueueCount(nextIsStreaming, nextPendingQueue, nextServerCount),
+          activeTurnStartedAtMs: nextActiveTurnStart,
+          extensionDialogs:
+            changed || phase === "disconnected" || (state.connectionState === "connecting" && phase !== "switching")
+              ? []
+              : confirmed.extensionDialogs,
         };
       }
       if (event.generation !== state.generation) return state;
       switch (event.kind) {
         case "pi":
-          return applyPiEvent(state, event.payload);
+          if (event.sessionId && state.activeSessionId && event.sessionId !== state.activeSessionId) {
+            return applyBackgroundPiEvent(state, event.sessionId, event.payload, action.nowMs);
+          }
+          return applyPiEvent(state, event.payload, action.nowMs);
         case "bash_started":
           return piReducer(state, { type: "bash_started", command: event.payload });
         case "bash_finished":
@@ -1313,6 +1917,9 @@ function piReducerCore(state: PiWorkspaceState, action: PiAction): PiWorkspaceSt
         changed || !state.activeTabId
           ? (action.data.activeSessionId ? mainTabId(action.data.activeSessionId) : "")
           : state.activeTabId;
+      const nextIsStreaming = restoreBufferedStream ? true : false;
+      const nextPendingQueue = restoreBufferedStream && targetBuffer ? targetBuffer.pendingQueue : [];
+      const nextServerCount = restoreBufferedStream && targetBuffer ? targetBuffer.serverPendingQueueCount : 0;
       return {
         ...state,
         ...(changed ? resetWorkspaceEffects() : {}),
@@ -1320,11 +1927,14 @@ function piReducerCore(state: PiWorkspaceState, action: PiAction): PiWorkspaceSt
         loading: false,
         error: listenerAlreadyFailed ? state.error : null,
         connectionState: listenerAlreadyFailed ? "disconnected" : "connected",
-        isStreaming: restoreBufferedStream ? true : false,
+        isStreaming: nextIsStreaming,
         ignoreStaleTurnEvents: false,
-        liveTools: restoreBufferedStream && targetBuffer ? targetBuffer.liveTools : [],
+        liveTools: [],
         retryBanner: restoreBufferedStream && targetBuffer ? targetBuffer.retryBanner : null,
-        pendingQueueCount: restoreBufferedStream && targetBuffer ? targetBuffer.pendingQueueCount : 0,
+        pendingQueue: nextPendingQueue,
+        serverPendingQueueCount: nextServerCount,
+        pendingQueueCount: derivePendingQueueCount(nextIsStreaming, nextPendingQueue, nextServerCount),
+        activeTurnStartedAtMs: restoreBufferedStream && targetBuffer ? targetBuffer.activeTurnStartedAtMs : null,
         projects: action.data.projects,
         sessions: action.data.sessions,
         activeProjectId: action.data.activeProjectId,
@@ -1346,8 +1956,9 @@ function piReducerCore(state: PiWorkspaceState, action: PiAction): PiWorkspaceSt
       };
     }
 
-    case "set_error":
+    case "set_error": {
       if (!action.error) return { ...state, error: null, loading: false };
+      const nowMs = resolveNowMs(action.nowMs);
       return {
         ...state,
         error: action.error,
@@ -1356,11 +1967,18 @@ function piReducerCore(state: PiWorkspaceState, action: PiAction): PiWorkspaceSt
         isStreaming: false,
         liveTools: [],
         retryBanner: null,
+        pendingQueue: [],
+        serverPendingQueueCount: 0,
         pendingQueueCount: 0,
-        messages: attachToolsAndClearStreaming(state.messages, settleRunningTools(state.liveTools)),
+        activeTurnStartedAtMs: null,
+        messages: finalizeActiveTurnMessages(state.messages, nowMs, state.activeTurnStartedAtMs, {
+          stampTurnEnd: true,
+        }),
       };
+    }
 
     case "event_stream_failed": {
+      const nowMs = resolveNowMs(action.nowMs);
       const detail = action.error.trim() || "Unknown event stream error";
       const message = detail.startsWith("Event stream unavailable:") ? detail : `Event stream unavailable: ${detail}`;
       return {
@@ -1371,8 +1989,13 @@ function piReducerCore(state: PiWorkspaceState, action: PiAction): PiWorkspaceSt
         isStreaming: false,
         liveTools: [],
         retryBanner: null,
+        pendingQueue: [],
+        serverPendingQueueCount: 0,
         pendingQueueCount: 0,
-        messages: attachToolsAndClearStreaming(state.messages, settleRunningTools(state.liveTools)),
+        activeTurnStartedAtMs: null,
+        messages: finalizeActiveTurnMessages(state.messages, nowMs, state.activeTurnStartedAtMs, {
+          stampTurnEnd: true,
+        }),
         extensionSnackbars: pushSnackbarState(state, { id: nextClientId("sb"), message, tone: "error" }),
       };
     }
@@ -1392,6 +2015,8 @@ function piReducerCore(state: PiWorkspaceState, action: PiAction): PiWorkspaceSt
       const sessions = updateExisting
         ? state.sessions.map((s) => (s.id === session.id ? session : s))
         : [session, ...state.sessions.filter((s) => s.id !== session.id)];
+      const nextPendingQueue = restoreBufferedStream && targetBuffer ? targetBuffer.pendingQueue : [];
+      const nextServerCount = restoreBufferedStream && targetBuffer ? targetBuffer.serverPendingQueueCount : 0;
       return {
         ...state,
         ...resetWorkspaceEffects(),
@@ -1404,9 +2029,12 @@ function piReducerCore(state: PiWorkspaceState, action: PiAction): PiWorkspaceSt
           : action.messages,
         isStreaming: restoreBufferedStream,
         ignoreStaleTurnEvents: !restoreBufferedStream,
-        liveTools: restoreBufferedStream && targetBuffer ? targetBuffer.liveTools : [],
+        liveTools: [],
         retryBanner: restoreBufferedStream && targetBuffer ? targetBuffer.retryBanner : null,
-        pendingQueueCount: restoreBufferedStream && targetBuffer ? targetBuffer.pendingQueueCount : 0,
+        pendingQueue: nextPendingQueue,
+        serverPendingQueueCount: nextServerCount,
+        pendingQueueCount: derivePendingQueueCount(restoreBufferedStream, nextPendingQueue, nextServerCount),
+        activeTurnStartedAtMs: restoreBufferedStream && targetBuffer ? targetBuffer.activeTurnStartedAtMs : null,
         canRedoRevert: false,
         lastRevertedFiles: [],
         thinkingExpandedOverrides: {},
@@ -1455,6 +2083,7 @@ function piReducerCore(state: PiWorkspaceState, action: PiAction): PiWorkspaceSt
       return { ...state, attachments: state.attachments.filter((a) => a.filename !== action.filename), composerEdit: state.composerEdit + 1 };
 
     case "prompt_submitted": {
+      const nowMs = resolveNowMs(action.nowMs);
       const trimmed = action.message.content.trim();
       const nextHistory =
         trimmed && state.recall.history[state.recall.history.length - 1] !== trimmed
@@ -1464,6 +2093,7 @@ function piReducerCore(state: PiWorkspaceState, action: PiAction): PiWorkspaceSt
         ...state,
         messages: [...state.messages, action.message],
         isStreaming: true,
+        activeTurnStartedAtMs: nowMs,
         ignoreStaleTurnEvents: false,
         draft: "",
         attachments: [],
@@ -1475,15 +2105,18 @@ function piReducerCore(state: PiWorkspaceState, action: PiAction): PiWorkspaceSt
 
     case "prompt_failed": {
       if (action.generation !== undefined && action.generation !== state.generation) return state;
-      const nowMs = Date.now();
+      const nowMs = resolveNowMs(action.nowMs);
       const filteredMessages = action.messageId ? state.messages.filter((m) => m.id !== action.messageId) : state.messages;
       return {
         ...state,
         isStreaming: false,
         liveTools: [],
         retryBanner: null,
+        pendingQueue: [],
+        serverPendingQueueCount: 0,
         pendingQueueCount: 0,
-        messages: filteredMessages.map((m) => finalizeMessageThinking(m, nowMs)),
+        activeTurnStartedAtMs: null,
+        messages: filteredMessages.map((m) => finalizeMessageThinking(m, nowMs, true)),
         ...(action.composerEdit === state.composerEdit
           ? { draft: action.draft ?? state.draft, attachments: action.attachments ?? state.attachments }
           : {}),
@@ -1491,14 +2124,16 @@ function piReducerCore(state: PiWorkspaceState, action: PiAction): PiWorkspaceSt
     }
 
     case "queued_prompt_submitted": {
-      const trimmed = action.message.content.trim();
+      const trimmed = action.item.text.trim();
       const nextHistory =
         trimmed && state.recall.history[state.recall.history.length - 1] !== trimmed
           ? [...state.recall.history.slice(-49), trimmed]
           : state.recall.history;
+      const nextQueue = insertPendingQueueItem(state.pendingQueue, action.item);
       return {
         ...state,
-        messages: [...state.messages, action.message],
+        pendingQueue: nextQueue,
+        pendingQueueCount: derivePendingQueueCount(state.isStreaming, nextQueue, state.serverPendingQueueCount),
         draft: "",
         attachments: [],
         recall: { history: nextHistory, index: null, draftSnapshot: "" },
@@ -1507,24 +2142,42 @@ function piReducerCore(state: PiWorkspaceState, action: PiAction): PiWorkspaceSt
 
     case "queued_prompt_failed": {
       if (action.generation !== undefined && action.generation !== state.generation) return state;
+      const nextQueue = state.pendingQueue.filter((item) => item.id !== action.itemId);
       return {
         ...state,
-        messages: state.messages.filter((m) => m.id !== action.messageId),
+        pendingQueue: nextQueue,
+        pendingQueueCount: derivePendingQueueCount(state.isStreaming, nextQueue, state.serverPendingQueueCount),
         ...(action.composerEdit === state.composerEdit
           ? { draft: action.draft, attachments: action.attachments, recall: { ...state.recall, index: null } }
           : {}),
       };
     }
 
-    case "turn_aborted":
+    case "queue_cleared":
+      return {
+        ...state,
+        pendingQueue: [],
+        serverPendingQueueCount: 0,
+        pendingQueueCount: 0,
+      };
+
+    case "turn_aborted": {
+      const nowMs = resolveNowMs(action.nowMs);
       return {
         ...state,
         isStreaming: false,
         retryBanner: null,
+        pendingQueue: [],
+        serverPendingQueueCount: 0,
         pendingQueueCount: 0,
+        activeTurnStartedAtMs: null,
         liveTools: [],
-        messages: attachToolsAndClearStreaming(state.messages, settleRunningTools(state.liveTools)),
+        messages: finalizeActiveTurnMessages(state.messages, nowMs, state.activeTurnStartedAtMs, {
+          markAborted: true,
+          stampTurnEnd: true,
+        }),
       };
+    }
 
     case "model_selected":
       return { ...state, selectedModel: action.model, models: normalizeModels(state.models, action.model) };
@@ -1554,7 +2207,7 @@ function piReducerCore(state: PiWorkspaceState, action: PiAction): PiWorkspaceSt
     }
 
     case "pi_event":
-      return applyPiEvent(state, action.event);
+      return applyPiEvent(state, action.event, action.nowMs);
 
     case "shift_extension_dialog":
       return { ...state, extensionDialogs: state.extensionDialogs.filter((d) => d.id !== action.dialogId) };
@@ -1639,7 +2292,10 @@ function piReducerCore(state: PiWorkspaceState, action: PiAction): PiWorkspaceSt
         ignoreStaleTurnEvents: true,
         liveTools: [],
         retryBanner: null,
+        pendingQueue: [],
+        serverPendingQueueCount: 0,
         pendingQueueCount: 0,
+        activeTurnStartedAtMs: null,
         canRedoRevert: action.canRedo,
         lastRevertedFiles: action.revertedFiles,
         editorPrefillText: action.restoredPrompt !== null ? action.restoredPrompt : state.editorPrefillText,
@@ -1648,7 +2304,6 @@ function piReducerCore(state: PiWorkspaceState, action: PiAction): PiWorkspaceSt
 
     case "revert_redone":
       return { ...state, canRedoRevert: false, lastRevertedFiles: [] };
-
 
     case "set_ui_settings": {
       const nextSecs =
@@ -1786,4 +2441,3 @@ export function piReducer(state: PiWorkspaceState, action: PiAction): PiWorkspac
     ? next
     : { ...next, streamingSessionIds: syncedIds };
 }
-
