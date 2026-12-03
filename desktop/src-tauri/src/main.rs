@@ -2,7 +2,9 @@
 
 use tauri::Manager;
 use verity_desktop::pi_ipc::{self, PiAppState};
+use verity_desktop::projects;
 use verity_desktop::providers;
+use verity_desktop::ui_settings;
 use verity_desktop::verity_bridge;
 
 fn main() {
@@ -11,6 +13,11 @@ fn main() {
         .manage(PiAppState::new_default())
         .manage(verity_bridge::ActiveDelegations::default())
         .invoke_handler(tauri::generate_handler![
+            ui_settings::get_ui_settings,
+            ui_settings::set_ui_settings,
+            projects::inspector::open_in_file_explorer,
+            projects::inspector::git_repo_status,
+            projects::inspector::git_init_repo,
             providers::list_providers,
             providers::scan_provider_models,
             providers::upsert_provider,
@@ -22,6 +29,7 @@ fn main() {
             verity_bridge::cleanup_delegation,
             verity_bridge::list_handoffs,
             verity_bridge::approve_and_merge_handoff,
+            verity_bridge::verity_read_subagent_transcript,
             pi_ipc::pi_bootstrap,
             pi_ipc::pi_pick_project_folder,
             pi_ipc::pi_add_project,
