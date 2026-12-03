@@ -617,7 +617,7 @@ ${response.stderr}`.includes("task is not active")) {
         }
         signal?.addEventListener("abort", cancel, { once: true });
         if (signal?.aborted) cancel();
-        if (autoBackgroundAfterSecs > 0) {
+        if (autoBackgroundAfterSecs > 0 && autoBackgroundAfterSecs < params.timeout_secs) {
           const outcome = await Promise.race([
             running.then(
               (value) => ({ kind: "settled" as const, value }),
