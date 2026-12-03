@@ -428,11 +428,8 @@ fn extract_content_parts(content: &serde_json::Value) -> (String, Option<String>
                             }
                         }
                     }
-                    "toolCall" | "tool_use" => {
-                        if tool_name.is_none() {
-                            tool_name =
-                                json_non_empty_str(block, &["name", "toolName", "tool_name"]);
-                        }
+                    "toolCall" | "tool_use" if tool_name.is_none() => {
+                        tool_name = json_non_empty_str(block, &["name", "toolName", "tool_name"]);
                     }
                     _ => {}
                 }

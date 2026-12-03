@@ -1,6 +1,7 @@
 //! Pure state machine for one-way foreground-to-background task handoff and
 //! idempotent batched completion wake delivery.
 
+#[cfg(not(verus_only))]
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, VecDeque};
 
@@ -9,7 +10,8 @@ pub const DEFAULT_WAKE_QUEUE_CAPACITY: usize = 64;
 
 /// Elapsed-time threshold before a foreground task automatically hands off to
 /// the background. A value of `0` disables auto-backgrounding.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(not(verus_only), derive(Serialize, Deserialize))]
 pub struct BackgroundThreshold {
     pub secs: u64,
 }
@@ -32,7 +34,8 @@ impl BackgroundThreshold {
 
 /// Lifecycle state of a delegated task with respect to foreground ownership
 /// and completion wake delivery.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(verus_only), derive(Serialize, Deserialize))]
 pub enum TaskRunState {
     Foreground,
     Backgrounded,

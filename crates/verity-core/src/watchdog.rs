@@ -1,5 +1,6 @@
 //! Pure inactivity and hard-cap watchdog budget evaluator.
 
+#[cfg(not(verus_only))]
 use serde::{Deserialize, Serialize};
 
 /// Default inactivity timeout in seconds (2 minutes).
@@ -9,7 +10,8 @@ pub const DEFAULT_INACTIVITY_SECS: u64 = 120;
 pub const DEFAULT_HARD_CAP_SECS: u64 = 1800;
 
 /// Watchdog timeout budgets for a running task.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(verus_only), derive(Serialize, Deserialize))]
 pub struct WatchdogConfig {
     pub inactivity_secs: u64,
     pub hard_cap_secs: u64,
@@ -25,7 +27,8 @@ impl Default for WatchdogConfig {
 }
 
 /// Outcome of evaluating the watchdog budget at a given timestamp.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(verus_only), derive(Serialize, Deserialize))]
 pub enum WatchdogVerdict {
     Continue { next_deadline_secs: u64 },
     InactivityTimeout,

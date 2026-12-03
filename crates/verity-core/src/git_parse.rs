@@ -1,6 +1,7 @@
 //! Pure Git output parsers, branch ref normalization, and merge decision logic.
 
 use crate::types::{CommitOid, RelPath};
+#[cfg(not(verus_only))]
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 #[cfg(verus_only)]
@@ -218,7 +219,8 @@ pub fn parse_cat_file_batch(
 /// - `staged_count`: tracked entries with staged index changes (`X != '.'` on
 ///   `1`/`2` records).
 /// - `untracked_count`: untracked entries (`? <path>`).
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[cfg_attr(not(verus_only), derive(Serialize, Deserialize))]
 pub struct GitPorcelainSummary {
     pub branch: Option<String>,
     pub detached: bool,
