@@ -833,7 +833,8 @@ export function usePiWorkspace() {
       };
       dispatch({ type: "set_ui_settings", settings: next });
       try {
-        const saved = await tauriApi.setUiSettings(next);
+        const activeProject = stateRef.current.projects.find((item) => item.id === stateRef.current.activeProjectId);
+        const saved = await tauriApi.setUiSettings(next, activeProject?.path ?? null);
         dispatch({ type: "set_ui_settings", settings: saved });
       } catch (err: unknown) {
         notify(`Failed to save UI settings: ${formatErrorMessage(err)}`, "error");

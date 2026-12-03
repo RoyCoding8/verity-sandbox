@@ -558,10 +558,8 @@ done"#,
             },
         ];
         for (idx, case) in cases.iter().enumerate() {
-            let dir = std::env::temp_dir().join(format!(
-                "verity-pirpc-wd-{}-{idx}",
-                std::process::id()
-            ));
+            let dir =
+                std::env::temp_dir().join(format!("verity-pirpc-wd-{}-{idx}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
             let script = selected_script(case.body);
@@ -581,7 +579,8 @@ done"#,
             let _ = std::fs::remove_dir_all(&dir);
             match &case.expected {
                 Ok(expected_text) => {
-                    let out = result.unwrap_or_else(|e| panic!("{}: unexpected err {e}", case.name));
+                    let out =
+                        result.unwrap_or_else(|e| panic!("{}: unexpected err {e}", case.name));
                     assert_eq!(out.final_text, *expected_text, "{}", case.name);
                     assert!(
                         started.elapsed() >= Duration::from_millis(case.inactivity_ms),

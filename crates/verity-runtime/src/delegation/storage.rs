@@ -451,10 +451,10 @@ pub(super) fn build_worker_transcript(
             }
             "message_end" => {
                 if let Some(message) = event.get("message") {
-                    if message.get("role").and_then(serde_json::Value::as_str) == Some("assistant") {
-                        if let Some(content) = message
-                            .get("content")
-                            .and_then(serde_json::Value::as_array)
+                    if message.get("role").and_then(serde_json::Value::as_str) == Some("assistant")
+                    {
+                        if let Some(content) =
+                            message.get("content").and_then(serde_json::Value::as_array)
                         {
                             pending_thinking.clear();
                             pending_text.clear();
@@ -494,17 +494,15 @@ pub(super) fn build_worker_transcript(
                     &mut saw_assistant_text,
                 );
                 if !saw_assistant_text {
-                    if let Some(messages) = event
-                        .get("messages")
-                        .and_then(serde_json::Value::as_array)
+                    if let Some(messages) =
+                        event.get("messages").and_then(serde_json::Value::as_array)
                     {
                         for message in messages {
                             if message.get("role").and_then(serde_json::Value::as_str)
                                 == Some("assistant")
                             {
-                                if let Some(content) = message
-                                    .get("content")
-                                    .and_then(serde_json::Value::as_array)
+                                if let Some(content) =
+                                    message.get("content").and_then(serde_json::Value::as_array)
                                 {
                                     push_assistant_content(
                                         content,

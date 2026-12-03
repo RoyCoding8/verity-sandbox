@@ -350,7 +350,7 @@ export const tauriApi = {
     return parseUiSettings(await ipc<unknown>("get_ui_settings", undefined, () => previewRuntime.getUiSettings()));
   },
 
-  async setUiSettings(settings: UiSettings): Promise<UiSettings> {
+  async setUiSettings(settings: UiSettings, projectPath?: string | null): Promise<UiSettings> {
     const normalized: UiSettings = {
       autoBackgroundAfterSecs: parseNonNegInt(settings.autoBackgroundAfterSecs, DEFAULT_UI_SETTINGS.autoBackgroundAfterSecs),
       thinkingDisplayMode: isThinkingDisplayMode(settings.thinkingDisplayMode)
@@ -358,29 +358,33 @@ export const tauriApi = {
         : DEFAULT_UI_SETTINGS.thinkingDisplayMode,
     };
     return parseUiSettings(
-      await ipc<unknown>("set_ui_settings", { settings: normalized }, () => previewRuntime.setUiSettings(normalized))
+      await ipc<unknown>(
+        "set_ui_settings",
+        { settings: normalized, projectPath: projectPath ?? null },
+        () => previewRuntime.setUiSettings(normalized)
+      )
     );
   },
 
-  openInFileExplorer: (path: string): Promise<void> =>
-    ipc("open_in_file_explorer", { path }, () => previewRuntime.openInFileExplorer(path)),
+  openInFileExplorer: (projectPath: string): Promise<void> =>
+    ipc("open_in_file_explorer", { projectPath }, () => previewRuntime.openInFileExplorer(projectPath)),
 
-  async gitRepoStatus(repoPath: string): Promise<GitRepoStatus> {
+  async gitRepoStatus(projectPath: string): Promise<GitRepoStatus> {
     return parseGitRepoStatus(
-      await ipc<unknown>("git_repo_status", { repoPath }, () => previewRuntime.gitRepoStatus(repoPath))
+      await ipc<unknown>("git_repo_status", { projectPath }, () => previewRuntime.gitRepoStatus(projectPath))
     );
   },
 
-  async gitInitRepo(repoPath: string): Promise<GitRepoStatus> {
+  async gitInitRepo(projectPath: string): Promise<GitRepoStatus> {
     return parseGitRepoStatus(
-      await ipc<unknown>("git_init_repo", { repoPath }, () => previewRuntime.gitInitRepo(repoPath))
+      await ipc<unknown>("git_init_repo", { projectPath }, () => previewRuntime.gitInitRepo(projectPath))
     );
   },
 
-  async readSubagentTranscript(repoPath: string, taskId: string): Promise<SubagentTranscriptView> {
+  async readSubagentTranscript(projectPath: string, taskId: string): Promise<SubagentTranscriptView> {
     return parseSubagentTranscriptView(
-      await ipc<unknown>("read_subagent_transcript", { repoPath, taskId }, () =>
-        previewRuntime.readSubagentTranscript(repoPath, taskId)
+      await ipc<unknown>("verity_read_subagent_transcript", { projectPath, taskId }, () =>
+        previewRuntime.readSubagentTranscript(projectPath, taskId)
       ),
       taskId
     );

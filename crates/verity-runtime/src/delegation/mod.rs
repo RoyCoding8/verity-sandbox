@@ -219,11 +219,20 @@ mod tests {
         assert_eq!(parsed["worked_duration_secs"], 12.346);
         let entries = parsed["entries"].as_array().unwrap();
         assert_eq!(entries.len(), 4);
-        assert_eq!(entries[0], serde_json::json!({"kind": "thinking", "text": "plan step"}));
+        assert_eq!(
+            entries[0],
+            serde_json::json!({"kind": "thinking", "text": "plan step"})
+        );
         assert_eq!(entries[1]["kind"], "tool_call");
         assert_eq!(entries[1]["id"], "tc-1");
         assert_eq!(entries[1]["name"], "read");
-        assert_eq!(entries[2], serde_json::json!({"kind": "thinking", "text": "final thought"}));
-        assert_eq!(entries[3], serde_json::json!({"kind": "assistant", "text": "all done"}));
+        assert_eq!(
+            entries[2],
+            serde_json::json!({"kind": "thinking", "text": "final thought"})
+        );
+        assert_eq!(
+            entries[3],
+            serde_json::json!({"kind": "assistant", "text": "all done"})
+        );
     }
 }

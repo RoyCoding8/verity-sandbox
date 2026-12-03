@@ -118,7 +118,12 @@ pub fn delegate_with_options(
             });
         }
     }
-    for name in ["worker.jsonl", "worker.stderr", "transcript.json", "baseline.json"] {
+    for name in [
+        "worker.jsonl",
+        "worker.stderr",
+        "transcript.json",
+        "baseline.json",
+    ] {
         let path = directory.join(name);
         let text = path.to_string_lossy().into_owned();
         if path.is_file() && !result.evidence.contains(&text) {

@@ -624,6 +624,70 @@ pub fn read_subagent_transcript(
         }
     }
 
+    let runtime_transcript_json = verity_dir
+        .join("delegations")
+        .join(tid)
+        .join("transcript.json");
+    if entries.is_empty() {
+        if let Ok(raw) = fs::read_to_string(&runtime_transcript_json) {
+            if let Ok(doc) = serde_json::from_str::<serde_json::Value>(&raw) {
+                found_any = true;
+                if prompt.is_empty() {
+                    if let Some(p) = json_non_empty_str(&doc, &["prompt", "goal"]) {
+                        prompt = p;
+                    }
+                }
+                if worked_duration_secs.is_none() {
+                    worked_duration_secs = doc
+                        .get("worked_duration_secs")
+                        .or_else(|| doc.get("workedDurationSecs"))
+                        .and_then(|v| v.as_f64());
+                }
+                if let Some(arr) = doc.get("entries").and_then(|v| v.as_array()) {
+                    for (idx, item) in arr.iter().enumerate() {
+                        let kind = item
+                            .get("kind")
+                            .or_else(|| item.get("role"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("assistant");
+                        let text = item
+                            .get("text")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        let tool_name = item
+                            .get("tool")
+                            .or_else(|| item.get("toolName"))
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.to_string());
+                        let (role, thinking) = match kind {
+                            "thinking" => ("assistant".to_string(), Some(text.clone())),
+                            "tool_call" | "tool_result" | "tool" => ("tool".to_string(), None),
+                            "prompt" => ("prompt".to_string(), None),
+                            "system" => ("system".to_string(), None),
+                            _ => ("assistant".to_string(), None),
+                        };
+                        let body = if kind == "thinking" {
+                            String::new()
+                        } else {
+                            text
+                        };
+                        if !body.is_empty() || thinking.is_some() || tool_name.is_some() {
+                            entries.push(SubagentTranscriptEntry {
+                                id: format!("{tid}-json-{idx}"),
+                                role,
+                                text: body,
+                                thinking,
+                                tool_name,
+                                timestamp_ms: item.get("timestampMs").and_then(|v| v.as_u64()),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     transcript_candidates.extend([
         verity_dir
             .join("delegations")
