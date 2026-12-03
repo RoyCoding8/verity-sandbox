@@ -155,13 +155,6 @@
     transform var(--md-sys-motion-fast);
 }
 
-.verity-topbar-pill--context {
-  padding: 0 11px;
-  font-variant-numeric: tabular-nums;
-  font-family: var(--font-mono);
-  font-size: 11px;
-}
-
 .verity-topbar-pill:hover:not(:disabled) {
   background: var(--md-sys-color-surface-container-high);
   color: var(--md-sys-color-on-surface);
@@ -193,16 +186,14 @@
   padding: 0;
 }
 
-.verity-topbar-pill--active,
-.verity-topbar-pill--highlighted {
+.verity-topbar-pill--active {
   background: var(--md-sys-color-primary-container);
   border-color: color-mix(in srgb, var(--md-sys-color-primary) 22%, transparent);
   color: var(--md-sys-color-on-primary-container);
   box-shadow: none;
 }
 
-.verity-topbar-pill--active:hover:not(:disabled),
-.verity-topbar-pill--highlighted:hover:not(:disabled) {
+.verity-topbar-pill--active:hover:not(:disabled) {
   background: color-mix(
     in srgb,
     var(--md-sys-color-primary-container) 82%,
@@ -210,30 +201,6 @@
   );
   border-color: color-mix(in srgb, var(--md-sys-color-primary) 30%, transparent);
   color: var(--md-sys-color-on-primary-container);
-}
-
-.verity-topbar-badge {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  min-width: 18px;
-  height: 18px;
-  padding: 0 5px;
-  border-radius: 9999px;
-  background: var(--md-sys-color-primary);
-  color: var(--md-sys-color-on-primary);
-  font-size: 10.5px;
-  font-weight: 600;
-  line-height: 1;
-  font-variant-numeric: tabular-nums;
-}
-
-.verity-topbar-dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: var(--md-sys-color-primary);
-  flex-shrink: 0;
 }
 
 /* Dismissible Shell Error Banner */
@@ -427,10 +394,6 @@
 @media (max-width: 680px) {
   .verity-topbar {
     padding: 0 14px;
-  }
-
-  .verity-topbar-btn-label {
-    display: none;
   }
 
   .verity-topbar-pill {

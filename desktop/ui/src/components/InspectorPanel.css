@@ -400,8 +400,9 @@
   flex-shrink: 0;
 }
 
-/* Verity Verification quick access pills */
+/* Workspace Actions quick access pills */
 .ip-verity-tools {
+  display: flex;
   flex-direction: row;
   flex-wrap: wrap;
   gap: 6px;
@@ -425,9 +426,14 @@
     color var(--md-sys-motion-fast);
 }
 
-.ip-tool-pill:hover {
+.ip-tool-pill:hover:not(:disabled) {
   background: var(--md-sys-color-surface-container-high);
   color: var(--md-sys-color-on-surface);
+}
+
+.ip-tool-pill:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
 }
 
 .ip-tool-pill.is-active {
@@ -449,4 +455,12 @@
   font-size: 10px;
   font-weight: 600;
   font-variant-numeric: tabular-nums;
+}
+
+.ip-pill-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--md-sys-color-primary);
+  flex-shrink: 0;
 }
