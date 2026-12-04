@@ -4,6 +4,9 @@ import {
   type DialogKind,
   type PiBashResult,
   type PiUiEvent,
+  type SubagentCompletionNotice,
+  type SubagentNoticeDetails,
+  type TrackedDelegationSummary,
 } from "../types/pi";
 
 function readFirstString(obj: Record<string, unknown>, ...keys: string[]): string | null {
@@ -271,6 +274,72 @@ function extractMessageContentParts(
   };
 }
 
+export function parseTrackedDelegations(raw: unknown): readonly TrackedDelegationSummary[] {
+  if (!Array.isArray(raw)) return [];
+  const items: TrackedDelegationSummary[] = [];
+  for (const entry of raw) {
+    if (!isRecord(entry)) continue;
+    const tool_call_id = readFirstString(entry, "tool_call_id", "toolCallId") ?? "";
+    const task_id = readFirstString(entry, "task_id", "taskId");
+    const repo_path = readFirstString(entry, "repo_path", "repoPath") ?? "";
+    if (!task_id || !task_id.trim()) continue;
+    items.push({
+      tool_call_id: tool_call_id.trim(),
+      task_id: task_id.trim(),
+      repo_path: repo_path.trim(),
+      launch_finished: readFirstBool(entry, "launch_finished", "launchFinished") ?? false,
+    });
+  }
+  return items;
+}
+
+export function parseSubagentNoticeDetails(raw: unknown): SubagentNoticeDetails | null {
+  if (!isRecord(raw) || !Array.isArray(raw["notices"])) return null;
+  const notices: SubagentCompletionNotice[] = [];
+  for (const item of raw["notices"]) {
+    if (!isRecord(item)) continue;
+    const taskId = readFirstString(item, "taskId", "task_id");
+    if (!taskId || !taskId.trim()) continue;
+    const mode = readFirstString(item, "mode") ?? "audit";
+    const elapsedSecs = readFirstNumber(item, "elapsedSecs", "elapsed_secs") ?? 0;
+    const status = readFirstString(item, "status", "lifecycle") ?? "completed";
+    const checking = readFirstString(item, "checking") ?? undefined;
+    const reason = readFirstString(item, "reason") ?? undefined;
+    const failureKind = readFirstString(item, "failureKind", "failure_kind") ?? undefined;
+    const evidencePath = readFirstString(item, "evidencePath", "evidence_path") ?? undefined;
+    const phase = readFirstString(item, "phase") ?? undefined;
+    const summary = readFirstString(item, "summary") ?? "";
+    const isError =
+      readFirstBool(item, "isError", "is_error") ??
+      (status === "failed" || status === "timed_out" || checking === "failed");
+    notices.push({
+      taskId: taskId.trim(),
+      mode,
+      elapsedSecs,
+      status,
+      ...(checking ? { checking } : {}),
+      ...(reason ? { reason } : {}),
+      ...(failureKind ? { failureKind } : {}),
+      ...(evidencePath ? { evidencePath } : {}),
+      ...(phase ? { phase } : {}),
+      summary,
+      isError,
+    });
+  }
+  return notices.length > 0 ? { notices } : null;
+}
+
+function parseRawJsonRecord(raw: Record<string, unknown>): Record<string, unknown> | null {
+  const rawJson = raw["raw_json"];
+  if (typeof rawJson !== "string" || !rawJson.trim().startsWith("{")) return null;
+  try {
+    const parsed: unknown = JSON.parse(rawJson);
+    return isRecord(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Boundary parser for incoming `pi:event` payloads from Tauri.
  */
@@ -334,9 +403,28 @@ export function parsePiUiEventPayload(raw: unknown): PiUiEvent | null {
     case "message_end": {
       const directMsg = isRecord(raw["message"]) ? raw["message"] : null;
       const directExtracted = extractMessageContentParts(directMsg);
-      const customType =
+      let customType =
         readFirstString(raw, "custom_type", "customType") ??
         (directMsg ? readFirstString(directMsg, "customType", "custom_type") : null);
+      let details =
+        parseSubagentNoticeDetails(raw["details"]) ??
+        (directMsg ? parseSubagentNoticeDetails(directMsg["details"]) : null);
+      if (customType === null || details === null) {
+        const rawParsed = parseRawJsonRecord(raw);
+        if (rawParsed) {
+          const rawMsg = isRecord(rawParsed["message"]) ? rawParsed["message"] : null;
+          if (customType === null) {
+            customType =
+              readFirstString(rawParsed, "custom_type", "customType") ??
+              (rawMsg ? readFirstString(rawMsg, "customType", "custom_type") : null);
+          }
+          if (details === null) {
+            details =
+              parseSubagentNoticeDetails(rawParsed["details"]) ??
+              (rawMsg ? parseSubagentNoticeDetails(rawMsg["details"]) : null);
+          }
+        }
+      }
       return {
         type,
         message_id: readMessageId(raw, directMsg),
@@ -345,6 +433,7 @@ export function parsePiUiEventPayload(raw: unknown): PiUiEvent | null {
           (directMsg ? readFirstString(directMsg, "stopReason", "stop_reason") : null),
         role: readFirstString(raw, "role") ?? (directMsg ? readFirstString(directMsg, "role") : null),
         ...(customType !== null ? { custom_type: customType } : {}),
+        ...(details !== null ? { details } : {}),
         text: readFirstString(raw, "text") ?? directExtracted.text,
         thinking: readFirstString(raw, "thinking") ?? directExtracted.thinking,
         error_message:
@@ -352,6 +441,11 @@ export function parsePiUiEventPayload(raw: unknown): PiUiEvent | null {
           (directMsg ? readFirstString(directMsg, "errorMessage", "error_message", "error") : null),
       };
     }
+    case "delegations_changed":
+      return {
+        type,
+        delegations: parseTrackedDelegations(raw["delegations"]),
+      };
     case "tool_execution_start":
       return { type, ...readToolMeta(raw), ...readToolCommandAndArgs(raw) };
     case "tool_execution_update":

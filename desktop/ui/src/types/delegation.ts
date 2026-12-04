@@ -1,5 +1,5 @@
 export type ModeKind = "audit" | "tested" | "formal" | "unchecked";
-export type CheckingOutcome = "passed" | "failed" | "not_checked";
+export type CheckingOutcome = "passed" | "failed" | "not_checked" | "pending";
 type Workspace = { base_ref: string; write_scope: string[]; forbidden: string[] };
 export type TestCheck = {
   id: string;
@@ -49,11 +49,14 @@ type ResultIdentity = {
   base_commit: string | null; candidate_commit: string | null; checked_commit: string | null;
   request_digest: string; checks: CheckResult[]; evidence: string[]; summary: string;
   elapsed_ms: number; tool_calls: number; cleaned_up: boolean; claim_limits: string[];
+  phase?: string | null;
 };
 export type DelegationResult = ResultIdentity & (
-  | { mode: "audit"; checking: "not_checked"; worktree_path: null }
-  | { mode: "unchecked"; checking: "not_checked" }
-  | { mode: "tested" | "formal"; lifecycle: "running"; checking: "not_checked" | "failed" }
+  | { mode: "audit"; lifecycle: "running"; checking: "not_checked" | "pending"; worktree_path: null }
+  | { mode: "audit"; lifecycle: Exclude<ResultIdentity["lifecycle"], "running">; checking: "not_checked"; worktree_path: null }
+  | { mode: "unchecked"; lifecycle: "running"; checking: "not_checked" | "pending" }
+  | { mode: "unchecked"; lifecycle: Exclude<ResultIdentity["lifecycle"], "running">; checking: "not_checked" }
+  | { mode: "tested" | "formal"; lifecycle: "running"; checking: "not_checked" | "pending" | "failed" }
   | { mode: "tested" | "formal"; lifecycle: Exclude<ResultIdentity["lifecycle"], "running">; checking: "passed" | "failed" }
 );
 
@@ -103,7 +106,7 @@ export function parseModeKind(value: unknown): ModeKind {
 }
 function outcome(value: unknown): CheckingOutcome {
   switch (value) {
-    case "passed": case "failed": case "not_checked": return value;
+    case "passed": case "failed": case "not_checked": case "pending": return value;
     default: throw new Error("Unknown checking outcome");
   }
 }
@@ -170,25 +173,47 @@ export function parseDelegationResult(value: unknown): DelegationResult {
   if (v.cleaned_up !== undefined && typeof v.cleaned_up !== "boolean") throw new Error("Invalid cleanup state");
   const digest = text(v.request_digest);
   if (!/^[0-9a-f]{64}$/.test(digest)) throw new Error("Invalid request digest");
+  const parsedPhase = v.phase === undefined ? undefined : nullableText(v.phase);
   const common = { schema_version: 1, task_id: text(v.task_id), lifecycle,
     checking: outcome(v.checking), reason: text(v.reason), provider: text(v.provider), model: text(v.model),
     thinking: nullableText(v.thinking), worktree_path: nullableText(v.worktree_path), base_commit: commit(v.base_commit),
     candidate_commit: commit(v.candidate_commit), checked_commit: commit(v.checked_commit), request_digest: digest,
     checks: v.checks.map(parseCheckResult), evidence: strings(v.evidence), summary: text(v.summary),
-    elapsed_ms: count(v.elapsed_ms), tool_calls: count(v.tool_calls), cleaned_up: v.cleaned_up === true, claim_limits: strings(v.claim_limits) } satisfies ResultIdentity;
+    elapsed_ms: count(v.elapsed_ms), tool_calls: count(v.tool_calls), cleaned_up: v.cleaned_up === true, claim_limits: strings(v.claim_limits),
+    ...(parsedPhase !== undefined ? { phase: parsedPhase } : {}) } satisfies ResultIdentity;
   if (mode === "audit") {
-    if (common.checking !== "not_checked" || common.worktree_path !== null || common.checked_commit !== null || common.checks.length !== 0) throw new Error("Audit cannot have a worktree or checked pass");
-    return { ...common, mode, checking: "not_checked", worktree_path: null };
+    if (common.worktree_path !== null || common.checked_commit !== null || common.checks.length !== 0) {
+      throw new Error("Audit cannot have a worktree or checked pass");
+    }
+    if (lifecycle === "running") {
+      if (common.checking !== "not_checked" && common.checking !== "pending") {
+        throw new Error("Audit cannot have a worktree or checked pass");
+      }
+      return { ...common, mode, lifecycle, checking: common.checking, worktree_path: null };
+    }
+    if (common.checking !== "not_checked") throw new Error("Audit cannot have a worktree or checked pass");
+    return { ...common, mode, lifecycle, checking: "not_checked", worktree_path: null };
   }
   if (mode === "unchecked") {
-    if (common.checking !== "not_checked" || common.checked_commit !== null || common.checks.length !== 0) throw new Error("Unchecked cannot have a checked pass");
-    return { ...common, mode, checking: "not_checked" };
+    if (common.checked_commit !== null || common.checks.length !== 0) {
+      throw new Error("Unchecked cannot have a checked pass");
+    }
+    if (lifecycle === "running") {
+      if (common.checking !== "not_checked" && common.checking !== "pending") {
+        throw new Error("Unchecked cannot have a checked pass");
+      }
+      return { ...common, mode, lifecycle, checking: common.checking };
+    }
+    if (common.checking !== "not_checked") throw new Error("Unchecked cannot have a checked pass");
+    return { ...common, mode, lifecycle, checking: "not_checked" };
   }
   if (lifecycle === "running") {
     if (common.checking === "passed") throw new Error("Active tasks cannot have a checked pass");
     return { ...common, mode, lifecycle, checking: common.checking };
   }
-  if (common.checking === "not_checked") throw new Error("Checked modes require a checking verdict");
+  if (common.checking === "not_checked" || common.checking === "pending") {
+    throw new Error("Checked modes require a checking verdict");
+  }
   if (common.checking === "passed" && (lifecycle !== "completed" || !common.candidate_commit || common.checked_commit !== common.candidate_commit ||
     common.checks.length === 0 || common.checks.some(c => c.outcome !== "passed" || c.unavailable || c.executed === 0 || c.failed !== 0 || c.skipped !== 0))) {
     throw new Error("Checked pass has missing or inconsistent candidate evidence");

@@ -1,5 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { tauriApi, type ModelOption, type ThinkingLevel } from "../api/tauri";
+import {
+  tauriApi,
+  type ModelOption,
+  type ThinkingLevel,
+  type TrackedDelegationSummary,
+} from "../api/tauri";
+import type { DelegationResult } from "../types/delegation";
 import { appendMissingDelegations, delegationTask } from "../types/delegationTask";
 import {
   parseVerdictStatus,
@@ -19,6 +25,50 @@ export interface UseDelegationWorkspaceParams {
   readonly onSpecApproved?: () => void;
 }
 
+function launchingPlaceholderTask(tracked: TrackedDelegationSummary): SubagentTaskItem {
+  const placeholderResult: DelegationResult = {
+    schema_version: 1,
+    task_id: tracked.task_id,
+    mode: "audit",
+    lifecycle: "running",
+    checking: "pending",
+    phase: tracked.launch_finished ? "running" : "launching",
+    reason: tracked.launch_finished
+      ? "Subagent running (waiting for first result snapshot)."
+      : "Launching subagent…",
+    provider: "",
+    model: "",
+    thinking: null,
+    worktree_path: null,
+    base_commit: null,
+    candidate_commit: null,
+    checked_commit: null,
+    request_digest: "0".repeat(64),
+    checks: [],
+    evidence: [],
+    summary: "",
+    elapsed_ms: 0,
+    tool_calls: 0,
+    cleaned_up: false,
+    claim_limits: [],
+  };
+  return delegationTask(placeholderResult);
+}
+
+function mergeTrackedIntoSubagents(
+  previous: readonly SubagentTaskItem[],
+  tracked: readonly TrackedDelegationSummary[]
+): SubagentTaskItem[] {
+  if (tracked.length === 0) return [...previous];
+  const next = [...previous];
+  for (const item of tracked) {
+    if (!next.some((existing) => existing.taskId === item.task_id)) {
+      next.unshift(launchingPlaceholderTask(item));
+    }
+  }
+  return next;
+}
+
 export function useDelegationWorkspace({
   desktopRuntime,
   activeProjectPath,
@@ -29,6 +79,10 @@ export function useDelegationWorkspace({
   onSpecApproved,
 }: UseDelegationWorkspaceParams) {
   const [subagents, setSubagents] = useState<SubagentTaskItem[]>([]);
+  const [trackedDelegations, setTrackedDelegations] = useState<readonly TrackedDelegationSummary[]>([]);
+  const trackedDelegationsRef = useRef<readonly TrackedDelegationSummary[]>([]);
+  trackedDelegationsRef.current = trackedDelegations;
+
   const pollInFlightRef = useRef(false);
   const pollDirtyRef = useRef(false);
   const cleanupsDuringPollRef = useRef<Set<string>>(new Set());
@@ -44,6 +98,27 @@ export function useDelegationWorkspace({
   const [manualTask, setManualTask] = useState<{ taskId: string; repoPath: string } | null>(null);
   const [cancellingManual, setCancellingManual] = useState(false);
   const [shellError, setShellError] = useState<string | null>(null);
+
+  // Hydrate initial tracked delegations on mount / project switch.
+  useEffect(() => {
+    if (!desktopRuntime) return;
+    let cancelled = false;
+    void tauriApi
+      .listTrackedDelegations()
+      .then((tracked) => {
+        if (cancelled) return;
+        trackedDelegationsRef.current = tracked;
+        setTrackedDelegations(tracked);
+        if (tracked.length > 0) {
+          setSubagents((previous) => mergeTrackedIntoSubagents(previous, tracked));
+          setSelectedTaskId((previous) => previous ?? tracked[0]?.task_id ?? null);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [desktopRuntime, activeProjectPath]);
 
   useEffect(() => {
     if (!desktopRuntime || !activeProjectPath) return;
@@ -84,13 +159,25 @@ export function useDelegationWorkspace({
   }, [desktopRuntime, activeProjectPath]);
 
   const watchingDelegations =
-    spawning || isStreaming || subagents.some((task) => task.status === "running");
+    spawning ||
+    isStreaming ||
+    trackedDelegations.length > 0 ||
+    subagents.some((task) => task.status === "running");
 
   useEffect(() => {
-    if (!desktopRuntime || !activeProjectPath) return;
+    if (!desktopRuntime || (!activeProjectPath && trackedDelegationsRef.current.length === 0)) return;
     let cancelled = false;
     async function refresh() {
-      if (cancelled || !activeProjectPath) return;
+      if (cancelled) return;
+      const repoPaths = Array.from(
+        new Set(
+          [
+            activeProjectPath,
+            ...trackedDelegationsRef.current.map((item) => item.repo_path),
+          ].filter((p): p is string => typeof p === "string" && p.trim().length > 0)
+        )
+      );
+      if (repoPaths.length === 0) return;
       if (pollInFlightRef.current) {
         pollDirtyRef.current = true;
         return;
@@ -100,11 +187,44 @@ export function useDelegationWorkspace({
       const confirmedCleanups = new Set<string>();
       cleanupsDuringPollRef.current = confirmedCleanups;
       try {
-        const [results, links] = await Promise.all([
-          tauriApi.listDelegationResults(activeProjectPath),
-          tauriApi.listSessionLinks(activeProjectPath).catch(() => ({} as Record<string, string>)),
-        ]);
+        const repoResponses = await Promise.all(
+          repoPaths.map(async (repoPath) => {
+            try {
+              const [repoResults, repoLinks] = await Promise.all([
+                tauriApi.listDelegationResults(repoPath),
+                tauriApi.listSessionLinks(repoPath).catch(() => ({} as Record<string, string>)),
+              ]);
+              return { ok: true as const, results: repoResults, links: repoLinks };
+            } catch (error) {
+              return { ok: false as const, error };
+            }
+          })
+        );
         if (cancelled) return;
+
+        const succeeded = repoResponses.filter((r) => r.ok);
+        if (succeeded.length === 0) {
+          const firstFailure = repoResponses.find((r) => !r.ok);
+          if (firstFailure && !firstFailure.ok) {
+            setShellError(`Cannot refresh delegation results: ${String(firstFailure.error)}`);
+          }
+          return;
+        }
+
+        const resultsById = new Map<string, DelegationResult>();
+        const links: Record<string, string> = {};
+        for (const entry of succeeded) {
+          Object.assign(links, entry.links);
+          for (const res of entry.results) {
+            const existing = resultsById.get(res.task_id);
+            if (!existing || (existing.lifecycle === "running" && res.lifecycle !== "running")) {
+              resultsById.set(res.task_id, res);
+            }
+          }
+        }
+        const results = Array.from(resultsById.values());
+        const liveTracked = trackedDelegationsRef.current;
+
         setSubagents((previous) => {
           const current = results.map((result) => {
             const old = previous.find((task) => task.taskId === result.task_id);
@@ -115,14 +235,24 @@ export function useDelegationWorkspace({
             }
             return { ...delegationTask(result), goal: old?.goal ?? result.task_id, parentSessionId };
           });
+          const launching: SubagentTaskItem[] = [];
+          for (const tracked of liveTracked) {
+            if (resultsById.has(tracked.task_id)) continue;
+            const existing = previous.find((task) => task.taskId === tracked.task_id);
+            launching.push(existing ?? launchingPlaceholderTask(tracked));
+          }
           return [
+            ...launching,
             ...current,
             ...previous.filter(
-              (task) => Boolean(task.handoff) && !results.some((result) => result.task_id === task.taskId)
+              (task) =>
+                Boolean(task.handoff) &&
+                !resultsById.has(task.taskId) &&
+                !liveTracked.some((tracked) => tracked.task_id === task.taskId)
             ),
           ];
         });
-        setSelectedTaskId((previous) => previous ?? results[0]?.task_id ?? null);
+        setSelectedTaskId((previous) => previous ?? results[0]?.task_id ?? liveTracked[0]?.task_id ?? null);
       } catch (error) {
         if (!cancelled) setShellError(`Cannot refresh delegation results: ${String(error)}`);
       } finally {
@@ -141,7 +271,24 @@ export function useDelegationWorkspace({
     const timer = watchingDelegations ? window.setInterval(() => void refresh(), 1000) : undefined;
     const listening = tauriApi.listenPiEvents((event, eventGeneration) => {
       if (eventGeneration !== undefined && eventGeneration !== generationRef.current) return;
-      if (event.type === "agent_settled" || event.type === "tool_execution_end") void refresh();
+      if (event.type === "delegations_changed") {
+        trackedDelegationsRef.current = event.delegations;
+        setTrackedDelegations(event.delegations);
+        if (event.delegations.length > 0) {
+          setSubagents((previous) => mergeTrackedIntoSubagents(previous, event.delegations));
+          setSelectedTaskId((previous) => previous ?? event.delegations[0]?.task_id ?? null);
+        }
+        void refresh();
+        return;
+      }
+      if (
+        event.type === "agent_settled" ||
+        event.type === "tool_execution_end" ||
+        (event.type === "tool_execution_start" && event.tool_name === "verity_delegate") ||
+        (event.type === "message_end" && event.custom_type === "verity-subagent-complete")
+      ) {
+        void refresh();
+      }
     });
     return () => {
       cancelled = true;

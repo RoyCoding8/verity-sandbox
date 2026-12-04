@@ -155,3 +155,25 @@ export function stripMarkdownToPlainText(markdown: string): string {
     .replace(/\s+/g, " ")
     .trim();
 }
+
+/**
+ * Splits thinking markdown on line breaks before stripping syntax and joins
+ * distinct non-empty lines/headings with ` · ` instead of collapsing `\n\n`
+ * into a single space.
+ */
+export function extractThinkingPreview(markdown: string): string {
+  if (!markdown) return "";
+  const lines = markdown
+    .replace(/\r\n?/g, "\n")
+    .replace(/^ {0,3}(?:`{3,}|~{3,})[^\n]*$/gm, "")
+    .split("\n");
+  const parts: string[] = [];
+  for (const rawLine of lines) {
+    const cleaned = stripMarkdownToPlainText(rawLine);
+    if (!cleaned) continue;
+    if (parts[parts.length - 1] !== cleaned) {
+      parts.push(cleaned);
+    }
+  }
+  return parts.join(" · ");
+}

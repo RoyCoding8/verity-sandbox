@@ -247,7 +247,8 @@ async function main() {
     const storeMod = await server.ssrLoadModule("/src/state/piStore.ts");
     const slashMod = await server.ssrLoadModule("/src/lib/slashCommands.ts");
     const structuredMod = await server.ssrLoadModule("/src/lib/formatStructured.ts");
-    const { parseMarkdownSegments, stripMarkdownToPlainText } = await server.ssrLoadModule("/src/lib/markdown.ts");
+    const { parseMarkdownSegments, stripMarkdownToPlainText, extractThinkingPreview } = await server.ssrLoadModule("/src/lib/markdown.ts");
+    const { summarizeActivitySteps } = await server.ssrLoadModule("/src/lib/activitySummary.ts");
 
     const { parsePiUiEventPayload, parsePiBashResult, tauriApi } = tauriMod;
     const { createInitialPiState, piReducer, resolveCycledModel, resolveCycledThinkingLevel, formatChatTranscriptMarkdown, isThinkingExpanded, mainTabId, subagentTabId, workspaceTabId, displaySessionName } = storeMod;
@@ -1489,6 +1490,7 @@ async function main() {
       assert.doesNotMatch(mdSegs[0].html, /javascript:/i);
       assert.doesNotMatch(mdSegs[0].html, /<script>/i);
       assert.equal(stripMarkdownToPlainText("## **Check `scope.rs`** with [link](https://example.com)"), "Check scope.rs with link");
+      assert.equal(extractThinkingPreview("## Inspecting scope\n\nChecking **bounds**\nChecking `tests`"), "Inspecting scope · Checking bounds · Checking tests");
       const tableSegs = parseMarkdownSegments("| Col A | Col B |\n| --- | --- |\n| `1` | ok |");
       assert.equal(tableSegs.length, 1);
       assert.match(tableSegs[0].html, /<div class="pi-md-table-wrap"><table class="pi-md-table">[\s\S]*<\/table><\/div>/);
@@ -1564,6 +1566,42 @@ async function main() {
       assert.equal(bg.sessionBuffers[sessB.id]?.isStreaming, true);
       assert.equal(bg.sessionBuffers[sessB.id]?.messages[0]?.content, "Background output");
       assert.deepEqual(bg.streamingSessionIds, [sessB.id]);
+
+      // 4. prompt_submitted after a settled turn never reopens/mutates prior turn; reused message_id allocates fresh ID
+      let settled = piReducer(s, { type: "pi_event", event: parsePiUiEventPayload({ type: "agent_settled", summary: "done" }), nowMs: 14_500 });
+      const prevEndedAt = findMsg(settled, "a-steps")?.turnEndedAtMs;
+      assert.equal(prevEndedAt, 14_500);
+      settled = dispatchAction(settled, { type: "prompt_submitted", message: userMsg("u-next", "Follow-up"), nowMs: 20_000 }, "steps.next_prompt");
+      assert.equal(findMsg(settled, "a-steps")?.turnEndedAtMs, prevEndedAt);
+      assert.equal(findMsg(settled, "a-steps")?.streaming, false);
+      settled = dispatchEvent(settled, { type: "message_start", message_id: "a-steps", role: "assistant" }, "steps.reused_id");
+      assert.equal(findMsg(settled, "a-steps")?.turnEndedAtMs, prevEndedAt);
+      assert.equal(findMsg(settled, "a-steps")?.streaming, false);
+      const newestMsg = settled.messages[settled.messages.length - 1];
+      assert.notEqual(newestMsg.id, "a-steps");
+      assert.equal(newestMsg.streaming, true);
+
+      // 5. summarizeActivitySteps buckets commands, reads, edits, searches, agents, other tools, and failures
+      const activity = summarizeActivitySteps([
+        { kind: "thinking", id: "th-1", text: "Plan", durationMs: 3000 },
+        { kind: "tool_call", tool: { id: "t1", name: "bash", status: "done" } },
+        { kind: "tool_call", tool: { id: "t2", name: "ctx_execute", status: "error" } },
+        { kind: "tool_call", tool: { id: "t3", name: "read", status: "done" } },
+        { kind: "tool_call", tool: { id: "t4", name: "edit", status: "done" } },
+        { kind: "tool_call", tool: { id: "t5", name: "grep", status: "done" } },
+        { kind: "tool_call", tool: { id: "t6", name: "verity_delegate", status: "done" } },
+        { kind: "tool_call", tool: { id: "t7", name: "custom_tool", status: "done" } },
+        { kind: "tool_call", tool: { id: "t8", name: "custom_tool", status: "done" } },
+      ], 14_000);
+      assert.equal(activity.hasError, true);
+      assert.equal(activity.failedCount, 1);
+      assert.equal(
+        activity.label,
+        "Worked for 14s · ran 2 commands · read 1 file · edited 1 file · searched 1 pattern · spawned 1 agent · called custom_tool ×2 · 1 failed"
+      );
+      const thinkOnly = summarizeActivitySteps([{ kind: "thinking", id: "th-only", text: "Just thinking", durationMs: 8000 }], 8000);
+      assert.equal(thinkOnly.hasError, false);
+      assert.equal(thinkOnly.label, "Thought for 8s");
     }]);
 
     // Scenario: Tool command/args/exitCode preservation, forget(sessionId) tab pruning, and custom notice non-splitting
@@ -1615,6 +1653,11 @@ async function main() {
       }, "cmd.read_end");
       const readTool = s.messages[s.messages.length - 1]?.toolCalls?.find((t) => t.id === "tc-read-1");
       assert.equal(readTool?.argsSummary, "crates/verity-core/src/scope.rs");
+      s = dispatchEvent(s, { type: "tool_execution_start", toolCallId: "tc-json-1", toolName: "verity_delegate" }, "cmd.json_start");
+      s = dispatchEvent(s, { type: "tool_execution_end", toolCallId: "tc-json-1", toolName: "verity_delegate", is_error: false, result: "{\n  \"task_id\": \"audit-1\",\n  \"status\": \"backgrounded\"\n}" }, "cmd.json_end");
+      const jsonTool = s.messages[s.messages.length - 1]?.toolCalls?.find((t) => t.id === "tc-json-1");
+      assert.notEqual(jsonTool?.detail, "{");
+      assert.equal(jsonTool?.detail, "task_id: audit-1 · status: backgrounded");
 
       // (b) forget_session & bootstrap_loaded prune deleted main + child subagent tabs and keep activeTabId valid
       const sess1 = { id: "s-keep", projectId: "p1", name: "Keep", path: "/tmp/keep.jsonl", updatedAt: "now", messageCount: 0 };
@@ -1654,13 +1697,51 @@ async function main() {
         message_id: "n-sub-1",
         role: "custom",
         customType: "verity-subagent-complete",
+        details: {
+          notices: [{
+            taskId: "scope-audit",
+            mode: "audit",
+            elapsedSecs: 110.4,
+            status: "completed",
+            checking: "not_checked",
+            phase: "finished",
+            reason: "0 violations",
+            summary: "All checks clean.",
+            isError: false,
+          }],
+        },
         text: "Subagent **scope-audit** finished with 0 violations.",
       }, "notice.end");
       assert.equal(ns.isStreaming, true);
       const noticeMsg = findMsg(ns, "n-sub-1");
       assert.equal(noticeMsg?.role, "notice");
       assert.equal(noticeMsg?.customType, "verity-subagent-complete");
+      assert.equal(noticeMsg?.noticeDetails?.notices.length, 1);
+      assert.equal(noticeMsg?.noticeDetails?.notices[0]?.taskId, "scope-audit");
+      assert.equal(noticeMsg?.noticeDetails?.notices[0]?.phase, "finished");
       assert.equal(findMsg(ns, "a-live")?.streaming, true);
+
+      // raw_json fallback for details & delegations_changed wire parsing
+      const parsedRawNotice = parsePiUiEventPayload({
+        type: "message_end",
+        message_id: "n-sub-raw",
+        role: "custom",
+        text: "[verity-subagent-complete] Background delegation finished (raw-task)",
+        raw_json: JSON.stringify({
+          customType: "verity-subagent-complete",
+          details: { notices: [{ taskId: "raw-task", mode: "tested", elapsedSecs: 12.5, status: "timed_out", failureKind: "timeout", summary: "", isError: true }] },
+        }),
+      });
+      assert.equal(parsedRawNotice?.type, "message_end");
+      assert.equal(parsedRawNotice?.custom_type, "verity-subagent-complete");
+      assert.equal(parsedRawNotice?.details?.notices[0]?.failureKind, "timeout");
+      const parsedDelegations = parsePiUiEventPayload({
+        type: "delegations_changed",
+        delegations: [{ tool_call_id: "tc-d1", task_id: "live-1", repo_path: "/tmp/repo", launch_finished: false }],
+      });
+      assert.equal(parsedDelegations?.type, "delegations_changed");
+      assert.equal(parsedDelegations?.delegations.length, 1);
+      assert.equal(parsedDelegations?.delegations[0]?.task_id, "live-1");
     }]);
 
     let scenariosPassed = 0;

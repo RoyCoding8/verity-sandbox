@@ -89,9 +89,15 @@ test("four-mode desktop boundaries and review preserve runtime evidence", async 
   assert.ok(activeHtml.includes(result.worktree_path));
   assert.match(activeHtml, /<button[^>]*>Cancel task/);
   assert.equal(activeHtml.includes("Remove reviewed worker worktree"), false);
+  const pendingActive = parseDelegationResult({ ...active, checking: "pending", phase: "checking" });
+  assert.equal(pendingActive.checking, "pending");
+  assert.equal(pendingActive.phase, "checking");
+  assert.ok(render(DelegationReview, { result: pendingActive, onCleanup: noopAsync }).includes("Pending"));
   for (const mode of ["tested", "formal"]) {
     assert.equal(delegationTask(parseDelegationResult({ ...active, mode })).status, "running");
+    assert.equal(delegationTask(parseDelegationResult({ ...pendingActive, mode })).status, "running");
     assert.throws(() => parseDelegationResult({ ...active, mode, lifecycle: "completed" }), /checking verdict/);
+    assert.throws(() => parseDelegationResult({ ...pendingActive, mode, lifecycle: "completed" }), /checking verdict/);
     assert.throws(() => parseDelegationResult({ ...result, mode, lifecycle: "running" }), /Active tasks/);
   }
   await t.test("delayed initial handoffs preserve the completed result already shown by polling", () => {
