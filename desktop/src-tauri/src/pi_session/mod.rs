@@ -1896,7 +1896,9 @@ mod tests {
         let (ready_tx, ready_rx) = mpsc::channel();
         let sup = Arc::new(
             PiSessionSupervisor::spawn(
-                mock_sh_config("printf '%s\\n' '{\"type\":\"agent_start\"}'; sleep 15"),
+                mock_sh_config(
+                    "printf '%s\\n' '{\"type\":\"queue_update\",\"pending_count\":0}'; sleep 15",
+                ),
                 Arc::new(move |_| {
                     let _ = ready_tx.send(());
                 }),
