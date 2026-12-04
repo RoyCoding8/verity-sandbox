@@ -7,26 +7,96 @@ import { gfm, gfmHtml } from "micromark-extension-gfm";
 import { sanitizeUri } from "micromark-util-sanitize-uri";
 
 const ALLOWED_EXTERNAL_URL_RE = /^https?:\/\//i;
-const DANGEROUS_SCHEME_RE = /^(?:javascript|vbscript|data|blob):/i;
+const DANGEROUS_SCHEME_RE = /^(?:javascript|vbscript|data|blob|about|ms-msdt|search-ms|smb|ftp|mailto|tel):/i;
+const FILE_URI_LOCAL_RE = /^file:\/\/(?:localhost)?\//i;
+const WINDOWS_DRIVE_RE = /^[A-Za-z]:[\\/]/;
+const SCHEME_PREFIX_RE = /^([a-zA-Z][a-zA-Z0-9+.-]+):(.*)$/;
+const LINE_COL_SUFFIX_RE = /^\d+(?::\d+)?(?:#.*)?$/;
+const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
+
+export type MarkdownLinkTarget =
+  | { readonly kind: "external"; readonly href: string }
+  | { readonly kind: "local"; readonly path: string }
+  | { readonly kind: "blocked" };
+
+function decodeHtmlEntities(raw: string): string {
+  return raw
+    .replace(/&amp;/gi, "&")
+    .replace(/&#x([0-9a-f]+);/gi, (_, hex) => String.fromCodePoint(parseInt(hex, 16)))
+    .replace(/&#(\d+);/g, (_, dec) => String.fromCodePoint(parseInt(dec, 10)));
+}
+
+function escapeHtmlAttr(value: string): string {
+  return value
+    .replace(/&/g, "&amp;")
+    .replace(/"/g, "&quot;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
+}
 
 export function isAllowedExternalUrl(url: string): boolean {
   const trimmed = url.trim();
-  if (!trimmed || DANGEROUS_SCHEME_RE.test(trimmed)) return false;
+  if (!trimmed || CONTROL_CHAR_RE.test(trimmed) || DANGEROUS_SCHEME_RE.test(trimmed)) return false;
   return ALLOWED_EXTERNAL_URL_RE.test(trimmed);
 }
 
-export function sanitizeMarkdownHref(rawHref: string): string | null {
-  const decoded = rawHref
-    .replace(/&amp;/gi, "&")
-    .replace(/&#x([0-9a-f]+);/gi, (_, hex) => String.fromCodePoint(parseInt(hex, 16)))
-    .replace(/&#(\d+);/g, (_, dec) => String.fromCodePoint(parseInt(dec, 10)))
-    .replace(/[\u0000-\u001f\u007f\s]+/g, "")
-    .trim();
-  if (!decoded || DANGEROUS_SCHEME_RE.test(decoded)) return null;
-  if (ALLOWED_EXTERNAL_URL_RE.test(decoded)) {
-    return sanitizeUri(rawHref.trim());
+export function classifyMarkdownHref(rawHref: string): MarkdownLinkTarget {
+  const entityDecoded = decodeHtmlEntities(rawHref).trim();
+  if (!entityDecoded || CONTROL_CHAR_RE.test(entityDecoded)) {
+    return { kind: "blocked" };
   }
-  return null;
+
+  const schemeProbe = entityDecoded.replace(/[\u0000-\u001f\u007f\s]+/g, "");
+  if (!schemeProbe || DANGEROUS_SCHEME_RE.test(schemeProbe)) {
+    return { kind: "blocked" };
+  }
+
+  if (ALLOWED_EXTERNAL_URL_RE.test(schemeProbe)) {
+    if (/\s/.test(entityDecoded)) return { kind: "blocked" };
+    return { kind: "external", href: sanitizeUri(entityDecoded) };
+  }
+
+  if (/^file:/i.test(schemeProbe)) {
+    if (!FILE_URI_LOCAL_RE.test(entityDecoded)) {
+      return { kind: "blocked" };
+    }
+    return { kind: "local", path: entityDecoded };
+  }
+
+  // Reject protocol-relative / UNC network paths (prevents Windows NTLM leaks)
+  // and in-page fragment / bare query links.
+  if (
+    entityDecoded.startsWith("//") ||
+    entityDecoded.startsWith("\\\\") ||
+    entityDecoded.startsWith("#") ||
+    entityDecoded.startsWith("?")
+  ) {
+    return { kind: "blocked" };
+  }
+
+  // Windows absolute drive path (C:\... or C:/...)
+  if (WINDOWS_DRIVE_RE.test(entityDecoded)) {
+    return { kind: "local", path: entityDecoded };
+  }
+
+  // Reject unknown multi-character URI schemes, while allowing root filenames
+  // with :line or :line:col suffixes (e.g. README.md:12, Cargo.toml:4:1).
+  const schemeMatch = SCHEME_PREFIX_RE.exec(schemeProbe);
+  if (schemeMatch) {
+    const [, prefix, rest] = schemeMatch;
+    const isFileWithLineNumber = prefix.includes(".") && LINE_COL_SUFFIX_RE.test(rest);
+    if (!isFileWithLineNumber) {
+      return { kind: "blocked" };
+    }
+  }
+
+  // POSIX absolute (/path), home-relative (~/path), or workspace-relative (src/app.ts, ./README.md)
+  return { kind: "local", path: entityDecoded };
+}
+
+export function sanitizeMarkdownHref(rawHref: string): string | null {
+  const target = classifyMarkdownHref(rawHref);
+  return target.kind === "external" ? target.href : null;
 }
 
 export type MarkdownSegment =
@@ -56,13 +126,20 @@ function isFenceClose(line: string, fenceChar: "`" | "~", fenceLength: number): 
 }
 
 function sanitizeRenderedLinks(html: string): string {
-  return html.replace(/<a\s+([^>]*?)href="([^"]*)"([^>]*)>/gi, (_full, before: string, href: string, after: string) => {
-    const safe = sanitizeMarkdownHref(href);
-    if (!safe) {
+  return html
+    .replace(/<a\s+([^>]*?)href="([^"]*)"([^>]*)>/gi, (_full, before: string, href: string, after: string) => {
+      const target = classifyMarkdownHref(href);
+      if (target.kind === "external") {
+        return `<a ${before}href="${escapeHtmlAttr(target.href)}" data-verity-link="external" target="_blank" rel="noopener noreferrer"${after}>`;
+      }
+      if (target.kind === "local") {
+        const hasTitle = /\btitle=/i.test(before) || /\btitle=/i.test(after);
+        const titleAttr = hasTitle ? "" : ` title="${escapeHtmlAttr(target.path)}"`;
+        return `<a ${before}href="#" data-verity-link="local" data-verity-path="${escapeHtmlAttr(target.path)}"${titleAttr} class="pi-md-local-link"${after}>`;
+      }
       return `<span class="pi-md-blocked-link">`;
-    }
-    return `<a ${before}href="${safe}" target="_blank" rel="noopener noreferrer"${after}>`;
-  }).replace(/<span class="pi-md-blocked-link">([\s\S]*?)<\/a>/gi, '<span class="pi-md-blocked-link">$1</span>');
+    })
+    .replace(/<span class="pi-md-blocked-link">([\s\S]*?)<\/a>/gi, '<span class="pi-md-blocked-link">$1</span>');
 }
 
 function wrapRenderedTables(html: string): string {

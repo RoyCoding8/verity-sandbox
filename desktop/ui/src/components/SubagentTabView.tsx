@@ -21,6 +21,7 @@ export interface SubagentTabViewProps {
   readonly onToggleThinkingExpanded: (messageId: string) => void;
   readonly onJumpToParent: () => void;
   readonly onOpenSpecReview: (taskId: string) => void;
+  readonly onExternalLinkError?: (message: string, tone: "error") => void;
 }
 
 export function SubagentTabView({
@@ -34,6 +35,7 @@ export function SubagentTabView({
   onToggleThinkingExpanded,
   onJumpToParent,
   onOpenSpecReview,
+  onExternalLinkError,
 }: SubagentTabViewProps) {
   const [transcript, setTranscript] = useState<SubagentTranscriptView | null>(null);
   const [loading, setLoading] = useState(false);
@@ -190,7 +192,11 @@ export function SubagentTabView({
                             {toolState && <ToolCallRow tool={toolState} />}
                             {isIntermediateProse && (
                               <div className="pi-intermediate-prose">
-                                <StructuredContent content={entry.content} />
+                                <StructuredContent
+                                  content={entry.content}
+                                  workspacePath={repoPath}
+                                  onExternalLinkError={onExternalLinkError}
+                                />
                               </div>
                             )}
                           </div>
@@ -209,7 +215,11 @@ export function SubagentTabView({
 
               {finalAnswer.trim().length > 0 && (
                 <div className="stv-entry-body">
-                  <StructuredContent content={finalAnswer} />
+                  <StructuredContent
+                    content={finalAnswer}
+                    workspacePath={repoPath}
+                    onExternalLinkError={onExternalLinkError}
+                  />
                 </div>
               )}
 

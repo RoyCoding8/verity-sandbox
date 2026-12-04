@@ -42,7 +42,7 @@ async function createVerifyServer(t) {
 
 test("Tauri link rejection surfaces the error without opening a browser window", async (t) => {
   const server = await createVerifyServer(t);
-  const { handleExternalLinkClick } = await server.ssrLoadModule("/src/components/ChatTranscript.tsx");
+  const { handleExternalLinkClick, handleLocalPathClick } = await server.ssrLoadModule("/src/components/ChatTranscript.tsx");
   const url = "https://example.com/";
   const error = "External URL rejected";
   const invoke = t.mock.fn(async () => { throw error; });
@@ -57,6 +57,14 @@ test("Tauri link rejection surfaces the error without opening a browser window",
     assert.deepEqual(invoke.mock.calls[0]?.arguments.slice(0, 2), ["pi_open_external_url", { url }]);
     assert.equal(open.mock.callCount(), 0);
     assert.deepEqual(notify.mock.calls[0]?.arguments, [error, "error"]);
+
+    await handleLocalPathClick({ preventDefault }, "crates/verity-core/src/url.rs:355", "/repo", notify);
+    assert.equal(preventDefault.mock.callCount(), 2);
+    assert.deepEqual(invoke.mock.calls[1]?.arguments.slice(0, 2), [
+      "pi_open_local_path",
+      { rawPath: "crates/verity-core/src/url.rs:355", workspacePath: "/repo" },
+    ]);
+    assert.equal(open.mock.callCount(), 0);
   } finally {
     if (previousWindow === undefined) delete globalThis.window;
     else globalThis.window = previousWindow;

@@ -293,6 +293,11 @@ export const tauriApi = {
       if (typeof window !== "undefined") window.open(url, "_blank", "noopener,noreferrer");
     }),
 
+  openLocalPath: (rawPath: string, workspacePath?: string | null): Promise<void> =>
+    ipc("pi_open_local_path", { rawPath, workspacePath: workspacePath ?? null }, () => {
+      throw new Error("Opening local files and folders requires the desktop app.");
+    }),
+
   respondExtensionUi: (dialogId: string, answer: ExtensionUiAnswer, expectedGeneration = "0"): Promise<void> =>
     ipc("pi_extension_ui_response", { expectedGeneration, dialogId, answer }, () => previewRuntime.respondExtensionUi(dialogId, answer)),
 

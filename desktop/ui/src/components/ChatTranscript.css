@@ -289,10 +289,16 @@
   text-decoration: underline;
   text-underline-offset: 2px;
   text-decoration-color: color-mix(in srgb, var(--md-sys-color-primary) 40%, transparent);
+  cursor: pointer;
 }
 
 .pi-md a:hover {
   text-decoration-color: var(--md-sys-color-primary);
+}
+
+.pi-md a code {
+  color: inherit;
+  border-color: color-mix(in srgb, var(--md-sys-color-primary) 35%, transparent);
 }
 
 .pi-md del {
@@ -605,10 +611,13 @@
 
 .pi-worked-label {
   font-family: var(--font-sans);
-  font-size: var(--text-sm);
-  font-weight: 500;
+  font-size: var(--text-xs);
+  font-weight: 400;
   letter-spacing: -0.005em;
   font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .pi-worked-chevron {
@@ -1740,14 +1749,10 @@
   min-width: 0;
 }
 
-/* Activity summary error indicator */
-.pi-worked-header--error {
-  color: var(--verity-danger);
-}
-
+/* Activity summary error indicator — keep label calm neutral, tint dot only */
 .pi-worked-status-dot {
-  width: 7px;
-  height: 7px;
+  width: 6px;
+  height: 6px;
   border-radius: 9999px;
   flex-shrink: 0;
 }
