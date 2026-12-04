@@ -281,6 +281,15 @@ fn wire_images(images: &[PendingAttachment]) -> Vec<WireImage<'_>> {
         .collect()
 }
 
+/// Live summary of an active delegation tracked by a Pi session supervisor.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TrackedDelegationSummary {
+    pub tool_call_id: String,
+    pub task_id: String,
+    pub repo_path: String,
+    pub launch_finished: bool,
+}
+
 /// Pi JSONL stdout events forwarded to the Tauri UI via `app.emit("pi:event", ...)`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -316,11 +325,19 @@ pub enum PiUiEvent {
         text: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         thinking: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        custom_type: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        details: Option<serde_json::Value>,
         raw_json: String,
     },
     ToolExecutionStart {
         tool_call_id: Option<String>,
         tool_name: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        command: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        args_summary: Option<String>,
         raw_json: String,
     },
     ToolExecutionUpdate {
@@ -423,6 +440,9 @@ pub enum PiUiEvent {
         message: String,
         raw_json: String,
     },
+    DelegationsChanged {
+        delegations: Vec<TrackedDelegationSummary>,
+    },
     ProcessExited {
         exit_code: Option<i32>,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -508,6 +528,12 @@ pub fn parse_pi_ui_event(val: &JsonValue, raw_json: &str) -> Option<PiUiEvent> {
         }
         "message_end" => {
             let (text, thinking) = extract_message_end_content(val);
+            let custom_type = opt_str_or_nested(val, "message", &["customType", "custom_type"]);
+            let details = val
+                .get("message")
+                .and_then(|m| m.get("details"))
+                .and_then(json_value_to_serde)
+                .or_else(|| val.get("details").and_then(json_value_to_serde));
             Some(PiUiEvent::MessageEnd {
                 message_id: opt_str_or_nested(val, "message", &["messageId", "message_id", "id"]),
                 role: opt_str_or_nested(val, "message", &["role"]),
@@ -519,14 +545,25 @@ pub fn parse_pi_ui_event(val: &JsonValue, raw_json: &str) -> Option<PiUiEvent> {
                 ),
                 text,
                 thinking,
+                custom_type,
+                details,
                 raw_json,
             })
         }
-        "tool_execution_start" => Some(PiUiEvent::ToolExecutionStart {
-            tool_call_id: opt_str(val, &["toolCallId", "tool_call_id", "id"]),
-            tool_name: opt_str(val, &["toolName", "tool_name", "name"]),
-            raw_json,
-        }),
+        "tool_execution_start" => {
+            let tool_name = opt_str(val, &["toolName", "tool_name", "name"]);
+            let (command, args_summary) = extract_tool_command_and_args_summary(
+                val,
+                tool_name.as_deref().unwrap_or_default(),
+            );
+            Some(PiUiEvent::ToolExecutionStart {
+                tool_call_id: opt_str(val, &["toolCallId", "tool_call_id", "id"]),
+                tool_name,
+                command,
+                args_summary,
+                raw_json,
+            })
+        }
         "tool_execution_update" => Some(PiUiEvent::ToolExecutionUpdate {
             tool_call_id: opt_str(val, &["toolCallId", "tool_call_id", "id"]),
             tool_name: opt_str(val, &["toolName", "tool_name", "name"]),
@@ -805,6 +842,165 @@ pub(super) fn serde_value_to_json_value(v: serde_json::Value) -> JsonValue {
                 .collect(),
         ),
     }
+}
+
+/// Converts a non-null `verity_core::json::JsonValue` into a `serde_json::Value`.
+pub fn json_value_to_serde(val: &JsonValue) -> Option<serde_json::Value> {
+    if matches!(val, JsonValue::Null) {
+        return None;
+    }
+    serde_json::from_str(&to_json_string(val)).ok()
+}
+
+fn is_shell_tool_name(name: &str) -> bool {
+    matches!(
+        name.trim().to_ascii_lowercase().as_str(),
+        "bash" | "shell" | "run_command" | "pwsh" | "sh" | "zsh" | "cmd" | "powershell"
+    )
+}
+
+fn extract_tool_args_object(item: &JsonValue) -> Option<JsonValue> {
+    let raw = item
+        .get("arguments")
+        .or_else(|| item.get("args"))
+        .or_else(|| item.get("input"))?;
+    match raw {
+        JsonValue::Object(_) => Some(raw.clone()),
+        JsonValue::String(s) => parse_json(s)
+            .ok()
+            .filter(|parsed| parsed.as_object().is_some()),
+        _ => None,
+    }
+}
+
+fn extract_mode_summary(args: &JsonValue) -> Option<String> {
+    match args.get("mode") {
+        Some(JsonValue::String(s)) if !s.trim().is_empty() => Some(s.trim().to_string()),
+        Some(JsonValue::Object(_)) => opt_str(args.get("mode")?, &["kind"])
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
+        _ => None,
+    }
+}
+
+fn truncate_detail_str(text: &str) -> String {
+    const MAX_DETAIL_BYTES: usize = 200;
+    if text.len() > MAX_DETAIL_BYTES {
+        let mut end = MAX_DETAIL_BYTES;
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        format!("{}...", &text[..end])
+    } else {
+        text.to_string()
+    }
+}
+
+fn is_bare_json_delimiter(line: &str) -> bool {
+    matches!(line, "{" | "[" | "}" | "]" | "}," | "],")
+}
+
+/// Produces a compact single-line summary for tool output or arguments.
+/// For pretty-printed JSON objects, extracts a compact `task_id` / `status` / `summary`
+/// headline instead of bare delimiter lines like `{`.
+pub fn summarize_tool_detail(text: &str) -> Option<String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with('{') {
+        if let Ok(parsed) = parse_json(trimmed) {
+            if parsed.as_object().is_some() {
+                let task_id = opt_str(&parsed, &["task_id", "taskId"])
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                let status = opt_str(&parsed, &["status", "lifecycle", "state"])
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                let summary = opt_str(&parsed, &["summary", "message", "error", "reason"])
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                let compact = match (task_id, status, summary) {
+                    (Some(tid), Some(st), _) => Some(format!("{tid} ({st})")),
+                    (Some(tid), None, _) => Some(tid),
+                    (None, Some(st), Some(sum)) => Some(format!("{st}: {sum}")),
+                    (None, None, Some(sum)) => Some(sum),
+                    (None, Some(st), None) => Some(st),
+                    (None, None, None) => None,
+                };
+                if let Some(line) = compact {
+                    return Some(truncate_detail_str(&line));
+                }
+            }
+        }
+    }
+    let first = text
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty() && !is_bare_json_delimiter(line))?;
+    Some(truncate_detail_str(first))
+}
+
+fn summarize_tool_args(args: &JsonValue) -> Option<String> {
+    if let Some(task_id) = opt_str(args, &["task_id", "taskId"]).filter(|s| !s.trim().is_empty()) {
+        let summary = match extract_mode_summary(args) {
+            Some(mode) => format!("{} ({})", task_id.trim(), mode),
+            None => task_id.trim().to_string(),
+        };
+        return summarize_tool_detail(&summary);
+    }
+    if let Some(primary) = opt_str(
+        args,
+        &[
+            "path",
+            "file_path",
+            "filePath",
+            "pattern",
+            "query",
+            "url",
+            "target",
+            "command",
+            "goal",
+        ],
+    )
+    .filter(|s| !s.trim().is_empty())
+    {
+        return summarize_tool_detail(primary.trim());
+    }
+    if let Some(mode) = extract_mode_summary(args) {
+        return summarize_tool_detail(&mode);
+    }
+    None
+}
+
+/// Extracts `(command, args_summary)` from a tool call or `tool_execution_start` JSON payload.
+pub fn extract_tool_command_and_args_summary(
+    item: &JsonValue,
+    tool_name: &str,
+) -> (Option<String>, Option<String>) {
+    let args_obj = extract_tool_args_object(item);
+    let command = opt_str(item, &["command"])
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            if is_shell_tool_name(tool_name) {
+                args_obj
+                    .as_ref()
+                    .and_then(|args| opt_str(args, &["command", "cmd"]))
+                    .filter(|s| !s.trim().is_empty())
+            } else {
+                None
+            }
+        });
+    let args_summary = opt_str(item, &["argsSummary", "args_summary"])
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            if command.is_none() {
+                args_obj.as_ref().and_then(summarize_tool_args)
+            } else {
+                None
+            }
+        });
+    (command, args_summary)
 }
 
 /// Parses a single JSONL line using `verity_core::json::parse_json`, falling back to

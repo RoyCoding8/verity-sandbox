@@ -26,6 +26,7 @@ fn main() {
             verity_bridge::delegate_subagent,
             verity_bridge::cancel_delegation,
             verity_bridge::list_delegation_results,
+            verity_bridge::list_tracked_delegations,
             verity_bridge::cleanup_delegation,
             verity_bridge::list_handoffs,
             verity_bridge::approve_and_merge_handoff,

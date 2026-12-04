@@ -242,6 +242,26 @@ fn delegation_is_inactive(task: &TrackedDelegation) -> bool {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound)
 }
 
+fn snapshot_tracked_delegations(
+    tasks: &HashMap<String, TrackedDelegation>,
+) -> Vec<TrackedDelegationSummary> {
+    let mut out: Vec<TrackedDelegationSummary> = tasks
+        .iter()
+        .map(|(tool_call_id, task)| TrackedDelegationSummary {
+            tool_call_id: tool_call_id.clone(),
+            task_id: task.task.clone(),
+            repo_path: task.repo.to_string_lossy().into_owned(),
+            launch_finished: task.launch_finished,
+        })
+        .collect();
+    out.sort_by(|a, b| {
+        a.task_id
+            .cmp(&b.task_id)
+            .then_with(|| a.tool_call_id.cmp(&b.tool_call_id))
+    });
+    out
+}
+
 fn flush_expired_extension_ui(ext_ui: &Mutex<ExtensionUiTracker>, stdin: &StdinSender) {
     let expired = ext_ui
         .lock()
@@ -442,6 +462,8 @@ impl PiSessionSupervisor {
                                 flush_expired_extension_ui(&r_ext_ui, &r_stdin);
                             }
                             let mut trigger_reload = false;
+                            let mut delegations_changed: Option<Vec<TrackedDelegationSummary>> =
+                                None;
                             match &event {
                                 PiUiEvent::ToolExecutionStart {
                                     tool_call_id: Some(id),
@@ -460,17 +482,19 @@ impl PiSessionSupervisor {
                                                 .filter(|repo| !repo.trim().is_empty())
                                                 .map(|repo| delegation_cwd.join(repo.trim()))
                                                 .unwrap_or_else(|| delegation_cwd.clone());
-                                            r_delegations
+                                            let mut tasks = r_delegations
                                                 .lock()
-                                                .expect("delegation lock poisoned")
-                                                .insert(
-                                                    id.clone(),
-                                                    TrackedDelegation {
-                                                        repo,
-                                                        task: task.to_string(),
-                                                        launch_finished: false,
-                                                    },
-                                                );
+                                                .expect("delegation lock poisoned");
+                                            tasks.insert(
+                                                id.clone(),
+                                                TrackedDelegation {
+                                                    repo,
+                                                    task: task.to_string(),
+                                                    launch_finished: false,
+                                                },
+                                            );
+                                            delegations_changed =
+                                                Some(snapshot_tracked_delegations(&tasks));
                                         }
                                     }
                                 }
@@ -481,9 +505,17 @@ impl PiSessionSupervisor {
                                     let mut tasks =
                                         r_delegations.lock().expect("delegation lock poisoned");
                                     if let Some(task) = tasks.get_mut(id) {
+                                        let was_finished = task.launch_finished;
                                         task.launch_finished = true;
-                                        if delegation_is_inactive(task) {
+                                        let removed = if delegation_is_inactive(task) {
                                             tasks.remove(id);
+                                            true
+                                        } else {
+                                            false
+                                        };
+                                        if !was_finished || removed {
+                                            delegations_changed =
+                                                Some(snapshot_tracked_delegations(&tasks));
                                         }
                                     }
                                 }
@@ -506,10 +538,19 @@ impl PiSessionSupervisor {
                                     {
                                         let mut tasks =
                                             r_delegations.lock().expect("delegation lock poisoned");
+                                        let before_len = tasks.len();
+                                        let mut changed = false;
                                         for task in tasks.values_mut() {
-                                            task.launch_finished = true;
+                                            if !task.launch_finished {
+                                                task.launch_finished = true;
+                                                changed = true;
+                                            }
                                         }
                                         tasks.retain(|_, task| !delegation_is_inactive(task));
+                                        if changed || tasks.len() != before_len {
+                                            delegations_changed =
+                                                Some(snapshot_tracked_delegations(&tasks));
+                                        }
                                     }
                                     if *r_shutdown.lock().expect("shutdown lock poisoned")
                                         != ShutdownState::Running
@@ -566,6 +607,9 @@ impl PiSessionSupervisor {
                                 == ShutdownState::Running
                             {
                                 r_sink(event);
+                                if let Some(delegations) = delegations_changed {
+                                    r_sink(PiUiEvent::DelegationsChanged { delegations });
+                                }
                                 if trigger_reload {
                                     r_reload();
                                 }
@@ -696,6 +740,12 @@ impl PiSessionSupervisor {
     /// Returns the recent captured stderr lines from the Pi child process, if any.
     pub fn stderr_tail(&self) -> Option<String> {
         format_stderr_tail(&self.stderr_buf)
+    }
+
+    /// Returns a snapshot of currently tracked active delegations for this supervisor.
+    pub fn tracked_delegations(&self) -> Vec<TrackedDelegationSummary> {
+        let tasks = self.delegations.lock().expect("delegation lock poisoned");
+        snapshot_tracked_delegations(&tasks)
     }
 
     /// Requests a provider reload: runs immediately if `Idle`, defers until `agent_settled`/`abort`
@@ -2465,8 +2515,73 @@ done
                 error_message: Some("partial warning".to_string()),
                 text: Some("Final answer".to_string()),
                 thinking: Some("First thought\nSecond thought".to_string()),
+                custom_type: None,
+                details: None,
                 raw_json: end_raw.to_string(),
             }
+        );
+
+        // Notice message_end preserves customType and details.
+        let notice_raw = r#"{"type":"message_end","message":{"id":"n-1","role":"custom","customType":"verity-subagent-complete","details":{"task_id":"w-1","status":"completed"},"content":"done"}}"#;
+        assert_eq!(
+            parse_pi_ui_event(&parse_json(notice_raw).unwrap(), notice_raw).unwrap(),
+            PiUiEvent::MessageEnd {
+                message_id: Some("n-1".to_string()),
+                role: Some("custom".to_string()),
+                stop_reason: None,
+                error_message: None,
+                text: Some("done".to_string()),
+                thinking: None,
+                custom_type: Some("verity-subagent-complete".to_string()),
+                details: Some(serde_json::json!({"task_id": "w-1", "status": "completed"})),
+                raw_json: notice_raw.to_string(),
+            }
+        );
+
+        // Live tool_execution_start preserves shell command and non-shell args_summary.
+        let bash_start = r#"{"type":"tool_execution_start","toolCallId":"tc-b","toolName":"bash","args":{"command":"cargo test"}}"#;
+        assert_eq!(
+            parse_pi_ui_event(&parse_json(bash_start).unwrap(), bash_start).unwrap(),
+            PiUiEvent::ToolExecutionStart {
+                tool_call_id: Some("tc-b".to_string()),
+                tool_name: Some("bash".to_string()),
+                command: Some("cargo test".to_string()),
+                args_summary: None,
+                raw_json: bash_start.to_string(),
+            }
+        );
+        let delegate_start = r#"{"type":"tool_execution_start","toolCallId":"tc-d","toolName":"verity_delegate","args":{"task_id":"t-9","mode":"direct"}}"#;
+        assert_eq!(
+            parse_pi_ui_event(&parse_json(delegate_start).unwrap(), delegate_start).unwrap(),
+            PiUiEvent::ToolExecutionStart {
+                tool_call_id: Some("tc-d".to_string()),
+                tool_name: Some("verity_delegate".to_string()),
+                command: None,
+                args_summary: Some("t-9 (direct)".to_string()),
+                raw_json: delegate_start.to_string(),
+            }
+        );
+
+        // DelegationsChanged wire shape matches UI contract.
+        let del_ev = PiUiEvent::DelegationsChanged {
+            delegations: vec![TrackedDelegationSummary {
+                tool_call_id: "tc-d".to_string(),
+                task_id: "t-9".to_string(),
+                repo_path: "/tmp/repo".to_string(),
+                launch_finished: false,
+            }],
+        };
+        assert_eq!(
+            serde_json::to_value(&del_ev).unwrap(),
+            serde_json::json!({
+                "type": "delegations_changed",
+                "delegations": [{
+                    "tool_call_id": "tc-d",
+                    "task_id": "t-9",
+                    "repo_path": "/tmp/repo",
+                    "launch_finished": false
+                }]
+            })
         );
 
         // agent_end settles only when willRetry/will_retry is absent; otherwise emits TurnEnd.

@@ -9,7 +9,7 @@ use crate::extension_ui::{DialogId, ExtensionUiAnswer, ExtensionUiError};
 use crate::fs_util::opt_str;
 use crate::pi_session::{
     EventSink, PiRpcCommand, PiRpcResponse, PiSessionConfig, PiSessionError, PiSessionSupervisor,
-    PiUiEvent, ReloadDisposition, ReloadHook, ShutdownState,
+    PiUiEvent, ReloadDisposition, ReloadHook, ShutdownState, TrackedDelegationSummary,
 };
 use crate::projects::{
     default_pi_sessions_root, default_projects_store_path, default_session_meta_path,
@@ -1236,6 +1236,43 @@ impl PiAppState {
     }
 
     /// Returns whether a live supervisor is currently active.
+    /// Returns currently tracked live delegations for the requested session (or active session when omitted).
+    pub fn tracked_delegations(&self, session_id: Option<&str>) -> Vec<TrackedDelegationSummary> {
+        let requested = session_id.map(str::trim).filter(|s| !s.is_empty());
+        if let Some(sid) = requested {
+            let pooled = self
+                .inner
+                .session_pool
+                .lock()
+                .expect("session_pool lock poisoned")
+                .entries
+                .get(sid)
+                .map(|entry| Arc::clone(&entry.supervisor));
+            if let Some(sup) = pooled {
+                return sup.tracked_delegations();
+            }
+            let active_matches = self
+                .inner
+                .active_session_id
+                .lock()
+                .expect("active_session_id lock poisoned")
+                .as_deref()
+                == Some(sid);
+            if !active_matches {
+                return Vec::new();
+            }
+        }
+        let active = self
+            .inner
+            .supervisor
+            .lock()
+            .expect("supervisor lock poisoned")
+            .clone();
+        active
+            .map(|sup| sup.tracked_delegations())
+            .unwrap_or_default()
+    }
+
     pub fn has_live_supervisor(&self) -> bool {
         let guard = self
             .inner
