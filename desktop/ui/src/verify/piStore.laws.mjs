@@ -1489,6 +1489,9 @@ async function main() {
       assert.doesNotMatch(mdSegs[0].html, /javascript:/i);
       assert.doesNotMatch(mdSegs[0].html, /<script>/i);
       assert.equal(stripMarkdownToPlainText("## **Check `scope.rs`** with [link](https://example.com)"), "Check scope.rs with link");
+      const tableSegs = parseMarkdownSegments("| Col A | Col B |\n| --- | --- |\n| `1` | ok |");
+      assert.equal(tableSegs.length, 1);
+      assert.match(tableSegs[0].html, /<div class="pi-md-table-wrap"><table class="pi-md-table">[\s\S]*<\/table><\/div>/);
     }]);
 
     // Scenario: Interleaved chronological steps, agent_end(willRetry) semantics, turn timing, and background sessionId routing
