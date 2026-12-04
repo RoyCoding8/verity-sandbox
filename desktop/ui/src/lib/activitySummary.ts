@@ -60,7 +60,8 @@ function classifyToolBucket(toolName: string): ToolBucket {
     normalized === "glob" ||
     normalized === "search" ||
     normalized === "rg" ||
-    normalized === "ripgrep"
+    normalized === "ripgrep" ||
+    normalized === "ctx_search"
   ) {
     return "searches";
   }
@@ -150,14 +151,12 @@ export function summarizeActivitySteps(
   }
 
   const phrases: string[] = [lead];
-  if (commands > 0) phrases.push(`ran ${commands} ${commands === 1 ? "command" : "commands"}`);
-  if (reads > 0) phrases.push(`read ${reads} ${reads === 1 ? "file" : "files"}`);
-  if (edits > 0) phrases.push(`edited ${edits} ${edits === 1 ? "file" : "files"}`);
-  if (searches > 0) phrases.push(`searched ${searches} ${searches === 1 ? "pattern" : "patterns"}`);
-  if (agents > 0) phrases.push(`spawned ${agents} ${agents === 1 ? "agent" : "agents"}`);
-  for (const [name, count] of Object.entries(other)) {
-    phrases.push(count === 1 ? `called ${name}` : `called ${name} ×${count}`);
-  }
+  if (commands > 0) phrases.push(`${commands} ${commands === 1 ? "command" : "commands"}`);
+  if (reads > 0) phrases.push(`${reads} ${reads === 1 ? "read" : "reads"}`);
+  if (edits > 0) phrases.push(`${edits} ${edits === 1 ? "edit" : "edits"}`);
+  if (searches > 0) phrases.push(`${searches} ${searches === 1 ? "search" : "searches"}`);
+  if (agents > 0) phrases.push(`${agents} ${agents === 1 ? "agent" : "agents"}`);
+  if (otherTotal > 0) phrases.push(`${otherTotal} ${otherTotal === 1 ? "tool" : "tools"}`);
   if (failedCount > 0) {
     phrases.push(`${failedCount} failed`);
   }

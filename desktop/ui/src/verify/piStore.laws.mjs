@@ -1597,7 +1597,7 @@ async function main() {
       assert.equal(activity.failedCount, 1);
       assert.equal(
         activity.label,
-        "Worked for 14s · ran 2 commands · read 1 file · edited 1 file · searched 1 pattern · spawned 1 agent · called custom_tool ×2 · 1 failed"
+        "Worked for 14s · 2 commands · 1 read · 1 edit · 1 search · 1 agent · 2 tools · 1 failed"
       );
       const thinkOnly = summarizeActivitySteps([{ kind: "thinking", id: "th-only", text: "Just thinking", durationMs: 8000 }], 8000);
       assert.equal(thinkOnly.hasError, false);
