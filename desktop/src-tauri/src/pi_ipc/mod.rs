@@ -35,7 +35,7 @@ use std::env;
 #[cfg(test)]
 use std::fs;
 use std::path::{Path, PathBuf};
-#[cfg(any(test, target_os = "macos", target_os = "linux"))]
+#[cfg(any(test, target_os = "macos", target_os = "linux", windows))]
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -270,6 +270,344 @@ fn launch_os_browser(url: &str) -> Result<(), String> {
     {
         let _ = url;
         Err("opening external URLs is not supported on this platform".to_string())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LocalOpenAction {
+    /// Open a directory in the OS file explorer.
+    OpenDirectory(PathBuf),
+    /// Open a safe non-executable file in the OS default viewer or editor.
+    OpenFile(PathBuf),
+    /// Reveal an executable, script, shortcut, or unknown-extension file in the OS
+    /// file explorer without executing it (prevents Windows ShellExecuteW / PATHEXT RCE).
+    RevealInExplorer(PathBuf),
+}
+
+const SAFE_OPEN_FILE_EXTENSIONS: &[&str] = &[
+    "md", "markdown", "txt", "text", "log", "rst", "adoc", "org", "tex", "bib", "pdf", "json",
+    "jsonc", "jsonl", "yaml", "yml", "toml", "ini", "cfg", "conf", "xml", "csv", "tsv", "sql",
+    "graphql", "proto", "rs", "ts", "tsx", "css", "scss", "less", "vue", "svelte", "go", "java",
+    "kt", "kts", "swift", "c", "h", "cc", "cpp", "cxx", "hpp", "hh", "cs", "fs", "zig", "nim",
+    "lua", "r", "jl", "ex", "exs", "erl", "hs", "ml", "mli", "lean", "tla", "v", "agda", "idr",
+    "nix", "tf", "hcl", "lock", "diff", "patch", "png", "jpg", "jpeg", "gif", "webp", "bmp", "ico",
+    "svg", "tiff", "avif", "mp3", "wav", "ogg", "flac", "mp4", "webm", "mov", "docx", "xlsx",
+    "pptx", "odt", "ods", "odp", "rtf",
+];
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn percent_decode_path(input: &str) -> Result<String, String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    let decoded = String::from_utf8(out)
+        .map_err(|_| "Local path contains invalid UTF-8 percent-encoding".to_string())?;
+    if decoded.chars().any(|c| c < ' ' || c == '\x7f') {
+        return Err("Local path contains control characters".to_string());
+    }
+    Ok(decoded)
+}
+
+fn has_windows_drive_prefix(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'/' || b[2] == b'\\')
+}
+
+fn strip_line_col_suffix(s: &str) -> &str {
+    let sep_idx = s.rfind(['/', '\\']).map(|i| i + 1).unwrap_or(0);
+    let tail = &s[sep_idx..];
+    let Some(last_colon) = tail.rfind(':') else {
+        return s;
+    };
+    let after_last = &tail[last_colon + 1..];
+    if after_last.is_empty() || !after_last.bytes().all(|b| b.is_ascii_digit()) {
+        return s;
+    }
+    let before_last = &tail[..last_colon];
+    if let Some(prev_colon) = before_last.rfind(':') {
+        let mid = &before_last[prev_colon + 1..];
+        let base = &before_last[..prev_colon];
+        if !mid.is_empty()
+            && mid.bytes().all(|b| b.is_ascii_digit())
+            && !base.is_empty()
+            && !(sep_idx == 0 && base.len() == 1 && base.as_bytes()[0].is_ascii_alphabetic())
+        {
+            return &s[..sep_idx + prev_colon];
+        }
+    }
+    if before_last.is_empty()
+        || (sep_idx == 0
+            && before_last.len() == 1
+            && before_last.as_bytes()[0].is_ascii_alphabetic())
+    {
+        return s;
+    }
+    &s[..sep_idx + last_colon]
+}
+
+fn has_non_drive_uri_scheme(s: &str) -> bool {
+    if has_windows_drive_prefix(s) {
+        return false;
+    }
+    let first_sep = s.find(['/', '\\']).unwrap_or(s.len());
+    let head = &s[..first_sep];
+    let Some(colon) = head.find(':') else {
+        return false;
+    };
+    let scheme = &head[..colon];
+    let bytes = scheme.as_bytes();
+    bytes.len() >= 2
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1..]
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+}
+
+fn home_dir_from_env() -> Option<PathBuf> {
+    env::var_os("HOME")
+        .or_else(|| env::var_os("USERPROFILE"))
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
+pub fn parse_local_path_spec(raw: &str, home_dir: Option<&Path>) -> Result<PathBuf, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Local path is empty".to_string());
+    }
+    if trimmed.chars().any(|c| c < ' ' || c == '\x7f') {
+        return Err("Local path contains control characters".to_string());
+    }
+
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("file://") {
+        let after_scheme = &trimmed["file://".len()..];
+        let after_lower = &lower["file://".len()..];
+        let path_part = if after_scheme.starts_with('/') {
+            after_scheme
+        } else if after_lower.starts_with("localhost/") {
+            &after_scheme["localhost".len()..]
+        } else {
+            return Err("Remote file:// hosts are not allowed".to_string());
+        };
+        let without_frag = path_part.split('#').next().unwrap_or(path_part);
+        let without_query = without_frag.split('?').next().unwrap_or(without_frag);
+        let mut decoded = percent_decode_path(without_query)?;
+        if decoded.starts_with('/') && has_windows_drive_prefix(&decoded[1..]) {
+            decoded.remove(0);
+        }
+        let clean = strip_line_col_suffix(&decoded);
+        if clean.is_empty() || clean.starts_with("\\\\") || clean.starts_with("//") {
+            return Err("Network or empty file:// path is not allowed".to_string());
+        }
+        return Ok(PathBuf::from(clean));
+    }
+
+    let without_frag = trimmed.split('#').next().unwrap_or(trimmed);
+    let decoded = percent_decode_path(without_frag)?;
+    if decoded.starts_with("\\\\") || decoded.starts_with("//") {
+        return Err("Network UNC paths are not allowed".to_string());
+    }
+    let clean = strip_line_col_suffix(&decoded);
+    if clean.is_empty() {
+        return Err("Local path is empty".to_string());
+    }
+    if has_non_drive_uri_scheme(clean) {
+        return Err("Unsupported URI scheme in local path".to_string());
+    }
+
+    if clean == "~" || clean.starts_with("~/") || clean.starts_with("~\\") {
+        let home = home_dir.ok_or_else(|| "Unable to resolve home directory".to_string())?;
+        let rest = clean.get(2..).unwrap_or("");
+        return Ok(if rest.is_empty() {
+            home.to_path_buf()
+        } else {
+            home.join(rest)
+        });
+    }
+
+    Ok(PathBuf::from(clean))
+}
+
+fn strip_windows_verbatim_prefix(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let raw = path.to_string_lossy();
+        if let Some(stripped) = raw.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{stripped}"));
+        }
+        if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+            return PathBuf::from(stripped);
+        }
+    }
+    path.to_path_buf()
+}
+
+pub fn classify_local_open_action(path: PathBuf) -> LocalOpenAction {
+    if path.is_dir() {
+        return LocalOpenAction::OpenDirectory(path);
+    }
+    let trailing_dot = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|n| n.ends_with('.'))
+        .unwrap_or(false);
+    if trailing_dot {
+        return LocalOpenAction::RevealInExplorer(path);
+    }
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase());
+    if let Some(ext) = ext {
+        if SAFE_OPEN_FILE_EXTENSIONS.contains(&ext.as_str()) {
+            return LocalOpenAction::OpenFile(path);
+        }
+    }
+    LocalOpenAction::RevealInExplorer(path)
+}
+
+pub fn resolve_local_open_target(
+    raw: &str,
+    workspace_path: Option<&str>,
+) -> Result<LocalOpenAction, String> {
+    let parsed = parse_local_path_spec(raw, home_dir_from_env().as_deref())?;
+    let is_abs = parsed.is_absolute() || has_windows_drive_prefix(&parsed.to_string_lossy());
+    let candidate = if is_abs {
+        parsed
+    } else {
+        let ws = workspace_path
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                "Cannot resolve relative path without an active workspace".to_string()
+            })?;
+        Path::new(ws).join(&parsed)
+    };
+    let canonical = std::fs::canonicalize(&candidate)
+        .map_err(|_| format!("Path does not exist: {}", candidate.display()))?;
+    let clean = strip_windows_verbatim_prefix(&canonical);
+    Ok(classify_local_open_action(clean))
+}
+
+fn launch_local_open_action(action: &LocalOpenAction) -> Result<(), String> {
+    match action {
+        LocalOpenAction::OpenDirectory(dir) => {
+            #[cfg(windows)]
+            {
+                Command::new("explorer.exe")
+                    .arg(dir)
+                    .spawn()
+                    .map_err(|e| format!("failed to open folder in Explorer: {e}"))?;
+                Ok(())
+            }
+            #[cfg(target_os = "macos")]
+            {
+                Command::new("open")
+                    .arg(dir)
+                    .spawn()
+                    .map_err(|e| format!("failed to open folder in Finder: {e}"))?;
+                Ok(())
+            }
+            #[cfg(target_os = "linux")]
+            {
+                Command::new("xdg-open")
+                    .arg(dir)
+                    .spawn()
+                    .map_err(|e| format!("failed to open folder: {e}"))?;
+                Ok(())
+            }
+            #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+            {
+                let _ = dir;
+                Err("opening folders is not supported on this platform".to_string())
+            }
+        }
+        LocalOpenAction::OpenFile(file) => {
+            #[cfg(windows)]
+            {
+                let target = file.to_string_lossy();
+                windows_browser::open(&target)
+            }
+            #[cfg(target_os = "macos")]
+            {
+                Command::new("open")
+                    .arg(file)
+                    .spawn()
+                    .map_err(|e| format!("failed to open file: {e}"))?;
+                Ok(())
+            }
+            #[cfg(target_os = "linux")]
+            {
+                Command::new("xdg-open")
+                    .arg(file)
+                    .spawn()
+                    .map_err(|e| format!("failed to open file: {e}"))?;
+                Ok(())
+            }
+            #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+            {
+                let _ = file;
+                Err("opening files is not supported on this platform".to_string())
+            }
+        }
+        LocalOpenAction::RevealInExplorer(file) => {
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                let target = file.to_string_lossy();
+                if target.contains('"') {
+                    return Err("Cannot reveal path containing quotes".to_string());
+                }
+                Command::new("explorer.exe")
+                    .raw_arg(format!("/select,\"{target}\""))
+                    .spawn()
+                    .map_err(|e| format!("failed to reveal file in Explorer: {e}"))?;
+                Ok(())
+            }
+            #[cfg(target_os = "macos")]
+            {
+                Command::new("open")
+                    .arg("-R")
+                    .arg(file)
+                    .spawn()
+                    .map_err(|e| format!("failed to reveal file in Finder: {e}"))?;
+                Ok(())
+            }
+            #[cfg(target_os = "linux")]
+            {
+                let parent = file.parent().unwrap_or(file.as_path());
+                Command::new("xdg-open")
+                    .arg(parent)
+                    .spawn()
+                    .map_err(|e| format!("failed to reveal file in file manager: {e}"))?;
+                Ok(())
+            }
+            #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+            {
+                let _ = file;
+                Err("revealing files is not supported on this platform".to_string())
+            }
+        }
     }
 }
 
@@ -3610,6 +3948,18 @@ pub async fn pi_bash(
 pub async fn pi_open_external_url(url: String) -> Result<(), String> {
     let validated = validate_external_open_url(&url)?;
     run_blocking(move || launch_os_browser(&validated)).await
+}
+
+#[tauri::command]
+pub async fn pi_open_local_path(
+    raw_path: String,
+    workspace_path: Option<String>,
+) -> Result<(), String> {
+    run_blocking(move || {
+        let action = resolve_local_open_target(&raw_path, workspace_path.as_deref())?;
+        launch_local_open_action(&action)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -7622,6 +7972,75 @@ printf '{"type":"response","id":"%s","command":"switch_session","success":true,"
         assert!(state.stream().generation > gen1);
 
         state.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn local_path_spec_parsing_and_classification_enforces_safety_boundary() {
+        let home = Path::new("/Users/tester");
+        let valid_cases = [
+            (
+                "file:///C:/Users/Roy/My%20Repo/mod.rs#L42",
+                "C:/Users/Roy/My Repo/mod.rs",
+            ),
+            ("file://localhost/tmp/report.md", "/tmp/report.md"),
+            ("C:%5CUsers%5CRoy%5Cfoo.rs:12:4", "C:\\Users\\Roy\\foo.rs"),
+            (
+                "crates/verity-core/src/url.rs:355",
+                "crates/verity-core/src/url.rs",
+            ),
+            ("README.md:10", "README.md"),
+            ("~/docs/plan.md", "/Users/tester/docs/plan.md"),
+        ];
+        for (raw, expected) in valid_cases {
+            let parsed = parse_local_path_spec(raw, Some(home))
+                .unwrap_or_else(|e| panic!("expected {raw} to parse, got {e}"));
+            assert_eq!(parsed, PathBuf::from(expected), "case: {raw}");
+        }
+
+        for rejected in [
+            "",
+            "file://evil.example/share/a.txt",
+            "\\\\evil.example\\share\\a.txt",
+            "//evil.example/share/a.txt",
+            "javascript:alert(1)",
+            "ms-msdt:/id",
+            "foo%00bar.txt",
+        ] {
+            assert!(
+                parse_local_path_spec(rejected, Some(home)).is_err(),
+                "expected rejection for {rejected}"
+            );
+        }
+
+        let dir = env::temp_dir().join(format!("verity-local-open-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let md = dir.join("notes.md");
+        let js = dir.join("script.js");
+        let exe = dir.join("tool.exe");
+        fs::write(&md, "# ok").unwrap();
+        fs::write(&js, "console.log(1)").unwrap();
+        fs::write(&exe, "bin").unwrap();
+
+        assert!(matches!(
+            resolve_local_open_target(".", Some(dir.to_str().unwrap())).unwrap(),
+            LocalOpenAction::OpenDirectory(_)
+        ));
+        assert!(matches!(
+            resolve_local_open_target("notes.md:1", Some(dir.to_str().unwrap())).unwrap(),
+            LocalOpenAction::OpenFile(_)
+        ));
+        assert!(matches!(
+            resolve_local_open_target("script.js", Some(dir.to_str().unwrap())).unwrap(),
+            LocalOpenAction::RevealInExplorer(_)
+        ));
+        assert!(matches!(
+            resolve_local_open_target("tool.exe", Some(dir.to_str().unwrap())).unwrap(),
+            LocalOpenAction::RevealInExplorer(_)
+        ));
+        assert!(resolve_local_open_target("missing.md", Some(dir.to_str().unwrap())).is_err());
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

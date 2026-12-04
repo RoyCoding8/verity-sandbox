@@ -1,5 +1,7 @@
 import {
+  createContext,
   memo,
+  useContext,
   useEffect,
   useMemo,
   useRef,
@@ -47,8 +49,11 @@ import "./ChatTranscript.css";
 
 type ExternalLinkError = (message: string, tone: "error") => void;
 
+const WorkspacePathContext = createContext<string | null>(null);
+
 export interface ChatTranscriptProps {
   readonly sessionId?: string;
+  readonly workspacePath?: string | null;
   readonly messages: readonly PiChatMessage[];
   readonly isStreaming: boolean;
   readonly liveTools: readonly PiToolCallState[];
@@ -112,6 +117,24 @@ export async function handleExternalLinkClick(
   }
   try {
     await tauriApi.openExternalUrl(url);
+  } catch (error) {
+    onError(error instanceof Error ? error.message : String(error), "error");
+  }
+}
+
+export async function handleLocalPathClick(
+  event: MouseEvent<HTMLAnchorElement>,
+  rawPath: string,
+  workspacePath: string | null,
+  onError: ExternalLinkError
+): Promise<void> {
+  event.preventDefault();
+  const trimmed = rawPath.trim();
+  if (!trimmed) {
+    return;
+  }
+  try {
+    await tauriApi.openLocalPath(trimmed, workspacePath);
   } catch (error) {
     onError(error instanceof Error ? error.message : String(error), "error");
   }
@@ -235,12 +258,25 @@ const MarkdownView = memo(function MarkdownView({
   readonly variant?: "default" | "compact";
   readonly onExternalLinkError: ExternalLinkError;
 }) {
+  const workspacePath = useContext(WorkspacePathContext);
   const segments = useMemo(() => parseMarkdownSegments(content), [content]);
 
   function handleContainerClick(event: MouseEvent<HTMLDivElement>): void {
     const target = event.target as HTMLElement | null;
     const anchor = target?.closest?.("a[href]") as HTMLAnchorElement | null;
     if (!anchor) return;
+    const linkKind = anchor.getAttribute("data-verity-link");
+    if (linkKind === "local") {
+      const rawPath = anchor.getAttribute("data-verity-path");
+      if (!rawPath) return;
+      void handleLocalPathClick(
+        event as unknown as MouseEvent<HTMLAnchorElement>,
+        rawPath,
+        workspacePath,
+        onExternalLinkError
+      );
+      return;
+    }
     const href = anchor.getAttribute("href");
     if (!href) return;
     void handleExternalLinkClick(
@@ -374,69 +410,79 @@ export const StructuredContent = memo(function StructuredContent({
   content,
   streaming,
   mode = "markdown",
+  workspacePath,
   onExternalLinkError = NOOP_LINK_ERROR,
 }: {
   readonly content: string;
   readonly streaming?: boolean;
   readonly mode?: "markdown" | "plain";
+  readonly workspacePath?: string | null;
   readonly onExternalLinkError?: ExternalLinkError;
 }) {
   const segments = useMemo(() => parseStructuredSegments(content), [content]);
 
-  if (segments.length === 1 && segments[0].kind === "text") {
-    return mode === "markdown" ? (
-      <MarkdownView
-        content={segments[0].text}
-        streaming={streaming}
-        onExternalLinkError={onExternalLinkError}
-      />
+  const body =
+    segments.length === 1 && segments[0].kind === "text" ? (
+      mode === "markdown" ? (
+        <MarkdownView
+          content={segments[0].text}
+          streaming={streaming}
+          onExternalLinkError={onExternalLinkError}
+        />
+      ) : (
+        <pre className="pi-tool-output-pre">{segments[0].text}</pre>
+      )
     ) : (
-      <pre className="pi-tool-output-pre">{segments[0].text}</pre>
+      <div className="pi-structured-content">
+        {segments.map((seg, idx) => {
+          const isLast = idx === segments.length - 1;
+          switch (seg.kind) {
+            case "handoff":
+              return (
+                <VerityHandoffView
+                  key={`h-${idx}`}
+                  handoff={seg.handoff}
+                  onExternalLinkError={onExternalLinkError}
+                />
+              );
+            case "json":
+              return (
+                <CollapsibleJsonBlock
+                  key={`j-${idx}`}
+                  formatted={seg.formatted}
+                  summary={seg.summary}
+                />
+              );
+            case "text":
+              return mode === "markdown" ? (
+                <MarkdownView
+                  key={`t-${idx}`}
+                  content={seg.text}
+                  streaming={Boolean(streaming && isLast)}
+                  onExternalLinkError={onExternalLinkError}
+                />
+              ) : (
+                <pre key={`t-${idx}`} className="pi-tool-output-pre">
+                  {seg.text}
+                </pre>
+              );
+            default: {
+              const _exhaustive: never = seg;
+              return _exhaustive;
+            }
+          }
+        })}
+      </div>
+    );
+
+  if (workspacePath !== undefined) {
+    return (
+      <WorkspacePathContext.Provider value={workspacePath}>
+        {body}
+      </WorkspacePathContext.Provider>
     );
   }
-
-  return (
-    <div className="pi-structured-content">
-      {segments.map((seg, idx) => {
-        const isLast = idx === segments.length - 1;
-        switch (seg.kind) {
-          case "handoff":
-            return (
-              <VerityHandoffView
-                key={`h-${idx}`}
-                handoff={seg.handoff}
-                onExternalLinkError={onExternalLinkError}
-              />
-            );
-          case "json":
-            return (
-              <CollapsibleJsonBlock
-                key={`j-${idx}`}
-                formatted={seg.formatted}
-                summary={seg.summary}
-              />
-            );
-          case "text":
-            return mode === "markdown" ? (
-              <MarkdownView
-                key={`t-${idx}`}
-                content={seg.text}
-                streaming={Boolean(streaming && isLast)}
-                onExternalLinkError={onExternalLinkError}
-              />
-            ) : (
-              <pre key={`t-${idx}`} className="pi-tool-output-pre">
-                {seg.text}
-              </pre>
-            );
-          default: {
-            const _exhaustive: never = seg;
-            return _exhaustive;
-          }
-        }
-      })}
-    </div>
-  );
+  return body;
 });
 
 // ============================================================
@@ -1465,6 +1511,7 @@ function collectTurnSteps(
 
 export function ChatTranscript({
   sessionId,
+  workspacePath = null,
   messages,
   isStreaming,
   liveTools,
@@ -1594,6 +1641,7 @@ export function ChatTranscript({
   ]);
 
   return (
+    <WorkspacePathContext.Provider value={workspacePath ?? null}>
     <div className="pi-transcript-shell">
       <div
         ref={scrollContainerRef}
@@ -2075,5 +2123,6 @@ export function ChatTranscript({
         </div>
       )}
     </div>
+    </WorkspacePathContext.Provider>
   );
 }

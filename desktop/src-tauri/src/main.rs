@@ -58,6 +58,7 @@ fn main() {
             pi_ipc::pi_abort_retry,
             pi_ipc::pi_extension_ui_response,
             pi_ipc::pi_open_external_url,
+            pi_ipc::pi_open_local_path,
             pi_ipc::pi_bash,
             pi_ipc::pi_abort_bash,
             pi_ipc::pi_get_session_stats,

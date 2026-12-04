@@ -247,7 +247,7 @@ async function main() {
     const storeMod = await server.ssrLoadModule("/src/state/piStore.ts");
     const slashMod = await server.ssrLoadModule("/src/lib/slashCommands.ts");
     const structuredMod = await server.ssrLoadModule("/src/lib/formatStructured.ts");
-    const { parseMarkdownSegments, stripMarkdownToPlainText, extractThinkingPreview } = await server.ssrLoadModule("/src/lib/markdown.ts");
+    const { classifyMarkdownHref, parseMarkdownSegments, stripMarkdownToPlainText, extractThinkingPreview } = await server.ssrLoadModule("/src/lib/markdown.ts");
     const { summarizeActivitySteps } = await server.ssrLoadModule("/src/lib/activitySummary.ts");
 
     const { parsePiUiEventPayload, parsePiBashResult, tauriApi } = tauriMod;
@@ -1494,6 +1494,33 @@ async function main() {
       const tableSegs = parseMarkdownSegments("| Col A | Col B |\n| --- | --- |\n| `1` | ok |");
       assert.equal(tableSegs.length, 1);
       assert.match(tableSegs[0].html, /<div class="pi-md-table-wrap"><table class="pi-md-table">[\s\S]*<\/table><\/div>/);
+
+      // Markdown link classification: website links, local file/folder links, and blocked schemes
+      for (const [href, expectedKind] of [
+        ["https://github.com/RoyCoding8/verity-sandbox", "external"],
+        ["http://127.0.0.1:8080/docs", "external"],
+        ["file:///C:/Users/Roy/repo/mod.rs", "local"],
+        ["file://localhost/tmp/report.md", "local"],
+        ["C:\\Users\\Roy\\repo", "local"],
+        ["D:/work/verity/README.md#L12", "local"],
+        ["crates/verity-core/src/url.rs:355", "local"],
+        ["README.md:10", "local"],
+        ["~/notes/plan.md", "local"],
+        ["javascript:alert(1)", "blocked"],
+        ["data:text/html,<h1>x</h1>", "blocked"],
+        ["file://evil.example/share/a.txt", "blocked"],
+        ["//evil.example/share", "blocked"],
+        ["\\\\evil.example\\share", "blocked"],
+        ["#section-only", "blocked"],
+      ]) {
+        assert.equal(classifyMarkdownHref(href).kind, expectedKind, `classifyMarkdownHref(${href})`);
+      }
+      const linkSegs = parseMarkdownSegments(
+        "[repo](https://github.com/RoyCoding8/verity-sandbox) [`url.rs`](crates/verity-core/src/url.rs:355) [bad](javascript:alert(1))"
+      );
+      assert.match(linkSegs[0].html, /data-verity-link="external"/);
+      assert.match(linkSegs[0].html, /href="#" data-verity-link="local" data-verity-path="crates\/verity-core\/src\/url\.rs:355"/);
+      assert.match(linkSegs[0].html, /<span class="pi-md-blocked-link">bad<\/span>/);
     }]);
 
     // Scenario: Interleaved chronological steps, agent_end(willRetry) semantics, turn timing, and background sessionId routing

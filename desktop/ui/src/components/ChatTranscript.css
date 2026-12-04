@@ -289,10 +289,16 @@
   text-decoration: underline;
   text-underline-offset: 2px;
   text-decoration-color: color-mix(in srgb, var(--md-sys-color-primary) 40%, transparent);
+  cursor: pointer;
 }
 
 .pi-md a:hover {
   text-decoration-color: var(--md-sys-color-primary);
+}
+
+.pi-md a code {
+  color: inherit;
+  border-color: color-mix(in srgb, var(--md-sys-color-primary) 35%, transparent);
 }
 
 .pi-md del {

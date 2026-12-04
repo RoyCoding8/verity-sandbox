@@ -475,6 +475,7 @@ function ProjectShell({ workspace }: { workspace: ReturnType<typeof usePiWorkspa
               onToggleThinkingExpanded={actions.toggleThinkingExpanded}
               onJumpToParent={handleJumpToParent}
               onOpenSpecReview={handleOpenSpecReview}
+              onExternalLinkError={actions.notify}
             />
           </div>
         ) : isHeroEmpty ? (
@@ -526,6 +527,7 @@ function ProjectShell({ workspace }: { workspace: ReturnType<typeof usePiWorkspa
             <div className="verity-transcript-stage">
               <ChatTranscript
                 sessionId={state.activeSessionId}
+                workspacePath={activeProjectPath}
                 messages={state.messages}
                 isStreaming={state.isStreaming}
                 liveTools={state.liveTools}
