@@ -71,10 +71,41 @@ impl PiRpcConfig {
 pub enum PiRpcError {
     SpawnFailed(String),
     Io(String),
-    Timeout,
-    InactivityTimeout,
+    Timeout { tool_calls: usize },
+    InactivityTimeout { tool_calls: usize },
     ToolCallBudgetExceeded { used: usize, limit: usize },
-    Protocol(String),
+    Protocol { message: String, tool_calls: usize },
+}
+
+impl PiRpcError {
+    pub fn protocol(message: impl Into<String>) -> Self {
+        Self::Protocol {
+            message: message.into(),
+            tool_calls: 0,
+        }
+    }
+
+    pub fn tool_calls(&self) -> usize {
+        match self {
+            Self::ToolCallBudgetExceeded { used, .. } => *used,
+            Self::Timeout { tool_calls }
+            | Self::InactivityTimeout { tool_calls }
+            | Self::Protocol { tool_calls, .. } => *tool_calls,
+            Self::SpawnFailed(_) | Self::Io(_) => 0,
+        }
+    }
+
+    pub fn with_tool_calls(self, count: usize) -> Self {
+        match self {
+            Self::Timeout { .. } => Self::Timeout { tool_calls: count },
+            Self::InactivityTimeout { .. } => Self::InactivityTimeout { tool_calls: count },
+            Self::Protocol { message, .. } => Self::Protocol {
+                message,
+                tool_calls: count,
+            },
+            other => other,
+        }
+    }
 }
 
 impl From<PiWireError> for PiRpcError {
@@ -83,7 +114,10 @@ impl From<PiWireError> for PiRpcError {
             PiWireError::ToolCallBudgetExceeded { used, limit } => {
                 PiRpcError::ToolCallBudgetExceeded { used, limit }
             }
-            PiWireError::Protocol(m) => PiRpcError::Protocol(m),
+            PiWireError::Protocol(message) => PiRpcError::Protocol {
+                message,
+                tool_calls: 0,
+            },
         }
     }
 }
@@ -93,12 +127,14 @@ impl fmt::Display for PiRpcError {
         match self {
             PiRpcError::SpawnFailed(m) => write!(f, "failed to spawn pi rpc: {}", m),
             PiRpcError::Io(m) => write!(f, "pi rpc io error: {}", m),
-            PiRpcError::Timeout => write!(f, "pi rpc worker exceeded wall-clock timeout"),
-            PiRpcError::InactivityTimeout => write!(f, "pi rpc worker exceeded inactivity timeout"),
+            PiRpcError::Timeout { .. } => write!(f, "pi rpc worker exceeded wall-clock timeout"),
+            PiRpcError::InactivityTimeout { .. } => {
+                write!(f, "pi rpc worker exceeded inactivity timeout")
+            }
             PiRpcError::ToolCallBudgetExceeded { used, limit } => {
                 write!(f, "tool call budget exceeded ({}/{})", used, limit)
             }
-            PiRpcError::Protocol(m) => write!(f, "pi rpc protocol error: {}", m),
+            PiRpcError::Protocol { message, .. } => write!(f, "pi rpc protocol error: {}", message),
         }
     }
 }
@@ -133,12 +169,12 @@ impl Watchdog {
 
     fn remaining(&self, cancelled: &AtomicBool) -> Result<Duration, PiRpcError> {
         if cancelled.load(Ordering::Relaxed) {
-            return Err(PiRpcError::Protocol("cancelled".into()));
+            return Err(PiRpcError::protocol("cancelled"));
         }
         let hard_remaining = self
             .hard
             .remaining(cancelled)
-            .map_err(|_| PiRpcError::Timeout)?;
+            .map_err(|_| PiRpcError::Timeout { tool_calls: 0 })?;
         if self.inactivity_limit.is_zero() {
             return Ok(hard_remaining);
         }
@@ -146,7 +182,7 @@ impl Watchdog {
             .inactivity_limit
             .checked_sub(self.last_activity.get().elapsed())
             .filter(|remaining| !remaining.is_zero())
-            .ok_or(PiRpcError::InactivityTimeout)?;
+            .ok_or(PiRpcError::InactivityTimeout { tool_calls: 0 })?;
         Ok(hard_remaining.min(inactivity_remaining))
     }
 }
@@ -253,7 +289,7 @@ pub fn run_selected_pi_prompt(
                     &receiver,
                     &watchdog,
                     cancelled,
-                    PiRpcError::Protocol("worker closed stdout before settling".into()),
+                    PiRpcError::protocol("worker closed stdout before settling"),
                 )?
                 .map_err(PiRpcError::Io)?;
                 watchdog.touch();
@@ -262,20 +298,20 @@ pub fn run_selected_pi_prompt(
                 }
                 bytes = bytes.saturating_add(line.len());
                 if bytes > 64 * 1024 * 1024 {
-                    return Err(PiRpcError::Protocol("RPC transcript limit exceeded".into()));
+                    return Err(PiRpcError::protocol("RPC transcript limit exceeded"));
                 }
                 transcript
                     .write_all(line.as_bytes())
                     .map_err(|e| PiRpcError::Io(e.to_string()))?;
                 check_record_depth(&line)?;
-                return parse_json(&line).map_err(|e| PiRpcError::Protocol(e.to_string()));
+                return parse_json(&line).map_err(|e| PiRpcError::protocol(e.to_string()));
             }
         };
         let send = |value: serde_json::Value| -> Result<(), PiRpcError> {
             let payload =
-                serde_json::to_string(&value).map_err(|e| PiRpcError::Protocol(e.to_string()))?;
+                serde_json::to_string(&value).map_err(|e| PiRpcError::protocol(e.to_string()))?;
             if payload.len() > MAX_RPC_BYTES {
-                return Err(PiRpcError::Protocol("RPC request limit exceeded".into()));
+                return Err(PiRpcError::protocol("RPC request limit exceeded"));
             }
             requests
                 .send(payload)
@@ -325,14 +361,24 @@ pub fn run_selected_pi_prompt(
         send(serde_json::json!({"id":"verity-task", "type":"prompt", "message":prompt_text}))?;
         let mut turn = PromptTurn::default();
         loop {
-            let event = receive()?;
-            if turn.accept(&event, "verity-task", cfg.max_tool_calls)? {
-                let out = turn.finish()?;
-                return Ok(PiPromptResult {
-                    final_text: out.final_text,
-                    tool_calls: out.tool_calls,
-                    settled: out.settled,
-                });
+            let event = match receive() {
+                Ok(event) => event,
+                Err(err) => return Err(err.with_tool_calls(turn.tool_calls())),
+            };
+            match turn.accept(&event, "verity-task", cfg.max_tool_calls) {
+                Ok(true) => {
+                    let observed = turn.tool_calls();
+                    let out = turn
+                        .finish()
+                        .map_err(|err| PiRpcError::from(err).with_tool_calls(observed))?;
+                    return Ok(PiPromptResult {
+                        final_text: out.final_text,
+                        tool_calls: out.tool_calls,
+                        settled: out.settled,
+                    });
+                }
+                Ok(false) => {}
+                Err(err) => return Err(PiRpcError::from(err).with_tool_calls(turn.tool_calls())),
             }
         }
     })();
@@ -354,7 +400,14 @@ pub fn run_selected_pi_prompt(
         .map(|_| ())
         .map_err(|e| PiRpcError::Io(e.to_string()));
     if cancelled.load(Ordering::Relaxed) {
-        Err(PiRpcError::Protocol("cancelled".into()))
+        let observed = match &result {
+            Ok(out) => out.tool_calls,
+            Err(err) => err.tool_calls(),
+        };
+        Err(PiRpcError::Protocol {
+            message: "cancelled".into(),
+            tool_calls: observed,
+        })
     } else {
         let output = result?;
         stopped?;
@@ -444,7 +497,7 @@ printf '%s\n' '{"type":"response","id":"different","command":"prompt","success":
 printf '%s\n' '{"type":"response","id":"verity-task","command":"prompt","success":false,"error":"no model"}'
 printf '%s\n' '{"type":"agent_end"}'"#,
         );
-        assert_eq!(result, Err(PiRpcError::Protocol("no model".into())));
+        assert_eq!(result, Err(PiRpcError::protocol("no model")));
     }
 
     #[test]
@@ -477,7 +530,7 @@ read -r unexpected || printf '%s\n' '{"type":"error","error":"stdin closed early
             &dir.join("worker"),
         );
         let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(result, Err(PiRpcError::Timeout));
+        assert_eq!(result, Err(PiRpcError::Timeout { tool_calls: 0 }));
         assert!(started.elapsed() < Duration::from_secs(3));
     }
 
@@ -487,7 +540,10 @@ read -r unexpected || printf '%s\n' '{"type":"error","error":"stdin closed early
             r#"read -r prompt; printf '%s\n' 'invalid JSON' '{"type":"agent_end"}'"#,
             "read -r prompt",
         ] {
-            assert!(matches!(shell_prompt(body), Err(PiRpcError::Protocol(_))));
+            assert!(matches!(
+                shell_prompt(body),
+                Err(PiRpcError::Protocol { .. })
+            ));
         }
     }
 
@@ -499,7 +555,7 @@ printf '%s\n' '{"type":"message_end","message":{"role":"assistant","stopReason":
 printf '%s\n' '{"type":"agent_end","willRetry":false}'
 printf '%s\n' '{"type":"agent_settled"}'"#,
         );
-        assert_eq!(result, Err(PiRpcError::Protocol("provider failed".into())));
+        assert_eq!(result, Err(PiRpcError::protocol("provider failed")));
     }
 
     #[test]
@@ -542,7 +598,7 @@ printf '%s
                 inactivity_ms: 150,
                 body: "read -r prompt
 sleep 2",
-                expected: Err(PiRpcError::InactivityTimeout),
+                expected: Err(PiRpcError::InactivityTimeout { tool_calls: 0 }),
             },
             Case {
                 name: "active worker still respects outer hard-cap timeout",
@@ -554,7 +610,7 @@ for i in 1 2 3 4 5 6 7 8 9 10; do
   printf '{"type":"message_update","delta":"x"}
 '
 done"#,
-                expected: Err(PiRpcError::Timeout),
+                expected: Err(PiRpcError::Timeout { tool_calls: 0 }),
             },
         ];
         for (idx, case) in cases.iter().enumerate() {
@@ -590,7 +646,7 @@ done"#,
                 }
                 Err(expected_err) => {
                     assert_eq!(result, Err(expected_err.clone()), "{}", case.name);
-                    if *expected_err == PiRpcError::InactivityTimeout {
+                    if matches!(expected_err, PiRpcError::InactivityTimeout { .. }) {
                         assert!(
                             started.elapsed() < Duration::from_millis(1_500),
                             "{}: inactivity timeout waited too long: {:?}",
@@ -766,6 +822,9 @@ require("node:readline").createInterface({input:process.stdin}).on("line", (line
         #[cfg(windows)]
         drop(held_pipe);
         std::fs::remove_dir_all(dir).unwrap();
-        assert_eq!(result.expect("stdout join hung"), Err(PiRpcError::Timeout));
+        assert_eq!(
+            result.expect("stdout join hung"),
+            Err(PiRpcError::Timeout { tool_calls: 0 })
+        );
     }
 }

@@ -288,6 +288,20 @@ pub fn run_test(context: &CheckContext<'_>, check: &TestCheck, index: usize) -> 
         result.executed = observed.0;
         result.failed = observed.1;
         result.skipped = observed.2;
+        if let Some(synthetic) = report.get("synthetic_files").and_then(Value::as_array) {
+            for (target_rel, target_canon) in check.targets.iter().zip(targets.iter()) {
+                if synthetic
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .filter_map(|path| Path::new(path).canonicalize().ok())
+                    .any(|path| path == *target_canon)
+                {
+                    return Err(format!(
+                        "no named node:test cases found in {target_rel}; wrap assertions in test('name', () => {{ ... }})"
+                    ));
+                }
+            }
+        }
         accept_files(&report, &targets)?;
         accept_counts(observed.0, observed.1, observed.2, output.status.success())
     })();

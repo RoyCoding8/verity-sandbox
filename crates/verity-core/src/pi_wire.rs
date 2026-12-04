@@ -374,6 +374,10 @@ impl PromptTurn {
         Ok(true)
     }
 
+    pub fn tool_calls(&self) -> usize {
+        self.tool_calls
+    }
+
     pub fn finish(self) -> Result<PiTurnResult, PiWireError> {
         if let Some(error) = self.assistant_failure {
             return Err(PiWireError::Protocol(error));
@@ -411,6 +415,35 @@ pub fn protocol_error(event: &JsonValue, key: &str, fallback: &str) -> PiWireErr
             .unwrap_or(fallback)
             .into(),
     )
+}
+
+fn contains_status_code(haystack: &str, code: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    let needle = code.as_bytes();
+    if bytes.len() < needle.len() {
+        return false;
+    }
+    for i in 0..=bytes.len() - needle.len() {
+        if &bytes[i..i + needle.len()] == needle {
+            let before_ok = i == 0 || !bytes[i - 1].is_ascii_digit();
+            let after_ok =
+                i + needle.len() == bytes.len() || !bytes[i + needle.len()].is_ascii_digit();
+            if before_ok && after_ok {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Classifies transient upstream provider/auth availability failures from a worker error message.
+pub fn is_upstream_unavailable_error(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    contains_status_code(&lower, "503")
+        || contains_status_code(&lower, "429")
+        || lower.contains("auth_unavailable")
+        || lower.contains("overload")
+        || lower.contains("service unavailable")
 }
 
 #[cfg(test)]
@@ -568,5 +601,27 @@ mod tests {
         assert!(verify_selected_state(&ok, "anthropic", "gpt-5", Some("high")).is_err());
         assert!(verify_selected_state(&ok, "openai", "gpt-4", Some("high")).is_err());
         assert!(verify_selected_state(&ok, "openai", "gpt-5", Some("low")).is_err());
+    }
+
+    #[test]
+    fn classifies_upstream_unavailable_errors() {
+        for (msg, expected) in [
+            ("HTTP 503 Service Unavailable", true),
+            ("status=503 upstream failed", true),
+            ("429 Too Many Requests", true),
+            ("provider returned auth_unavailable", true),
+            ("model is currently overloaded", true),
+            ("upstream overload detected", true),
+            ("Service Unavailable: try again later", true),
+            ("line 5030 syntax error", false),
+            ("port 14290 refused", false),
+            ("tool call budget exceeded (5/4)", false),
+            (
+                "missing or malformed structured candidate submission",
+                false,
+            ),
+        ] {
+            assert_eq!(is_upstream_unavailable_error(msg), expected, "case: {msg}");
+        }
     }
 }

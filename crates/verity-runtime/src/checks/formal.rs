@@ -20,7 +20,7 @@ use verity_core::hygiene::{
     hygiene_lint_verus, rust_tokens_from_stripped, strip_rust_source,
     validate_lean_elaboration_boundary,
 };
-use verity_core::{RelPath, VerdictStatus};
+use verity_core::{CommitOid, RelPath, SpecDigest, VerdictStatus};
 
 const LEAN_TRUSTED_CHECKER: &str = include_str!("../../resources/verity-trusted-check.lean");
 
@@ -46,6 +46,49 @@ fn is_precompiled_lean_artifact(path: &Path) -> bool {
         .is_some_and(|name| {
             name.contains(".olean") || name.ends_with(".ir") || name.ends_with(".ilean")
         })
+}
+
+pub(crate) fn validate_base_formal_artifacts(
+    repo: &Path,
+    base: &CommitOid,
+    checks: &[FormalCheck],
+) -> Result<(), String> {
+    let blobs = super::baseline::tracked_blobs(repo, base)?;
+    let mut required: Vec<(String, &str, &str)> = Vec::new();
+    for check in checks {
+        let project = check.project_dir.trim_end_matches('/');
+        for artifact in &check.artifacts {
+            let art_path = artifact.path.trim_end_matches('/');
+            let rel = if project == "." {
+                art_path.to_owned()
+            } else {
+                format!("{project}/{art_path}")
+            };
+            let oid = blobs.get(&rel).ok_or_else(|| {
+                format!(
+                    "formal artifact '{rel}' is not tracked in base_ref; contract artifacts pin existing Git-tracked files rather than creating them"
+                )
+            })?;
+            required.push((rel, oid.as_str(), artifact.content.as_str()));
+        }
+    }
+    if required.is_empty() {
+        return Ok(());
+    }
+    let oids: Vec<&str> = required.iter().map(|(_, oid, _)| *oid).collect();
+    let contents = crate::git::cat_file_batch(repo, &oids).map_err(|e| e.to_string())?;
+    for (rel, oid, expected) in required {
+        let bytes = contents
+            .get(oid)
+            .ok_or_else(|| format!("formal artifact blob could not be read: {rel} ({oid})"))?;
+        let text = String::from_utf8_lossy(bytes);
+        if text.replace("\r\n", "\n") != expected.replace("\r\n", "\n") {
+            return Err(format!(
+                "formal artifact '{rel}' content does not match base_ref; contract artifacts pin existing Git-tracked files rather than creating or overwriting them"
+            ));
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn validate_formal_artifacts(
@@ -270,18 +313,20 @@ pub fn run_formal(context: &CheckContext<'_>, check: &FormalCheck, index: usize)
                 if check.targets.is_empty() {
                     return Err("Lean requires at least one .lean target".into());
                 }
-                result.version = Some(version(
+                let project_native = external_native_path(&project);
+                let lean_version = version(
                     context,
                     &deadline,
-                    &project,
+                    &project_native,
                     "lake",
                     &["env", "lean", "--version"],
                     &format!("{stem}-version"),
-                )?);
+                )?;
+                result.version = Some(lean_version.clone());
                 let lake = run(
                     context,
                     &deadline,
-                    command("lake", &project).arg("env"),
+                    command("lake", &project_native).arg("env"),
                     &format!("{stem}-environment"),
                 )?;
                 if !lake.status.success() {
@@ -295,7 +340,8 @@ pub fn run_formal(context: &CheckContext<'_>, check: &FormalCheck, index: usize)
                     .collect();
                 let modules = context.evidence.join(format!("{stem}-lean-modules"));
                 fs::create_dir(&modules).map_err(|e| e.to_string())?;
-                let modules = modules.canonicalize().map_err(|e| e.to_string())?;
+                let modules =
+                    external_native_path(&modules.canonicalize().map_err(|e| e.to_string())?);
                 let mut search_path = vec![modules.clone()];
                 search_path.extend(std::env::split_paths(&std::ffi::OsString::from(
                     environment
@@ -310,29 +356,51 @@ pub fn run_formal(context: &CheckContext<'_>, check: &FormalCheck, index: usize)
                         .into_owned(),
                 );
                 let trusted = modules.join("VerityTrustedCheck.lean");
-                fs::write(&trusted, LEAN_TRUSTED_CHECKER).map_err(|e| e.to_string())?;
-                let compiled = run(
-                    context,
-                    &deadline,
-                    command("lean", &project)
-                        .envs(&environment)
-                        .arg("--root")
-                        .arg(&modules)
-                        .arg("-o")
-                        .arg(trusted.with_extension("olean"))
-                        .arg(&trusted),
-                    &format!("{stem}-trusted"),
-                )?;
-                if !compiled.status.success() {
-                    return Err(format!(
-                        "Lean trusted checker did not compile: {}{}",
-                        compiled.stdout, compiled.stderr
-                    ));
+                let trusted_olean = trusted.with_extension("olean");
+                let cache_key =
+                    SpecDigest::of_spec(&format!("{lean_version}\n{LEAN_TRUSTED_CHECKER}"))
+                        .to_hex();
+                let cache_dir = external_native_path(
+                    &std::env::temp_dir()
+                        .join("verity-lean-cache")
+                        .join(&cache_key),
+                );
+                let cached_olean = cache_dir.join("VerityTrustedCheck.olean");
+                let used_cache =
+                    cached_olean.is_file() && fs::copy(&cached_olean, &trusted_olean).is_ok();
+                if !used_cache {
+                    fs::write(&trusted, LEAN_TRUSTED_CHECKER).map_err(|e| e.to_string())?;
+                    let compiled = run(
+                        context,
+                        &deadline,
+                        command("lean", &project_native)
+                            .envs(&environment)
+                            .arg("--root")
+                            .arg(&modules)
+                            .arg("-o")
+                            .arg(&trusted_olean)
+                            .arg(&trusted),
+                        &format!("{stem}-trusted"),
+                    )?;
+                    if !compiled.status.success() {
+                        return Err(format!(
+                            "Lean trusted checker did not compile: {}{}",
+                            compiled.stdout, compiled.stderr
+                        ));
+                    }
+                    if fs::create_dir_all(&cache_dir).is_ok() {
+                        let tmp = cache_dir
+                            .join(format!("VerityTrustedCheck.{}.tmp", std::process::id()));
+                        if fs::copy(&trusted_olean, &tmp).is_ok() {
+                            let _ = fs::rename(&tmp, &cached_olean);
+                        }
+                    }
                 }
                 let preflight = modules.join("VeritySourcePreflight.lean");
                 let mut source = "import VerityTrustedCheck\n".to_string();
                 for path in lean_sources {
-                    let path = serde_json::to_string(&path.to_string_lossy())
+                    let native = external_native_path(&path);
+                    let path = serde_json::to_string(&native.to_string_lossy())
                         .map_err(|e| e.to_string())?;
                     source.push_str(&format!("run_elab VerityTrustedCheck.checkSource {path}\n"));
                 }
@@ -340,7 +408,9 @@ pub fn run_formal(context: &CheckContext<'_>, check: &FormalCheck, index: usize)
                 let parsed = run(
                     context,
                     &deadline,
-                    command("lean", &project).envs(&environment).arg(&preflight),
+                    command("lean", &project_native)
+                        .envs(&environment)
+                        .arg(&preflight),
                     &format!("{stem}-source-preflight"),
                 )?;
                 if !parsed.status.success() {
@@ -349,7 +419,7 @@ pub fn run_formal(context: &CheckContext<'_>, check: &FormalCheck, index: usize)
                 let mut imported_modules = Vec::with_capacity(check.targets.len());
                 for (number, target) in check.targets.iter().enumerate() {
                     let target = target.trim_end_matches('/');
-                    let target_path = inside(&project, target, false)?;
+                    let target_path = external_native_path(&inside(&project, target, false)?);
                     let module = target
                         .strip_suffix(".lean")
                         .ok_or("Lean targets must be module .lean files")?
@@ -373,10 +443,10 @@ pub fn run_formal(context: &CheckContext<'_>, check: &FormalCheck, index: usize)
                     let compiled = run(
                         context,
                         &deadline,
-                        command("lean", &project)
+                        command("lean", &project_native)
                             .envs(&environment)
                             .arg("-o")
-                            .arg(output_path)
+                            .arg(&output_path)
                             .arg(&target_path),
                         &format!("{stem}-{number}-module"),
                     )?;
@@ -399,12 +469,15 @@ pub fn run_formal(context: &CheckContext<'_>, check: &FormalCheck, index: usize)
                         name = obligation.name
                     ));
                 }
-                let trusted = context.evidence.join(format!("{stem}-check.lean"));
+                let trusted =
+                    external_native_path(&context.evidence.join(format!("{stem}-check.lean")));
                 fs::write(&trusted, source).map_err(|e| e.to_string())?;
                 let output = run(
                     context,
                     &deadline,
-                    command("lean", &project).envs(&environment).arg(&trusted),
+                    command("lean", &project_native)
+                        .envs(&environment)
+                        .arg(&trusted),
                     &format!("{stem}-check"),
                 )?;
                 if !output.status.success() {
