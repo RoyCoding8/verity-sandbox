@@ -313,8 +313,31 @@ interface CompletedWake {
   elapsedSecs: number;
   status: string;
   checking?: string;
+  reason?: string;
+  failureKind?: string;
+  evidencePath?: string;
+  phase?: string;
   summary: string;
   isError: boolean;
+}
+
+const COMPLETION_DEBOUNCE_MS = 350;
+
+function readNonEmptyString(value: unknown): string | undefined {
+  return typeof value === "string" && value.trim() ? value.trim() : undefined;
+}
+
+function extractEvidencePath(delegated: Record<string, unknown> | undefined): string | undefined {
+  if (!delegated) return undefined;
+  const direct = readNonEmptyString(delegated.evidence_path) ?? readNonEmptyString(delegated.evidencePath);
+  if (direct) return direct;
+  if (Array.isArray(delegated.evidence)) {
+    for (const item of delegated.evidence) {
+      const candidate = readNonEmptyString(item);
+      if (candidate) return candidate;
+    }
+  }
+  return undefined;
 }
 
 function formatWakeBatch(batch: readonly CompletedWake[]): string {
@@ -323,8 +346,19 @@ function formatWakeBatch(batch: readonly CompletedWake[]): string {
       ? `[verity-subagent-complete] Background delegation finished (${batch[0].taskId})`
       : `[verity-subagent-complete] ${batch.length} background delegations finished`;
   const lines = batch.map((item) => {
-    const checkingPart = item.checking ? `, checking=${item.checking}` : "";
-    return `- ${item.taskId} (${item.mode}, status=${item.status}${checkingPart}, ${item.elapsedSecs}s): ${item.summary}`;
+    const meta: string[] = [item.mode, `status=${item.status}`];
+    if (item.checking) meta.push(`checking=${item.checking}`);
+    if (item.failureKind) meta.push(`failureKind=${item.failureKind}`);
+    if (item.phase) meta.push(`phase=${item.phase}`);
+    meta.push(`${item.elapsedSecs}s`);
+    const reasonText = item.reason?.trim() || (item.isError ? "failed" : "completed");
+    const evidencePart = item.evidencePath ? ` [evidence: ${item.evidencePath}]` : "";
+    const leadLine = `- ${item.taskId} (${meta.join(", ")}): ${reasonText}${evidencePart}`;
+    const summaryText = item.summary.trim();
+    if (summaryText) {
+      return `${leadLine}\n  Worker summary: ${summaryText}`;
+    }
+    return leadLine;
   });
   return `${header}\n${lines.join("\n")}`;
 }
@@ -364,8 +398,18 @@ function registerVeritySubagentTools(pi: ExtensionAPI): void {
 
   const backgroundJobs = new Map<string, BackgroundJob>();
   const completionQueue: CompletedWake[] = [];
-  let flushScheduled = false;
+  let flushTimer: ReturnType<typeof setTimeout> | undefined;
   let flushing = false;
+
+  const scheduleFlush = (ctx: { isIdle?: () => boolean }): void => {
+    if (flushTimer !== undefined) {
+      clearTimeout(flushTimer);
+    }
+    flushTimer = setTimeout(() => {
+      flushTimer = undefined;
+      flushCompletions(ctx);
+    }, COMPLETION_DEBOUNCE_MS);
+  };
 
   const flushCompletions = (ctx: { isIdle?: () => boolean }): void => {
     if (flushing || completionQueue.length === 0) return;
@@ -380,12 +424,8 @@ function registerVeritySubagentTools(pi: ExtensionAPI): void {
     void isIdle;
     const finish = () => {
       flushing = false;
-      if (completionQueue.length > 0 && !flushScheduled) {
-        flushScheduled = true;
-        queueMicrotask(() => {
-          flushScheduled = false;
-          flushCompletions(ctx);
-        });
+      if (completionQueue.length > 0 && flushTimer === undefined) {
+        scheduleFlush(ctx);
       }
     };
     try {
@@ -394,6 +434,7 @@ function registerVeritySubagentTools(pi: ExtensionAPI): void {
           customType: "verity-subagent-complete",
           content,
           display: true,
+          details: { notices: batch },
         },
         {
           deliverAs: "followUp",
@@ -428,12 +469,8 @@ function registerVeritySubagentTools(pi: ExtensionAPI): void {
     job.notified = true;
     backgroundJobs.delete(job.taskId);
     completionQueue.push(wake);
-    if (!flushScheduled && !flushing) {
-      flushScheduled = true;
-      queueMicrotask(() => {
-        flushScheduled = false;
-        flushCompletions(ctx);
-      });
+    if (!flushing) {
+      scheduleFlush(ctx);
     }
   };
 
@@ -483,6 +520,7 @@ function registerVeritySubagentTools(pi: ExtensionAPI): void {
     promptGuidelines: [
       "Audit creates no worktree and has no edit/write tools. Use it to inspect and report.",
       "Tested requires acceptance text and supported check entries. Formal requires a main-owned contract and obligations. Never supply arbitrary checker commands.",
+      "In formal mode, artifacts pins Git-tracked files (it does not create them), assumptions must be empty, bounds is TLC-only, and #print axioms / # commands are rejected in Lean targets.",
       "Every writable mode gets an automatic worktree. Do not create one yourself. Both agents receive the exact path. Dedicated edit/write tools are bounded to that tree, including unchecked.",
       "Native shell remains cooperative. This is not an OS sandbox; no WSL, containers, bwrap, or sandbox-exec.",
       "Unchecked is discouraged. Stop and choose a checked mode unless supported checks genuinely cannot apply. Explain the exception. Failed checks never trigger unchecked fallback.",
@@ -500,14 +538,16 @@ function registerVeritySubagentTools(pi: ExtensionAPI): void {
       const startedAt = Date.now();
       const autoBackgroundAfterSecs = await readAutoBackgroundAfterSecs(repo);
       await recordParentSessionLink(repo, params.task_id, ctx);
+      const thinking = ctx.thinkingLevel ?? pi.getThinkingLevel();
+      const routeLabel = `${ctx.model.provider}/${ctx.model.id} (thinking=${thinking})`;
       const request = {
         repo_path: repo, task_id: params.task_id, goal: params.goal, retry_of: params.retry_of,
-        execution: { provider: ctx.model.provider, model: ctx.model.id, thinking: ctx.thinkingLevel ?? pi.getThinkingLevel(), timeout_secs: params.timeout_secs, max_tool_calls: params.max_tool_calls },
+        execution: { provider: ctx.model.provider, model: ctx.model.id, thinking, timeout_secs: params.timeout_secs, max_tool_calls: params.max_tool_calls },
         mode: params.mode,
       };
       onUpdate?.({ content: [{ type: "text", text: params.mode.kind === "audit"
-        ? `Auditing ${repo}; no worktree or edit/write tools.`
-        : `Runtime is provisioning the ${params.mode.kind} worktree for ${params.task_id}. The exact path will be returned by the runtime.` }], details: { request } });
+        ? `Auditing ${repo} with ${routeLabel}; no worktree or edit/write tools.`
+        : `Runtime is provisioning the ${params.mode.kind} worktree for ${params.task_id} using ${routeLabel}. The exact path will be returned by the runtime.` }], details: { request } });
       const directory = await mkdtemp(path.join(tmpdir(), "verity-request-"));
       const requestFile = path.join(directory, "request.json");
       let settled = false;
@@ -579,9 +619,13 @@ ${response.stderr}`.includes("task is not active")) {
                     ? delegated.lifecycle
                     : (finalized.isError ? "failed" : "completed"),
                   checking: typeof delegated?.checking === "string" ? delegated.checking : undefined,
-                  summary: typeof delegated?.summary === "string" && delegated.summary.trim()
-                    ? delegated.summary.trim()
-                    : (typeof delegated?.reason === "string" ? delegated.reason : finalized.content[0]?.text ?? "completed"),
+                  reason: readNonEmptyString(delegated?.reason)
+                    ?? (delegated ? undefined : readNonEmptyString(finalized.content[0]?.text)),
+                  failureKind: readNonEmptyString(delegated?.failure_kind)
+                    ?? readNonEmptyString(delegated?.failureKind),
+                  evidencePath: extractEvidencePath(delegated),
+                  phase: readNonEmptyString(delegated?.phase),
+                  summary: typeof delegated?.summary === "string" ? delegated.summary.trim() : "",
                   isError: Boolean(finalized.isError),
                 },
                 ctx,
@@ -594,7 +638,8 @@ ${response.stderr}`.includes("task is not active")) {
                   mode: params.mode.kind,
                   elapsedSecs,
                   status: "failed",
-                  summary: String(error),
+                  reason: String(error),
+                  summary: "",
                   isError: true,
                 },
                 ctx,
@@ -613,7 +658,8 @@ ${response.stderr}`.includes("task is not active")) {
                 mode: params.mode.kind,
                 elapsedSecs,
                 status: "failed",
-                summary: String(error),
+                reason: String(error),
+                summary: "",
                 isError: true,
               },
               ctx,

@@ -503,19 +503,19 @@ impl PiSessionSupervisor {
                                     }
                                 }
                                 PiUiEvent::AgentSettled { .. } => {
-                                    let mut tasks =
-                                        r_delegations.lock().expect("delegation lock poisoned");
-                                    for task in tasks.values_mut() {
-                                        task.launch_finished = true;
+                                    {
+                                        let mut tasks =
+                                            r_delegations.lock().expect("delegation lock poisoned");
+                                        for task in tasks.values_mut() {
+                                            task.launch_finished = true;
+                                        }
+                                        tasks.retain(|_, task| !delegation_is_inactive(task));
                                     }
-                                    tasks.retain(|_, task| !delegation_is_inactive(task));
-                                    if !tasks.is_empty()
-                                        || *r_shutdown.lock().expect("shutdown lock poisoned")
-                                            != ShutdownState::Running
+                                    if *r_shutdown.lock().expect("shutdown lock poisoned")
+                                        != ShutdownState::Running
                                     {
                                         continue;
                                     }
-                                    drop(tasks);
                                     let mut act =
                                         r_activity.lock().expect("activity lock poisoned");
                                     if let Ok(tr) =
@@ -659,12 +659,7 @@ impl PiSessionSupervisor {
         let activity = *self.activity.lock().expect("activity lock poisoned");
         let draining =
             *self.shutdown_state.lock().expect("shutdown lock poisoned") == ShutdownState::Draining;
-        let has_delegations = !self
-            .delegations
-            .lock()
-            .expect("delegation lock poisoned")
-            .is_empty();
-        if activity.is_idle() && (draining || has_delegations) {
+        if activity.is_idle() && draining {
             SessionActivity::Streaming {
                 pending_queue: 0,
                 reload_deferred: false,
@@ -2255,28 +2250,29 @@ done
 "#;
         let events = Arc::new(Mutex::new(Vec::new()));
         let recorded = Arc::clone(&events);
-        let (ended_tx, ended_rx) = mpsc::channel();
+        let (settled_tx, settled_rx) = mpsc::channel();
         let sink: EventSink = Arc::new(move |event| {
-            let ended = matches!(event, PiUiEvent::ToolExecutionEnd { .. });
+            let settled = matches!(event, PiUiEvent::AgentSettled { .. });
             recorded.lock().unwrap().push(event);
-            if ended {
-                let _ = ended_tx.send(());
+            if settled {
+                let _ = settled_tx.send(());
             }
         });
         let mut config = mock_sh_config(script);
         config.cwd = repo.clone();
         let sup = PiSessionSupervisor::spawn(config, sink, Arc::new(|| {})).unwrap();
         sup.write_jsonl(r#"{"type":"prompt"}"#).unwrap();
-        ended_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-        sup.shutdown_until(Instant::now());
-        assert!(sup.is_alive());
-        assert!(!sup.activity().is_idle());
-        assert!(sup.finish_abort_recovery(None).is_err());
-        assert!(!events
+        settled_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(sup.activity(), SessionActivity::Idle);
+        assert!(events
             .lock()
             .unwrap()
             .iter()
             .any(|event| matches!(event, PiUiEvent::AgentSettled { .. })));
+        sup.shutdown_until(Instant::now());
+        assert!(sup.is_alive());
+        assert!(!sup.activity().is_idle());
+        assert!(sup.finish_abort_recovery(None).is_err());
         assert!(matches!(
             sup.child
                 .lock()
@@ -2308,7 +2304,7 @@ done
                 .iter()
                 .filter(|event| matches!(event, PiUiEvent::AgentSettled { .. }))
                 .count(),
-            1
+            2
         );
         std::fs::remove_dir_all(repo).unwrap();
     }

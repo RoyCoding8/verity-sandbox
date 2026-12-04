@@ -533,8 +533,9 @@ pub fn parse_pi_ui_event(val: &JsonValue, raw_json: &str) -> Option<PiUiEvent> {
             partial_result: opt_tool_output_text(
                 val,
                 &["partialResult", "partial_result", "output", "delta"],
-            ),
-            raw_json,
+            )
+            .map(truncate_tool_output),
+            raw_json: truncate_tool_output(raw_json),
         }),
         "tool_execution_end" => Some(PiUiEvent::ToolExecutionEnd {
             tool_call_id: opt_str(val, &["toolCallId", "tool_call_id", "id"]),
@@ -553,8 +554,9 @@ pub fn parse_pi_ui_event(val: &JsonValue, raw_json: &str) -> Option<PiUiEvent> {
                     "partialResult",
                     "partial_result",
                 ],
-            ),
-            raw_json,
+            )
+            .map(truncate_tool_output),
+            raw_json: truncate_tool_output(raw_json),
         }),
         "compaction_start" => Some(PiUiEvent::CompactionStart {
             reason: opt_str(val, &["reason"]),
@@ -576,13 +578,13 @@ pub fn parse_pi_ui_event(val: &JsonValue, raw_json: &str) -> Option<PiUiEvent> {
         }),
         "bash_execution_update" => Some(PiUiEvent::BashExecutionUpdate {
             command: opt_str(val, &["command"]),
-            output: opt_str(val, &["output", "chunk", "delta", "text"]),
+            output: opt_str(val, &["output", "chunk", "delta", "text"]).map(truncate_tool_output),
             is_error: val
                 .get("isError")
                 .or_else(|| val.get("is_error"))
                 .and_then(JsonValue::as_bool)
                 .unwrap_or(false),
-            raw_json,
+            raw_json: truncate_tool_output(raw_json),
         }),
         "session_info_changed" => Some(PiUiEvent::SessionInfoChanged {
             name: opt_str(val, &["name", "sessionName", "session_name"]),
@@ -677,6 +679,52 @@ fn opt_str_or_json(val: &JsonValue, keys: &[&str]) -> Option<String> {
         Some(JsonValue::Null) | None => None,
         Some(other) => Some(to_json_string(other)),
     })
+}
+
+/// Maximum byte budget for tool output payloads forwarded over IPC or hydrated into UI state.
+pub const MAX_TOOL_OUTPUT_BYTES: usize = 64 * 1024;
+
+/// Enforces a UTF-8-safe head+tail byte cap on large tool output payloads before IPC/hydration.
+pub fn truncate_tool_output(text: String) -> String {
+    truncate_head_tail(&text, MAX_TOOL_OUTPUT_BYTES)
+}
+
+/// Truncates `text` to at most `max_bytes` using a UTF-8-safe head+tail window.
+pub fn truncate_head_tail(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_string();
+    }
+    let omitted = text.len().saturating_sub(max_bytes);
+    let marker = format!("\n... [truncated {omitted} bytes] ...\n");
+    if max_bytes <= marker.len() {
+        let mut end = max_bytes;
+        while end > 0 && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        return text[..end].to_string();
+    }
+    let budget = max_bytes - marker.len();
+    let head_budget = budget / 2;
+    let tail_budget = budget - head_budget;
+
+    let mut head_end = head_budget.min(text.len());
+    while head_end > 0 && !text.is_char_boundary(head_end) {
+        head_end -= 1;
+    }
+
+    let mut tail_start = text.len().saturating_sub(tail_budget);
+    while tail_start < text.len() && !text.is_char_boundary(tail_start) {
+        tail_start += 1;
+    }
+    if tail_start < head_end {
+        tail_start = head_end;
+    }
+
+    let mut out = String::with_capacity(head_end + marker.len() + (text.len() - tail_start));
+    out.push_str(&text[..head_end]);
+    out.push_str(&marker);
+    out.push_str(&text[tail_start..]);
+    out
 }
 
 /// Unwraps Pi/Anthropic tool result JSON envelopes (`{"content":[{"type":"text","text":"..."}]}`,
