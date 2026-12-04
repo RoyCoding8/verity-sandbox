@@ -1,18 +1,19 @@
 name: Desktop build (Tauri v2)
 
 on:
-  push:
-    branches: [main]
-  pull_request:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 concurrency:
-  group: ${{ github.workflow }}-${{ github.head_ref || github.ref_name }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.ref_name }}
+  cancel-in-progress: false
 
 jobs:
   desktop:
     name: Build Tauri v2 desktop (${{ matrix.os }})
+    if: github.ref_type == 'tag'
     timeout-minutes: 45
     strategy:
       fail-fast: false
@@ -21,6 +22,19 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
+
+      - name: Resolve tag version
+        shell: bash
+        run: |
+          TAG_NAME="${GITHUB_REF_NAME}"
+          TAG_VERSION="${TAG_NAME#v}"
+          if [[ ! "$TAG_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "Tag '$TAG_NAME' does not resolve to a valid semver version ('$TAG_VERSION')" >&2
+            exit 1
+          fi
+          echo "TAG_NAME=$TAG_NAME" >> "$GITHUB_ENV"
+          echo "TAG_VERSION=$TAG_VERSION" >> "$GITHUB_ENV"
+          printf '{"version":"%s"}\n' "$TAG_VERSION" > "$RUNNER_TEMP/tauri-version.json"
 
       - name: Install Rust toolchain (Linux)
         if: matrix.os == 'ubuntu-latest'
@@ -82,7 +96,7 @@ jobs:
         run: |
           target=$(rustc -vV | sed -n 's/^host: //p')
           echo "RELEASE_TARGET=$target" >> "$GITHUB_ENV"
-          npm --prefix desktop run tauri:build -- --ci --no-sign --target "$target" --bundles "$NATIVE_BUNDLE"
+          npm --prefix desktop run tauri:build -- --ci --no-sign --target "$target" --bundles "$NATIVE_BUNDLE" --config "$RUNNER_TEMP/tauri-version.json"
 
       - name: Verify Linux release package payload
         if: matrix.os == 'ubuntu-latest'
@@ -106,3 +120,54 @@ jobs:
           & 7z x $installer[0].FullName "-o$payload" -y
           if ($LASTEXITCODE -ne 0) { throw "Could not extract the NSIS installer" }
           node desktop/scripts/verify-bundle.mjs $payload $env:RELEASE_TARGET
+
+      - name: Stage release asset
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/release-assets"
+          if [[ "${{ matrix.os }}" == "ubuntu-latest" ]]; then
+            cp desktop/src-tauri/target/"$RELEASE_TARGET"/release/bundle/deb/*.deb "$RUNNER_TEMP/release-assets/"
+          elif [[ "${{ matrix.os }}" == "macos-latest" ]]; then
+            ditto -c -k --sequesterRsrc --keepParent \
+              "desktop/src-tauri/target/$RELEASE_TARGET/release/bundle/macos/Verity.app" \
+              "$RUNNER_TEMP/release-assets/Verity_${TAG_VERSION}_${RELEASE_TARGET}_macos.zip"
+          else
+            cp desktop/src-tauri/target/"$RELEASE_TARGET"/release/bundle/nsis/*.exe "$RUNNER_TEMP/release-assets/"
+          fi
+          ls -la "$RUNNER_TEMP/release-assets"
+
+      - name: Upload release asset
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-release-${{ matrix.os }}
+          path: ${{ runner.temp }}/release-assets/*
+          if-no-files-found: error
+
+  release:
+    name: Create GitHub Release (${{ github.ref_name }})
+    needs: desktop
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download release assets
+        uses: actions/download-artifact@v4
+        with:
+          pattern: desktop-release-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ls -la release-assets
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" release-assets/* --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" release-assets/* \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "Verity $GITHUB_REF_NAME" \
+              --generate-notes
+          fi
