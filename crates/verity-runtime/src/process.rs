@@ -757,6 +757,7 @@ mod tests {
             ("ELAN_HOME", "host-elan"),
             ("LAKE_HOME", "host-lake"),
             ("LEAN_PATH", "host-lean-path"),
+            ("ProgramFiles", "host-programs"),
             ("ProgramFiles(x86)", "host-programs-x86"),
             ("ProgramData", "host-program-data"),
             ("ALLUSERSPROFILE", "host-all-users"),

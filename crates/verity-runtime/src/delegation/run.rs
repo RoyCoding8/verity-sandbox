@@ -347,8 +347,13 @@ fn execute(
         } = &request.mode
         {
             frozen = checks::freeze_baseline(repo, &base, checks, write_scope)?;
-        } else if let DelegationMode::Formal { contract, .. } = &request.mode {
-            checks::validate_base_formal_artifacts(repo, &base, &contract.checks)?;
+        } else if let DelegationMode::Formal {
+            contract,
+            write_scope,
+            ..
+        } = &request.mode
+        {
+            checks::validate_base_formal_artifacts(repo, &base, &contract.checks, write_scope)?;
             frozen = checks::freeze_runner_configs(repo, &base, &formal_projects)?;
             frozen.retain(|path, _| !authoritative.contains(path));
         }

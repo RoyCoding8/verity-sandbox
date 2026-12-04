@@ -52,6 +52,7 @@ pub(crate) fn validate_base_formal_artifacts(
     repo: &Path,
     base: &CommitOid,
     checks: &[FormalCheck],
+    write_scope: &[String],
 ) -> Result<(), String> {
     let blobs = super::baseline::tracked_blobs(repo, base)?;
     let mut required: Vec<(String, &str, &str)> = Vec::new();
@@ -64,6 +65,12 @@ pub(crate) fn validate_base_formal_artifacts(
             } else {
                 format!("{project}/{art_path}")
             };
+            if write_scope
+                .iter()
+                .any(|scope| verity_core::scope::within_str(&rel, scope))
+            {
+                continue;
+            }
             let oid = blobs.get(&rel).ok_or_else(|| {
                 format!(
                     "formal artifact '{rel}' is not tracked in base_ref; contract artifacts pin existing Git-tracked files rather than creating them"
