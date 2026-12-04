@@ -81,14 +81,46 @@ pub fn delegate_with_options(
     let cancellation = CancellationMonitor::start(&directory, options.cancelled.clone());
     atomic_write(&directory.join("request.json"), &request.to_json())?;
     let mut result = DelegationResult {
-        schema_version: SCHEMA_VERSION, task_id: request.task_id.clone(), mode: request.mode.kind().into(),
-        lifecycle: Lifecycle::Running, checking: if matches!(request.mode, DelegationMode::Tested { .. } | DelegationMode::Formal { .. }) { CheckingOutcome::Failed } else { CheckingOutcome::NotChecked },
-        reason: "delegation did not complete".into(), provider: request.execution.provider.clone(), model: request.execution.model.clone(), thinking: request.execution.thinking.clone(),
-        worktree_path: None, base_commit: None, candidate_commit: None, checked_commit: None, request_digest: request.digest(),
-        checks: vec![], evidence: vec![directory.join("request.json").to_string_lossy().into_owned()], summary: String::new(), elapsed_ms: 0, tool_calls: 0, cleaned_up: false,
-        claim_limits: vec!["Native shell commands are cooperative. Dedicated edit/write guards are not OS filesystem isolation.".into(), "Passing tests establish the observed cases, not complete capture of the requested goal.".into(), "Formal scope, assumptions and bounds belong to each required check. A model check does not prove production code.".into(), "No candidate is automatically accepted or merged. Later edits require checking again.".into()],
+        schema_version: SCHEMA_VERSION,
+        task_id: request.task_id.clone(),
+        mode: request.mode.kind().into(),
+        lifecycle: Lifecycle::Running,
+        checking: if matches!(
+            request.mode,
+            DelegationMode::Tested { .. } | DelegationMode::Formal { .. }
+        ) {
+            CheckingOutcome::Pending
+        } else {
+            CheckingOutcome::NotChecked
+        },
+        reason: "delegation in progress".into(),
+        provider: request.execution.provider.clone(),
+        model: request.execution.model.clone(),
+        thinking: request.execution.thinking.clone(),
+        worktree_path: None,
+        base_commit: None,
+        candidate_commit: None,
+        checked_commit: None,
+        request_digest: request.digest(),
+        checks: vec![],
+        evidence: vec![directory
+            .join("request.json")
+            .to_string_lossy()
+            .into_owned()],
+        summary: String::new(),
+        elapsed_ms: 0,
+        tool_calls: 0,
+        cleaned_up: false,
+        claim_limits: vec![
+            "Native shell commands are cooperative. Dedicated edit/write guards are not OS filesystem isolation.".into(),
+            "Passing tests establish the observed cases, not complete capture of the requested goal.".into(),
+            "Formal scope, assumptions and bounds belong to each required check. A model check does not prove production code.".into(),
+            "No candidate is automatically accepted or merged. Later edits require checking again.".into(),
+        ],
         failure_kind: None,
+        phase: None,
     };
+    atomic_write(&directory.join("result.json"), &result.to_json())?;
     let mut worker_timed_out = false;
     let outcome = git::with_deadline(started, timeout, &options.cancelled, || {
         deadline.remaining(&options.cancelled)?;
@@ -150,6 +182,9 @@ pub fn delegate_with_options(
         resolve_delegation_outcome(abort, request.mode.mode_kind(), worker_ok, checks_passed);
     result.lifecycle = lifecycle;
     result.checking = checking;
+    if lifecycle == Lifecycle::Completed {
+        result.phase = None;
+    }
     match abort {
         AbortSignal::Cancelled => {
             result.reason = "cancelled".into();
@@ -508,6 +543,8 @@ fn execute(
         };
         format!("{warning}Assigned worktree: {}\nWork and commit ONLY in this exact worktree. Do not create another worktree. Do not edit shared Git/controller metadata. Dedicated edit/write tools are restricted to this tree; native shell commands remain cooperative. The fixed main-owned request follows. Do not weaken baseline tests, configuration or formal artifacts. Commit all intended files. Your FINAL answer must be a JSON object {{\"candidate_commit\":\"<full HEAD SHA>\",\"summary\":\"what changed\"}}. The controller independently checks the committed candidate; never report a checker verdict.\n\n{}\n\n{}", cwd.display(), request.to_json(), request.goal)
     };
+    result.phase = Some("worker".into());
+    atomic_write(&directory.join("result.json"), &result.to_json())?;
     let worker_started = Instant::now();
     let worker_outcome = run_selected_pi_prompt(
         &cfg,
@@ -627,7 +664,7 @@ fn execute(
     if let DelegationMode::Formal { contract, .. } = &request.mode {
         checks::validate_formal_artifacts(&checker.path, &contract.checks)?;
     }
-    let mut record = |mut checked: CheckResult| -> Result<(), String> {
+    let record = |result: &mut DelegationResult, mut checked: CheckResult| -> Result<(), String> {
         let verified = with_cleanup_git(|| verify_checker_checkout(&checker.path, &head));
         if let Err(reason) = &verified {
             checked.outcome = CheckingOutcome::Failed;
@@ -661,14 +698,18 @@ fn execute(
                             format!("required baseline test case did not execute: {missing}");
                     }
                 }
-                record(checked)?;
+                record(result, checked)?;
             }
         }
         DelegationMode::Formal { contract, .. } => {
             for (index, check) in contract.checks.iter().enumerate() {
                 let context =
                     check_context(repo, &checker.path, directory, deadline, &options.cancelled)?;
-                record(checks::run_formal(&context, check, index))?;
+                let checked = checks::run_formal_with_phase(&context, check, index, |phase| {
+                    result.phase = Some(phase.to_string());
+                    let _ = atomic_write(&directory.join("result.json"), &result.to_json());
+                });
+                record(result, checked)?;
             }
         }
         _ => unreachable!(),

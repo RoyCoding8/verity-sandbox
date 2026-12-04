@@ -1,6 +1,6 @@
 use super::{
-    checker_program, command, evidence_files, external_native_path, failure, inside, run, tracked,
-    version, CheckContext,
+    checker_program, command, evidence_files, external_native_path, failure,
+    finalize_check_outcome, inside, run, tracked, version, CheckContext,
 };
 use crate::process::{Capture, Deadline};
 use std::collections::{BTreeMap, BTreeSet};
@@ -46,6 +46,89 @@ fn is_precompiled_lean_artifact(path: &Path) -> bool {
         .is_some_and(|name| {
             name.contains(".olean") || name.ends_with(".ir") || name.ends_with(".ilean")
         })
+}
+
+fn repo_relative_path(project_dir: &str, path: &str) -> String {
+    let project = project_dir.trim_end_matches('/');
+    let path = path.trim_end_matches('/');
+    if project == "." {
+        path.to_owned()
+    } else {
+        format!("{project}/{path}")
+    }
+}
+
+fn path_in_project(path: &str, project_dir: &str) -> bool {
+    let project = project_dir.trim_end_matches('/');
+    project == "." || path == project || path.starts_with(&format!("{project}/"))
+}
+
+fn normalize_checkout_relative(raw_path: &str, checkout_root: &Path) -> String {
+    let raw_norm = raw_path.trim().replace('\\', "/");
+    for root in [
+        external_native_path(checkout_root),
+        checkout_root.to_path_buf(),
+    ] {
+        let root_norm = root
+            .to_string_lossy()
+            .replace('\\', "/")
+            .trim_end_matches('/')
+            .to_owned();
+        if let Some(rel) = raw_norm
+            .strip_prefix(&root_norm)
+            .and_then(|rest| rest.strip_prefix('/'))
+        {
+            return rel.to_owned();
+        }
+    }
+    raw_norm
+}
+
+pub(super) fn format_lean_preflight_error(
+    output: &str,
+    checkout_root: &Path,
+    target_paths: &BTreeSet<String>,
+) -> String {
+    let mut diagnostics = Vec::new();
+    for line in output.lines() {
+        let Some(start) = line.find("VERITY_PREFLIGHT|") else {
+            continue;
+        };
+        let parts: Vec<&str> = line[start..].splitn(6, '|').collect();
+        if parts.len() != 6 {
+            continue;
+        }
+        let kind = parts[1].trim();
+        let rel = normalize_checkout_relative(parts[2], checkout_root);
+        let line_no = parts[3].trim();
+        let col_no = parts[4].trim();
+        let detail = parts[5].trim();
+        let scope_note = if target_paths.contains(&rel) {
+            ""
+        } else {
+            " (outside requested targets)"
+        };
+        let msg = match kind {
+            "unsupported_import" => format!(
+                "Lean preflight rejected unsupported Lean candidate import '{detail}' at {rel}:{line_no}:{col_no}{scope_note}"
+            ),
+            "unsupported_command" => format!(
+                "Lean preflight rejected unsupported Lean candidate command '{detail}' at {rel}:{line_no}:{col_no}{scope_note}"
+            ),
+            _ => continue,
+        };
+        if !diagnostics.contains(&msg) {
+            diagnostics.push(msg);
+        }
+    }
+    if diagnostics.is_empty() {
+        format!(
+            "Lean candidate syntax outside supported declaration subset: {}",
+            output.trim()
+        )
+    } else {
+        diagnostics.join("; ")
+    }
 }
 
 pub(crate) fn validate_base_formal_artifacts(
@@ -119,6 +202,15 @@ pub(crate) fn validate_formal_artifacts(
 }
 
 pub fn run_formal(context: &CheckContext<'_>, check: &FormalCheck, index: usize) -> CheckResult {
+    run_formal_with_phase(context, check, index, |_| {})
+}
+
+pub(crate) fn run_formal_with_phase(
+    context: &CheckContext<'_>,
+    check: &FormalCheck,
+    index: usize,
+    mut on_phase: impl FnMut(&str),
+) -> CheckResult {
     let deadline = Deadline::new(Instant::now(), context.timeout);
     let stem = format!("formal-{index}");
     let mut result = failure(&check.id, "formal adapter did not complete");
@@ -138,20 +230,16 @@ pub fn run_formal(context: &CheckContext<'_>, check: &FormalCheck, index: usize)
         if check.adapter != FormalAdapter::Tlc && !check.bounds.is_empty() {
             return Err("declared formal bounds cannot be reconciled with checker evidence".into());
         }
+        let target_paths: BTreeSet<String> = check
+            .targets
+            .iter()
+            .map(|path| repo_relative_path(&check.project_dir, path))
+            .collect();
         let declared_paths: BTreeSet<String> = check
             .artifacts
             .iter()
-            .map(|artifact| &artifact.path)
-            .chain(&check.targets)
-            .map(|path| {
-                let project = check.project_dir.trim_end_matches('/');
-                let path = path.trim_end_matches('/');
-                if project == "." {
-                    path.to_owned()
-                } else {
-                    format!("{project}/{path}")
-                }
-            })
+            .map(|artifact| repo_relative_path(&check.project_dir, &artifact.path))
+            .chain(target_paths.iter().cloned())
             .collect();
         let mut paths: BTreeSet<_> = tracked(
             context.repo,
@@ -174,7 +262,8 @@ pub fn run_formal(context: &CheckContext<'_>, check: &FormalCheck, index: usize)
                 || (candidate_ext == "rs"
                     && matches!(check.adapter, FormalAdapter::Kani | FormalAdapter::Verus))
                 || (check.adapter == FormalAdapter::Lean
-                    && (candidate_ext == "lean" || is_precompiled_lean_artifact(candidate_path)))
+                    && path_in_project(path, &check.project_dir)
+                    && is_precompiled_lean_artifact(candidate_path))
                 || (check.adapter == FormalAdapter::Tlc && candidate_ext == "tla");
             if !relevant {
                 continue;
@@ -272,6 +361,7 @@ pub fn run_formal(context: &CheckContext<'_>, check: &FormalCheck, index: usize)
         match check.adapter {
             FormalAdapter::Kani => {
                 let program = checker_program("VERITY_KANI", &checkout_root, None)?;
+                on_phase("version");
                 result.version = Some(version(
                     context,
                     &deadline,
@@ -302,6 +392,7 @@ pub fn run_formal(context: &CheckContext<'_>, check: &FormalCheck, index: usize)
                     }
                     let proof_evidence = context.evidence.join(format!("{stem}-kani"));
                     fs::create_dir_all(&proof_evidence).map_err(|e| e.to_string())?;
+                    on_phase("proof_check");
                     let verdict = crate::verifiers::run_kani_proof_native(
                         &project,
                         matching[0],
@@ -321,6 +412,7 @@ pub fn run_formal(context: &CheckContext<'_>, check: &FormalCheck, index: usize)
                     return Err("Lean requires at least one .lean target".into());
                 }
                 let project_native = external_native_path(&project);
+                on_phase("version");
                 let lean_version = version(
                     context,
                     &deadline,
@@ -330,6 +422,7 @@ pub fn run_formal(context: &CheckContext<'_>, check: &FormalCheck, index: usize)
                     &format!("{stem}-version"),
                 )?;
                 result.version = Some(lean_version.clone());
+                on_phase("environment");
                 let lake = run(
                     context,
                     &deadline,
@@ -376,6 +469,7 @@ pub fn run_formal(context: &CheckContext<'_>, check: &FormalCheck, index: usize)
                 let used_cache =
                     cached_olean.is_file() && fs::copy(&cached_olean, &trusted_olean).is_ok();
                 if !used_cache {
+                    on_phase("helper_compile");
                     fs::write(&trusted, LEAN_TRUSTED_CHECKER).map_err(|e| e.to_string())?;
                     let compiled = run(
                         context,
@@ -411,6 +505,7 @@ pub fn run_formal(context: &CheckContext<'_>, check: &FormalCheck, index: usize)
                         .map_err(|e| e.to_string())?;
                     source.push_str(&format!("run_elab VerityTrustedCheck.checkSource {path}\n"));
                 }
+                on_phase("preflight");
                 fs::write(&preflight, source).map_err(|e| e.to_string())?;
                 let parsed = run(
                     context,
@@ -421,8 +516,14 @@ pub fn run_formal(context: &CheckContext<'_>, check: &FormalCheck, index: usize)
                     &format!("{stem}-source-preflight"),
                 )?;
                 if !parsed.status.success() {
-                    return Err(format!("unavailable: Lean candidate syntax outside supported declaration subset: {}{}", parsed.stdout, parsed.stderr));
+                    let combined = format!("{}{}", parsed.stdout, parsed.stderr);
+                    return Err(format_lean_preflight_error(
+                        &combined,
+                        &checkout_root,
+                        &target_paths,
+                    ));
                 }
+                on_phase("module_compile");
                 let mut imported_modules = Vec::with_capacity(check.targets.len());
                 for (number, target) in check.targets.iter().enumerate() {
                     let target = target.trim_end_matches('/');
@@ -476,6 +577,7 @@ pub fn run_formal(context: &CheckContext<'_>, check: &FormalCheck, index: usize)
                         name = obligation.name
                     ));
                 }
+                on_phase("proof_check");
                 let trusted =
                     external_native_path(&context.evidence.join(format!("{stem}-check.lean")));
                 fs::write(&trusted, source).map_err(|e| e.to_string())?;
@@ -499,6 +601,7 @@ pub fn run_formal(context: &CheckContext<'_>, check: &FormalCheck, index: usize)
             FormalAdapter::Verus => {
                 let obligations = verus_obligation_targets(check)?;
                 let program = checker_program("VERITY_VERUS", &checkout_root, Some("verus"))?;
+                on_phase("version");
                 result.version = Some(version(
                     context,
                     &deadline,
@@ -507,6 +610,7 @@ pub fn run_formal(context: &CheckContext<'_>, check: &FormalCheck, index: usize)
                     &["--version"],
                     &format!("{stem}-version"),
                 )?);
+                on_phase("proof_check");
                 for (number, (obligation, target)) in obligations.into_iter().enumerate() {
                     let output = run(
                         context,
@@ -558,6 +662,7 @@ pub fn run_formal(context: &CheckContext<'_>, check: &FormalCheck, index: usize)
                 let jar =
                     crate::verifiers::configured_checker_path("VERITY_TLC_JAR", &checkout_root)
                         .map_err(|e| e.to_string())?;
+                on_phase("version");
                 let help = run(
                     context,
                     &deadline,
@@ -571,6 +676,7 @@ pub fn run_formal(context: &CheckContext<'_>, check: &FormalCheck, index: usize)
                     &format!("{}{}", help.stdout, help.stderr),
                     help.status.code(),
                 )?);
+                on_phase("proof_check");
                 let output = run(
                     context,
                     &deadline,
@@ -603,11 +709,7 @@ pub fn run_formal(context: &CheckContext<'_>, check: &FormalCheck, index: usize)
         Ok(())
     })();
     result.evidence = evidence_files(context.evidence, &stem);
-    match deadline
-        .remaining(context.cancelled)
-        .map(|_| ())
-        .and(outcome)
-    {
+    match finalize_check_outcome(&deadline, context.cancelled, outcome) {
         Ok(()) => {
             result.outcome = CheckingOutcome::Passed;
             result.bounds.clone_from(&check.bounds);

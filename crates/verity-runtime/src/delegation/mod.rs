@@ -95,6 +95,7 @@ mod tests {
             claim_limits: vec![],
             cleaned_up: false,
             failure_kind: None,
+            phase: None,
         };
         let valid_dir = store.join("valid-task");
         fs::create_dir_all(&valid_dir).unwrap();
@@ -172,8 +173,8 @@ mod tests {
                 task_id: task_name.into(),
                 mode: "tested".into(),
                 lifecycle: Lifecycle::Running,
-                checking: CheckingOutcome::Failed,
-                reason: "interrupted".into(),
+                checking: CheckingOutcome::Pending,
+                reason: "delegation in progress".into(),
                 provider: "openai".into(),
                 model: "gpt-5".into(),
                 thinking: None,
@@ -190,11 +191,14 @@ mod tests {
                 claim_limits: vec![],
                 cleaned_up: false,
                 failure_kind: None,
+                phase: Some("worker".into()),
             };
             atomic_write(&dir.join("result.json"), &record.to_json()).unwrap();
             let cleaned = cleanup(&repo, task_name, base.as_str()).unwrap();
             assert!(cleaned.cleaned_up);
             assert_eq!(cleaned.lifecycle, Lifecycle::Failed);
+            assert_eq!(cleaned.checking, CheckingOutcome::Failed);
+            assert_eq!(cleaned.phase.as_deref(), Some("worker"));
             assert_eq!(git::read_ref(&repo, &cref).unwrap(), None);
             // Calling cleanup again is idempotent.
             assert!(cleanup(&repo, task_name, base.as_str()).unwrap().cleaned_up);

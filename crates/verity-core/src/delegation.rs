@@ -37,6 +37,7 @@ pub enum Lifecycle {
 )]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CheckingOutcome {
+    Pending,
     Passed,
     Failed,
     NotChecked,
@@ -101,6 +102,10 @@ mod tests {
     #[test]
     fn resolve_delegation_outcome_enforces_precedence_and_mode_invariants() {
         assert_eq!(
+            serde_json::to_string(&CheckingOutcome::Pending).unwrap(),
+            "\"pending\""
+        );
+        assert_eq!(
             resolve_delegation_outcome(AbortSignal::Cancelled, ModeKind::Formal, true, true),
             (Lifecycle::Cancelled, CheckingOutcome::Failed)
         );
@@ -124,5 +129,26 @@ mod tests {
             resolve_delegation_outcome(AbortSignal::None, ModeKind::Unchecked, false, true),
             (Lifecycle::Failed, CheckingOutcome::NotChecked)
         );
+        for abort in [
+            AbortSignal::None,
+            AbortSignal::Cancelled,
+            AbortSignal::TimedOut,
+        ] {
+            for mode in [
+                ModeKind::Audit,
+                ModeKind::Unchecked,
+                ModeKind::Tested,
+                ModeKind::Formal,
+            ] {
+                for worker_ok in [false, true] {
+                    for checks_passed in [false, true] {
+                        let (lifecycle, checking) =
+                            resolve_delegation_outcome(abort, mode, worker_ok, checks_passed);
+                        assert_ne!(lifecycle, Lifecycle::Running);
+                        assert_ne!(checking, CheckingOutcome::Pending);
+                    }
+                }
+            }
+        }
     }
 }

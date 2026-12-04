@@ -18,7 +18,9 @@ pub(crate) use baseline::{
 };
 pub use baseline::{freeze_baseline, tracked, validate_added_runner_configs, validate_baseline};
 pub use formal::run_formal;
-pub(crate) use formal::{validate_base_formal_artifacts, validate_formal_artifacts};
+pub(crate) use formal::{
+    run_formal_with_phase, validate_base_formal_artifacts, validate_formal_artifacts,
+};
 pub use test_runners::run_test;
 
 pub struct CheckContext<'a> {
@@ -122,6 +124,21 @@ pub(super) fn run(
     )
 }
 
+pub(super) fn finalize_check_outcome(
+    deadline: &Deadline,
+    cancelled: &AtomicBool,
+    outcome: Result<(), String>,
+) -> Result<(), String> {
+    match deadline.abort_signal(cancelled) {
+        verity_core::AbortSignal::Cancelled => Err("cancelled".into()),
+        verity_core::AbortSignal::TimedOut => match outcome {
+            Err(reason) if reason.contains("wall-clock timeout") => Err(reason),
+            _ => Err("delegation wall-clock timeout".into()),
+        },
+        verity_core::AbortSignal::None => outcome,
+    }
+}
+
 pub(super) fn version(
     context: &CheckContext<'_>,
     deadline: &Deadline,
@@ -193,7 +210,10 @@ pub(super) fn evidence_files(directory: &Path, prefix: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::baseline::{extract_python_deps, extract_rust_deps};
-    use super::formal::{tlc_model_command, validate_tlc_capture, verus_obligation_targets};
+    use super::formal::{
+        format_lean_preflight_error, tlc_model_command, validate_tlc_capture,
+        verus_obligation_targets,
+    };
     use super::test_runners::{normalize_vitest, python_report};
     use super::*;
     use std::time::Instant;
@@ -780,6 +800,17 @@ mod tests {
         let result = run_test(&context, &check, 0);
         assert_eq!(result.outcome, CheckingOutcome::Failed);
         assert!(result.reason.contains("wall-clock timeout"));
+        let zero_deadline = Deadline::new(Instant::now(), Duration::ZERO);
+        let phase_err = Err("delegation wall-clock timeout (phase: formal-0-preflight)".into());
+        assert_eq!(
+            finalize_check_outcome(&zero_deadline, &cancelled, phase_err.clone()),
+            phase_err
+        );
+        cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(
+            finalize_check_outcome(&zero_deadline, &cancelled, phase_err),
+            Err("cancelled".into())
+        );
         fs::remove_dir_all(directory).unwrap();
     }
 
@@ -819,6 +850,152 @@ mod tests {
         };
         let err = freeze_baseline(&repo, &base, &[check], &[]).unwrap_err();
         assert!(err.contains("4 MiB"), "{err}");
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn lean_preflight_error_parser_formats_structured_and_fallback_diagnostics() {
+        let root = Path::new("/repo/worktree");
+        let targets: std::collections::BTreeSet<String> =
+            ["Retry.lean".to_string()].into_iter().collect();
+        let cases = [
+            (
+                "VeritySourcePreflight.lean:2:0: error: VERITY_PREFLIGHT|unsupported_import|/repo/worktree/Retry.lean|3|1|Implementation",
+                &[
+                    "unsupported Lean candidate import 'Implementation'",
+                    "Retry.lean:3:1",
+                ][..],
+                Some("outside requested targets"),
+            ),
+            (
+                "VERITY_PREFLIGHT|unsupported_import|/repo/worktree/FormalSpec.lean|1|8|OtherMod",
+                &[
+                    "unsupported Lean candidate import 'OtherMod'",
+                    "FormalSpec.lean:1:8",
+                    "(outside requested targets)",
+                ][..],
+                None,
+            ),
+            (
+                "error: VERITY_PREFLIGHT|unsupported_command|/repo/worktree/FormalSpec.lean|12|3|Lean.Parser.Command.eval",
+                &[
+                    "unsupported Lean candidate command 'Lean.Parser.Command.eval'",
+                    "FormalSpec.lean:12:3",
+                    "(outside requested targets)",
+                ][..],
+                None,
+            ),
+            (
+                "plain lean parse failure without marker",
+                &[
+                    "Lean candidate syntax outside supported declaration subset:",
+                    "plain lean parse failure without marker",
+                ][..],
+                Some("unavailable:"),
+            ),
+        ];
+        for (raw, expected_parts, forbidden) in cases {
+            let formatted = format_lean_preflight_error(raw, root, &targets);
+            assert!(!formatted.starts_with("unavailable:"), "{formatted}");
+            for part in expected_parts {
+                assert!(
+                    formatted.contains(part),
+                    "missing '{part}' in '{formatted}'"
+                );
+            }
+            if let Some(bad) = forbidden {
+                assert!(
+                    !formatted.contains(bad),
+                    "unexpected '{bad}' in '{formatted}'"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn lean_preflight_scopes_sources_to_declared_paths_and_precompiled_artifacts_to_project_dir() {
+        let directory = evidence_directory();
+        let repo = directory.join("repo");
+        let evidence = directory.join("evidence");
+        fs::create_dir_all(repo.join("lean_pkg")).unwrap();
+        fs::create_dir_all(repo.join("other_dir")).unwrap();
+        fs::create_dir(&evidence).unwrap();
+        let git_ok = |args: &[&str]| {
+            let out = crate::git::run_git(&repo, args).unwrap();
+            assert!(out.status.success(), "git {:?} failed", args);
+        };
+        git_ok(&["init"]);
+        git_ok(&["config", "user.email", "test@example.com"]);
+        git_ok(&["config", "user.name", "Test"]);
+        let spec = "theorem spec_ok : True := by trivial
+";
+        fs::write(
+            repo.join("lean_pkg/Retry.lean"),
+            "theorem retry_ok : True := by trivial
+",
+        )
+        .unwrap();
+        fs::write(repo.join("lean_pkg/FormalSpec.lean"), spec).unwrap();
+        fs::write(
+            repo.join("other_dir/Unrelated.lean"),
+            "import Implementation
+theorem bad : False := by sorry
+",
+        )
+        .unwrap();
+        fs::write(repo.join("other_dir/Stale.olean"), "precompiled").unwrap();
+        git_ok(&["add", "."]);
+        git_ok(&["commit", "-m", "init"]);
+
+        let check = FormalCheck {
+            id: "lean-scoped".into(),
+            adapter: FormalAdapter::Lean,
+            project_dir: "lean_pkg".into(),
+            targets: vec!["Retry.lean".into()],
+            obligations: vec![obligation("retry_ok")],
+            artifacts: vec![ContractArtifact {
+                path: "FormalSpec.lean".into(),
+                content: spec.into(),
+            }],
+            scope: ClaimScope::Code,
+            assumptions: vec![],
+            bounds: vec![],
+            allowed_axioms: vec![],
+        };
+        let cancelled = AtomicBool::new(false);
+        let context = CheckContext {
+            repo: &repo,
+            checkout: &repo,
+            evidence: &evidence,
+            timeout: Duration::from_secs(5),
+            cancelled: &cancelled,
+        };
+        let mut phases = Vec::new();
+        let result = run_formal_with_phase(&context, &check, 0, |p| phases.push(p.to_string()));
+        assert!(
+            !result.reason.contains("Unrelated.lean")
+                && !result.reason.contains("Stale.olean")
+                && !result.reason.contains("hygiene"),
+            "unrelated files must not block scoped Lean preflight: {result:?}"
+        );
+        assert_eq!(phases.first().map(String::as_str), Some("version"));
+
+        // A precompiled artifact inside project_dir must still be rejected.
+        fs::write(repo.join("lean_pkg/InProject.olean"), "precompiled").unwrap();
+        git_ok(&["add", "lean_pkg/InProject.olean"]);
+        git_ok(&["commit", "-m", "add in-project olean"]);
+        let blocked = run_formal(&context, &check, 1);
+        assert_eq!(blocked.outcome, CheckingOutcome::Failed);
+        assert!(
+            blocked
+                .reason
+                .contains("precompiled modules are unsupported"),
+            "{blocked:?}"
+        );
+        assert!(
+            blocked.reason.contains("lean_pkg/InProject.olean"),
+            "{blocked:?}"
+        );
         fs::remove_dir_all(directory).unwrap();
     }
 }

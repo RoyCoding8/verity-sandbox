@@ -19,6 +19,7 @@ verus! {
         &&& (checking is NotChecked) == !checked
         &&& (checking is Passed) == (checked && succeeded && checks_passed)
         &&& (checking is Failed) == (checked && !(succeeded && checks_passed))
+        &&& !(checking is Pending)
         &&& !(lifecycle is Running)
     }
 }
