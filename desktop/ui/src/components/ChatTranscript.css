@@ -62,7 +62,7 @@
 .pi-message-row {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 12px;
 }
 
 .pi-message-row.user {
@@ -81,6 +81,10 @@
   font-size: var(--text-xs);
   color: var(--md-sys-color-on-surface-variant);
   padding: 0;
+}
+
+.pi-message-row.assistant .pi-message-header {
+  margin-bottom: 2px;
 }
 
 .pi-message-row.user .pi-message-header {
