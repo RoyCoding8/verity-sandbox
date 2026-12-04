@@ -65,13 +65,19 @@ function sanitizeRenderedLinks(html: string): string {
   }).replace(/<span class="pi-md-blocked-link">([\s\S]*?)<\/a>/gi, '<span class="pi-md-blocked-link">$1</span>');
 }
 
+function wrapRenderedTables(html: string): string {
+  return html
+    .replace(/<table>/g, '<div class="pi-md-table-wrap"><table class="pi-md-table">')
+    .replace(/<\/table>/g, "</table></div>");
+}
+
 function renderGfmChunk(markdown: string): string {
   const rawHtml = micromark(markdown, {
     allowDangerousHtml: false,
     extensions: [gfm()],
     htmlExtensions: [gfmHtml()],
   });
-  return sanitizeRenderedLinks(rawHtml);
+  return wrapRenderedTables(sanitizeRenderedLinks(rawHtml));
 }
 
 /**

@@ -1,23 +1,23 @@
 /* ==========================================================================
    Verity Sandbox - Material Design 3 Expressive Token Foundation
-   Tonal surface elevation ladder, Plus Jakarta Sans typography, pill-first
+   Tonal surface elevation ladder, Google Sans Flex typography, pill-first
    controls, and shared workspace UI classes.
    ========================================================================== */
 
 :root {
   /* Typography */
-  --font-sans: "Plus Jakarta Sans", "Google Sans", -apple-system,
+  --font-sans: "Google Sans Flex", "Google Sans", -apple-system,
     BlinkMacSystemFont, "Segoe UI", sans-serif;
-  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+  --font-mono: "Google Sans Code", ui-monospace, SFMono-Regular, monospace;
 
   --md-font-sans: var(--font-sans);
   --md-font-mono: var(--font-mono);
 
-  --text-xs: 12.5px;
-  --text-sm: 14px;
-  --text-base: 15.5px;
-  --text-lg: 17.5px;
-  --text-xl: 21px;
+  --text-xs: 13px;
+  --text-sm: 14.5px;
+  --text-base: 16px;
+  --text-lg: 18px;
+  --text-xl: 22px;
   --text-2xl: 28px;
 
   --tracking-display: -0.02em;
@@ -122,8 +122,9 @@
   --verity-on-info-container: #aecbfa;
 
   font-family: var(--font-sans);
+  font-optical-sizing: auto;
   font-size: var(--text-base);
-  line-height: 1.55;
+  line-height: 1.6;
   letter-spacing: var(--tracking-body);
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
