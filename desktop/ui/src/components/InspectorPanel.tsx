@@ -6,11 +6,11 @@ import {
   type PiSessionStats,
 } from "../api/tauri";
 import type { WorkspaceTab } from "../state/piStore";
-import type { SubagentStatus, SubagentTaskItem } from "../types/verity";
+import { useVisibleElapsedSeconds } from "../hooks/useVisibleTimer";
+import { formatDurationSecs, type SubagentStatus, type SubagentTaskItem } from "../types/verity";
 import {
   ChevronRightIcon,
   CopyIcon,
-  CornerDownRightIcon,
   FolderIcon,
   GitBranchIcon,
   GitMergeIcon,
@@ -103,6 +103,32 @@ function lineageStatusLabel(status: SubagentStatus): string {
   }
 }
 
+function RunningLineageRow({
+  task,
+  onOpenSubagentTab,
+}: {
+  readonly task: SubagentTaskItem;
+  readonly onOpenSubagentTab: (task: SubagentTaskItem) => void;
+}) {
+  const elapsedSecs = useVisibleElapsedSeconds(
+    task.status === "running",
+    task.budget?.wallClockSecsUsed ?? 0
+  );
+  return (
+    <button
+      type="button"
+      className="ip-lineage-agent-row ip-lineage-agent-row--running"
+      onClick={() => onOpenSubagentTab(task)}
+    >
+      <span className="ip-lineage-dot ip-lineage-dot--running" aria-hidden="true" />
+      <span className="ip-lineage-agent-title">{task.goal.trim() || task.taskId}</span>
+      <span className="ip-lineage-timer tabular-nums" aria-label={`Running for ${formatDurationSecs(elapsedSecs)}`}>
+        {formatDurationSecs(elapsedSecs)}
+      </span>
+    </button>
+  );
+}
+
 export function InspectorPanel({
   activeTitle,
   projectName,
@@ -140,14 +166,16 @@ export function InspectorPanel({
     [subagents]
   );
 
-  // Minimized by default when no agents are running
-  const [lineageExpanded, setLineageExpanded] = useState(() => runningAgents.length > 0);
+  // Expanded by default when completed subagents exist (and none running) or when running agents exist
+  const [lineageExpanded, setLineageExpanded] = useState(
+    () => previousAgents.length > 0 || runningAgents.length > 0
+  );
 
   useEffect(() => {
-    if (runningAgents.length > 0) {
+    if (runningAgents.length > 0 || previousAgents.length > 0) {
       setLineageExpanded(true);
     }
-  }, [runningAgents.length]);
+  }, [runningAgents.length, previousAgents.length]);
 
   useEffect(() => {
     let cancelled = false;
@@ -330,7 +358,7 @@ export function InspectorPanel({
             title={`Jump to parent chat: ${parentTitle}`}
           >
             <span className="ip-lineage-parent-left">
-              <CornerDownRightIcon size={14} className="ip-lineage-parent-icon" />
+              <span className="ip-lineage-parent-arrow" aria-hidden="true">↑</span>
               <span className="ip-lineage-parent-title">{parentTitle}</span>
             </span>
             <span className="ip-lineage-status">
@@ -343,16 +371,11 @@ export function InspectorPanel({
           <div className="ip-lineage-group">
             <div className="ip-lineage-group-label">Running ({runningAgents.length})</div>
             {runningAgents.map((task) => (
-              <button
+              <RunningLineageRow
                 key={task.taskId}
-                type="button"
-                className="ip-lineage-agent-row"
-                onClick={() => onOpenSubagentTab(task)}
-              >
-                <span className="ip-lineage-dot ip-lineage-dot--running" aria-hidden="true" />
-                <span className="ip-lineage-agent-title">{task.goal.trim() || task.taskId}</span>
-                <span className="ip-lineage-status">Running</span>
-              </button>
+                task={task}
+                onOpenSubagentTab={onOpenSubagentTab}
+              />
             ))}
           </div>
         )}

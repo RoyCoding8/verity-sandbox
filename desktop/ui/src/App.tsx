@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import "./md3-tokens.css";
 import "./components/AppShell.css";
 import {
@@ -46,7 +46,10 @@ function ProjectShell({ workspace }: { workspace: ReturnType<typeof usePiWorkspa
   const { state, activeSession, actions } = workspace;
   const desktopRuntime = isTauriRuntime();
 
-  const [inspectorOpen, setInspectorOpen] = useState(false);
+  const [inspectorOpen, setInspectorOpen] = useState(
+    () => typeof window === "undefined" || window.innerWidth >= 1100
+  );
+  const hadSubagentsRef = useRef(false);
   const [verityPanelOpen, setVerityPanelOpen] = useState(false);
   const [mergeQueueOpen, setMergeQueueOpen] = useState(false);
   const [runLogOpen, setRunLogOpen] = useState(false);
@@ -89,6 +92,14 @@ function ProjectShell({ workspace }: { workspace: ReturnType<typeof usePiWorkspa
     onSpecApproved: handleOpenMergeQueueOnApprove,
   });
 
+  useEffect(() => {
+    const hasSubagents = delegation.subagents.length > 0;
+    if (hasSubagents && !hadSubagentsRef.current) {
+      setInspectorOpen(true);
+    }
+    hadSubagentsRef.current = hasSubagents;
+  }, [delegation.subagents.length]);
+
   const activeTab = useMemo(
     () =>
       state.openTabs.find((tab) => workspaceTabId(tab) === state.activeTabId) ??
@@ -120,7 +131,7 @@ function ProjectShell({ workspace }: { workspace: ReturnType<typeof usePiWorkspa
       delegation.setSelectedTaskId(task.taskId);
       actions.openSubagentTab({
         taskId: task.taskId,
-        parentSessionId: state.activeSessionId,
+        parentSessionId: task.parentSessionId ?? state.activeSessionId,
         title: task.goal.trim() || task.taskId,
         status: task.status,
       });
@@ -250,8 +261,10 @@ function ProjectShell({ workspace }: { workspace: ReturnType<typeof usePiWorkspa
       const isLastActiveChat =
         activeProjectSessions.length <= 1 &&
         activeProjectSessions.every((item) => item.id === sessionId);
-      await actions.deleteSession(sessionId);
-      delegation.handleSessionDeleted(sessionId, isLastActiveChat);
+      const deleted = await actions.deleteSession(sessionId);
+      if (deleted) {
+        delegation.handleSessionDeleted(sessionId, isLastActiveChat);
+      }
     },
     [actions, delegation, state.activeProjectId, state.sessions]
   );
@@ -347,19 +360,18 @@ function ProjectShell({ workspace }: { workspace: ReturnType<typeof usePiWorkspa
                         </>
                       )}
                       <span className="verity-tab-label">{tab.title}</span>
-                      {tab.kind === "subagent" && (
-                        <button
-                          type="button"
-                          className="verity-tab-close"
-                          aria-label={`Close ${tab.title}`}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            actions.closeTab(id);
-                          }}
-                        >
-                          <CloseIcon size={11} />
-                        </button>
-                      )}
+                      <button
+                        type="button"
+                        className="verity-tab-close"
+                        aria-label={`Close ${tab.title}`}
+                        disabled={state.openTabs.length <= 1}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          actions.closeTab(id);
+                        }}
+                      >
+                        <CloseIcon size={11} />
+                      </button>
                     </div>
                   );
                 })}

@@ -47,6 +47,74 @@ function readStringArray(obj: Record<string, unknown>, ...keys: string[]): reado
   return null;
 }
 
+function readToolArgsRecord(raw: Record<string, unknown>): Record<string, unknown> | null {
+  for (const key of ["args", "arguments", "input"]) {
+    const val = raw[key];
+    if (isRecord(val)) return val;
+    if (typeof val === "string" && val.trim().startsWith("{")) {
+      try {
+        const parsed: unknown = JSON.parse(val);
+        if (isRecord(parsed)) return parsed;
+      } catch {
+        // Ignore invalid JSON string arguments.
+      }
+    }
+  }
+  return null;
+}
+
+function readToolCommandAndArgs(raw: Record<string, unknown>): {
+  readonly command?: string | null;
+  readonly args_summary?: string | null;
+} {
+  const args = readToolArgsRecord(raw);
+  const command =
+    (args ? readFirstString(args, "command", "cmd") : null) ??
+    readFirstString(raw, "command", "cmd");
+  const argsSummary =
+    readFirstString(raw, "args_summary", "argsSummary") ??
+    (args
+      ? readFirstString(
+          args,
+          "path",
+          "file_path",
+          "filePath",
+          "pattern",
+          "query",
+          "mode",
+          "task_id",
+          "taskId"
+        )
+      : null);
+  return {
+    ...(command !== null && command.trim().length > 0 ? { command: command.trim() } : {}),
+    ...(argsSummary !== null && argsSummary.trim().length > 0
+      ? { args_summary: argsSummary.trim() }
+      : {}),
+  };
+}
+
+function readToolExitCode(raw: Record<string, unknown>): number | null {
+  const direct = readFirstNumber(raw, "exit_code", "exitCode");
+  if (direct !== null) return direct;
+  const details = raw["details"];
+  if (isRecord(details)) {
+    const fromDetails = readFirstNumber(details, "exit_code", "exitCode");
+    if (fromDetails !== null) return fromDetails;
+  }
+  const result = raw["result"];
+  if (isRecord(result)) {
+    const fromResult = readFirstNumber(result, "exit_code", "exitCode");
+    if (fromResult !== null) return fromResult;
+    const resDetails = result["details"];
+    if (isRecord(resDetails)) {
+      const fromResDetails = readFirstNumber(resDetails, "exit_code", "exitCode");
+      if (fromResDetails !== null) return fromResDetails;
+    }
+  }
+  return null;
+}
+
 function readToolMeta(raw: Record<string, unknown>): {
   readonly tool_call_id: string | null;
   readonly tool_name: string | null;
@@ -226,10 +294,14 @@ export function parsePiUiEventPayload(raw: unknown): PiUiEvent | null {
     }
     case "message_start": {
       const directMsg = isRecord(raw["message"]) ? raw["message"] : null;
+      const customType =
+        readFirstString(raw, "custom_type", "customType") ??
+        (directMsg ? readFirstString(directMsg, "customType", "custom_type") : null);
       return {
         type,
         message_id: readMessageId(raw, directMsg),
         role: readFirstString(raw, "role") ?? (directMsg ? readFirstString(directMsg, "role") : null),
+        ...(customType !== null ? { custom_type: customType } : {}),
       };
     }
     case "message_update":
@@ -262,6 +334,9 @@ export function parsePiUiEventPayload(raw: unknown): PiUiEvent | null {
     case "message_end": {
       const directMsg = isRecord(raw["message"]) ? raw["message"] : null;
       const directExtracted = extractMessageContentParts(directMsg);
+      const customType =
+        readFirstString(raw, "custom_type", "customType") ??
+        (directMsg ? readFirstString(directMsg, "customType", "custom_type") : null);
       return {
         type,
         message_id: readMessageId(raw, directMsg),
@@ -269,6 +344,7 @@ export function parsePiUiEventPayload(raw: unknown): PiUiEvent | null {
           readFirstString(raw, "stop_reason", "stopReason") ??
           (directMsg ? readFirstString(directMsg, "stopReason", "stop_reason") : null),
         role: readFirstString(raw, "role") ?? (directMsg ? readFirstString(directMsg, "role") : null),
+        ...(customType !== null ? { custom_type: customType } : {}),
         text: readFirstString(raw, "text") ?? directExtracted.text,
         thinking: readFirstString(raw, "thinking") ?? directExtracted.thinking,
         error_message:
@@ -277,16 +353,24 @@ export function parsePiUiEventPayload(raw: unknown): PiUiEvent | null {
       };
     }
     case "tool_execution_start":
-      return { type, ...readToolMeta(raw) };
+      return { type, ...readToolMeta(raw), ...readToolCommandAndArgs(raw) };
     case "tool_execution_update":
-      return { type, ...readToolMeta(raw), partial_output: extractPartialToolOutput(raw) };
-    case "tool_execution_end": {
-      const result = extractPartialToolOutput(raw);
       return {
         type,
         ...readToolMeta(raw),
+        ...readToolCommandAndArgs(raw),
+        partial_output: extractPartialToolOutput(raw),
+      };
+    case "tool_execution_end": {
+      const result = extractPartialToolOutput(raw);
+      const exitCode = readToolExitCode(raw);
+      return {
+        type,
+        ...readToolMeta(raw),
+        ...readToolCommandAndArgs(raw),
         is_error: readFirstBool(raw, "is_error", "isError") ?? false,
         ...(result !== null ? { result } : {}),
+        ...(exitCode !== null ? { exit_code: exitCode } : {}),
       };
     }
     case "queue_update": {

@@ -158,6 +158,9 @@ export interface PiToolCallState {
   readonly id: string;
   readonly name: string;
   readonly status: "running" | "done" | "error";
+  readonly command?: string;
+  readonly argsSummary?: string;
+  readonly exitCode?: number;
   readonly detail?: string;
   readonly partialOutput?: string;
 }
@@ -184,7 +187,8 @@ export type PiTurnStep =
 
 export interface PiChatMessage {
   readonly id: string;
-  readonly role: "user" | "assistant" | "system";
+  readonly role: "user" | "assistant" | "system" | "notice";
+  readonly customType?: string;
   readonly content: string;
   readonly thinking?: string;
   readonly thinkingStartedAtMs?: number;
@@ -211,7 +215,7 @@ export interface PiRetryBanner {
 export interface HistoryTreeNode {
   readonly id: string;
   readonly parentId: string | null;
-  readonly role: "user" | "assistant" | "system";
+  readonly role: "user" | "assistant" | "system" | "notice";
   readonly preview: string;
   readonly timestamp: string;
   readonly depth: number;
@@ -234,7 +238,7 @@ export type ExtensionUiAnswer =
 
 export type PiUiEvent =
   | { readonly type: "agent_settled"; readonly summary: string | null }
-  | { readonly type: "message_start"; readonly message_id: string | null; readonly role: string | null }
+  | { readonly type: "message_start"; readonly message_id: string | null; readonly role: string | null; readonly custom_type?: string | null }
   | {
       readonly type: "message_update";
       readonly message_id: string | null;
@@ -249,6 +253,7 @@ export type PiUiEvent =
       readonly message_id: string | null;
       readonly stop_reason: string | null;
       readonly role?: string | null;
+      readonly custom_type?: string | null;
       readonly text?: string | null;
       readonly thinking?: string | null;
       readonly error_message?: string | null;
@@ -256,9 +261,9 @@ export type PiUiEvent =
   | { readonly type: "agent_start" }
   | { readonly type: "turn_start" }
   | { readonly type: "turn_end"; readonly summary: string | null }
-  | { readonly type: "tool_execution_start"; readonly tool_call_id: string | null; readonly tool_name: string | null }
-  | { readonly type: "tool_execution_update"; readonly tool_call_id: string | null; readonly tool_name: string | null; readonly partial_output: string | null }
-  | { readonly type: "tool_execution_end"; readonly tool_call_id: string | null; readonly tool_name: string | null; readonly is_error: boolean; readonly result?: string | null }
+  | { readonly type: "tool_execution_start"; readonly tool_call_id: string | null; readonly tool_name: string | null; readonly command?: string | null; readonly args_summary?: string | null }
+  | { readonly type: "tool_execution_update"; readonly tool_call_id: string | null; readonly tool_name: string | null; readonly partial_output: string | null; readonly command?: string | null; readonly args_summary?: string | null }
+  | { readonly type: "tool_execution_end"; readonly tool_call_id: string | null; readonly tool_name: string | null; readonly is_error: boolean; readonly result?: string | null; readonly exit_code?: number | null; readonly command?: string | null; readonly args_summary?: string | null }
   | { readonly type: "compaction_start"; readonly reason: string | null }
   | { readonly type: "compaction_end"; readonly aborted: boolean; readonly will_retry: boolean; readonly error_message: string | null; readonly summary: string | null }
   | {

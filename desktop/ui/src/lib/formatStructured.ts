@@ -101,19 +101,29 @@ function findMatchingClose(input: string, start: number): number {
   return -1;
 }
 
-function isLikelyJsonStart(input: string, idx: number): boolean {
+/**
+ * Only treat standalone line-bounded `{...}` / `[...]` payloads as structured
+ * JSON blocks so normal prose containing inline `{...}` substrings is never split.
+ */
+function isStandaloneJsonStart(input: string, idx: number): boolean {
   const ch = input[idx];
   if (ch !== "{" && ch !== "[") return false;
-  // Require start of string, whitespace, or punctuation before the JSON token
-  // so markdown links `[label](url)` or inline identifiers are not misparsed.
-  if (idx > 0 && !/[\s:(=\n\r]/.test(input[idx - 1])) return false;
-  // Peek next non-whitespace char: objects start with `"` or `}`, arrays with `{`, `[`, `"`, digit, `-`, `t`, `f`, `n`.
+  let k = idx - 1;
+  while (k >= 0 && (input[k] === " " || input[k] === "\t")) k -= 1;
+  if (k >= 0 && input[k] !== "\n" && input[k] !== "\r") return false;
+
   let j = idx + 1;
   while (j < input.length && /\s/.test(input[j])) j += 1;
   if (j >= input.length) return false;
   const next = input[j];
   if (ch === "{") return next === '"';
   return next === "{" || next === "[" || next === '"';
+}
+
+function isStandaloneJsonEnd(input: string, closeIdx: number): boolean {
+  let k = closeIdx + 1;
+  while (k < input.length && (input[k] === " " || input[k] === "\t")) k += 1;
+  return k >= input.length || input[k] === "\n" || input[k] === "\r";
 }
 
 export function parseStructuredSegments(input: string): readonly StructuredSegment[] {
@@ -132,7 +142,7 @@ export function parseStructuredSegments(input: string): readonly StructuredSegme
       const classified = classifyParsedJson(parsed, trimmed);
       if (classified) return [classified];
     } catch {
-      // Fall through to embedded scanner.
+      // Fall through to standalone line-bounded JSON scanner.
     }
   }
 
@@ -149,9 +159,9 @@ export function parseStructuredSegments(input: string): readonly StructuredSegme
       continue;
     }
 
-    if (isLikelyJsonStart(input, i)) {
+    if (isStandaloneJsonStart(input, i)) {
       const closeIdx = findMatchingClose(input, i);
-      if (closeIdx > i) {
+      if (closeIdx > i && isStandaloneJsonEnd(input, closeIdx)) {
         const candidate = input.slice(i, closeIdx + 1);
         try {
           const parsed: unknown = JSON.parse(candidate);

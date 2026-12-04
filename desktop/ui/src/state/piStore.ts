@@ -20,6 +20,7 @@ import type { SubagentStatus } from "../types/verity";
 import { parseBashPrefix, parseBuiltinSlashInvocation } from "../lib/slashCommands";
 import { applyMd3Theme } from "../theme/md3";
 import {
+  computeCloseTabState,
   createInitialPiState,
   formatChatTranscriptMarkdown,
   formatErrorMessage,
@@ -30,6 +31,7 @@ import {
   piReducer,
   resolveCycledModel,
   resolveCycledThinkingLevel,
+  workspaceTabId,
   type ActiveModal,
   type SettingsModalTab,
 } from "./piReducer";
@@ -260,12 +262,17 @@ export function usePiWorkspace() {
   );
 
   const deleteSession = useCallback(
-    (sessionId: string) => runWorkspaceOp("Failed to delete chat", async (gen) => {
-      const data = await tauriApi.piDeleteSession(sessionId, gen);
-      dispatch({ type: "close_session_subagent_tabs", sessionId });
-      if (data) hydrateBootstrap(data);
-      pushToast("Chat deleted.");
-    }),
+    async (sessionId: string): Promise<boolean> => {
+      let deleted = false;
+      await runWorkspaceOp("Failed to delete chat", async (gen) => {
+        const data = await tauriApi.piDeleteSession(sessionId, gen);
+        dispatch({ type: "forget_session", sessionId });
+        if (data) hydrateBootstrap(data);
+        pushToast("Chat deleted.");
+        deleted = true;
+      });
+      return deleted;
+    },
     [hydrateBootstrap, pushToast, runWorkspaceOp]
   );
 
@@ -901,19 +908,30 @@ export function usePiWorkspace() {
   );
 
   const selectTab = useCallback((tabId: string) => {
-    const matched = stateRef.current.openTabs.find(
-      (tab) => (tab.kind === "main" ? `main:${tab.sessionId}` : `subagent:${tab.taskId}`) === tabId
-    );
-    dispatch({ type: "select_tab", tabId });
-    if (matched?.kind === "main" && matched.sessionId !== stateRef.current.activeSessionId) {
-      const targetSession = stateRef.current.sessions.find((s) => s.id === matched.sessionId);
-      if (targetSession) void switchSession(targetSession);
+    const current = stateRef.current;
+    const matched = current.openTabs.find((tab) => workspaceTabId(tab) === tabId);
+    if (!matched) return;
+    if (matched.kind === "main" && matched.sessionId !== current.activeSessionId) {
+      const targetSession = current.sessions.find((s) => s.id === matched.sessionId);
+      if (targetSession) {
+        void switchSession(targetSession);
+        return;
+      }
     }
+    dispatch({ type: "select_tab", tabId });
   }, [switchSession]);
 
   const closeTab = useCallback((tabId: string) => {
+    const current = stateRef.current;
+    const next = computeCloseTabState(current.openTabs, current.activeTabId, tabId);
     dispatch({ type: "close_tab", tabId });
-  }, []);
+    if (!next || current.activeTabId !== tabId) return;
+    const nextActiveTab = next.openTabs.find((tab) => workspaceTabId(tab) === next.activeTabId);
+    if (nextActiveTab?.kind === "main" && nextActiveTab.sessionId !== current.activeSessionId) {
+      const targetSession = current.sessions.find((s) => s.id === nextActiveTab.sessionId);
+      if (targetSession) void switchSession(targetSession);
+    }
+  }, [switchSession]);
 
   const actions = useMemo(
     () => ({

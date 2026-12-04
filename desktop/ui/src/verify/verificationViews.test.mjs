@@ -117,6 +117,7 @@ test("InspectorPanel, SubagentTabView, and unified SettingsModal render cleanly"
   const { InspectorPanel } = await server.ssrLoadModule("/src/components/InspectorPanel.tsx");
   const { SubagentTabView } = await server.ssrLoadModule("/src/components/SubagentTabView.tsx");
   const { SettingsModal } = await server.ssrLoadModule("/src/components/settings/SettingsModal.tsx");
+  const { ChatTranscript, ThinkingRow, ToolCallRow } = await server.ssrLoadModule("/src/components/ChatTranscript.tsx");
 
   const doneTask = {
     taskId: "sub-1",
@@ -161,7 +162,56 @@ test("InspectorPanel, SubagentTabView, and unified SettingsModal render cleanly"
   assert.match(inspectorHtml, /Compact context/);
   assert.match(inspectorHtml, /Launch test subagent/);
   assert.match(inspectorHtml, /Previous agents \(1\)/);
-  assert.match(inspectorHtml, /aria-expanded="false"/);
+  assert.match(inspectorHtml, /aria-expanded="true"/);
+  assert.match(inspectorHtml, /↑/);
+
+  const runningTask = { ...doneTask, taskId: "sub-run", goal: "Audit live worker", status: "running", budget: { toolCallsUsed: 1, toolCallsLimit: 10, wallClockSecsUsed: 4, wallClockSecsLimit: 60 } };
+  const runningInspectorHtml = render(InspectorPanel, {
+    activeTitle: "Main chat",
+    projectName: "verity",
+    projectPath: "/workspace/verity",
+    stats: null,
+    isCompacting: false,
+    onCompactContext: noop,
+    onOpenInFileExplorer: noop,
+    subagents: [runningTask, doneTask],
+    activeTab: { kind: "main", sessionId: "sess-1", title: "Main chat" },
+    parentTitle: null,
+    parentRunning: false,
+    onJumpToParent: noop,
+    onOpenSubagentTab: noop,
+    onOpenSpecReview: noop,
+    onOpenMergeQueue: noop,
+    mergeQueueCount: 0,
+    onToggleRunLog: noop,
+    runLogOpen: false,
+    verificationOpen: false,
+    onToggleVerification: noop,
+    pendingHandoffCount: 0,
+  });
+  assert.match(runningInspectorHtml, /Running \(1\)/);
+  assert.match(runningInspectorHtml, /4s/);
+
+  const toolHtml = render(ToolCallRow, {
+    tool: { id: "t1", name: "bash", status: "error", command: "cargo test", exitCode: 101, partialOutput: "\u001b[31mFAIL\u001b[0m" },
+  });
+  assert.match(toolHtml, /cargo test/);
+  assert.match(toolHtml, /exit 101/);
+
+  const thinkHtml = render(ThinkingRow, { thinking: "## **Check `scope.rs`**", defaultExpanded: false });
+  assert.match(thinkHtml, /Check scope\.rs/);
+  assert.doesNotMatch(thinkHtml, /\*\*/);
+
+  const noticeHtml = render(ChatTranscript, {
+    messages: [{ id: "n1", role: "notice", customType: "verity-subagent-complete", content: "Subagent **done**.", timestamp: "10:15 AM" }],
+    isStreaming: false,
+    liveTools: [],
+    retryBanner: null,
+    onAbortRetry: noop,
+    onExternalLinkError: noop,
+  });
+  assert.match(noticeHtml, /Subagent completed/);
+  assert.match(noticeHtml, /<strong>done<\/strong>/);
   assert.match(inspectorHtml, /Workspace Actions/);
   assert.match(inspectorHtml, /Copy chat/);
   assert.match(inspectorHtml, /Merge Queue/);
