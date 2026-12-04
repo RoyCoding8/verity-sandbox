@@ -94,6 +94,7 @@ mod tests {
             tool_calls: 0,
             claim_limits: vec![],
             cleaned_up: false,
+            failure_kind: None,
         };
         let valid_dir = store.join("valid-task");
         fs::create_dir_all(&valid_dir).unwrap();
@@ -188,6 +189,7 @@ mod tests {
                 tool_calls: 0,
                 claim_limits: vec![],
                 cleaned_up: false,
+                failure_kind: None,
             };
             atomic_write(&dir.join("result.json"), &record.to_json()).unwrap();
             let cleaned = cleanup(&repo, task_name, base.as_str()).unwrap();

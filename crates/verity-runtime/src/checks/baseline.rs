@@ -30,7 +30,10 @@ pub fn tracked(repo: &Path, commit: &CommitOid) -> Result<Vec<String>, String> {
         .collect()
 }
 
-fn tracked_blobs(repo: &Path, commit: &CommitOid) -> Result<BTreeMap<String, String>, String> {
+pub(super) fn tracked_blobs(
+    repo: &Path,
+    commit: &CommitOid,
+) -> Result<BTreeMap<String, String>, String> {
     let bytes = git(repo, &["ls-tree", "-r", "-z", commit.as_str()])?;
     let mut blobs = BTreeMap::new();
     for entry in bytes.split(|b| *b == 0).filter(|b| !b.is_empty()) {
@@ -53,10 +56,65 @@ fn tracked_blobs(repo: &Path, commit: &CommitOid) -> Result<BTreeMap<String, Str
     Ok(blobs)
 }
 
+#[derive(Clone, Copy)]
+struct AllowedLanguages {
+    rust: bool,
+    python: bool,
+    js: bool,
+}
+
+impl AllowedLanguages {
+    fn from_checks(checks: &[TestCheck]) -> Self {
+        let mut langs = Self {
+            rust: false,
+            python: false,
+            js: false,
+        };
+        for check in checks {
+            match check.adapter {
+                TestAdapter::Cargo => langs.rust = true,
+                TestAdapter::Pytest | TestAdapter::Unittest => langs.python = true,
+                TestAdapter::Node | TestAdapter::Vitest => langs.js = true,
+            }
+        }
+        langs
+    }
+
+    fn matches_path(self, path: &str) -> bool {
+        match Path::new(path).extension().and_then(|e| e.to_str()) {
+            Some("rs") => self.rust,
+            Some("py") => self.python,
+            Some("js" | "mjs" | "cjs" | "jsx" | "ts" | "mts" | "cts" | "tsx") => self.js,
+            _ => false,
+        }
+    }
+}
+
+fn check_matches_source_ext(check: &TestCheck, path: &str) -> bool {
+    let ext = Path::new(path).extension().and_then(|e| e.to_str());
+    match check.adapter {
+        TestAdapter::Cargo => ext == Some("rs"),
+        TestAdapter::Pytest | TestAdapter::Unittest => ext == Some("py"),
+        TestAdapter::Node | TestAdapter::Vitest => {
+            matches!(
+                ext,
+                Some("js" | "mjs" | "cjs" | "jsx" | "ts" | "mts" | "cts" | "tsx")
+            )
+        }
+    }
+}
+
+fn is_within_write_scope(path: &str, write_scope: &[String]) -> bool {
+    write_scope
+        .iter()
+        .any(|scope| verity_core::scope::within_str(path, scope))
+}
+
 pub fn freeze_baseline(
     repo: &Path,
     base: &CommitOid,
     checks: &[TestCheck],
+    write_scope: &[String],
 ) -> Result<BTreeMap<String, String>, String> {
     let mut frozen = BTreeMap::new();
     let blobs = tracked_blobs(repo, base)?;
@@ -89,6 +147,9 @@ pub fn freeze_baseline(
                 frozen.insert(path.clone(), oid.clone());
                 continue;
             }
+            if !check_matches_source_ext(check, local) {
+                continue;
+            }
             if baseline_file(local, "") {
                 frozen.insert(path.clone(), oid.clone());
             } else if !frozen.contains_key(path) {
@@ -115,26 +176,22 @@ pub fn freeze_baseline(
         .filter(|project| *project != ".")
         .map(|project| format!("{project}/"))
         .collect();
+    let langs = AllowedLanguages::from_checks(checks);
     let seeds: Vec<String> = frozen.keys().cloned().collect();
-    freeze_external_test_deps(repo, &blobs, &project_prefixes, seeds, &mut frozen)?;
+    freeze_external_test_deps(
+        repo,
+        &blobs,
+        &project_prefixes,
+        write_scope,
+        langs,
+        seeds,
+        &mut frozen,
+    )?;
     Ok(frozen)
 }
 
-fn is_under_src(path: &str, project_prefixes: &[String]) -> bool {
-    verity_core::scope::within_str(path, "src")
-        || project_prefixes.iter().any(|prefix| {
-            path.strip_prefix(prefix)
-                .is_some_and(|local| verity_core::scope::within_str(local, "src"))
-        })
-}
-
-fn is_scannable_test_source(path: &str, project_prefixes: &[String]) -> bool {
-    !is_under_src(path, project_prefixes)
-        && !runner_config(path)
-        && matches!(
-            Path::new(path).extension().and_then(|e| e.to_str()),
-            Some("rs" | "py" | "js" | "mjs" | "cjs" | "ts" | "mts")
-        )
+fn is_scannable_test_source(path: &str, langs: AllowedLanguages) -> bool {
+    !runner_config(path) && langs.matches_path(path)
 }
 
 fn resolve_rel_path(base_file: &str, rel: &str) -> Option<String> {
@@ -419,13 +476,15 @@ fn freeze_external_test_deps(
     repo: &Path,
     blobs: &BTreeMap<String, String>,
     project_prefixes: &[String],
+    write_scope: &[String],
+    langs: AllowedLanguages,
     seeds: Vec<String>,
     frozen: &mut BTreeMap<String, String>,
 ) -> Result<(), String> {
     let mut visited = BTreeSet::new();
     let mut queue: Vec<String> = seeds
         .into_iter()
-        .filter(|path| is_scannable_test_source(path, project_prefixes))
+        .filter(|path| is_scannable_test_source(path, langs))
         .collect();
     while !queue.is_empty() {
         let mut wave: Vec<(String, &str)> = Vec::new();
@@ -458,12 +517,16 @@ fn freeze_external_test_deps(
                 _ => continue,
             };
             for dep in deps {
-                if is_under_src(&dep, project_prefixes) {
+                if !frozen.contains_key(&dep)
+                    && is_within_write_scope(&dep, write_scope)
+                    && !runner_config(&dep)
+                    && !baseline_file(&dep, "")
+                {
                     continue;
                 }
                 if let Some(dep_oid) = blobs.get(&dep) {
                     frozen.insert(dep.clone(), dep_oid.clone());
-                    if !visited.contains(&dep) && is_scannable_test_source(&dep, project_prefixes) {
+                    if !visited.contains(&dep) && is_scannable_test_source(&dep, langs) {
                         queue.push(dep);
                     }
                 }
@@ -478,6 +541,7 @@ pub(crate) fn freeze_cargo_targets(
     base: &CommitOid,
     check: &TestCheck,
     targets: &[Option<String>],
+    write_scope: &[String],
     frozen: &mut BTreeMap<String, String>,
 ) -> Result<(), String> {
     let external: Vec<&String> = check
@@ -505,7 +569,8 @@ pub(crate) fn freeze_cargo_targets(
     } else {
         vec![format!("{project}/")]
     };
-    freeze_external_test_deps(repo, &blobs, &prefixes, seeds, frozen)?;
+    let langs = AllowedLanguages::from_checks(std::slice::from_ref(check));
+    freeze_external_test_deps(repo, &blobs, &prefixes, write_scope, langs, seeds, frozen)?;
     Ok(())
 }
 

@@ -288,10 +288,53 @@ impl DelegationRequest {
                     if check.artifacts.is_empty() {
                         return Err("formal checks need main-owned artifacts".into());
                     }
+                    if !check.assumptions.is_empty() {
+                        return Err(
+                            "declared formal assumptions cannot be reconciled with checker evidence"
+                                .into(),
+                        );
+                    }
+                    if check.adapter != FormalAdapter::Tlc && !check.bounds.is_empty() {
+                        return Err(
+                            "declared formal bounds cannot be reconciled with checker evidence"
+                                .into(),
+                        );
+                    }
+                    if check.adapter == FormalAdapter::Tlc {
+                        if check.scope != ClaimScope::Model {
+                            return Err("TLC adapter establishes model scope only".into());
+                        }
+                        let has_tla = check
+                            .targets
+                            .iter()
+                            .any(|p| p.trim_end_matches('/').ends_with(".tla"));
+                        let has_cfg = check
+                            .targets
+                            .iter()
+                            .any(|p| p.trim_end_matches('/').ends_with(".cfg"));
+                        if check.targets.len() != 2 || !has_tla || !has_cfg {
+                            return Err(
+                                "TLC requires exactly one .tla model and one .cfg configuration"
+                                    .into(),
+                            );
+                        }
+                    }
                     let mut paths = BTreeSet::new();
                     for artifact in &check.artifacts {
                         let norm = parse_rel(&artifact.path)?;
                         nonempty(&artifact.content, "artifact.content")?;
+                        if artifact.path.trim_end_matches('/').ends_with(".lean") {
+                            if !crate::hygiene::hygiene_lint_lean(&artifact.path, &artifact.content)
+                                .is_clean()
+                            {
+                                return Err(format!(
+                                    "Lean admission/axiom hygiene rejected {}",
+                                    artifact.path
+                                ));
+                            }
+                            crate::hygiene::validate_lean_elaboration_boundary(&artifact.content)
+                                .map_err(|reason| format!("{reason}: {}", artifact.path))?;
+                        }
                         if !paths.insert(norm) {
                             return Err("duplicate contract artifact".into());
                         }
@@ -403,6 +446,17 @@ pub struct CheckResult {
     pub bounds: Vec<String>,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum FailureKind {
+    UpstreamUnavailable,
+    WorkerError,
+    BudgetExceeded,
+    ControllerRejected,
+    CheckerFailed,
+    Timeout,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DelegationResult {
     pub schema_version: u32,
@@ -427,6 +481,8 @@ pub struct DelegationResult {
     pub claim_limits: Vec<String>,
     #[serde(default)]
     pub cleaned_up: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_kind: Option<FailureKind>,
 }
 
 impl DelegationResult {
@@ -604,5 +660,82 @@ mod tests {
         let formal_targets = &schema["properties"]["mode"]["oneOf"][2]["properties"]["contract"]
             ["properties"]["checks"]["items"]["properties"]["targets"];
         assert_eq!(formal_targets["uniqueItems"], serde_json::json!(true));
+    }
+
+    #[test]
+    fn formal_validation_rejects_assumptions_bounds_tlc_misconfig_and_lean_hygiene() {
+        let mut with_assumptions = formal_request(vec!["foo"], vec!["foo"]);
+        if let DelegationMode::Formal {
+            ref mut contract, ..
+        } = with_assumptions.mode
+        {
+            contract.checks[0].assumptions.push("trusted".into());
+        }
+        assert!(with_assumptions
+            .validate()
+            .unwrap_err()
+            .contains("assumptions"));
+
+        let mut with_bounds = formal_request(vec!["foo"], vec!["foo"]);
+        if let DelegationMode::Formal {
+            ref mut contract, ..
+        } = with_bounds.mode
+        {
+            contract.checks[0].bounds.push("unwind=4".into());
+        }
+        assert!(with_bounds.validate().unwrap_err().contains("bounds"));
+
+        for (scope, targets, expected) in [
+            (ClaimScope::Code, vec!["M.tla", "M.cfg"], "model scope only"),
+            (
+                ClaimScope::Model,
+                vec!["M.tla"],
+                "one .tla model and one .cfg",
+            ),
+            (
+                ClaimScope::Model,
+                vec!["M.tla", "M.txt"],
+                "one .tla model and one .cfg",
+            ),
+        ] {
+            let mut tlc = formal_request(targets.clone(), targets);
+            if let DelegationMode::Formal {
+                ref mut contract, ..
+            } = tlc.mode
+            {
+                contract.checks[0].adapter = FormalAdapter::Tlc;
+                contract.checks[0].scope = scope;
+            }
+            assert!(
+                tlc.validate().unwrap_err().contains(expected),
+                "expected {expected}"
+            );
+        }
+
+        for (content, expected) in [
+            (
+                "theorem t : True := by sorry
+",
+                "hygiene",
+            ),
+            (
+                "#print axioms Nat.add_comm
+",
+                "elaborator/syntax hooks",
+            ),
+        ] {
+            let mut lean = formal_request(vec!["Spec.lean"], vec!["Spec.lean"]);
+            if let DelegationMode::Formal {
+                ref mut contract, ..
+            } = lean.mode
+            {
+                contract.checks[0].adapter = FormalAdapter::Lean;
+                contract.checks[0].artifacts[0].content = content.into();
+            }
+            assert!(
+                lean.validate().unwrap_err().contains(expected),
+                "expected {expected} for {content}"
+            );
+        }
     }
 }

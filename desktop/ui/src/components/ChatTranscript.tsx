@@ -11,11 +11,10 @@ import { isAllowedRasterMime, tauriApi, type PiChatMessage, type PiToolCallState
 import { parseStructuredSegments, type VerityHandoffPayload } from "../lib/formatStructured";
 import {
   isAllowedExternalUrl,
-  parseInlineMarkdown,
-  parseMarkdownBlocks,
-  type HeadingLevel,
-  type ListBlock,
+  parseMarkdownSegments,
+  stripMarkdownToPlainText,
 } from "../lib/markdown";
+import { useVisibleElapsedSeconds } from "../hooks/useVisibleTimer";
 import { tokenizeCode } from "../lib/syntaxHighlight";
 import { isThinkingExpanded, type RetryBannerState } from "../state/piStore";
 import { formatDurationSecs, type SubagentStatus, type SubagentTaskItem } from "../types/verity";
@@ -109,66 +108,10 @@ export async function handleExternalLinkClick(
 }
 
 // ============================================================
-// Markdown React Renderer (Zero innerHTML)
+// GFM Markdown Renderer (micromark + 1,000-char highlight guard)
 // ============================================================
 
-function renderInlineMarkdown(text: string, onExternalLinkError: ExternalLinkError): ReactNode[] {
-  return parseInlineMarkdown(text).map((node) => {
-    switch (node.kind) {
-      case "text":
-        return node.text;
-      case "code":
-        return <code key={`md-${node.offset}`}>{node.text}</code>;
-      case "link":
-        return (
-          <a
-            key={`md-${node.offset}`}
-            href={node.url}
-            target="_blank"
-            rel="noopener noreferrer"
-            onClick={(event) => void handleExternalLinkClick(event, node.url, onExternalLinkError)}
-          >
-            {node.label}
-          </a>
-        );
-      case "bold":
-        return <strong key={`md-${node.offset}`}>{node.text}</strong>;
-      case "strike":
-        return <del key={`md-${node.offset}`}>{node.text}</del>;
-      case "italic":
-        return <em key={`md-${node.offset}`}>{node.text}</em>;
-      default: {
-        const _exhaustive: never = node;
-        return _exhaustive;
-      }
-    }
-  });
-}
-
-function renderListNode(block: ListBlock, keyPrefix: string, onExternalLinkError: ExternalLinkError): ReactNode {
-  const listItems = block.items.map((item, idx) => (
-    <li key={`${keyPrefix}-${idx}`}>
-      {renderInlineMarkdown(item.text, onExternalLinkError)}
-      {item.children.map((child, childIdx) =>
-        renderListNode(child, `${keyPrefix}-${idx}-c${childIdx}`, onExternalLinkError)
-      )}
-    </li>
-  ));
-
-  if (block.ordered) {
-    return (
-      <ol key={keyPrefix} start={block.start}>
-        {listItems}
-      </ol>
-    );
-  }
-  return <ul key={keyPrefix}>{listItems}</ul>;
-}
-
-function renderHeadingNode(level: HeadingLevel, children: ReactNode[], key: string): ReactNode {
-  const Tag = `h${level}` as const;
-  return <Tag key={key}>{children}</Tag>;
-}
+const HIGHLIGHT_CHAR_LIMIT = 1000;
 
 type CopyState = "idle" | "copied" | "failed";
 
@@ -213,7 +156,10 @@ const CodeBlock = memo(function CodeBlock({
     }
   }
 
-  const tokens = useMemo(() => tokenizeCode(code, lang), [code, lang]);
+  const tokens = useMemo(
+    () => (code.length > HIGHLIGHT_CHAR_LIMIT ? null : tokenizeCode(code, lang)),
+    [code, lang]
+  );
 
   return (
     <div className="pi-code-wrap">
@@ -251,15 +197,17 @@ const CodeBlock = memo(function CodeBlock({
       </div>
       <pre className="pi-code-block">
         <code>
-          {tokens.map((tok, idx) =>
-            tok.kind === "plain" ? (
-              tok.text
-            ) : (
-              <span key={idx} className={`pi-tok-${tok.kind}`}>
-                {tok.text}
-              </span>
-            )
-          )}
+          {tokens === null
+            ? code
+            : tokens.map((tok, idx) =>
+                tok.kind === "plain" ? (
+                  tok.text
+                ) : (
+                  <span key={idx} className={`pi-tok-${tok.kind}`}>
+                    {tok.text}
+                  </span>
+                )
+              )}
         </code>
       </pre>
     </div>
@@ -269,75 +217,45 @@ const CodeBlock = memo(function CodeBlock({
 const MarkdownView = memo(function MarkdownView({
   content,
   streaming,
+  variant = "default",
   onExternalLinkError,
 }: {
   readonly content: string;
   readonly streaming?: boolean;
+  readonly variant?: "default" | "compact";
   readonly onExternalLinkError: ExternalLinkError;
 }) {
-  const blocks = useMemo(() => parseMarkdownBlocks(content), [content]);
+  const segments = useMemo(() => parseMarkdownSegments(content), [content]);
+
+  function handleContainerClick(event: MouseEvent<HTMLDivElement>): void {
+    const target = event.target as HTMLElement | null;
+    const anchor = target?.closest?.("a[href]") as HTMLAnchorElement | null;
+    if (!anchor) return;
+    const href = anchor.getAttribute("href");
+    if (!href) return;
+    void handleExternalLinkClick(
+      event as unknown as MouseEvent<HTMLAnchorElement>,
+      href,
+      onExternalLinkError
+    );
+  }
+
   return (
-    <div className="pi-md">
-      {blocks.map((block, index) => {
-        const key = `${block.kind}-${index}`;
-        switch (block.kind) {
-          case "code":
-            return <CodeBlock key={key} lang={block.lang} code={block.code} />;
-          case "heading":
-            return renderHeadingNode(block.level, renderInlineMarkdown(block.text, onExternalLinkError), key);
-          case "hr":
-            return <hr key={key} className="pi-md-hr" />;
-          case "table":
-            return (
-              <div key={key} className="pi-md-table-wrap">
-                <table className="pi-md-table">
-                  <thead>
-                    <tr>
-                      {block.headers.map((header, colIdx) => (
-                        <th
-                          key={colIdx}
-                          style={{ textAlign: block.alignments[colIdx] ?? "left" }}
-                        >
-                          {renderInlineMarkdown(header, onExternalLinkError)}
-                        </th>
-                      ))}
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {block.rows.map((row, rowIdx) => (
-                      <tr key={rowIdx}>
-                        {block.headers.map((_, colIdx) => (
-                          <td
-                            key={colIdx}
-                            style={{ textAlign: block.alignments[colIdx] ?? "left" }}
-                          >
-                            {renderInlineMarkdown(row[colIdx] ?? "", onExternalLinkError)}
-                          </td>
-                        ))}
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            );
-          case "blockquote":
-            return (
-              <blockquote key={key}>
-                {block.lines.map((line, lineIdx) => (
-                  <p key={lineIdx}>{renderInlineMarkdown(line, onExternalLinkError)}</p>
-                ))}
-              </blockquote>
-            );
-          case "list":
-            return renderListNode(block, key, onExternalLinkError);
-          case "paragraph":
-            return <p key={key}>{renderInlineMarkdown(block.text, onExternalLinkError)}</p>;
-          default: {
-            const _exhaustive: never = block;
-            return _exhaustive;
-          }
-        }
-      })}
+    <div
+      className={variant === "compact" ? "pi-md pi-md--compact" : "pi-md"}
+      onClick={handleContainerClick}
+    >
+      {segments.map((seg, index) =>
+        seg.kind === "code" ? (
+          <CodeBlock key={`code-${index}`} lang={seg.lang} code={seg.code} />
+        ) : (
+          <div
+            key={`html-${index}`}
+            className="pi-md-html"
+            dangerouslySetInnerHTML={{ __html: seg.html }}
+          />
+        )
+      )}
       {streaming && <span className="pi-streaming-caret" aria-label="Streaming" />}
     </div>
   );
@@ -512,14 +430,110 @@ export const StructuredContent = memo(function StructuredContent({
 });
 
 // ============================================================
-// Clean Single-Line Tool-Call Hairline Row (Deep-Code style)
+// TerminalBlock Tool-Call Row (dsh pattern)
 // ============================================================
 
-function formatToolRowSummary(tool: PiToolCallState): string {
-  const raw = (tool.detail?.trim() || tool.partialOutput?.trim() || "").replace(/\s+/g, " ").trim();
+const ANSI_ESC_RE = /(?:\u001b\[[0-9;?]*[ -/]*[@-~]|\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\))/g;
+const TERMINAL_FOLD_THRESHOLD = 16;
+const TERMINAL_HEAD_LINES = 8;
+const TERMINAL_TAIL_LINES = 8;
+
+export function sanitizeTerminalOutput(raw: string): string {
+  const stripped = raw.replace(ANSI_ESC_RE, "");
+  return stripped
+    .replace(/\r\n/g, "\n")
+    .split("\n")
+    .map((line) => {
+      if (!line.includes("\r")) return line;
+      const parts = line.split("\r");
+      for (let i = parts.length - 1; i >= 0; i -= 1) {
+        if (parts[i].length > 0) return parts[i];
+      }
+      return "";
+    })
+    .join("\n");
+}
+
+function formatToolRowHeader(tool: PiToolCallState): {
+  readonly prompt: string;
+  readonly label: string;
+} {
+  const cmd = tool.command?.replace(/\s+/g, " ").trim();
+  if (cmd) {
+    return { prompt: "$", label: cmd };
+  }
+  const argSummary = tool.argsSummary?.replace(/\s+/g, " ").trim();
+  if (argSummary) {
+    return { prompt: ">_", label: `${tool.name}  ${argSummary}` };
+  }
+  const fallback = tool.detail?.replace(/\s+/g, " ").trim();
   const isShell = tool.name === "bash" || tool.name === "shell" || tool.name === "run_command";
-  if (isShell && raw) return raw;
-  return raw ? `${tool.name}  ${raw}` : tool.name;
+  if (isShell && fallback) {
+    return { prompt: "$", label: fallback };
+  }
+  return { prompt: ">_", label: fallback ? `${tool.name}  ${fallback}` : tool.name };
+}
+
+function FoldedTerminalOutput({
+  text,
+  streaming = false,
+  onExternalLinkError,
+}: {
+  readonly text: string;
+  readonly streaming?: boolean;
+  readonly onExternalLinkError: ExternalLinkError;
+}) {
+  const [showAll, setShowAll] = useState(false);
+  const cleaned = useMemo(() => sanitizeTerminalOutput(text), [text]);
+  const lines = useMemo(() => cleaned.split("\n"), [cleaned]);
+  const isFoldable = lines.length > TERMINAL_FOLD_THRESHOLD;
+
+  if (!isFoldable || showAll) {
+    return (
+      <div className="pi-terminal-output-wrap">
+        {streaming ? (
+          <pre className="pi-tool-output-pre pi-tool-output-pre--streaming">{cleaned}</pre>
+        ) : (
+          <StructuredContent
+            content={cleaned}
+            mode="plain"
+            onExternalLinkError={onExternalLinkError}
+          />
+        )}
+        {isFoldable && (
+          <button
+            type="button"
+            className="pi-terminal-fold-btn"
+            onClick={() => setShowAll(false)}
+          >
+            Collapse output ({lines.length} lines)
+          </button>
+        )}
+      </div>
+    );
+  }
+
+  const head = lines.slice(0, TERMINAL_HEAD_LINES).join("\n");
+  const tail = lines.slice(-TERMINAL_TAIL_LINES).join("\n");
+  const omitted = lines.length - TERMINAL_HEAD_LINES - TERMINAL_TAIL_LINES;
+
+  return (
+    <div className="pi-terminal-output-wrap">
+      <pre className={streaming ? "pi-tool-output-pre pi-tool-output-pre--streaming" : "pi-tool-output-pre"}>
+        {head}
+      </pre>
+      <button
+        type="button"
+        className="pi-terminal-fold-btn"
+        onClick={() => setShowAll(true)}
+      >
+        Show {omitted} hidden {omitted === 1 ? "line" : "lines"} ({lines.length} total)
+      </button>
+      <pre className={streaming ? "pi-tool-output-pre pi-tool-output-pre--streaming" : "pi-tool-output-pre"}>
+        {tail}
+      </pre>
+    </div>
+  );
 }
 
 export function ToolCallRow({
@@ -533,11 +547,16 @@ export function ToolCallRow({
   const outputText =
     tool.partialOutput && tool.partialOutput.trim().length > 0
       ? tool.partialOutput
-      : tool.detail && tool.detail.trim().length > 0
+      : !tool.command && !tool.argsSummary && tool.detail && tool.detail.trim().length > 0
         ? tool.detail
         : undefined;
-  const summary = formatToolRowSummary(tool);
+  const header = formatToolRowHeader(tool);
   const showDot = tool.status === "running" || tool.status === "error";
+  const showExitCodePill =
+    tool.status === "error" &&
+    typeof tool.exitCode === "number" &&
+    Number.isFinite(tool.exitCode) &&
+    tool.exitCode !== 0;
   const showLivePartial =
     !expanded &&
     tool.status === "running" &&
@@ -552,7 +571,7 @@ export function ToolCallRow({
         onClick={() => setExpanded((prev) => !prev)}
       >
         <span className="pi-tool-prompt" aria-hidden="true">
-          &gt;_
+          {header.prompt}
         </span>
         {showDot && (
           <span
@@ -560,9 +579,14 @@ export function ToolCallRow({
             aria-label={tool.status === "running" ? "Running" : "Failed"}
           />
         )}
-        <span className="pi-tool-summary" title={summary}>
-          {summary}
+        <span className="pi-tool-summary" title={header.label}>
+          {header.label}
         </span>
+        {showExitCodePill && (
+          <span className="pi-tool-exit-pill" title={`Exited with code ${tool.exitCode}`}>
+            exit {tool.exitCode}
+          </span>
+        )}
         <span className={`pi-row-chevron${expanded ? " expanded" : ""}`}>
           <ChevronRightIcon size={13} />
         </span>
@@ -570,18 +594,19 @@ export function ToolCallRow({
 
       {showLivePartial && tool.partialOutput && (
         <div className="pi-tool-row-live">
-          <pre className="pi-tool-output-pre pi-tool-output-pre--streaming">
-            {tool.partialOutput}
-          </pre>
+          <FoldedTerminalOutput
+            text={tool.partialOutput}
+            streaming
+            onExternalLinkError={onExternalLinkError}
+          />
         </div>
       )}
 
       {expanded && (
         <div className="pi-tool-row-body">
           {outputText ? (
-            <StructuredContent
-              content={outputText}
-              mode="plain"
+            <FoldedTerminalOutput
+              text={outputText}
               onExternalLinkError={onExternalLinkError}
             />
           ) : (
@@ -601,10 +626,12 @@ export function ThinkingRow({
   thinking,
   streaming = false,
   defaultExpanded = false,
+  onExternalLinkError = NOOP_LINK_ERROR,
 }: {
   readonly thinking: string;
   readonly streaming?: boolean;
   readonly defaultExpanded?: boolean;
+  readonly onExternalLinkError?: ExternalLinkError;
 }) {
   const [expanded, setExpanded] = useState(defaultExpanded);
   const proseRef = useRef<HTMLDivElement | null>(null);
@@ -619,7 +646,7 @@ export function ThinkingRow({
     }
   }, [streaming, expanded, thinking]);
 
-  const preview = thinking.replace(/\s+/g, " ").trim();
+  const preview = useMemo(() => stripMarkdownToPlainText(thinking), [thinking]);
 
   return (
     <div className={`pi-thinking-row${streaming ? " pi-thinking-row--streaming" : ""}`}>
@@ -642,8 +669,12 @@ export function ThinkingRow({
 
       {expanded && (
         <div ref={proseRef} className="pi-thinking-row-prose">
-          {thinking}
-          {streaming && <span className="pi-streaming-caret" aria-hidden="true" />}
+          <MarkdownView
+            content={thinking}
+            variant="compact"
+            streaming={streaming}
+            onExternalLinkError={onExternalLinkError}
+          />
         </div>
       )}
     </div>
@@ -871,11 +902,17 @@ function InlineSubagentCard({
     task.handoff?.verdict.reason?.trim() ||
     task.result?.reason?.trim() ||
     "Delegated task recorded.";
-  const snippet = fullSummary.replace(/\s+/g, " ").trim();
+  const snippet = useMemo(() => stripMarkdownToPlainText(fullSummary), [fullSummary]);
+  const liveSecs = useVisibleElapsedSeconds(
+    task.status === "running",
+    task.budget?.wallClockSecsUsed ?? 0
+  );
   const durationLabel =
-    task.budget && task.budget.wallClockSecsUsed > 0
-      ? formatDurationSecs(task.budget.wallClockSecsUsed)
-      : task.mode;
+    task.status === "running"
+      ? formatDurationSecs(liveSecs)
+      : task.budget && task.budget.wallClockSecsUsed > 0
+        ? formatDurationSecs(task.budget.wallClockSecsUsed)
+        : task.mode;
 
   return (
     <div className={`pi-subagent-card pi-subagent-card--${statusInfo.tone}`}>
@@ -957,6 +994,7 @@ function InlineSubagentCard({
 type TranscriptBlock =
   | { readonly kind: "user"; readonly message: PiChatMessage; readonly userTurnIndex: number }
   | { readonly kind: "system"; readonly message: PiChatMessage }
+  | { readonly kind: "notice"; readonly message: PiChatMessage }
   | { readonly kind: "assistant_turn"; readonly id: string; readonly messages: readonly PiChatMessage[] };
 
 function groupTranscriptBlocks(messages: readonly PiChatMessage[]): readonly TranscriptBlock[] {
@@ -981,6 +1019,11 @@ function groupTranscriptBlocks(messages: readonly PiChatMessage[]): readonly Tra
       flushAssistant();
       blocks.push({ kind: "user", message: msg, userTurnIndex });
       userTurnIndex += 1;
+    } else if (msg.role === "notice") {
+      if (msg.content.trim().length > 0) {
+        flushAssistant();
+        blocks.push({ kind: "notice", message: msg });
+      }
     } else {
       const hasContent = msg.content.trim().length > 0;
       const hasAttachments = Boolean(msg.attachments && msg.attachments.length > 0);
@@ -1247,18 +1290,8 @@ export function ChatTranscript({
     (m) => m.role === "assistant" && Boolean(m.streaming)
   );
 
-  const visibleLiveTools = useMemo(() => {
-    if (liveTools.length === 0) return liveTools;
-    const renderedToolIds = new Set<string>();
-    for (const msg of messages) {
-      if (msg.toolCalls) {
-        for (const tool of msg.toolCalls) {
-          renderedToolIds.add(tool.id);
-        }
-      }
-    }
-    return liveTools.filter((tool) => !renderedToolIds.has(tool.id));
-  }, [messages, liveTools]);
+  // message.steps is the single source of truth for tool calls; keep liveTools prop accepted for API compatibility.
+  void liveTools;
 
   const blocks = useMemo(() => groupTranscriptBlocks(messages), [messages]);
   const { byTurnId: anchoredSubagentsByTurn, orphans: orphanSubagents } = useMemo(
@@ -1300,12 +1333,9 @@ export function ChatTranscript({
   }, [
     messages.length,
     isStreaming,
-    visibleLiveTools.length,
     lastContentLength,
     lastThinkingLength,
   ]);
-
-  const liveToolsAttachedToTurn = lastAssistantBlockIdx === blocks.length - 1 && lastAssistantBlockIdx >= 0;
 
   return (
     <div className="pi-transcript-shell">
@@ -1323,6 +1353,36 @@ export function ChatTranscript({
           ) : (
             <>
               {blocks.map((block, blockIdx) => {
+                if (block.kind === "notice") {
+                  const notice = block.message;
+                  const isSubagentNotice = notice.customType === "verity-subagent-complete";
+                  const noticeTitle = isSubagentNotice ? "Subagent completed" : "Status notice";
+                  return (
+                    <aside
+                      key={notice.id}
+                      className={`pi-notice-card${isSubagentNotice ? " pi-notice-card--subagent" : ""}`}
+                      role="status"
+                    >
+                      <div className="pi-notice-header">
+                        <span className="pi-notice-icon" aria-hidden="true">
+                          {isSubagentNotice ? <CpuIcon size={13} /> : <InfoIcon size={13} />}
+                        </span>
+                        <span className="pi-notice-title">{noticeTitle}</span>
+                        {notice.timestamp && (
+                          <span className="pi-notice-time">{notice.timestamp}</span>
+                        )}
+                      </div>
+                      <div className="pi-notice-body">
+                        <MarkdownView
+                          content={notice.content}
+                          variant="compact"
+                          onExternalLinkError={onExternalLinkError}
+                        />
+                      </div>
+                    </aside>
+                  );
+                }
+
                 if (block.kind === "user" || block.kind === "system") {
                   const message = block.message;
                   const hasContent = message.content.trim().length > 0;
@@ -1489,12 +1549,9 @@ export function ChatTranscript({
                 const isLastAssistantTurn = blockIdx === lastAssistantBlockIdx;
                 const isTurnStreaming =
                   turnMsgs.some((m) => Boolean(m.streaming)) ||
-                  (isLastAssistantTurn && liveToolsAttachedToTurn && isStreaming);
+                  (isLastAssistantTurn && isStreaming);
 
-                const allSteps = collectTurnSteps(
-                  turnMsgs,
-                  isLastAssistantTurn && liveToolsAttachedToTurn ? visibleLiveTools : []
-                );
+                const allSteps = collectTurnSteps(turnMsgs, []);
 
                 const lastStep = allSteps.length > 0 ? allSteps[allSteps.length - 1] : null;
                 const trailingFinalTextStep =
@@ -1537,6 +1594,7 @@ export function ChatTranscript({
                             thinking={step.text}
                             streaming={activeThinking}
                             defaultExpanded={thinkingDisplayMode === "verbose" || activeThinking}
+                            onExternalLinkError={onExternalLinkError}
                           />
                         );
                       }
@@ -1659,7 +1717,7 @@ export function ChatTranscript({
                 );
               })}
 
-              {isStreaming && !hasStreamingAssistantMessage && !liveToolsAttachedToTurn && (
+              {isStreaming && !hasStreamingAssistantMessage && (
                 <article
                   className="pi-message-row assistant pi-message-row--pending"
                   aria-busy="true"
@@ -1670,20 +1728,6 @@ export function ChatTranscript({
                 </article>
               )}
             </>
-          )}
-
-          {visibleLiveTools.length > 0 && !liveToolsAttachedToTurn && (
-            <div className="pi-message-row assistant">
-              <div className="pi-work-items">
-                {visibleLiveTools.map((tool) => (
-                  <ToolCallRow
-                    key={tool.id}
-                    tool={tool}
-                    onExternalLinkError={onExternalLinkError}
-                  />
-                ))}
-              </div>
-            </div>
           )}
 
           {orphanSubagents.length > 0 && (

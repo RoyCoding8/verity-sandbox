@@ -472,6 +472,9 @@ fn clean_environment_from(
         "LOCALAPPDATA",
         "CARGO_HOME",
         "RUSTUP_HOME",
+        "ELAN_HOME",
+        "LAKE_HOME",
+        "LEAN_PATH",
         #[cfg(windows)]
         "ProgramFiles",
         #[cfg(windows)]
@@ -500,19 +503,99 @@ pub struct Capture {
     pub stderr: String,
 }
 
+fn phase_log_path(evidence: &Path) -> std::path::PathBuf {
+    let mut os = evidence.as_os_str().to_os_string();
+    os.push(".phase.jsonl");
+    std::path::PathBuf::from(os)
+}
+
+fn append_phase_event(path: &Path, event: &serde_json::Value) {
+    if let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(file, "{event}");
+    }
+}
+
 pub fn capture(
     command: &mut Command,
     evidence: &Path,
     timeout: Duration,
     cancelled: &AtomicBool,
 ) -> Result<Capture, String> {
-    let deadline = Deadline::new(Instant::now(), timeout);
+    let started = Instant::now();
+    let deadline = Deadline::new(started, timeout);
     deadline.remaining(cancelled)?;
+    let stem = evidence
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("check");
+    let phase_path = phase_log_path(evidence);
+    let program = command.get_program().to_string_lossy().into_owned();
+    let args: Vec<String> = command
+        .get_args()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    let cwd = command
+        .get_current_dir()
+        .map(|dir| dir.to_string_lossy().into_owned());
+    append_phase_event(
+        &phase_path,
+        &serde_json::json!({
+            "event": "phase_start",
+            "stem": stem,
+            "program": program,
+            "args": args,
+            "cwd": cwd,
+        }),
+    );
     let stdout_path = evidence.with_extension("stdout");
     let stderr_path = evidence.with_extension("stderr");
     let stdout = File::create(&stdout_path).map_err(|e| e.to_string())?;
     let stderr = File::create(&stderr_path).map_err(|e| e.to_string())?;
-    let (status, _, _) = run(command, &deadline, cancelled, stdout, stderr)?;
+    let outcome = run(command, &deadline, cancelled, stdout, stderr);
+    let elapsed_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+    let (status, _, _) = match outcome {
+        Ok(res) => {
+            append_phase_event(
+                &phase_path,
+                &serde_json::json!({
+                    "event": "phase_end",
+                    "stem": stem,
+                    "program": program,
+                    "args": args,
+                    "cwd": cwd,
+                    "elapsed_ms": elapsed_ms,
+                    "exit_code": res.0.code(),
+                    "status": res.0.to_string(),
+                    "timeout_stem": serde_json::Value::Null,
+                }),
+            );
+            res
+        }
+        Err(err) => {
+            let timed_out = err.contains("wall-clock timeout");
+            let formatted = if timed_out {
+                format!("{err} (phase: {stem})")
+            } else {
+                err
+            };
+            append_phase_event(
+                &phase_path,
+                &serde_json::json!({
+                    "event": "phase_end",
+                    "stem": stem,
+                    "program": program,
+                    "args": args,
+                    "cwd": cwd,
+                    "elapsed_ms": elapsed_ms,
+                    "exit_code": serde_json::Value::Null,
+                    "status": serde_json::Value::Null,
+                    "error": formatted,
+                    "timeout_stem": timed_out.then_some(stem),
+                }),
+            );
+            return Err(formatted);
+        }
+    };
     for path in [&stdout_path, &stderr_path] {
         if fs::metadata(path).map_err(|e| e.to_string())?.len() > MAX_CAPTURE_BYTES {
             return Err(CAPTURE_LIMIT_ERROR.into());
@@ -671,6 +754,9 @@ mod tests {
             ("TEMP", "host-temp"),
             ("CARGO_HOME", "host-cargo"),
             ("RUSTUP_HOME", "host-rustup"),
+            ("ELAN_HOME", "host-elan"),
+            ("LAKE_HOME", "host-lake"),
+            ("LEAN_PATH", "host-lean-path"),
             ("ProgramFiles", "host-programs"),
             ("ProgramFiles(x86)", "host-programs-x86"),
             ("ProgramData", "host-program-data"),
@@ -702,6 +788,9 @@ mod tests {
             ("TEMP", "host-temp"),
             ("CARGO_HOME", "host-cargo"),
             ("RUSTUP_HOME", "host-rustup"),
+            ("ELAN_HOME", "host-elan"),
+            ("LAKE_HOME", "host-lake"),
+            ("LEAN_PATH", "host-lean-path"),
             ("CI", "1"),
             ("NO_COLOR", "1"),
             ("TERM", "dumb"),

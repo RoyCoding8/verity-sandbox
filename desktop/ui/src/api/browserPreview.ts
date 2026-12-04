@@ -68,7 +68,54 @@ export class BrowserPreviewRuntime {
   private messagesBySession = new Map<string, PiChatMessage[]>([
     ["sess-1", [
       { id: "msg-1", role: "user", content: "Verify that `check_scope` rejects path traversal outside the write scope.", timestamp: "10:12 AM" },
-      { id: "msg-2", role: "assistant", content: "Checked `crates/verity-core/src/scope.rs` and ran the Kani harness with 0 hygiene violations.", timestamp: "10:12 AM", toolCalls: [{ id: "tc-init-1", name: "read", status: "done", detail: "scope.rs" }] },
+      {
+        id: "msg-2",
+        role: "assistant",
+        content: "Checked **write-scope invariants** in `crates/verity-core/src/scope.rs` and ran the Kani harness with 0 hygiene violations.",
+        thinking: "Inspecting **`check_scope`** bounds and running `cargo test -p verity-core` to confirm traversal rejection.",
+        timestamp: "10:12 AM",
+        toolCalls: [
+          {
+            id: "tc-init-1",
+            name: "bash",
+            status: "done",
+            command: "cargo test -p verity-core --lib scope",
+            partialOutput: "running 2 tests\ntest scope::rejects_parent_traversal ... ok\ntest scope::accepts_in_scope_path ... ok",
+          },
+        ],
+        steps: [
+          {
+            kind: "thinking",
+            id: "step-init-think",
+            text: "Inspecting **`check_scope`** bounds and running `cargo test -p verity-core` to confirm traversal rejection.",
+            streaming: false,
+            durationMs: 1400,
+          },
+          {
+            kind: "tool_call",
+            tool: {
+              id: "tc-init-1",
+              name: "bash",
+              status: "done",
+              command: "cargo test -p verity-core --lib scope",
+              partialOutput: "running 2 tests\ntest scope::rejects_parent_traversal ... ok\ntest scope::accepts_in_scope_path ... ok",
+            },
+          },
+          {
+            kind: "text",
+            id: "step-init-text",
+            text: "Checked **write-scope invariants** in `crates/verity-core/src/scope.rs` and ran the Kani harness with 0 hygiene violations.",
+            streaming: false,
+          },
+        ],
+      },
+      {
+        id: "msg-notice-1",
+        role: "notice",
+        customType: "verity-subagent-complete",
+        content: "Subagent **scope-audit** finished with `0` hygiene violations.",
+        timestamp: "10:13 AM",
+      },
     ]],
     ["sess-2", [{ id: "msg-20", role: "user", content: "Wire up dynamic Material Design 3 tokens from `#1A5FB4`.", timestamp: "9:55 AM" }]],
     ["sess-3", [{ id: "msg-30", role: "assistant", content: "Ready to test FIFO extension dialogs.", timestamp: "9:10 AM" }]],

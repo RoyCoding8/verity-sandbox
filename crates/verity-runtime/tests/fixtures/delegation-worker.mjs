@@ -23,6 +23,28 @@ for await (const line of createInterface({ input: process.stdin })) {
       if (scenario === 'timeout') { await new Promise(() => {}); }
       if (scenario === 'budget') await new Promise(resolve => setTimeout(resolve, 4500));
       if (scenario === 'crash') process.exit(73);
+      if (scenario === 'tool-budget') {
+        for (let i = 1; i <= 5; i++) {
+          emit({ type: 'tool_call', toolCallId: `tc-${i}`, name: 'read' });
+        }
+        continue;
+      }
+      if (scenario === 'upstream-503') {
+        emit({ type: 'error', error: 'HTTP 503 Service Unavailable (auth_unavailable)' });
+        continue;
+      }
+      if (scenario === 'root-value-pass' || scenario === 'root-value-tamper-checks') {
+        writeFileSync('value.mjs', 'export const value = 2;\n');
+        if (scenario === 'root-value-tamper-checks') {
+          writeFileSync('checks/value.test.mjs', 'import {test} from "node:test"; test("weakened",()=>{});\n');
+        }
+        git(['add', '--all']);
+        git(['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-m', scenario]);
+        const candidate = git(['rev-parse', 'HEAD']);
+        emit({ type: 'message_update', delta: JSON.stringify({ candidate_commit: candidate, summary: scenario }) });
+        emit({ type: 'agent_settled' });
+        continue;
+      }
       mkdirSync('src', { recursive: true });
       writeFileSync('src/value.mjs', 'export const value = 2;\n');
       if (scenario === 'weaken') writeFileSync('tests/value.test.mjs', 'import {test} from "node:test"; test("weakened",()=>{});\n');

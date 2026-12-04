@@ -87,6 +87,7 @@ pub fn delegate_with_options(
         worktree_path: None, base_commit: None, candidate_commit: None, checked_commit: None, request_digest: request.digest(),
         checks: vec![], evidence: vec![directory.join("request.json").to_string_lossy().into_owned()], summary: String::new(), elapsed_ms: 0, tool_calls: 0, cleaned_up: false,
         claim_limits: vec!["Native shell commands are cooperative. Dedicated edit/write guards are not OS filesystem isolation.".into(), "Passing tests establish the observed cases, not complete capture of the requested goal.".into(), "Formal scope, assumptions and bounds belong to each required check. A model check does not prove production code.".into(), "No candidate is automatically accepted or merged. Later edits require checking again.".into()],
+        failure_kind: None,
     };
     let mut worker_timed_out = false;
     let outcome = git::with_deadline(started, timeout, &options.cancelled, || {
@@ -150,16 +151,34 @@ pub fn delegate_with_options(
     result.lifecycle = lifecycle;
     result.checking = checking;
     match abort {
-        AbortSignal::Cancelled => result.reason = "cancelled".into(),
+        AbortSignal::Cancelled => {
+            result.reason = "cancelled".into();
+            result.failure_kind = None;
+        }
         AbortSignal::TimedOut => {
             result.reason = match outcome {
                 Err(reason) if worker_timed_out => reason,
+                Err(reason) if reason.contains("wall-clock timeout") => reason,
                 _ => "delegation wall-clock timeout".into(),
             };
+            result.failure_kind = Some(FailureKind::Timeout);
         }
         AbortSignal::None => {
             if let Err(reason) = outcome {
+                if result.failure_kind.is_none() {
+                    result.failure_kind = if !result.checks.is_empty() {
+                        Some(FailureKind::CheckerFailed)
+                    } else if verity_core::pi_wire::is_upstream_unavailable_error(&reason) {
+                        Some(FailureKind::UpstreamUnavailable)
+                    } else {
+                        Some(FailureKind::ControllerRejected)
+                    };
+                }
                 result.reason = reason;
+            } else if lifecycle == Lifecycle::Failed && result.failure_kind.is_none() {
+                result.failure_kind = Some(FailureKind::CheckerFailed);
+            } else if lifecycle == Lifecycle::Completed {
+                result.failure_kind = None;
             }
         }
     }
@@ -321,9 +340,20 @@ fn execute(
         let base = git::read_ref(repo, &format!("{base_ref}^{{commit}}"))
             .map_err(ge)?
             .ok_or("base_ref does not identify a commit")?;
-        if let DelegationMode::Tested { checks, .. } = &request.mode {
-            frozen = checks::freeze_baseline(repo, &base, checks)?;
-        } else if !formal_projects.is_empty() {
+        if let DelegationMode::Tested {
+            checks,
+            write_scope,
+            ..
+        } = &request.mode
+        {
+            frozen = checks::freeze_baseline(repo, &base, checks, write_scope)?;
+        } else if let DelegationMode::Formal {
+            contract,
+            write_scope,
+            ..
+        } = &request.mode
+        {
+            checks::validate_base_formal_artifacts(repo, &base, &contract.checks, write_scope)?;
             frozen = checks::freeze_runner_configs(repo, &base, &formal_projects)?;
             frozen.retain(|path, _| !authoritative.contains(path));
         }
@@ -340,7 +370,9 @@ fn execute(
         repo.to_path_buf()
     };
     if let DelegationMode::Tested {
-        checks: required, ..
+        checks: required,
+        write_scope,
+        ..
     } = &request.mode
     {
         let base = CommitOid::parse(
@@ -373,7 +405,7 @@ fn execute(
                     &options.cancelled,
                 )?;
                 let paths = checks::baseline_cargo_targets(&context, check)?;
-                checks::freeze_cargo_targets(repo, &base, check, &paths, &mut frozen)?;
+                checks::freeze_cargo_targets(repo, &base, check, &paths, write_scope, &mut frozen)?;
                 paths
             } else {
                 vec![]
@@ -490,16 +522,34 @@ fn execute(
     let transcript_json =
         build_worker_transcript(task.as_str(), &prompt, &raw_jsonl, worked_duration_secs);
     let _ = atomic_write(&directory.join("transcript.json"), &transcript_json);
-    let worker = worker_outcome.map_err(|error| match error {
-        PiRpcError::Timeout => {
-            *worker_timed_out = true;
-            "worker timed out".to_string()
+    let worker = worker_outcome.map_err(|error| {
+        result.tool_calls = error.tool_calls();
+        match error {
+            PiRpcError::Timeout { .. } => {
+                *worker_timed_out = true;
+                result.failure_kind = Some(FailureKind::Timeout);
+                "worker timed out".to_string()
+            }
+            PiRpcError::InactivityTimeout { .. } => {
+                *worker_timed_out = true;
+                result.failure_kind = Some(FailureKind::Timeout);
+                "worker timed out due to inactivity".to_string()
+            }
+            PiRpcError::ToolCallBudgetExceeded { .. } => {
+                result.failure_kind = Some(FailureKind::BudgetExceeded);
+                error.to_string()
+            }
+            PiRpcError::Protocol { ref message, .. }
+                if verity_core::pi_wire::is_upstream_unavailable_error(message) =>
+            {
+                result.failure_kind = Some(FailureKind::UpstreamUnavailable);
+                error.to_string()
+            }
+            other => {
+                result.failure_kind = Some(FailureKind::WorkerError);
+                other.to_string()
+            }
         }
-        PiRpcError::InactivityTimeout => {
-            *worker_timed_out = true;
-            "worker timed out due to inactivity".to_string()
-        }
-        other => other.to_string(),
     })?;
     result.tool_calls = worker.tool_calls;
     result.summary = worker.final_text.clone();
@@ -578,14 +628,22 @@ fn execute(
         checks::validate_formal_artifacts(&checker.path, &contract.checks)?;
     }
     let mut record = |mut checked: CheckResult| -> Result<(), String> {
-        let verified = verify_checker_checkout(&checker.path, &head);
+        let verified = with_cleanup_git(|| verify_checker_checkout(&checker.path, &head));
         if let Err(reason) = &verified {
             checked.outcome = CheckingOutcome::Failed;
             checked.reason.clone_from(reason);
         }
+        let check_reason = checked.reason.clone();
         result.checks.push(checked);
         verified?;
-        deadline.remaining(&options.cancelled).map(|_| ())
+        if let Err(err) = deadline.remaining(&options.cancelled) {
+            result.checked_commit = Some(head.as_str().into());
+            if err.contains("wall-clock timeout") && check_reason.contains("wall-clock timeout") {
+                return Err(check_reason);
+            }
+            return Err(err);
+        }
+        Ok(())
     };
     match &request.mode {
         DelegationMode::Tested { checks, .. } => {

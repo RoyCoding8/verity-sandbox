@@ -247,6 +247,7 @@ async function main() {
     const storeMod = await server.ssrLoadModule("/src/state/piStore.ts");
     const slashMod = await server.ssrLoadModule("/src/lib/slashCommands.ts");
     const structuredMod = await server.ssrLoadModule("/src/lib/formatStructured.ts");
+    const { parseMarkdownSegments, stripMarkdownToPlainText } = await server.ssrLoadModule("/src/lib/markdown.ts");
 
     const { parsePiUiEventPayload, parsePiBashResult, tauriApi } = tauriMod;
     const { createInitialPiState, piReducer, resolveCycledModel, resolveCycledThinkingLevel, formatChatTranscriptMarkdown, isThinkingExpanded, mainTabId, subagentTabId, workspaceTabId, displaySessionName } = storeMod;
@@ -1475,6 +1476,19 @@ async function main() {
       const fenced = parseStructuredSegments('```json\n{"keep":"fenced"}\n```');
       assert.equal(fenced.length, 1);
       assert.equal(fenced[0].kind, "text");
+
+      const inlineProse = parseStructuredSegments('Pass {"mode":"fast"} to the CLI.');
+      assert.equal(inlineProse.length, 1);
+      assert.equal(inlineProse[0].kind, "text");
+
+      // GFM markdown + omitHtml + URI sanitization + plain-text preview stripping
+      const mdSegs = parseMarkdownSegments('**bold with `code`** [bad](javascript:alert(1)) <script>x</script>');
+      assert.equal(mdSegs.length, 1);
+      assert.equal(mdSegs[0].kind, "html");
+      assert.match(mdSegs[0].html, /<strong>bold with <code>code<\/code><\/strong>/);
+      assert.doesNotMatch(mdSegs[0].html, /javascript:/i);
+      assert.doesNotMatch(mdSegs[0].html, /<script>/i);
+      assert.equal(stripMarkdownToPlainText("## **Check `scope.rs`** with [link](https://example.com)"), "Check scope.rs with link");
     }]);
 
     // Scenario: Interleaved chronological steps, agent_end(willRetry) semantics, turn timing, and background sessionId routing
@@ -1547,6 +1561,103 @@ async function main() {
       assert.equal(bg.sessionBuffers[sessB.id]?.isStreaming, true);
       assert.equal(bg.sessionBuffers[sessB.id]?.messages[0]?.content, "Background output");
       assert.deepEqual(bg.streamingSessionIds, [sessB.id]);
+    }]);
+
+    // Scenario: Tool command/args/exitCode preservation, forget(sessionId) tab pruning, and custom notice non-splitting
+    scenarios.push(["tool command/args/exitCode preservation, forget(sessionId) tab pruning, and custom notice non-splitting", () => {
+      // (a) Tool command, argsSummary, and exitCode survive updates without stdout overwrite
+      let s = dispatchAction(createInitialPiState(), {
+        type: "prompt_submitted",
+        message: userMsg("u-cmd", "Run tests"),
+        nowMs: 1_000,
+      }, "cmd.submit");
+      s = dispatchEvent(s, {
+        type: "tool_execution_start",
+        toolCallId: "tc-bash-1",
+        toolName: "bash",
+        args: { command: "cargo test -p verity-core" },
+      }, "cmd.start");
+      s = dispatchEvent(s, {
+        type: "tool_execution_update",
+        toolCallId: "tc-bash-1",
+        toolName: "bash",
+        partial_output: "running 4 tests\ntest scope::ok ... FAILED",
+      }, "cmd.update");
+      s = dispatchEvent(s, {
+        type: "tool_execution_end",
+        toolCallId: "tc-bash-1",
+        toolName: "bash",
+        is_error: true,
+        exit_code: 101,
+        result: "test result: FAILED",
+      }, "cmd.end");
+      const cmdTool = s.messages[s.messages.length - 1]?.toolCalls?.find((t) => t.id === "tc-bash-1");
+      assert.equal(cmdTool?.command, "cargo test -p verity-core");
+      assert.equal(cmdTool?.exitCode, 101);
+      assert.equal(cmdTool?.status, "error");
+      assert.match(cmdTool?.partialOutput ?? "", /running 4 tests/);
+
+      s = dispatchEvent(s, {
+        type: "tool_execution_start",
+        toolCallId: "tc-read-1",
+        toolName: "read",
+        input: { file_path: "crates/verity-core/src/scope.rs" },
+      }, "cmd.read_start");
+      s = dispatchEvent(s, {
+        type: "tool_execution_end",
+        toolCallId: "tc-read-1",
+        toolName: "read",
+        is_error: false,
+        result: "pub fn check_scope() {}",
+      }, "cmd.read_end");
+      const readTool = s.messages[s.messages.length - 1]?.toolCalls?.find((t) => t.id === "tc-read-1");
+      assert.equal(readTool?.argsSummary, "crates/verity-core/src/scope.rs");
+
+      // (b) forget_session & bootstrap_loaded prune deleted main + child subagent tabs and keep activeTabId valid
+      const sess1 = { id: "s-keep", projectId: "p1", name: "Keep", path: "/tmp/keep.jsonl", updatedAt: "now", messageCount: 0 };
+      const sess2 = { id: "s-del", projectId: "p1", name: "Delete me", path: "/tmp/del.jsonl", updatedAt: "now", messageCount: 0 };
+      let ts = dispatchAction(createInitialPiState(), { type: "session_switched", session: sess1, messages: [] }, "tab.s1");
+      ts = dispatchAction(ts, { type: "session_switched", session: sess2, messages: [] }, "tab.s2");
+      ts = dispatchAction(ts, {
+        type: "open_subagent_tab",
+        taskId: "sub-del",
+        parentSessionId: "s-del",
+        title: "Child of deleted",
+        status: "running",
+      }, "tab.sub_del");
+      assert.equal(ts.openTabs.length, 3);
+      ts = dispatchAction(ts, { type: "forget_session", sessionId: "s-del" }, "tab.forget");
+      assert.deepEqual(ts.openTabs.map(workspaceTabId), [mainTabId("s-keep")]);
+      assert.equal(ts.activeTabId, mainTabId("s-keep"));
+
+      // Closing a main tab when another main tab exists succeeds and switches activeTabId cleanly
+      let mc = dispatchAction(createInitialPiState(), { type: "session_switched", session: sess1, messages: [] }, "close.s1");
+      mc = dispatchAction(mc, { type: "session_switched", session: sess2, messages: [] }, "close.s2");
+      assert.equal(mc.openTabs.length, 2);
+      mc = dispatchAction(mc, { type: "close_tab", tabId: mainTabId("s-del") }, "close.main2");
+      assert.deepEqual(mc.openTabs.map(workspaceTabId), [mainTabId("s-keep")]);
+      assert.equal(mc.activeTabId, mainTabId("s-keep"));
+
+      // (c) role:"custom" verity-subagent-complete stores as role:"notice" without splitting active streaming turn
+      let ns = streamTurn(createInitialPiState(), "Delegate work", "a-live", ["Working on main..."], "notice.t1", "u-live");
+      ns = dispatchEvent(ns, {
+        type: "message_start",
+        message_id: "n-sub-1",
+        role: "custom",
+        customType: "verity-subagent-complete",
+      }, "notice.start");
+      ns = dispatchEvent(ns, {
+        type: "message_end",
+        message_id: "n-sub-1",
+        role: "custom",
+        customType: "verity-subagent-complete",
+        text: "Subagent **scope-audit** finished with 0 violations.",
+      }, "notice.end");
+      assert.equal(ns.isStreaming, true);
+      const noticeMsg = findMsg(ns, "n-sub-1");
+      assert.equal(noticeMsg?.role, "notice");
+      assert.equal(noticeMsg?.customType, "verity-subagent-complete");
+      assert.equal(findMsg(ns, "a-live")?.streaming, true);
     }]);
 
     let scenariosPassed = 0;

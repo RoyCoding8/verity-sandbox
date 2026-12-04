@@ -1,6 +1,6 @@
 use crate::attachments::PendingAttachment;
 use crate::fs_util::opt_str;
-use crate::pi_session::{extract_tool_output_text, PiRpcResponse};
+use crate::pi_session::{extract_tool_output_text, truncate_tool_output, PiRpcResponse};
 use crate::projects::{PiProject, PiSessionSummary};
 use crate::providers::PublicProviderProfile;
 use serde::{Deserialize, Serialize};
@@ -92,6 +92,16 @@ pub struct PiToolCallState {
     pub detail: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub partial_output: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        rename = "argsSummary"
+    )]
+    pub args_summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none", rename = "exitCode")]
+    pub exit_code: Option<i32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -119,6 +129,12 @@ pub struct PiChatMessage {
     pub tool_calls: Option<Vec<PiToolCallState>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub steps: Option<Vec<PiTurnStep>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        rename = "customType"
+    )]
+    pub custom_type: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -217,10 +233,25 @@ pub(super) fn opt_bool(val: &JsonValue, keys: &[&str]) -> Option<bool> {
         .find_map(|k| val.get(k).and_then(JsonValue::as_bool))
 }
 
+fn opt_i32(val: &JsonValue, keys: &[&str]) -> Option<i32> {
+    keys.iter().find_map(|k| match val.get(k) {
+        Some(JsonValue::Number(n)) if n.is_finite() => {
+            let rounded = n.trunc();
+            if rounded == *n && rounded >= i32::MIN as f64 && rounded <= i32::MAX as f64 {
+                Some(rounded as i32)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    })
+}
+
 fn normalize_role(raw: Option<String>) -> String {
     match raw.as_deref() {
         Some("user") => "user".to_string(),
         Some("system") => "system".to_string(),
+        Some("custom") | Some("notice") => "notice".to_string(),
         _ => "assistant".to_string(),
     }
 }
@@ -243,15 +274,119 @@ fn extract_message_content(val: &JsonValue) -> String {
     }
 }
 
+fn is_shell_tool_name(name: &str) -> bool {
+    matches!(
+        name.trim().to_ascii_lowercase().as_str(),
+        "bash" | "shell" | "run_command" | "pwsh" | "sh" | "zsh" | "cmd" | "powershell"
+    )
+}
+
+fn extract_tool_args_object(item: &JsonValue) -> Option<JsonValue> {
+    let raw = item
+        .get("arguments")
+        .or_else(|| item.get("args"))
+        .or_else(|| item.get("input"))?;
+    match raw {
+        JsonValue::Object(_) => Some(raw.clone()),
+        JsonValue::String(s) => parse_json(s)
+            .ok()
+            .filter(|parsed| parsed.as_object().is_some()),
+        _ => None,
+    }
+}
+
+fn extract_mode_summary(args: &JsonValue) -> Option<String> {
+    match args.get("mode") {
+        Some(JsonValue::String(s)) if !s.trim().is_empty() => Some(s.trim().to_string()),
+        Some(JsonValue::Object(_)) => opt_str(args.get("mode")?, &["kind"])
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
+        _ => None,
+    }
+}
+
+fn summarize_tool_args(args: &JsonValue) -> Option<String> {
+    if let Some(task_id) = opt_str(args, &["task_id", "taskId"]).filter(|s| !s.trim().is_empty()) {
+        let summary = match extract_mode_summary(args) {
+            Some(mode) => format!("{} ({})", task_id.trim(), mode),
+            None => task_id.trim().to_string(),
+        };
+        return summarize_tool_detail(&summary);
+    }
+    if let Some(primary) = opt_str(
+        args,
+        &[
+            "path",
+            "file_path",
+            "filePath",
+            "pattern",
+            "query",
+            "url",
+            "target",
+            "command",
+            "goal",
+        ],
+    )
+    .filter(|s| !s.trim().is_empty())
+    {
+        return summarize_tool_detail(primary.trim());
+    }
+    if let Some(mode) = extract_mode_summary(args) {
+        return summarize_tool_detail(&mode);
+    }
+    None
+}
+
+fn extract_tool_result_exit_code(item: &JsonValue) -> Option<i32> {
+    let keys = &["exitCode", "exit_code"];
+    opt_i32(item, keys)
+        .or_else(|| item.get("details").and_then(|d| opt_i32(d, keys)))
+        .or_else(|| item.get("metadata").and_then(|m| opt_i32(m, keys)))
+        .or_else(|| {
+            item.get("result").and_then(|r| {
+                opt_i32(r, keys).or_else(|| r.get("details").and_then(|d| opt_i32(d, keys)))
+            })
+        })
+}
+
 fn parse_tool_call_item(item: &JsonValue, fallback_index: usize) -> PiToolCallState {
+    let name =
+        opt_str(item, &["name", "toolName", "tool_name"]).unwrap_or_else(|| "tool".to_string());
+    let args_obj = extract_tool_args_object(item);
+    let command = opt_str(item, &["command"])
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            if is_shell_tool_name(&name) {
+                args_obj
+                    .as_ref()
+                    .and_then(|args| opt_str(args, &["command", "cmd"]))
+                    .filter(|s| !s.trim().is_empty())
+            } else {
+                None
+            }
+        });
+    let args_summary = opt_str(item, &["argsSummary", "args_summary"])
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            if command.is_none() {
+                args_obj.as_ref().and_then(summarize_tool_args)
+            } else {
+                None
+            }
+        });
+    let exit_code = extract_tool_result_exit_code(item);
+
     PiToolCallState {
         id: opt_str(item, &["id", "toolCallId", "tool_call_id"])
             .unwrap_or_else(|| format!("tc-{}", fallback_index)),
-        name: opt_str(item, &["name", "toolName", "tool_name"])
-            .unwrap_or_else(|| "tool".to_string()),
+        name,
         status: opt_str(item, &["status"]).unwrap_or_else(|| "done".to_string()),
         detail: opt_str(item, &["detail", "output", "error"]),
-        partial_output: opt_str(item, &["partialOutput", "partial_output"]),
+        partial_output: opt_str(item, &["partialOutput", "partial_output"])
+            .map(truncate_tool_output),
+        command,
+        args_summary,
+        exit_code,
     }
 }
 
@@ -349,13 +484,17 @@ fn update_tool_call_state(
     status: &str,
     partial_output: Option<&str>,
     detail: Option<&str>,
+    exit_code: Option<i32>,
 ) {
     tc.status = status.to_string();
     if let Some(output) = partial_output {
-        tc.partial_output = Some(output.to_string());
+        tc.partial_output = Some(truncate_tool_output(output.to_string()));
     }
     if let Some(d) = detail {
         tc.detail = Some(d.to_string());
+    }
+    if let Some(code) = exit_code {
+        tc.exit_code = Some(code);
     }
 }
 
@@ -365,6 +504,7 @@ fn apply_tool_result(
     status: &str,
     partial_output: Option<&str>,
     detail: Option<&str>,
+    exit_code: Option<i32>,
 ) {
     for msg in messages.iter_mut().rev() {
         if msg.role != "assistant" {
@@ -374,7 +514,7 @@ fn apply_tool_result(
         if let Some(calls) = msg.tool_calls.as_mut() {
             for tc in calls.iter_mut() {
                 if tc.id == tool_call_id {
-                    update_tool_call_state(tc, status, partial_output, detail);
+                    update_tool_call_state(tc, status, partial_output, detail, exit_code);
                     matched = true;
                 }
             }
@@ -383,7 +523,7 @@ fn apply_tool_result(
             for step in steps.iter_mut() {
                 if let PiTurnStep::ToolCall { tool } = step {
                     if tool.id == tool_call_id {
-                        update_tool_call_state(tool, status, partial_output, detail);
+                        update_tool_call_state(tool, status, partial_output, detail, exit_code);
                         matched = true;
                     }
                 }
@@ -555,7 +695,8 @@ pub fn parse_chat_messages(val: &JsonValue) -> Vec<PiChatMessage> {
             let tool_call_id = opt_str(item, &["toolCallId", "tool_call_id", "id"]);
             let is_error = opt_bool(item, &["isError", "is_error"]).unwrap_or(false);
             let status = if is_error { "error" } else { "done" };
-            let output_text = extract_tool_result_output(item);
+            let output_text = extract_tool_result_output(item).map(truncate_tool_output);
+            let exit_code = extract_tool_result_exit_code(item);
             let detail = opt_str(item, &["detail", "errorMessage", "error_message", "error"])
                 .or_else(|| output_text.as_deref().and_then(summarize_tool_detail));
             if let Some(call_id) = tool_call_id {
@@ -565,6 +706,7 @@ pub fn parse_chat_messages(val: &JsonValue) -> Vec<PiChatMessage> {
                     status,
                     output_text.as_deref(),
                     detail.as_deref(),
+                    exit_code,
                 );
             }
             continue;
@@ -572,7 +714,19 @@ pub fn parse_chat_messages(val: &JsonValue) -> Vec<PiChatMessage> {
 
         let id = opt_str(item, &["id", "messageId", "message_id"])
             .unwrap_or_else(|| format!("msg-{}", idx + 1));
-        let role = normalize_role(raw_role);
+        let custom_type = opt_str(item, &["customType", "custom_type"]);
+        let raw_content = extract_message_content(item);
+        let is_notice = raw_role.as_deref() == Some("custom")
+            || raw_role.as_deref() == Some("notice")
+            || custom_type.as_deref() == Some("verity-subagent-complete")
+            || raw_content
+                .trim_start()
+                .starts_with("[verity-subagent-complete]");
+        let role = if is_notice {
+            "notice".to_string()
+        } else {
+            normalize_role(raw_role)
+        };
         let timestamp = opt_timestamp(item, &["timestamp", "createdAt", "created_at"])
             .unwrap_or_else(|| "now".to_string());
         let streaming = opt_bool(item, &["streaming"]);
@@ -589,18 +743,20 @@ pub fn parse_chat_messages(val: &JsonValue) -> Vec<PiChatMessage> {
                 attachments: None,
                 tool_calls,
                 steps,
+                custom_type,
             });
         } else {
             out.push(PiChatMessage {
                 id,
                 role,
-                content: extract_message_content(item),
+                content: raw_content,
                 thinking: None,
                 timestamp,
                 streaming,
                 attachments: None,
                 tool_calls: parse_tool_calls(item),
                 steps: None,
+                custom_type,
             });
         }
     }
@@ -687,9 +843,15 @@ fn flatten_history_tree_nodes(
         let id = opt_str(node_obj, &["id", "entryId", "entry_id"])
             .unwrap_or_else(|| format!("node-{}", out.len() + 1));
         let parent_id = opt_str(node_obj, &["parentId", "parent_id"]);
-        let role = normalize_role(
-            opt_str(node_obj, &["role"]).or_else(|| msg_obj.and_then(|m| opt_str(m, &["role"]))),
-        );
+        let custom_type = opt_str(node_obj, &["customType", "custom_type"])
+            .or_else(|| msg_obj.and_then(|m| opt_str(m, &["customType", "custom_type"])));
+        let raw_role =
+            opt_str(node_obj, &["role"]).or_else(|| msg_obj.and_then(|m| opt_str(m, &["role"])));
+        let role = if custom_type.as_deref() == Some("verity-subagent-complete") {
+            "notice".to_string()
+        } else {
+            normalize_role(raw_role)
+        };
         let preview = opt_str(node_obj, &["preview", "text", "content"])
             .or_else(|| msg_obj.map(extract_message_content))
             .unwrap_or_default();
@@ -1143,4 +1305,110 @@ pub(super) fn require_non_empty(field: &str, value: &str) -> Result<String, Stri
         return Err(format!("{} must not be empty", field));
     }
     Ok(trimmed.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pi_session::MAX_TOOL_OUTPUT_BYTES;
+
+    #[test]
+    fn tool_call_and_tool_result_preserve_command_args_summary_exit_code_and_detail() {
+        let raw = serde_json::json!({
+            "messages": [
+                {
+                    "id": "a-1",
+                    "role": "assistant",
+                    "timestamp": "2026-12-03T10:00:00Z",
+                    "content": [
+                        {
+                            "type": "toolCall",
+                            "id": "tc-bash",
+                            "name": "bash",
+                            "arguments": { "command": "cargo test -p verity-core" }
+                        },
+                        {
+                            "type": "toolCall",
+                            "id": "tc-read",
+                            "name": "read",
+                            "arguments": { "path": "crates/verity-core/src/lib.rs" }
+                        }
+                    ]
+                },
+                {
+                    "role": "toolResult",
+                    "toolCallId": "tc-bash",
+                    "isError": true,
+                    "details": { "exitCode": 101 },
+                    "content": [{ "type": "text", "text": "test result: FAILED. 1 failed" }]
+                },
+                {
+                    "role": "toolResult",
+                    "toolCallId": "tc-read",
+                    "isError": false,
+                    "content": [{ "type": "text", "text": "pub mod session;" }]
+                }
+            ]
+        })
+        .to_string();
+        let parsed = parse_chat_messages(&parse_json(&raw).unwrap());
+        assert_eq!(parsed.len(), 1);
+        let calls = parsed[0].tool_calls.as_ref().expect("tool calls");
+        assert_eq!(calls.len(), 2);
+
+        assert_eq!(calls[0].id, "tc-bash");
+        assert_eq!(
+            calls[0].command.as_deref(),
+            Some("cargo test -p verity-core")
+        );
+        assert_eq!(calls[0].exit_code, Some(101));
+        assert_eq!(
+            calls[0].detail.as_deref(),
+            Some("test result: FAILED. 1 failed")
+        );
+        assert_eq!(calls[0].status, "error");
+
+        assert_eq!(calls[1].id, "tc-read");
+        assert_eq!(calls[1].command, None);
+        assert_eq!(
+            calls[1].args_summary.as_deref(),
+            Some("crates/verity-core/src/lib.rs")
+        );
+        assert_eq!(calls[1].detail.as_deref(), Some("pub mod session;"));
+
+        let oversized = "x".repeat(MAX_TOOL_OUTPUT_BYTES + 2048);
+        let capped = truncate_tool_output(oversized);
+        assert!(capped.len() <= MAX_TOOL_OUTPUT_BYTES);
+        assert!(capped.contains("[truncated "));
+    }
+
+    #[test]
+    fn custom_subagent_complete_message_reloads_as_notice() {
+        let raw = serde_json::json!({
+            "messages": [
+                {
+                    "id": "n-1",
+                    "role": "custom",
+                    "customType": "verity-subagent-complete",
+                    "timestamp": "2026-12-03T10:01:00Z",
+                    "content": "[verity-subagent-complete] Background delegation finished (task-1)"
+                },
+                {
+                    "id": "n-2",
+                    "role": "assistant",
+                    "timestamp": "2026-12-03T10:02:00Z",
+                    "content": "[verity-subagent-complete] Background delegation finished (task-2)"
+                }
+            ]
+        })
+        .to_string();
+        let parsed = parse_chat_messages(&parse_json(&raw).unwrap());
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].role, "notice");
+        assert_eq!(
+            parsed[0].custom_type.as_deref(),
+            Some("verity-subagent-complete")
+        );
+        assert_eq!(parsed[1].role, "notice");
+    }
 }
