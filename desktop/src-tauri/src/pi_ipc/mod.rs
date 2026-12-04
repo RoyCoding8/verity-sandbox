@@ -7522,7 +7522,7 @@ printf '{"type":"response","id":"%s","command":"switch_session","success":true,"
 
     #[test]
     fn bootstrap_or_reconnect_respawns_after_process_exited_with_zero_expected_generation() {
-        let dir = unique_test_dir("reconnect_respawn");
+        let dir = unique_temp_dir("reconnect_respawn");
         fs::create_dir_all(&dir).unwrap();
         let canon = fs::canonicalize(&dir).unwrap();
 
