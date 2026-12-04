@@ -782,37 +782,45 @@ async function main() {
       assert.equal(s.extensionToasts[0].message, "Context limit exceeded");
     }]);
 
-    // Scenario 15: tool_execution_update streaming partial output updates
-    scenarios.push(["tool_execution_update streams partial output into liveTools", () => {
+    // Scenario 15: tool_execution_update streaming partial output updates directly on turn steps
+    scenarios.push(["tool_execution_update streams partial output directly onto assistant message steps", () => {
+      const getTool = (st, id) => {
+        for (const m of st.messages) {
+          const hit = m.toolCalls?.find((t) => t.id === id);
+          if (hit) return hit;
+        }
+        return undefined;
+      };
       let s = dispatchEvent(createInitialPiState(), toolEvent("start", "tc-stream-1", "bash"), "S15.start");
       s = dispatchEvent(s, toolEvent("update", "tc-stream-1", "bash", {
         partialResult: { content: [{ type: "text", text: "running test 1/3..." }] },
       }, true), "S15.update1");
-      assert.equal(s.liveTools.length, 1);
-      assert.equal(s.liveTools[0].partialOutput, "running test 1/3...");
-      assert.equal(s.liveTools[0].detail, "running test 1/3...");
+      assert.equal(s.liveTools.length, 0);
+      assert.equal(getTool(s, "tc-stream-1")?.partialOutput, "running test 1/3...");
+      assert.equal(getTool(s, "tc-stream-1")?.detail, "running test 1/3...");
 
       s = dispatchEvent(s, toolEvent("update", "tc-stream-1", "bash", {
         partial_output: JSON.stringify({ content: [{ text: "running test 2/3..." }] }),
       }), "S15.update_wrapped_str");
-      assert.equal(s.liveTools[0].partialOutput, "running test 2/3...");
-      assert.equal(s.liveTools[0].detail, "running test 2/3...");
+      assert.equal(getTool(s, "tc-stream-1")?.partialOutput, "running test 2/3...");
+      assert.equal(getTool(s, "tc-stream-1")?.detail, "running test 2/3...");
 
       s = dispatchEvent(s, toolEvent("update", "tc-stream-1", "bash", { partial_output: "running test 3/3... ok" }), "S15.update2");
-      assert.equal(s.liveTools[0].partialOutput, "running test 3/3... ok");
+      assert.equal(getTool(s, "tc-stream-1")?.partialOutput, "running test 3/3... ok");
       s = dispatchEvent(s, toolEvent("end", "tc-stream-1", "bash", { is_error: false }), "S15.end");
-      assert.equal(s.liveTools[0].status, "done");
-      assert.equal(s.liveTools[0].partialOutput, "running test 3/3... ok");
+      assert.equal(getTool(s, "tc-stream-1")?.status, "done");
+      assert.equal(getTool(s, "tc-stream-1")?.partialOutput, "running test 3/3... ok");
 
       s = dispatchEvent(s, toolEvent("start", "tc-stream-2", "read"), "S15.start2");
       s = dispatchEvent(s, toolEvent("end", "tc-stream-2", "read", {
         is_error: false,
         result: JSON.stringify({ content: [{ text: "fn main() {}\nline 2" }] }),
       }), "S15.end2");
-      const t2 = s.liveTools.find((t) => t.id === "tc-stream-2");
+      const t2 = getTool(s, "tc-stream-2");
       assert.equal(t2?.status, "done");
       assert.equal(t2?.partialOutput, "fn main() {}\nline 2");
       assert.equal(t2?.detail, "fn main() {}");
+      assert.equal(s.liveTools.length, 0);
     }]);
 
     // Scenario 16: extension_ui_effect (notify, setStatus, setWidget, set_editor_text)
@@ -1354,58 +1362,64 @@ async function main() {
       assert.equal(s.activeTabId, mainTabId("sess-main"));
     }]);
 
-    // Scenario: Steer & follow-up optimistic user message visibility, rollback, and echo deduplication
-    scenarios.push(["steer and follow-up optimistic user messages stay visible, deduplicate echoes, and roll back on failure", () => {
+    // Scenario: Steer & follow-up stay in pendingQueue without splitting active turn, promote on message_end(user), and roll back on failure
+    scenarios.push(["steer and follow-up stay in pendingQueue without splitting turns, promote on message_end(user), and roll back on failure", () => {
       let s = streamTurn(createInitialPiState(), "First turn", "a-1", ["Working..."], "steer.t1", "u-1");
       s = dispatchAction(s, { type: "set_draft", draft: "Actually focus on scope.rs" }, "steer.draft");
       const edit = s.composerEdit;
       s = dispatchAction(s, {
         type: "queued_prompt_submitted",
-        message: userMsg("steer-1", "Actually focus on scope.rs", "10:01", { queuedKind: "steer" }),
+        item: { id: "steer-1", kind: "steer", text: "Actually focus on scope.rs", createdAtMs: 1000 },
+        nowMs: 1000,
       }, "steer.submit");
       assert.equal(s.isStreaming, true);
       assert.equal(s.draft, "");
-      assert.equal(s.messages.filter((m) => m.role === "user").length, 2);
-      assert.equal(findMsg(s, "steer-1")?.queuedKind, "steer");
+      assert.equal(s.messages.filter((m) => m.role === "user").length, 1);
+      assert.equal(s.pendingQueue.length, 1);
+      assert.equal(s.pendingQueue[0].kind, "steer");
+      assert.equal(s.pendingQueueCount, 1);
 
-      // Echoed message_end(user) with identical text deduplicates and clears queuedKind without adding a 3rd user message
+      // Authoritative queue_update reconciles both camelCase followUp and snake_case steering
+      s = dispatchEvent(s, {
+        type: "queue_update",
+        steering: ["Actually focus on scope.rs"],
+        followUp: ["Then run cargo test"],
+      }, "steer.queue_update");
+      assert.equal(s.pendingQueue.length, 2);
+      assert.equal(s.pendingQueue[1].kind, "followUp");
+      assert.equal(s.pendingQueueCount, 2);
+
+      // When Pi delivers the queued prompt via message_end(user), it pops from pendingQueue and appends chronologically
       s = dispatchEvent(s, {
         type: "message_end",
         message_id: "srv-u2",
         role: "user",
         text: "Actually focus on scope.rs",
-      }, "steer.echo_dedup");
+      }, "steer.promote");
       assert.equal(s.messages.filter((m) => m.role === "user").length, 2);
-      assert.equal(findMsg(s, "steer-1")?.queuedKind, undefined);
+      assert.equal(s.messages[s.messages.length - 1].id, "srv-u2");
+      assert.equal(s.pendingQueue.length, 1);
+      assert.equal(s.pendingQueue[0].text, "Then run cargo test");
 
-      // Non-duplicate echoed user message is accepted rather than dropped
-      s = dispatchEvent(s, {
-        type: "message_end",
-        message_id: "srv-u3",
-        role: "user",
-        text: "External follow-up instruction",
-      }, "steer.echo_new");
-      assert.equal(s.messages.filter((m) => m.role === "user").length, 3);
-      assert.equal(findMsg(s, "srv-u3")?.content, "External follow-up instruction");
-
-      // Failed queued prompt rolls back optimistic message and restores draft when composerEdit matches
+      // Failed queued prompt rolls back pendingQueue item and restores draft when composerEdit matches
       const draft2 = "Queued follow-up that fails";
       s = dispatchAction(s, { type: "set_draft", draft: draft2 }, "steer.draft2");
       const edit2 = s.composerEdit;
       s = dispatchAction(s, {
         type: "queued_prompt_submitted",
-        message: userMsg("followUp-2", draft2, "10:02", { queuedKind: "followUp" }),
+        item: { id: "followUp-2", kind: "followUp", text: draft2, createdAtMs: 2000 },
+        nowMs: 2000,
       }, "steer.submit2");
-      assert.ok(findMsg(s, "followUp-2"));
+      assert.ok(s.pendingQueue.some((i) => i.id === "followUp-2"));
       s = dispatchAction(s, {
         type: "queued_prompt_failed",
         generation: s.generation,
         composerEdit: edit2,
-        messageId: "followUp-2",
+        itemId: "followUp-2",
         draft: draft2,
         attachments: [],
       }, "steer.fail2");
-      assert.equal(findMsg(s, "followUp-2"), undefined);
+      assert.equal(s.pendingQueue.some((i) => i.id === "followUp-2"), false);
       assert.equal(s.draft, draft2);
       assert.equal(s.isStreaming, true);
       assert.notEqual(edit, edit2);
@@ -1432,12 +1446,13 @@ async function main() {
       assert.deepEqual(s.streamingSessionIds, ["sess-a"]);
       assert.equal(s.openTabs.find((t) => t.kind === "main" && t.sessionId === "sess-b")?.title, "Untitled");
 
-      // Switch back to Session A: buffered streaming transcript and live tools are restored immediately
+      // Switch back to Session A: buffered streaming transcript and tool steps are restored immediately
       s = dispatchAction(s, { type: "session_switched", session: sessA, messages: [] }, "mc.backA");
       assert.equal(s.activeSessionId, "sess-a");
       assert.equal(s.isStreaming, true);
       assert.equal(findMsg(s, "a-stream")?.content, "Partial A");
-      assert.equal(s.liveTools.length, 1);
+      assert.equal(findMsg(s, "a-stream")?.toolCalls?.length, 1);
+      assert.equal(s.liveTools.length, 0);
       assert.deepEqual(s.streamingSessionIds, ["sess-a"]);
 
       // Settling Session A clears it from streamingSessionIds
@@ -1460,6 +1475,78 @@ async function main() {
       const fenced = parseStructuredSegments('```json\n{"keep":"fenced"}\n```');
       assert.equal(fenced.length, 1);
       assert.equal(fenced[0].kind, "text");
+    }]);
+
+    // Scenario: Interleaved chronological steps, agent_end(willRetry) semantics, turn timing, and background sessionId routing
+    scenarios.push(["interleaved steps, agent_end(willRetry) vs agent_settled, turn timestamps, and background sessionId isolation", () => {
+      // 1. Interleaved thinking -> text -> tool_call -> text preserved verbatim in steps
+      let s = dispatchAction(createInitialPiState(), {
+        type: "prompt_submitted",
+        message: userMsg("u-steps", "Inspect scope.rs"),
+        nowMs: 10_000,
+      }, "steps.submit");
+      assert.equal(s.activeTurnStartedAtMs, 10_000);
+      s = dispatchEvent(s, { type: "message_start", message_id: "a-steps", role: "assistant" }, "steps.ms");
+      s = dispatchEvent(s, { type: "message_update", message_id: "a-steps", delta: null, thinking_delta: "Plan first." }, "steps.think");
+      s = dispatchEvent(s, { type: "message_update", message_id: "a-steps", delta: "Reading scope.rs now." }, "steps.text1");
+      s = dispatchEvent(s, toolEvent("start", "tc-steps-1", "read"), "steps.tool_start");
+      s = dispatchEvent(s, toolEvent("end", "tc-steps-1", "read", { is_error: false, result: "ok" }), "steps.tool_end");
+      s = dispatchEvent(s, { type: "message_update", message_id: "a-steps", delta: "All bounds verified." }, "steps.text2");
+      const msg = findMsg(s, "a-steps");
+      assert.deepEqual(msg?.steps?.map((st) => st.kind), ["thinking", "text", "tool_call", "text"]);
+      assert.equal(msg?.steps?.[1].kind === "text" ? msg.steps[1].text : "", "Reading scope.rs now.");
+      assert.equal(msg?.steps?.[3].kind === "text" ? msg.steps[3].text : "", "All bounds verified.");
+      assert.equal(s.liveTools.length, 0);
+
+      // 2. Table-driven agent_end(willRetry) vs agent_settled semantics
+      const settleCases = [
+        { wire: { type: "agent_end", willRetry: true }, expectedType: "turn_end", staysStreaming: true },
+        { wire: { type: "agent_end", willRetry: false }, expectedType: "turn_end", staysStreaming: true },
+        { wire: { type: "agent_end", will_retry: true }, expectedType: "turn_end", staysStreaming: true },
+        { wire: { type: "agent_end" }, expectedType: "agent_settled", staysStreaming: false },
+      ];
+      for (const tc of settleCases) {
+        const parsed = parsePiUiEventPayload(tc.wire);
+        assert.equal(parsed?.type, tc.expectedType);
+        const next = piReducer(s, { type: "pi_event", event: parsed, nowMs: 14_500 });
+        assert.equal(next.isStreaming, tc.staysStreaming);
+        if (!tc.staysStreaming) {
+          const settledMsg = findMsg(next, "a-steps");
+          assert.equal(settledMsg?.turnStartedAtMs, 10_000);
+          assert.equal(settledMsg?.turnEndedAtMs, 14_500);
+          assert.equal(next.activeTurnStartedAtMs, null);
+        }
+      }
+
+      // 3. Background sessionId pi events update sessionBuffers without mutating active session
+      const sessA = { id: "sess-a", projectId: "proj-1", name: "Active", path: "/tmp/a.jsonl", updatedAt: "now", messageCount: 0 };
+      const sessB = { id: "sess-b", projectId: "proj-1", name: "Background", path: "/tmp/b.jsonl", updatedAt: "now", messageCount: 0 };
+      let bg = dispatchAction(createInitialPiState(), { type: "session_switched", session: sessA, messages: [userMsg("ua", "Hi A")] }, "bg.init");
+      bg = dispatchAction(bg, {
+        type: "workspace_event",
+        event: {
+          kind: "pi",
+          generation: bg.generation,
+          sessionId: sessB.id,
+          payload: { type: "message_start", message_id: "b-msg-1", role: "assistant" },
+        },
+        nowMs: 20_000,
+      }, "bg.start");
+      bg = dispatchAction(bg, {
+        type: "workspace_event",
+        event: {
+          kind: "pi",
+          generation: bg.generation,
+          sessionId: sessB.id,
+          payload: { type: "message_update", message_id: "b-msg-1", delta: "Background output" },
+        },
+        nowMs: 20_500,
+      }, "bg.delta");
+      assert.equal(bg.isStreaming, false);
+      assert.equal(bg.messages.length, 1);
+      assert.equal(bg.sessionBuffers[sessB.id]?.isStreaming, true);
+      assert.equal(bg.sessionBuffers[sessB.id]?.messages[0]?.content, "Background output");
+      assert.deepEqual(bg.streamingSessionIds, [sessB.id]);
     }]);
 
     let scenariosPassed = 0;

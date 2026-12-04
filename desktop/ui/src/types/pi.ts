@@ -53,6 +53,14 @@ export interface PendingAttachment {
   readonly size_bytes: number;
 }
 
+export interface PendingQueueItem {
+  readonly id: string;
+  readonly kind: "steer" | "followUp";
+  readonly text: string;
+  readonly attachments?: readonly PendingAttachment[];
+  readonly createdAtMs: number;
+}
+
 export type ThinkingLevel = "off" | "minimal" | "low" | "medium" | "high" | "xhigh";
 
 export function isThinkingLevel(raw: string | null): raw is ThinkingLevel {
@@ -154,6 +162,26 @@ export interface PiToolCallState {
   readonly partialOutput?: string;
 }
 
+export type PiTurnStep =
+  | {
+      readonly kind: "thinking";
+      readonly id: string;
+      readonly text: string;
+      readonly streaming?: boolean;
+      readonly startedAtMs?: number;
+      readonly durationMs?: number;
+    }
+  | {
+      readonly kind: "text";
+      readonly id: string;
+      readonly text: string;
+      readonly streaming?: boolean;
+    }
+  | {
+      readonly kind: "tool_call";
+      readonly tool: PiToolCallState;
+    };
+
 export interface PiChatMessage {
   readonly id: string;
   readonly role: "user" | "assistant" | "system";
@@ -166,6 +194,9 @@ export interface PiChatMessage {
   readonly streaming?: boolean;
   readonly attachments?: readonly PendingAttachment[];
   readonly toolCalls?: readonly PiToolCallState[];
+  readonly steps?: readonly PiTurnStep[];
+  readonly turnStartedAtMs?: number;
+  readonly turnEndedAtMs?: number;
   readonly stopReason?: string | null;
   readonly errorMessage?: string | null;
 }
@@ -241,7 +272,12 @@ export type PiUiEvent =
     }
   | { readonly type: "session_info_changed"; readonly session_id: string | null; readonly name: string | null }
   | { readonly type: "thinking_level_changed"; readonly level: ThinkingLevel }
-  | { readonly type: "queue_update"; readonly pending_count: number | null }
+  | {
+      readonly type: "queue_update";
+      readonly pending_count: number | null;
+      readonly steering?: readonly string[] | null;
+      readonly follow_up?: readonly string[] | null;
+    }
   | { readonly type: "auto_retry_start"; readonly attempt: number | null; readonly max_attempts: number | null; readonly delay_ms: number | null; readonly error_message?: string | null }
   | { readonly type: "auto_retry_end"; readonly attempt: number | null; readonly success: boolean | null; readonly final_error?: string | null }
   | { readonly type: "error"; readonly message: string }
@@ -283,7 +319,7 @@ export type PiWorkspaceEvent =
       readonly data: PiBootstrapData | null;
       readonly streaming: boolean;
     } }
-  | { readonly kind: "pi"; readonly generation: string; readonly payload: PiUiEvent }
+  | { readonly kind: "pi"; readonly generation: string; readonly sessionId?: string | null; readonly payload: PiUiEvent }
   | { readonly kind: "bash_started"; readonly generation: string; readonly payload: string }
   | { readonly kind: "bash_finished"; readonly generation: string; readonly payload: { readonly command: string; readonly response: PiBashResult } }
   | { readonly kind: "bash_aborted"; readonly generation: string }

@@ -46,7 +46,9 @@ const PREVIEW_COMMANDS: readonly SlashOrSkillCommand[] = [
 export class BrowserPreviewRuntime {
   private listeners = new Set<EventListener>();
   private seq = 100;
-  private pendingQueue: string[] = [];
+  private steeringQueue: Array<{ text: string; images: readonly PendingAttachment[] }> = [];
+  private followUpQueue: Array<{ text: string; images: readonly PendingAttachment[] }> = [];
+  private activeTimers: Array<ReturnType<typeof setTimeout>> = [];
   private lastRevertedFiles: string[] = [];
 
   private projects: PiProject[] = [
@@ -136,14 +138,14 @@ export class BrowserPreviewRuntime {
   switchSession(sessionId: string): SessionWithMessages | null {
     const session = this.sessions.find((s) => s.id === sessionId);
     if (!session) return null;
-    this.pendingQueue = [];
+    this.resetTurnState();
     this.activeSessionId = session.id;
     this.activeProjectId = session.projectId;
     return { session, messages: [...this.activeMessages()] };
   }
 
   newSession(projectId: string, parentSessionId?: string): PiSessionSummary {
-    this.pendingQueue = [];
+    this.resetTurnState();
     const id = `sess-${++this.seq}`;
     const created: PiSessionSummary = {
       id,
@@ -172,7 +174,7 @@ export class BrowserPreviewRuntime {
   archiveSession(sessionId: string, archived: boolean): PiBootstrapData {
     this.sessions = this.sessions.map((s) => (s.id === sessionId ? { ...s, archived } : s));
     if (archived && this.activeSessionId === sessionId) {
-      this.pendingQueue = [];
+      this.resetTurnState();
       const next =
         this.sessions.find((s) => s.projectId === this.activeProjectId && !s.archived) ??
         this.sessions.find((s) => !s.archived);
@@ -184,7 +186,7 @@ export class BrowserPreviewRuntime {
 
   deleteSession(sessionId: string): PiBootstrapData {
     const wasActive = this.activeSessionId === sessionId;
-    if (wasActive) this.pendingQueue = [];
+    if (wasActive) this.resetTurnState();
     this.sessions = this.sessions.filter((s) => s.id !== sessionId);
     this.messagesBySession.delete(sessionId);
     if (wasActive) {
@@ -261,45 +263,154 @@ export class BrowserPreviewRuntime {
     return level;
   }
 
-  sendPrompt(message: string, images: readonly PendingAttachment[]): void {
-    const trimmed = message.trim();
-    const sid = this.activeSessionId;
-    const userMsg: PiChatMessage = {
-      id: `msg-${++this.seq}`,
-      role: "user",
-      content: trimmed,
-      timestamp: this.nowLabel(),
-      attachments: images.length > 0 ? [...images] : undefined,
-    };
+  private clearTimers(): void {
+    for (const timer of this.activeTimers) clearTimeout(timer);
+    this.activeTimers = [];
+  }
+
+  private resetTurnState(): void {
+    this.clearTimers();
+    this.steeringQueue = [];
+    this.followUpQueue = [];
+  }
+
+  private emitQueueUpdate(): void {
+    const steering = this.steeringQueue.map((item) => item.text);
+    const follow_up = this.followUpQueue.map((item) => item.text);
+    this.emit({
+      type: "queue_update",
+      pending_count: steering.length + follow_up.length,
+      steering,
+      follow_up,
+    });
+  }
+
+  private schedule(delayMs: number, fn: () => void): void {
+    const timer = setTimeout(() => {
+      this.activeTimers = this.activeTimers.filter((t) => t !== timer);
+      fn();
+    }, delayMs);
+    this.activeTimers.push(timer);
+  }
+
+  private runTurn(sid: string, promptText: string, includeUserAppend: boolean, images: readonly PendingAttachment[] = []): void {
+    const trimmed = promptText.trim();
+    if (includeUserAppend) {
+      const userMsg: PiChatMessage = {
+        id: `msg-${++this.seq}`,
+        role: "user",
+        content: trimmed,
+        timestamp: this.nowLabel(),
+        attachments: images.length > 0 ? [...images] : undefined,
+      };
+      this.messagesBySession.set(sid, [...(this.messagesBySession.get(sid) ?? []), userMsg]);
+      this.updateSessionCount(sid);
+    }
+
     const replyId = `msg-${++this.seq}`;
-    const replyText = `[preview · ${this.selectedModel.label}] ${trimmed}`;
-    const assistantMsg: PiChatMessage = { id: replyId, role: "assistant", content: replyText, timestamp: this.nowLabel() };
-    this.messagesBySession.set(sid, [...this.activeMessages(), userMsg, assistantMsg]);
-    this.updateSessionCount(sid);
+    const toolId = `tc-${++this.seq}`;
+    const thinkText = `Reviewing workspace context for "${trimmed || "attachment"}" before running checks.`;
+    const introText = "Checking the target module and verifying constraints.";
+    const finalText = `[preview · ${this.selectedModel.label}] ${trimmed || "Processed attachment."}`;
+    const fullContent = `${introText}\n\n${finalText}`;
+
+    const commitAssistant = () => {
+      const assistantMsg: PiChatMessage = {
+        id: replyId,
+        role: "assistant",
+        content: fullContent,
+        thinking: thinkText,
+        timestamp: this.nowLabel(),
+        toolCalls: [{ id: toolId, name: "read", status: "done", detail: "check_scope verified", partialOutput: "check_scope verified" }],
+        steps: [
+          { kind: "thinking", id: `${replyId}:think:0`, text: thinkText, streaming: false },
+          { kind: "text", id: `${replyId}:text:1`, text: introText, streaming: false },
+          { kind: "tool_call", tool: { id: toolId, name: "read", status: "done", detail: "check_scope verified", partialOutput: "check_scope verified" } },
+          { kind: "text", id: `${replyId}:text:3`, text: finalText, streaming: false },
+        ],
+      };
+      this.messagesBySession.set(sid, [...(this.messagesBySession.get(sid) ?? []), assistantMsg]);
+      this.updateSessionCount(sid);
+    };
+
+    const promoteNextQueued = () => {
+      const next = this.steeringQueue.shift() ?? this.followUpQueue.shift();
+      if (!next) {
+        this.emit({ type: "agent_settled", summary: "Turn complete" });
+        return;
+      }
+      this.emitQueueUpdate();
+      this.emit({ type: "message_end", message_id: `msg-${++this.seq}`, role: "user", stop_reason: null, text: next.text });
+      this.runTurn(sid, next.text, true, next.images);
+    };
+
+    if (typeof window === "undefined") {
+      commitAssistant();
+      this.emit({ type: "agent_start" });
+      this.emit({ type: "turn_start" });
+      this.emit({ type: "message_start", message_id: replyId, role: "assistant" });
+      this.emit({ type: "message_update", message_id: replyId, delta: null, thinking_delta: thinkText });
+      this.emit({ type: "message_update", message_id: replyId, delta: introText });
+      this.emit({ type: "tool_execution_start", tool_call_id: toolId, tool_name: "read" });
+      this.emit({ type: "tool_execution_update", tool_call_id: toolId, tool_name: "read", partial_output: "reading crates/verity-core/src/scope.rs..." });
+      this.emit({ type: "tool_execution_end", tool_call_id: toolId, tool_name: "read", is_error: false, result: "check_scope verified" });
+      this.emit({ type: "message_update", message_id: replyId, delta: finalText });
+      this.emit({ type: "message_end", message_id: replyId, stop_reason: "end_turn" });
+      promoteNextQueued();
+      return;
+    }
+
+    this.emit({ type: "agent_start" });
+    this.emit({ type: "turn_start" });
     this.emit({ type: "message_start", message_id: replyId, role: "assistant" });
-    this.emit({ type: "message_update", message_id: replyId, delta: replyText });
-    this.emit({ type: "message_end", message_id: replyId, stop_reason: "end_turn", text: replyText });
-    this.emit({ type: "agent_settled", summary: "Turn complete" });
+    this.schedule(80, () => {
+      this.emit({ type: "message_update", message_id: replyId, delta: null, thinking_delta: thinkText });
+    });
+    this.schedule(240, () => {
+      this.emit({ type: "message_update", message_id: replyId, delta: introText });
+    });
+    this.schedule(420, () => {
+      this.emit({ type: "tool_execution_start", tool_call_id: toolId, tool_name: "read" });
+    });
+    this.schedule(700, () => {
+      this.emit({ type: "tool_execution_update", tool_call_id: toolId, tool_name: "read", partial_output: "reading crates/verity-core/src/scope.rs..." });
+    });
+    this.schedule(980, () => {
+      this.emit({ type: "tool_execution_end", tool_call_id: toolId, tool_name: "read", is_error: false, result: "check_scope verified" });
+    });
+    this.schedule(1180, () => {
+      this.emit({ type: "message_update", message_id: replyId, delta: finalText });
+    });
+    this.schedule(1360, () => {
+      commitAssistant();
+      this.emit({ type: "message_end", message_id: replyId, stop_reason: "end_turn" });
+      promoteNextQueued();
+    });
   }
 
-  steer(message: string): void {
-    this.pendingQueue.unshift(message.trim());
-    this.emit({ type: "queue_update", pending_count: this.pendingQueue.length });
+  sendPrompt(message: string, images: readonly PendingAttachment[]): void {
+    this.runTurn(this.activeSessionId, message, true, images);
   }
 
-  followUp(message: string): void {
-    this.pendingQueue.push(message.trim());
-    this.emit({ type: "queue_update", pending_count: this.pendingQueue.length });
+  steer(message: string, images: readonly PendingAttachment[] = []): void {
+    this.steeringQueue.push({ text: message.trim(), images: [...images] });
+    this.emitQueueUpdate();
+  }
+
+  followUp(message: string, images: readonly PendingAttachment[] = []): void {
+    this.followUpQueue.push({ text: message.trim(), images: [...images] });
+    this.emitQueueUpdate();
   }
 
   clearQueue(): void {
-    this.pendingQueue = [];
-    this.emit({ type: "queue_update", pending_count: 0 });
+    this.steeringQueue = [];
+    this.followUpQueue = [];
+    this.emitQueueUpdate();
   }
 
   abort(): void {
-    this.pendingQueue = [];
-    this.emit({ type: "queue_update", pending_count: 0 });
+    this.resetTurnState();
+    this.emitQueueUpdate();
     this.emit({ type: "agent_settled", summary: "Aborted by user" });
   }
 
@@ -347,7 +458,7 @@ export class BrowserPreviewRuntime {
   }
 
   switchProject(path: string): PiBootstrapData {
-    this.pendingQueue = [];
+    this.resetTurnState();
     const trimmed = path.trim();
     const target = this.projects.find((p) => p.path === trimmed || p.id === trimmed);
     if (target) {

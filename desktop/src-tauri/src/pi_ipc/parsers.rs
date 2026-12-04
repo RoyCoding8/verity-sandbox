@@ -1,6 +1,6 @@
 use crate::attachments::PendingAttachment;
 use crate::fs_util::opt_str;
-use crate::pi_session::PiRpcResponse;
+use crate::pi_session::{extract_tool_output_text, PiRpcResponse};
 use crate::projects::{PiProject, PiSessionSummary};
 use crate::providers::PublicProviderProfile;
 use serde::{Deserialize, Serialize};
@@ -90,6 +90,16 @@ pub struct PiToolCallState {
     pub status: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub partial_output: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PiTurnStep {
+    Thinking { id: String, text: String },
+    Text { id: String, text: String },
+    ToolCall { tool: PiToolCallState },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -98,6 +108,8 @@ pub struct PiChatMessage {
     pub id: String,
     pub role: String,
     pub content: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thinking: Option<String>,
     pub timestamp: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub streaming: Option<bool>,
@@ -105,6 +117,8 @@ pub struct PiChatMessage {
     pub attachments: Option<Vec<PendingAttachment>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_calls: Option<Vec<PiToolCallState>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub steps: Option<Vec<PiTurnStep>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -229,6 +243,18 @@ fn extract_message_content(val: &JsonValue) -> String {
     }
 }
 
+fn parse_tool_call_item(item: &JsonValue, fallback_index: usize) -> PiToolCallState {
+    PiToolCallState {
+        id: opt_str(item, &["id", "toolCallId", "tool_call_id"])
+            .unwrap_or_else(|| format!("tc-{}", fallback_index)),
+        name: opt_str(item, &["name", "toolName", "tool_name"])
+            .unwrap_or_else(|| "tool".to_string()),
+        status: opt_str(item, &["status"]).unwrap_or_else(|| "done".to_string()),
+        detail: opt_str(item, &["detail", "output", "error"]),
+        partial_output: opt_str(item, &["partialOutput", "partial_output"]),
+    }
+}
+
 fn parse_tool_calls(val: &JsonValue) -> Option<Vec<PiToolCallState>> {
     let arr = val
         .get("toolCalls")
@@ -237,20 +263,271 @@ fn parse_tool_calls(val: &JsonValue) -> Option<Vec<PiToolCallState>> {
     let parsed: Vec<PiToolCallState> = arr
         .iter()
         .enumerate()
-        .map(|(idx, item)| PiToolCallState {
-            id: opt_str(item, &["id", "toolCallId", "tool_call_id"])
-                .unwrap_or_else(|| format!("tc-{}", idx + 1)),
-            name: opt_str(item, &["name", "toolName", "tool_name"])
-                .unwrap_or_else(|| "tool".to_string()),
-            status: opt_str(item, &["status"]).unwrap_or_else(|| "done".to_string()),
-            detail: opt_str(item, &["detail", "output", "error"]),
-        })
+        .map(|(idx, item)| parse_tool_call_item(item, idx + 1))
         .collect();
     if parsed.is_empty() {
         None
     } else {
         Some(parsed)
     }
+}
+
+fn is_tool_result_role(raw_role: Option<&str>) -> bool {
+    matches!(raw_role, Some("toolResult" | "tool_result" | "tool"))
+}
+
+fn extract_content_blocks_text(blocks: &[JsonValue]) -> Option<String> {
+    let mut parts = Vec::new();
+    for block in blocks {
+        if let Some(s) = block.as_str() {
+            if !s.is_empty() {
+                parts.push(s.to_string());
+            }
+        } else if block.as_object().is_some() {
+            let is_text_or_untyped = matches!(
+                block.get("type").and_then(JsonValue::as_str),
+                Some("text") | None
+            );
+            if is_text_or_untyped {
+                if let Some(t) = opt_str(block, &["text", "content"]).filter(|s| !s.is_empty()) {
+                    parts.push(t);
+                }
+            }
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join("\n"))
+}
+
+fn extract_tool_result_output(item: &JsonValue) -> Option<String> {
+    if let Some(content) = item.get("content") {
+        match content {
+            JsonValue::String(s) if !s.is_empty() => return Some(s.clone()),
+            JsonValue::Array(blocks) => {
+                if let Some(text) = extract_content_blocks_text(blocks) {
+                    return Some(text);
+                }
+            }
+            _ => {}
+        }
+    }
+    for key in [
+        "result",
+        "output",
+        "text",
+        "errorMessage",
+        "error_message",
+        "error",
+    ] {
+        if let Some(v) = item.get(key) {
+            if let Some(text) = extract_tool_output_text(v) {
+                let trimmed = text.trim();
+                if !trimmed.is_empty() && trimmed != "[]" && trimmed != "{}" {
+                    return Some(text);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn summarize_tool_detail(text: &str) -> Option<String> {
+    let first = text.lines().map(str::trim).find(|line| !line.is_empty())?;
+    const MAX_DETAIL_BYTES: usize = 200;
+    if first.len() > MAX_DETAIL_BYTES {
+        let mut end = MAX_DETAIL_BYTES;
+        while !first.is_char_boundary(end) {
+            end -= 1;
+        }
+        Some(format!("{}...", &first[..end]))
+    } else {
+        Some(first.to_string())
+    }
+}
+
+fn update_tool_call_state(
+    tc: &mut PiToolCallState,
+    status: &str,
+    partial_output: Option<&str>,
+    detail: Option<&str>,
+) {
+    tc.status = status.to_string();
+    if let Some(output) = partial_output {
+        tc.partial_output = Some(output.to_string());
+    }
+    if let Some(d) = detail {
+        tc.detail = Some(d.to_string());
+    }
+}
+
+fn apply_tool_result(
+    messages: &mut [PiChatMessage],
+    tool_call_id: &str,
+    status: &str,
+    partial_output: Option<&str>,
+    detail: Option<&str>,
+) {
+    for msg in messages.iter_mut().rev() {
+        if msg.role != "assistant" {
+            continue;
+        }
+        let mut matched = false;
+        if let Some(calls) = msg.tool_calls.as_mut() {
+            for tc in calls.iter_mut() {
+                if tc.id == tool_call_id {
+                    update_tool_call_state(tc, status, partial_output, detail);
+                    matched = true;
+                }
+            }
+        }
+        if let Some(steps) = msg.steps.as_mut() {
+            for step in steps.iter_mut() {
+                if let PiTurnStep::ToolCall { tool } = step {
+                    if tool.id == tool_call_id {
+                        update_tool_call_state(tool, status, partial_output, detail);
+                        matched = true;
+                    }
+                }
+            }
+        }
+        if matched {
+            return;
+        }
+    }
+}
+
+#[allow(clippy::type_complexity)]
+fn parse_assistant_message_parts(
+    msg_id: &str,
+    item: &JsonValue,
+) -> (
+    String,
+    Option<String>,
+    Option<Vec<PiToolCallState>>,
+    Option<Vec<PiTurnStep>>,
+) {
+    let mut text_parts = Vec::new();
+    let mut thinking_parts = Vec::new();
+    let mut tool_calls = Vec::new();
+    let mut steps = Vec::new();
+
+    match item.get("content") {
+        Some(JsonValue::String(s)) => {
+            if !s.is_empty() {
+                text_parts.push(s.clone());
+                steps.push(PiTurnStep::Text {
+                    id: format!("{msg_id}-step-{}", steps.len() + 1),
+                    text: s.clone(),
+                });
+            }
+        }
+        Some(JsonValue::Array(blocks)) => {
+            for block in blocks {
+                if let Some(s) = block.as_str() {
+                    if !s.is_empty() {
+                        text_parts.push(s.to_string());
+                        steps.push(PiTurnStep::Text {
+                            id: format!("{msg_id}-step-{}", steps.len() + 1),
+                            text: s.to_string(),
+                        });
+                    }
+                    continue;
+                }
+                match block.get("type").and_then(JsonValue::as_str) {
+                    Some("thinking") | Some("reasoning") => {
+                        if let Some(t) = opt_str(
+                            block,
+                            &[
+                                "thinking",
+                                "text",
+                                "content",
+                                "reasoning",
+                                "reasoning_content",
+                            ],
+                        )
+                        .filter(|s| !s.is_empty())
+                        {
+                            thinking_parts.push(t.clone());
+                            steps.push(PiTurnStep::Thinking {
+                                id: format!("{msg_id}-step-{}", steps.len() + 1),
+                                text: t,
+                            });
+                        }
+                    }
+                    Some("text") => {
+                        if let Some(t) =
+                            opt_str(block, &["text", "content"]).filter(|s| !s.is_empty())
+                        {
+                            text_parts.push(t.clone());
+                            steps.push(PiTurnStep::Text {
+                                id: format!("{msg_id}-step-{}", steps.len() + 1),
+                                text: t,
+                            });
+                        }
+                    }
+                    Some("toolCall") | Some("tool_use") | Some("tool_call") => {
+                        let tc = parse_tool_call_item(block, tool_calls.len() + 1);
+                        tool_calls.push(tc.clone());
+                        steps.push(PiTurnStep::ToolCall { tool: tc });
+                    }
+                    None => {
+                        if let Some(t) = opt_str(block, &["thinking"]).filter(|s| !s.is_empty()) {
+                            thinking_parts.push(t.clone());
+                            steps.push(PiTurnStep::Thinking {
+                                id: format!("{msg_id}-step-{}", steps.len() + 1),
+                                text: t,
+                            });
+                        } else if let Some(t) =
+                            opt_str(block, &["text", "content"]).filter(|s| !s.is_empty())
+                        {
+                            text_parts.push(t.clone());
+                            steps.push(PiTurnStep::Text {
+                                id: format!("{msg_id}-step-{}", steps.len() + 1),
+                                text: t,
+                            });
+                        }
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+        _ => {
+            if let Some(t) = opt_str(item, &["text", "message"]).filter(|s| !s.is_empty()) {
+                text_parts.push(t.clone());
+                steps.push(PiTurnStep::Text {
+                    id: format!("{msg_id}-step-{}", steps.len() + 1),
+                    text: t,
+                });
+            }
+        }
+    }
+
+    if thinking_parts.is_empty() {
+        if let Some(t) = opt_str(item, &["thinking"]).filter(|s| !s.is_empty()) {
+            thinking_parts.push(t.clone());
+            steps.insert(
+                0,
+                PiTurnStep::Thinking {
+                    id: format!("{msg_id}-step-0"),
+                    text: t,
+                },
+            );
+        }
+    }
+
+    if let Some(extra_calls) = parse_tool_calls(item) {
+        for tc in extra_calls {
+            if !tool_calls.iter().any(|existing| existing.id == tc.id) {
+                tool_calls.push(tc.clone());
+                steps.push(PiTurnStep::ToolCall { tool: tc });
+            }
+        }
+    }
+
+    let content = text_parts.join("\n");
+    let thinking = (!thinking_parts.is_empty()).then(|| thinking_parts.join("\n"));
+    let tool_calls = (!tool_calls.is_empty()).then_some(tool_calls);
+    let steps = (!steps.is_empty()).then_some(steps);
+    (content, thinking, tool_calls, steps)
 }
 
 pub(super) fn has_transcript(value: &JsonValue) -> bool {
@@ -271,21 +548,63 @@ pub fn parse_chat_messages(val: &JsonValue) -> Vec<PiChatMessage> {
         _ => return Vec::new(),
     };
 
-    items
-        .iter()
-        .enumerate()
-        .map(|(idx, item)| PiChatMessage {
-            id: opt_str(item, &["id", "messageId", "message_id"])
-                .unwrap_or_else(|| format!("msg-{}", idx + 1)),
-            role: normalize_role(opt_str(item, &["role"])),
-            content: extract_message_content(item),
-            timestamp: opt_timestamp(item, &["timestamp", "createdAt", "created_at"])
-                .unwrap_or_else(|| "now".to_string()),
-            streaming: opt_bool(item, &["streaming"]),
-            attachments: None,
-            tool_calls: parse_tool_calls(item),
-        })
-        .collect()
+    let mut out = Vec::with_capacity(items.len());
+    for (idx, item) in items.iter().enumerate() {
+        let raw_role = opt_str(item, &["role"]);
+        if is_tool_result_role(raw_role.as_deref()) {
+            let tool_call_id = opt_str(item, &["toolCallId", "tool_call_id", "id"]);
+            let is_error = opt_bool(item, &["isError", "is_error"]).unwrap_or(false);
+            let status = if is_error { "error" } else { "done" };
+            let output_text = extract_tool_result_output(item);
+            let detail = opt_str(item, &["detail", "errorMessage", "error_message", "error"])
+                .or_else(|| output_text.as_deref().and_then(summarize_tool_detail));
+            if let Some(call_id) = tool_call_id {
+                apply_tool_result(
+                    &mut out,
+                    &call_id,
+                    status,
+                    output_text.as_deref(),
+                    detail.as_deref(),
+                );
+            }
+            continue;
+        }
+
+        let id = opt_str(item, &["id", "messageId", "message_id"])
+            .unwrap_or_else(|| format!("msg-{}", idx + 1));
+        let role = normalize_role(raw_role);
+        let timestamp = opt_timestamp(item, &["timestamp", "createdAt", "created_at"])
+            .unwrap_or_else(|| "now".to_string());
+        let streaming = opt_bool(item, &["streaming"]);
+
+        if role == "assistant" {
+            let (content, thinking, tool_calls, steps) = parse_assistant_message_parts(&id, item);
+            out.push(PiChatMessage {
+                id,
+                role,
+                content,
+                thinking,
+                timestamp,
+                streaming,
+                attachments: None,
+                tool_calls,
+                steps,
+            });
+        } else {
+            out.push(PiChatMessage {
+                id,
+                role,
+                content: extract_message_content(item),
+                thinking: None,
+                timestamp,
+                streaming,
+                attachments: None,
+                tool_calls: parse_tool_calls(item),
+                steps: None,
+            });
+        }
+    }
+    out
 }
 
 /// Returns the next unused `"Untitled"` session title (case-insensitive):
