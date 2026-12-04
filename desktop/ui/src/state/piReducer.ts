@@ -542,6 +542,7 @@ export type PiAction =
     }
   | { readonly type: "select_tab"; readonly tabId: string }
   | { readonly type: "close_tab"; readonly tabId: string }
+  | { readonly type: "forget_session"; readonly sessionId: string }
   | { readonly type: "close_session_subagent_tabs"; readonly sessionId: string };
 
 export function nowTimeLabel(): string {
@@ -552,7 +553,7 @@ const TERMINAL_ASSISTANT_STOP_REASONS = new Set([
   "stop", "end_turn", "length", "max_tokens", "error", "aborted", "cancelled", "canceled",
 ]);
 
-const NON_ASSISTANT_ROLES = new Set(["user", "system", "developer", "toolResult", "tool_result", "tool"]);
+const NON_ASSISTANT_ROLES = new Set(["user", "system", "developer", "toolResult", "tool_result", "tool", "custom", "notice"]);
 
 const TURN_SCOPED_EVENTS = new Set<PiUiEvent["type"]>([
   "agent_start", "turn_start", "turn_end", "message_start", "message_update", "message_end",
@@ -814,7 +815,7 @@ function attachErrorToActiveTurn(
 }
 
 function isNonEmptyAssistantMessage(m: PiChatMessage): boolean {
-  if (m.role === "system") return m.content.trim().length > 0 || Boolean(m.attachments?.length);
+  if (m.role === "system" || m.role === "notice") return m.content.trim().length > 0 || Boolean(m.attachments?.length);
   if (m.role !== "assistant") return true;
   return Boolean(
     m.content.trim() ||
@@ -835,7 +836,9 @@ function resolveAssistantTarget(messages: readonly PiChatMessage[], targetId: st
   if (targetId) {
     const exactIdx = messages.findIndex((m) => m.id === targetId);
     if (exactIdx >= 0) {
-      return messages[exactIdx].role === "user" ? { kind: "user_message" } : { kind: "found", index: exactIdx };
+      return messages[exactIdx].role === "user" || messages[exactIdx].role === "notice"
+        ? { kind: "user_message" }
+        : { kind: "found", index: exactIdx };
     }
   }
   for (let i = messages.length - 1; i >= 0; i -= 1) {
@@ -1008,6 +1011,9 @@ export function applyPiEvent(state: PiWorkspaceState, event: PiUiEvent, nowMsArg
     }
 
     case "message_start": {
+      if (event.role === "custom" || event.role === "notice") {
+        return state;
+      }
       const turnStart = state.activeTurnStartedAtMs ?? nowMs;
       if (isNonAssistantMessageRole(event.role)) {
         return state.isStreaming && state.activeTurnStartedAtMs !== null
@@ -1295,6 +1301,28 @@ export function applyPiEvent(state: PiWorkspaceState, event: PiUiEvent, nowMsArg
         };
       }
 
+      if (event.role === "custom" || event.role === "notice") {
+        const noticeText = (event.text ?? "").trim();
+        if (!noticeText) return state;
+        const incomingId = event.message_id;
+        if (incomingId && state.messages.some((m) => m.id === incomingId)) {
+          return state;
+        }
+        return {
+          ...state,
+          messages: [
+            ...state.messages,
+            {
+              id: incomingId ?? nextClientId("notice"),
+              role: "notice",
+              customType: event.custom_type ?? undefined,
+              content: noticeText,
+              timestamp: nowTimeLabel(),
+            },
+          ],
+        };
+      }
+
       if (isNonAssistantMessageRole(event.role)) return state;
       const finalText = event.text ?? null;
       const finalThinking = event.thinking ?? null;
@@ -1398,8 +1426,21 @@ export function applyPiEvent(state: PiWorkspaceState, event: PiUiEvent, nowMsArg
 
     case "tool_execution_start": {
       const id = event.tool_call_id ?? nextClientId("tool");
-      const nextTool: PiToolCallState = { id, name: event.tool_name ?? "tool", status: "running" };
-      return updateToolCall(state, id, () => false, () => nextTool, nowMs, {
+      const command = event.command?.trim() || undefined;
+      const argsSummary = event.args_summary?.trim() || undefined;
+      const nextTool: PiToolCallState = {
+        id,
+        name: event.tool_name ?? "tool",
+        status: "running",
+        ...(command !== undefined ? { command } : {}),
+        ...(argsSummary !== undefined ? { argsSummary, detail: argsSummary } : {}),
+      };
+      return updateToolCall(state, id, () => false, (prev) => ({
+        ...prev,
+        ...nextTool,
+        command: command ?? prev.command,
+        argsSummary: argsSummary ?? prev.argsSummary,
+      }), nowMs, {
         createIfMissing: nextTool,
         markStreaming: true,
       });
@@ -1409,15 +1450,31 @@ export function applyPiEvent(state: PiWorkspaceState, event: PiUiEvent, nowMsArg
       const partial = event.partial_output;
       if (partial === null) return state;
       const detail = partial.trim().split(/\r?\n/)[0]?.slice(0, 120) || undefined;
+      const evCommand = event.command?.trim() || undefined;
+      const evArgsSummary = event.args_summary?.trim() || undefined;
       return updateToolCall(
         state,
         event.tool_call_id,
         (t) => (event.tool_name ? t.name === event.tool_name : true) && t.status === "running",
-        (t) => ({ ...t, partialOutput: partial, detail: detail ?? t.detail }),
+        (t) => ({
+          ...t,
+          command: t.command ?? evCommand,
+          argsSummary: t.argsSummary ?? evArgsSummary,
+          partialOutput: partial,
+          detail: t.command || t.argsSummary ? (t.detail ?? detail) : (detail ?? t.detail),
+        }),
         nowMs,
         {
           createIfMissing: event.tool_call_id
-            ? { id: event.tool_call_id, name: event.tool_name ?? "tool", status: "running", detail, partialOutput: partial }
+            ? {
+                id: event.tool_call_id,
+                name: event.tool_name ?? "tool",
+                status: "running",
+                ...(evCommand !== undefined ? { command: evCommand } : {}),
+                ...(evArgsSummary !== undefined ? { argsSummary: evArgsSummary } : {}),
+                detail,
+                partialOutput: partial,
+              }
             : undefined,
           markStreaming: true,
         }
@@ -1428,6 +1485,9 @@ export function applyPiEvent(state: PiWorkspaceState, event: PiUiEvent, nowMsArg
       const nextStatus: PiToolCallState["status"] = event.is_error ? "error" : "done";
       const endResult = event.result ?? null;
       const endDetail = endResult !== null ? endResult.trim().split(/\r?\n/)[0]?.slice(0, 120) || undefined : undefined;
+      const evCommand = event.command?.trim() || undefined;
+      const evArgsSummary = event.args_summary?.trim() || undefined;
+      const evExitCode = typeof event.exit_code === "number" && Number.isFinite(event.exit_code) ? event.exit_code : undefined;
       return updateToolCall(
         state,
         event.tool_call_id,
@@ -1435,6 +1495,9 @@ export function applyPiEvent(state: PiWorkspaceState, event: PiUiEvent, nowMsArg
         (t) => ({
           ...t,
           status: nextStatus,
+          command: t.command ?? evCommand,
+          argsSummary: t.argsSummary ?? evArgsSummary,
+          exitCode: evExitCode ?? t.exitCode,
           partialOutput: !t.partialOutput?.trim() && endResult !== null ? endResult : t.partialOutput,
           detail: !t.detail?.trim() && endDetail !== undefined ? endDetail : t.detail,
         }),
@@ -1911,11 +1974,21 @@ function piReducerCore(state: PiWorkspaceState, action: PiAction): PiWorkspaceSt
       const activeSessionName = displaySessionName(
         action.data.sessions.find((s) => s.id === action.data.activeSessionId)?.name
       );
-      const baseTabs = state.activeProjectId !== action.data.activeProjectId ? [] : state.openTabs;
+      const rawBaseTabs = state.activeProjectId !== action.data.activeProjectId ? [] : state.openTabs;
+      const baseTabs =
+        validIds.size === 0
+          ? rawBaseTabs
+          : rawBaseTabs.filter((tab) =>
+              tab.kind === "main" ? validIds.has(tab.sessionId) : validIds.has(tab.parentSessionId)
+            );
       const nextOpenTabs = upsertMainTab(baseTabs, action.data.activeSessionId, activeSessionName);
+      const priorStillOpen = nextOpenTabs.some((tab) => workspaceTabId(tab) === state.activeTabId);
+      const fallbackActiveTabId = action.data.activeSessionId
+        ? mainTabId(action.data.activeSessionId)
+        : (nextOpenTabs[0] ? workspaceTabId(nextOpenTabs[0]) : "");
       const nextActiveTabId =
-        changed || !state.activeTabId
-          ? (action.data.activeSessionId ? mainTabId(action.data.activeSessionId) : "")
+        changed || !state.activeTabId || !priorStillOpen
+          ? fallbackActiveTabId
           : state.activeTabId;
       const nextIsStreaming = restoreBufferedStream ? true : false;
       const nextPendingQueue = restoreBufferedStream && targetBuffer ? targetBuffer.pendingQueue : [];
@@ -2373,6 +2446,25 @@ function piReducerCore(state: PiWorkspaceState, action: PiAction): PiWorkspaceSt
       };
     }
 
+    case "forget_session": {
+      const targetId = action.sessionId;
+      const nextTabs = state.openTabs.filter((tab) =>
+        tab.kind === "main" ? tab.sessionId !== targetId : tab.parentSessionId !== targetId
+      );
+      const nextBuffers = { ...state.sessionBuffers };
+      delete nextBuffers[targetId];
+      const nextStreamingIds = state.streamingSessionIds.filter((id) => id !== targetId);
+      const stillActive = nextTabs.some((tab) => workspaceTabId(tab) === state.activeTabId);
+      const fallback = nextTabs.find((tab) => tab.kind === "main") ?? nextTabs[0];
+      return {
+        ...state,
+        openTabs: nextTabs,
+        activeTabId: stillActive ? state.activeTabId : (fallback ? workspaceTabId(fallback) : ""),
+        sessionBuffers: nextBuffers,
+        streamingSessionIds: nextStreamingIds,
+      };
+    }
+
     case "close_session_subagent_tabs": {
       const remaining = state.openTabs.filter(
         (tab) => !(tab.kind === "subagent" && tab.parentSessionId === action.sessionId)
@@ -2388,37 +2480,12 @@ function piReducerCore(state: PiWorkspaceState, action: PiAction): PiWorkspaceSt
     }
 
     case "close_tab": {
-      const closingTab = state.openTabs.find((tab) => workspaceTabId(tab) === action.tabId);
-      if (!closingTab) return state;
-      if (closingTab.kind === "main") {
-        const remainingMainTabs = state.openTabs.filter(
-          (tab) => tab.kind === "main" && workspaceTabId(tab) !== action.tabId
-        );
-        if (remainingMainTabs.length === 0) return state;
-      }
-      const nextTabs = state.openTabs.filter((tab) => workspaceTabId(tab) !== action.tabId);
-      if (state.activeTabId !== action.tabId) {
-        return { ...state, openTabs: nextTabs };
-      }
-      let nextActiveTabId = "";
-      if (closingTab.kind === "subagent") {
-        const parentId = mainTabId(closingTab.parentSessionId);
-        if (nextTabs.some((tab) => workspaceTabId(tab) === parentId)) {
-          nextActiveTabId = parentId;
-        }
-      }
-      if (!nextActiveTabId) {
-        const fallbackMain = nextTabs.find((tab) => tab.kind === "main");
-        nextActiveTabId = fallbackMain
-          ? workspaceTabId(fallbackMain)
-          : nextTabs[0]
-            ? workspaceTabId(nextTabs[0])
-            : "";
-      }
+      const next = computeCloseTabState(state.openTabs, state.activeTabId, action.tabId);
+      if (!next) return state;
       return {
         ...state,
-        openTabs: nextTabs,
-        activeTabId: nextActiveTabId,
+        openTabs: next.openTabs,
+        activeTabId: next.activeTabId,
       };
     }
 
@@ -2427,6 +2494,38 @@ function piReducerCore(state: PiWorkspaceState, action: PiAction): PiWorkspaceSt
       return _exhaustive;
     }
   }
+}
+
+export function computeCloseTabState(
+  openTabs: readonly WorkspaceTab[],
+  activeTabId: string,
+  closingTabId: string
+): { readonly openTabs: readonly WorkspaceTab[]; readonly activeTabId: string } | null {
+  const closingIdx = openTabs.findIndex((tab) => workspaceTabId(tab) === closingTabId);
+  if (closingIdx < 0) return null;
+  const closingTab = openTabs[closingIdx];
+  if (openTabs.length <= 1) return null;
+  const nextTabs = openTabs.filter((tab) => workspaceTabId(tab) !== closingTabId);
+  if (activeTabId !== closingTabId) {
+    return { openTabs: nextTabs, activeTabId };
+  }
+  let nextActiveTabId = "";
+  if (closingTab.kind === "subagent") {
+    const parentId = mainTabId(closingTab.parentSessionId);
+    if (nextTabs.some((tab) => workspaceTabId(tab) === parentId)) {
+      nextActiveTabId = parentId;
+    }
+  }
+  if (!nextActiveTabId) {
+    const neighbor = nextTabs[Math.min(closingIdx, nextTabs.length - 1)];
+    const fallbackMain = nextTabs.find((tab) => tab.kind === "main");
+    nextActiveTabId = fallbackMain
+      ? workspaceTabId(fallbackMain)
+      : neighbor
+        ? workspaceTabId(neighbor)
+        : "";
+  }
+  return { openTabs: nextTabs, activeTabId: nextActiveTabId };
 }
 
 export function piReducer(state: PiWorkspaceState, action: PiAction): PiWorkspaceState {

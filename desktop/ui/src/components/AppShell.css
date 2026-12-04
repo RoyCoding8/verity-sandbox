@@ -105,7 +105,7 @@
   border: 1px solid var(--verity-hairline-subtle);
   background: var(--md-sys-color-surface-container);
   color: var(--md-sys-color-on-surface-variant);
-  font-size: 11px;
+  font-size: var(--text-xs);
   line-height: 1.35;
   white-space: nowrap;
   overflow: hidden;
@@ -523,4 +523,10 @@
 .verity-tab-new-btn:hover {
   background: var(--md-sys-color-surface-container-high);
   color: var(--md-sys-color-on-surface);
+}
+
+.verity-tab-close:disabled {
+  opacity: 0.25;
+  cursor: default;
+  pointer-events: none;
 }

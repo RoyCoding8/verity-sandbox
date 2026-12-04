@@ -13,11 +13,11 @@
   --md-font-sans: var(--font-sans);
   --md-font-mono: var(--font-mono);
 
-  --text-xs: 11.5px;
-  --text-sm: 13px;
-  --text-base: 14.5px;
-  --text-lg: 16.5px;
-  --text-xl: 20px;
+  --text-xs: 12.5px;
+  --text-sm: 14px;
+  --text-base: 15.5px;
+  --text-lg: 17.5px;
+  --text-xl: 21px;
   --text-2xl: 28px;
 
   --tracking-display: -0.02em;
