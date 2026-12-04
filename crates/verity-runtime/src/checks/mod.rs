@@ -18,7 +18,7 @@ pub(crate) use baseline::{
 };
 pub use baseline::{freeze_baseline, tracked, validate_added_runner_configs, validate_baseline};
 pub use formal::run_formal;
-pub(crate) use formal::validate_formal_artifacts;
+pub(crate) use formal::{validate_base_formal_artifacts, validate_formal_artifacts};
 pub use test_runners::run_test;
 
 pub struct CheckContext<'a> {
@@ -107,10 +107,17 @@ pub(super) fn run(
     command: &mut Command,
     stem: &str,
 ) -> Result<Capture, String> {
+    let remaining = deadline.remaining(context.cancelled).map_err(|err| {
+        if err.contains("wall-clock timeout") {
+            format!("{err} (phase: {stem})")
+        } else {
+            err
+        }
+    })?;
     capture(
         command,
         &context.evidence.join(stem),
-        deadline.remaining(context.cancelled)?,
+        remaining,
         context.cancelled,
     )
 }
@@ -148,9 +155,14 @@ pub(super) fn evidence_files(directory: &Path, prefix: &str) -> Vec<String> {
             if kind.is_dir() {
                 collect(&entry.path(), files);
             } else if kind.is_file()
-                && ["report.json", "checker.stdout", "checker.stderr"]
-                    .iter()
-                    .any(|name| entry.file_name() == *name)
+                && [
+                    "report.json",
+                    "checker.stdout",
+                    "checker.stderr",
+                    "checker.phase.jsonl",
+                ]
+                .iter()
+                .any(|name| entry.file_name() == *name)
             {
                 files.push(entry.path().to_string_lossy().into_owned());
             }
@@ -547,6 +559,20 @@ mod tests {
                 vec![r#"["tests/required test.cjs","required"]"#]
             );
         }
+        fs::write(
+            checkout.join("tests/required test.cjs"),
+            "const assert = require('node:assert/strict'); assert.equal(1, 1);
+",
+        )
+        .unwrap();
+        let synthetic = run_test(&context, &check, 1);
+        assert_eq!(synthetic.outcome, CheckingOutcome::Failed, "{synthetic:?}");
+        assert!(
+            synthetic.reason.contains(
+                "no named node:test cases found in tests/required test.cjs; wrap assertions in test('name', () => { ... })"
+            ),
+            "{synthetic:?}"
+        );
         fs::remove_dir_all(directory).unwrap();
     }
 
@@ -781,7 +807,7 @@ mod tests {
             .unwrap()
             .status
             .success());
-        fs::write(repo.join("huge.txt"), vec![b'a'; 4 * 1024 * 1024 + 1]).unwrap();
+        fs::write(repo.join("huge.py"), vec![b'a'; 4 * 1024 * 1024 + 1]).unwrap();
         let base = crate::git::commit_worktree_changes(&repo, "huge").unwrap();
         let check = TestCheck {
             id: "py".into(),
@@ -791,7 +817,7 @@ mod tests {
             targets: vec!["test_a.py".into()],
             protected_paths: vec![],
         };
-        let err = freeze_baseline(&repo, &base, &[check]).unwrap_err();
+        let err = freeze_baseline(&repo, &base, &[check], &[]).unwrap_err();
         assert!(err.contains("4 MiB"), "{err}");
         fs::remove_dir_all(directory).unwrap();
     }

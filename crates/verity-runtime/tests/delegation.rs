@@ -476,7 +476,9 @@ fn cargo_lib_embedded_tests_are_frozen_while_non_test_sources_and_entrypoints_re
             protected_paths: vec![],
         },
     ];
-    let frozen = verity_runtime::checks::freeze_baseline(repo.path(), &base, &checks).unwrap();
+    let write_scope = vec!["src".into()];
+    let frozen =
+        verity_runtime::checks::freeze_baseline(repo.path(), &base, &checks, &write_scope).unwrap();
     for expected_frozen in [
         "Cargo.toml",
         "src/lib.rs",
@@ -604,7 +606,9 @@ fn baseline_tests_cannot_be_deleted_weakened_or_reconfigured() {
     }
     let base = read_ref(repo.path(), "HEAD").unwrap().unwrap();
     let checks = repo.tested_checks();
-    let frozen = verity_runtime::checks::freeze_baseline(repo.path(), &base, &checks).unwrap();
+    let frozen =
+        verity_runtime::checks::freeze_baseline(repo.path(), &base, &checks, &["src".into()])
+            .unwrap();
     assert!(frozen.contains_key("tests/value.test.mjs"));
     assert!(frozen.contains_key("package.json"));
     assert!(!frozen.contains_key("src/config.rs"));
@@ -618,7 +622,9 @@ fn candidates_cannot_add_runner_configs_or_hooks_but_can_add_production_and_test
         let repo = Repository::new();
         let base = read_ref(repo.path(), "HEAD").unwrap().unwrap();
         let checks = repo.tested_checks();
-        let frozen = verity_runtime::checks::freeze_baseline(repo.path(), &base, &checks).unwrap();
+        let frozen =
+            verity_runtime::checks::freeze_baseline(repo.path(), &base, &checks, &["src".into()])
+                .unwrap();
         let added = repo.path().join(path);
         fs::create_dir_all(added.parent().unwrap()).unwrap();
         fs::write(&added, "candidate-controlled setup\n").unwrap();
@@ -637,7 +643,9 @@ fn candidates_cannot_add_runner_configs_or_hooks_but_can_add_production_and_test
     let repo = Repository::new();
     let base = read_ref(repo.path(), "HEAD").unwrap().unwrap();
     let checks = repo.tested_checks();
-    let frozen = verity_runtime::checks::freeze_baseline(repo.path(), &base, &checks).unwrap();
+    let frozen =
+        verity_runtime::checks::freeze_baseline(repo.path(), &base, &checks, &["src".into()])
+            .unwrap();
     fs::write(
         repo.path().join("src/appconfig.rs"),
         "fn config() { let _ = \"x\".split(','); wait(); }\n",
@@ -654,7 +662,8 @@ fn candidates_cannot_add_runner_configs_or_hooks_but_can_add_production_and_test
     verity_runtime::checks::validate_added_runner_configs(repo.path(), &base, &candidate, &checks)
         .unwrap();
     let new_frozen =
-        verity_runtime::checks::freeze_baseline(repo.path(), &candidate, &checks).unwrap();
+        verity_runtime::checks::freeze_baseline(repo.path(), &candidate, &checks, &["src".into()])
+            .unwrap();
     assert!(!new_frozen.contains_key("src/appconfig.rs"));
     assert!(new_frozen.contains_key("tests/new.test.mjs"));
 }
@@ -683,7 +692,13 @@ fn nested_projects_freeze_parent_configs_and_reject_new_parent_hooks() {
         targets: vec!["tests/value.py".into()],
         protected_paths: vec![],
     }];
-    let frozen = verity_runtime::checks::freeze_baseline(repo.path(), &base, &checks).unwrap();
+    let frozen =
+        verity_runtime::checks::freeze_baseline(repo.path(), &base, &checks, &["src".into()])
+            .unwrap();
+    assert!(
+        !frozen.contains_key("tests/value.test.mjs"),
+        "Python unittest/pytest run must not freeze JS tests"
+    );
     for path in [
         "package.json",
         ".cargo/config.toml",
@@ -728,6 +743,7 @@ fn controller_rejects_added_hooks_in_tested_and_formal_modes_before_checking() {
         let task = if formal { "formal-hook" } else { "tested-hook" };
         let mut request = repo.request(task, "tested");
         if formal {
+            committed_files(&repo, &[("Contract.tla", "fixed main contract")]);
             request.mode = DelegationMode::Formal {
                 base_ref: "HEAD".into(),
                 write_scope: vec!["src".into(), "tests".into(), "package.json".into()],
@@ -792,6 +808,49 @@ fn controller_rejects_added_hooks_in_tested_and_formal_modes_before_checking() {
                 "{result:?}"
             );
             assert!(result.checks.is_empty());
+
+            // Pre-launch formal validation rejects artifacts not tracked in base_ref.
+            let mut missing_art = repo.request("formal-missing-artifact", "tested");
+            missing_art.mode = DelegationMode::Formal {
+                base_ref: "HEAD".into(),
+                write_scope: vec!["src".into()],
+                forbidden: vec![],
+                contract: FormalContract {
+                    identity: "missing".into(),
+                    checks: vec![FormalCheck {
+                        id: "missing".into(),
+                        adapter: FormalAdapter::Tlaps,
+                        project_dir: ".".into(),
+                        targets: vec!["Missing.tla".into()],
+                        obligations: vec![Obligation {
+                            name: "Required".into(),
+                            statement: "TRUE".into(),
+                        }],
+                        artifacts: vec![ContractArtifact {
+                            path: "Missing.tla".into(),
+                            content: "not tracked in base".into(),
+                        }],
+                        scope: ClaimScope::Model,
+                        assumptions: vec![],
+                        bounds: vec![],
+                        allowed_axioms: vec![],
+                    }],
+                },
+            };
+            let missing_res = delegate_with_options(missing_art, options("pass")).unwrap();
+            assert_eq!(missing_res.lifecycle, Lifecycle::Failed);
+            assert_eq!(
+                missing_res.failure_kind,
+                Some(FailureKind::ControllerRejected)
+            );
+            assert!(
+                missing_res.reason.contains("not tracked in base_ref")
+                    && missing_res
+                        .reason
+                        .contains("pin existing Git-tracked files"),
+                "{missing_res:?}"
+            );
+            assert!(missing_res.worktree_path.is_none());
         }
     }
 }
@@ -881,7 +940,7 @@ fn selected_pi_large_prompt_timeout_includes_model_selection_time() {
         Duration::from_millis(2000),
         &AtomicBool::new(false),
     );
-    assert_eq!(result, Err(PiRpcError::Timeout));
+    assert_eq!(result, Err(PiRpcError::Timeout { tool_calls: 0 }));
     assert!(
         repo.path().join("rpc-ready").is_file(),
         "worker must stop reading after model selection"
@@ -918,7 +977,7 @@ fn selected_pi_large_prompt_can_be_cancelled_while_worker_stops_reading() {
         cancelled.store(true, Ordering::Relaxed);
         assert_eq!(
             worker.join().unwrap(),
-            Err(PiRpcError::Protocol("cancelled".into()))
+            Err(PiRpcError::protocol("cancelled"))
         );
         assert!(ready, "worker must stop reading after model selection");
         assert!(started.elapsed() < Duration::from_secs(2));
@@ -1208,4 +1267,89 @@ fn native_failures_retain_work_and_never_become_checked_passes() {
     let result = delegate_with_options(repo.request("cancelled", "tested"), cancelled).unwrap();
     assert_eq!(result.lifecycle, Lifecycle::Cancelled);
     assert!(result.worktree_path.is_none());
+
+    // Tool-call budget overflow preserves observed tool_calls and BudgetExceeded failure_kind.
+    let mut budget_req = repo.request("tool-budget", "tested");
+    budget_req.execution.max_tool_calls = 4;
+    let budget_res = delegate_with_options(budget_req, options("tool-budget")).unwrap();
+    assert_eq!(budget_res.lifecycle, Lifecycle::Failed, "{budget_res:?}");
+    assert_eq!(budget_res.tool_calls, 5, "{budget_res:?}");
+    assert_eq!(
+        budget_res.failure_kind,
+        Some(FailureKind::BudgetExceeded),
+        "{budget_res:?}"
+    );
+
+    // Upstream 503/auth_unavailable worker error classifies as UpstreamUnavailable.
+    let upstream_res = delegate_with_options(
+        repo.request("upstream-503", "tested"),
+        options("upstream-503"),
+    )
+    .unwrap();
+    assert_eq!(
+        upstream_res.lifecycle,
+        Lifecycle::Failed,
+        "{upstream_res:?}"
+    );
+    assert_eq!(
+        upstream_res.failure_kind,
+        Some(FailureKind::UpstreamUnavailable),
+        "{upstream_res:?}"
+    );
+}
+
+#[test]
+fn protected_checks_allow_in_scope_root_module_edits_while_freezing_checks() {
+    let repo = Repository::new();
+    committed_files(
+        &repo,
+        &[
+            ("value.mjs", "export const value = 1;
+"),
+            (
+                "checks/value.test.mjs",
+                "import {test} from 'node:test'; import assert from 'node:assert/strict'; import {value} from '../value.mjs'; test('root value', () => assert.equal(value, 2));
+",
+            ),
+        ],
+    );
+    let make_req = |task: &str, scope: Vec<&str>| {
+        let mut req = repo.request(task, "tested");
+        req.mode = DelegationMode::Tested {
+            base_ref: "HEAD".into(),
+            write_scope: scope.into_iter().map(String::from).collect(),
+            forbidden: vec![],
+            acceptance: "root value equals 2".into(),
+            checks: vec![TestCheck {
+                id: "root-value".into(),
+                language: Language::JavaScript,
+                adapter: TestAdapter::Node,
+                project_dir: ".".into(),
+                targets: vec!["checks/value.test.mjs".into()],
+                protected_paths: vec!["checks".into()],
+            }],
+        };
+        req
+    };
+    let passed = delegate_with_options(
+        make_req("root-value-pass", vec!["value.mjs"]),
+        options("root-value-pass"),
+    )
+    .unwrap();
+    assert_eq!(passed.checking, CheckingOutcome::Passed, "{passed:?}");
+    assert_eq!(passed.lifecycle, Lifecycle::Completed);
+    assert_eq!(passed.failure_kind, None);
+
+    let rejected = delegate_with_options(
+        make_req("root-value-tamper", vec!["value.mjs", "checks"]),
+        options("root-value-tamper-checks"),
+    )
+    .unwrap();
+    assert_eq!(rejected.checking, CheckingOutcome::Failed, "{rejected:?}");
+    assert!(
+        rejected
+            .reason
+            .contains("required baseline test/config changed or deleted: checks/value.test.mjs"),
+        "{rejected:?}"
+    );
 }
