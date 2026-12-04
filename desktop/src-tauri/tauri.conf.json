@@ -4,9 +4,9 @@
   "version": "0.3.0",
   "identifier": "dev.verity.desktop",
   "build": {
-    "beforeDevCommand": "npm run sidecar:prepare && npm --prefix ui run dev",
+    "beforeDevCommand": "npm run sidecar:prepare && npm run dev",
     "devUrl": "http://localhost:5173",
-    "beforeBuildCommand": "npm run sidecar:prepare -- --release && npm --prefix ui run build",
+    "beforeBuildCommand": "npm run sidecar:prepare -- --release && npm run build",
     "frontendDist": "../ui/dist"
   },
   "bundle": {

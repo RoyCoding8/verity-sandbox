@@ -3,8 +3,9 @@
   "version": "0.3.0",
   "private": true,
   "scripts": {
-    "dev": "npm --prefix ui run dev",
-    "build": "npm --prefix ui run build",
+    "ui:deps": "node scripts/ensure-ui-deps.mjs",
+    "dev": "npm run ui:deps && npm --prefix ui run dev",
+    "build": "npm run ui:deps && npm --prefix ui run build",
     "sidecar:prepare": "node scripts/prepare-sidecar.mjs",
     "tauri": "tauri",
     "tauri:dev": "tauri dev",
