@@ -17,6 +17,7 @@ import {
   modelKey,
   type ModelOption,
   type PendingAttachment,
+  type PendingQueueItem,
   type PiCommandSource,
   type SlashOrSkillCommand,
   type ThinkingLevel,
@@ -50,6 +51,7 @@ export interface ComposerProps {
   readonly thinkingLevel: ThinkingLevel;
   readonly commands: readonly SlashOrSkillCommand[];
   readonly isStreaming: boolean;
+  readonly pendingQueue?: readonly PendingQueueItem[];
   readonly pendingQueueCount: number;
   readonly bashRunning?: boolean;
   readonly editorPrefillText?: string | null;
@@ -71,7 +73,7 @@ export interface ComposerProps {
 }
 
 const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
-const MAX_TEXTAREA_HEIGHT_PX = 180;
+const MAX_TEXTAREA_HEIGHT_PX = 200;
 
 function formatThinkingLevel(level: ThinkingLevel): string {
   switch (level) {
@@ -192,6 +194,7 @@ export function Composer({
   thinkingLevel,
   commands,
   isStreaming,
+  pendingQueue = [],
   pendingQueueCount,
   bashRunning = false,
   editorPrefillText = null,
@@ -704,19 +707,48 @@ export function Composer({
           </div>
         )}
 
-        {pendingQueueCount > 0 && (
-          <div className="pi-composer-queue-bar">
-            <span>
-              {pendingQueueCount} queued {pendingQueueCount === 1 ? "message" : "messages"} waiting
-            </span>
-            <button
-              type="button"
-              className="md3-btn-text"
-              style={{ padding: "2px 10px", fontSize: "12px" }}
-              onClick={onClearQueue}
-            >
-              Clear Queue
-            </button>
+        {(pendingQueue.length > 0 || pendingQueueCount > 0) && (
+          <div className="pi-composer-queue-dock" role="status" aria-label="Queued messages">
+            <div className="pi-composer-queue-header">
+              <span className="pi-composer-queue-title">
+                {Math.max(pendingQueue.length, pendingQueueCount)}{" "}
+                {Math.max(pendingQueue.length, pendingQueueCount) === 1 ? "queued message" : "queued messages"}
+              </span>
+              <button
+                type="button"
+                className="pi-composer-queue-clear"
+                onClick={onClearQueue}
+              >
+                Clear Queue
+              </button>
+            </div>
+            {pendingQueue.length > 0 && (
+              <div className="pi-composer-queue-list">
+                {pendingQueue.map((item) => {
+                  const preview =
+                    item.text.trim() ||
+                    (item.attachments && item.attachments.length > 0
+                      ? item.attachments.map((a) => a.filename).join(", ")
+                      : "(attachment)");
+                  return (
+                    <div key={item.id} className="pi-composer-queue-item">
+                      <span
+                        className={`pi-queue-kind-badge ${
+                          item.kind === "steer"
+                            ? "pi-queue-kind-badge--steer"
+                            : "pi-queue-kind-badge--follow-up"
+                        }`}
+                      >
+                        {item.kind === "steer" ? "Steer" : "Follow-up"}
+                      </span>
+                      <span className="pi-composer-queue-preview" title={preview}>
+                        {preview}
+                      </span>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
           </div>
         )}
 
@@ -757,25 +789,7 @@ export function Composer({
           </div>
         )}
 
-        <div className="pi-composer-row">
-          <input
-            ref={fileInputRef}
-            type="file"
-            multiple
-            accept="image/png,image/jpeg,image/webp,image/gif"
-            style={{ display: "none" }}
-            onChange={handleFileChange}
-          />
-          <button
-            type="button"
-            className="pi-composer-attach-btn"
-            title="Attach image"
-            aria-label="Attach image"
-            onClick={() => fileInputRef.current?.click()}
-          >
-            <PlusIcon size={18} />
-          </button>
-
+        <div className="pi-composer-input-slot">
           <textarea
             ref={textareaRef}
             className="pi-composer-textarea"
@@ -805,56 +819,76 @@ export function Composer({
             onPaste={handlePaste}
             onKeyDown={handleKeyDown}
           />
+        </div>
 
-          <div className="pi-composer-inline-actions">
-            {!isStreaming && (
-              <>
-                <Md3Select
-                  className="pi-composer-model-select"
-                  variant="pill"
-                  placement="top"
-                  align="end"
-                  ariaLabel="Select model"
-                  placeholder={selectedModel.label}
-                  leadingIcon={<CpuIcon size={14} />}
-                  value={selectedModelKey}
-                  options={modelOptions}
-                  onChange={(nextValue) => {
-                    const matched = effectiveModels.find(
-                      (m) => modelKey(m) === nextValue
-                    );
-                    if (matched) {
-                      onSelectModel(matched.provider, matched.modelId);
-                      return;
-                    }
-                    const sepIdx = nextValue.indexOf("::");
-                    if (sepIdx > 0 && sepIdx + 2 < nextValue.length) {
-                      onSelectModel(
-                        nextValue.slice(0, sepIdx),
-                        nextValue.slice(sepIdx + 2)
-                      );
-                    }
-                  }}
-                />
+        <div className="pi-composer-toolbar">
+          <div className="pi-composer-toolbar-left">
+            <input
+              ref={fileInputRef}
+              type="file"
+              multiple
+              accept="image/png,image/jpeg,image/webp,image/gif"
+              style={{ display: "none" }}
+              onChange={handleFileChange}
+            />
+            <button
+              type="button"
+              className="pi-composer-attach-btn"
+              title="Attach image"
+              aria-label="Attach image"
+              onClick={() => fileInputRef.current?.click()}
+            >
+              <PlusIcon size={18} />
+            </button>
 
-                <Md3Select
-                  className="pi-composer-thinking-select"
-                  variant="pill"
-                  placement="top"
-                  align="end"
-                  ariaLabel="Thinking level"
-                  leadingIcon={<SparklesIcon size={14} />}
-                  value={thinkingLevel}
-                  options={thinkingOptions}
-                  onChange={(nextValue) => {
-                    if (isThinkingLevel(nextValue)) {
-                      onSelectThinkingLevel(nextValue);
-                    }
-                  }}
-                />
-              </>
-            )}
+            <Md3Select
+              className="pi-composer-model-select"
+              variant="pill"
+              placement="top"
+              align="start"
+              ariaLabel="Select model"
+              placeholder={selectedModel.label}
+              leadingIcon={<CpuIcon size={14} />}
+              value={selectedModelKey}
+              options={modelOptions}
+              disabled={isStreaming}
+              onChange={(nextValue) => {
+                const matched = effectiveModels.find(
+                  (m) => modelKey(m) === nextValue
+                );
+                if (matched) {
+                  onSelectModel(matched.provider, matched.modelId);
+                  return;
+                }
+                const sepIdx = nextValue.indexOf("::");
+                if (sepIdx > 0 && sepIdx + 2 < nextValue.length) {
+                  onSelectModel(
+                    nextValue.slice(0, sepIdx),
+                    nextValue.slice(sepIdx + 2)
+                  );
+                }
+              }}
+            />
 
+            <Md3Select
+              className="pi-composer-thinking-select"
+              variant="pill"
+              placement="top"
+              align="start"
+              ariaLabel="Thinking level"
+              leadingIcon={<SparklesIcon size={14} />}
+              value={thinkingLevel}
+              options={thinkingOptions}
+              disabled={isStreaming}
+              onChange={(nextValue) => {
+                if (isThinkingLevel(nextValue)) {
+                  onSelectThinkingLevel(nextValue);
+                }
+              }}
+            />
+          </div>
+
+          <div className="pi-composer-toolbar-right">
             {isStreaming ? (
               <>
                 <button

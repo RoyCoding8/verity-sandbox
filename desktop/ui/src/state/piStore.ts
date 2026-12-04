@@ -6,6 +6,7 @@ import {
   type ExtensionUiAnswer,
   type ModelOption,
   type PendingAttachment,
+  type PendingQueueItem,
   type PiBootstrapData,
   type PiChatMessage,
   type PiQueueMode,
@@ -93,15 +94,15 @@ export function usePiWorkspace() {
               if (event.kind === "workspace" && event.generation !== stateRef.current.generation) {
                 lastConfirmedSettingsRef.current = {};
               }
-              dispatch({ type: "workspace_event", event });
+              dispatch({ type: "workspace_event", event, nowMs: Date.now() });
             })
           : await tauriApi.listenPiEvents((event) => {
-              if (active) dispatch({ type: "pi_event", event });
+              if (active) dispatch({ type: "pi_event", event, nowMs: Date.now() });
             });
         if (active) unlisten = fn;
         else { fn(); return; }
       } catch (err: unknown) {
-        if (active) dispatch({ type: "event_stream_failed", error: formatErrorMessage(err) });
+        if (active) dispatch({ type: "event_stream_failed", error: formatErrorMessage(err), nowMs: Date.now() });
         return;
       }
 
@@ -111,7 +112,7 @@ export function usePiWorkspace() {
         lastConfirmedSettingsRef.current = {};
         dispatch({ type: "bootstrap_loaded", data });
       } catch (err: unknown) {
-        if (active) dispatch({ type: "set_error", error: formatErrorMessage(err) });
+        if (active) dispatch({ type: "set_error", error: formatErrorMessage(err), nowMs: Date.now() });
       }
     })();
 
@@ -600,17 +601,17 @@ export function usePiWorkspace() {
       if (submittingRef.current || changingWorkspaceRef.current) return;
       const { draft: prevDraft, attachments: prevAttachments, composerEdit, generation: gen } = stateRef.current;
       const text = prevDraft.trim();
-      if (!text) return;
+      if (!text && prevAttachments.length === 0) return;
       submittingRef.current = true;
-      const optimisticMsg: PiChatMessage = {
+      const nowMs = Date.now();
+      const item: PendingQueueItem = {
         id: nextClientId(kind),
-        role: "user",
-        content: text,
-        timestamp: nowTimeLabel(),
+        kind,
+        text,
         attachments: prevAttachments.length > 0 ? prevAttachments : undefined,
-        queuedKind: kind,
+        createdAtMs: nowMs,
       };
-      dispatch({ type: "queued_prompt_submitted", message: optimisticMsg });
+      dispatch({ type: "queued_prompt_submitted", item, nowMs });
       try {
         await send(text, prevAttachments, gen);
       } catch (err: unknown) {
@@ -618,7 +619,7 @@ export function usePiWorkspace() {
           type: "queued_prompt_failed",
           generation: gen,
           composerEdit,
-          messageId: optimisticMsg.id,
+          itemId: item.id,
           draft: prevDraft,
           attachments: prevAttachments,
         });
@@ -634,7 +635,14 @@ export function usePiWorkspace() {
 
   const steerPrompt = useCallback(() => submitQueuedPrompt("steer", tauriApi.steer, "Failed to send steering instruction"), [submitQueuedPrompt]);
   const followUpPrompt = useCallback(() => submitQueuedPrompt("followUp", tauriApi.followUp, "Failed to queue follow-up"), [submitQueuedPrompt]);
-  const clearQueue = useCallback(() => runGuardedOp("Failed to clear queue", tauriApi.clearQueue), [runGuardedOp]);
+  const clearQueue = useCallback(
+    () =>
+      runGuardedOp("Failed to clear queue", async (gen) => {
+        await tauriApi.clearQueue(gen);
+        if (stateRef.current.generation === gen) dispatch({ type: "queue_cleared" });
+      }),
+    [runGuardedOp]
+  );
 
   const abortTurn = useCallback(async () => {
     const gen = stateRef.current.generation;
@@ -653,8 +661,8 @@ export function usePiWorkspace() {
         notify(`Failed to abort turn: ${formatErrorMessage(err)}`, "error");
       }
     } finally {
-      if (!tauriApi.isDesktop() && stateRef.current.generation === gen) {
-        dispatch({ type: "turn_aborted" });
+      if (stateRef.current.generation === gen) {
+        dispatch({ type: "turn_aborted", nowMs: Date.now() });
       }
     }
   }, [notify]);
@@ -668,8 +676,8 @@ export function usePiWorkspace() {
         notify(`Failed to cancel retry: ${formatErrorMessage(err)}`, "error");
       }
     } finally {
-      if (!tauriApi.isDesktop() && stateRef.current.generation === gen) {
-        dispatch({ type: "turn_aborted" });
+      if (stateRef.current.generation === gen) {
+        dispatch({ type: "turn_aborted", nowMs: Date.now() });
       }
     }
   }, [notify]);
@@ -758,7 +766,7 @@ export function usePiWorkspace() {
       timestamp: nowTimeLabel(),
       attachments: attachments.length > 0 ? attachments : undefined,
     };
-    dispatch({ type: "prompt_submitted", message: optimisticMsg });
+    dispatch({ type: "prompt_submitted", message: optimisticMsg, nowMs: Date.now() });
     try {
       await tauriApi.sendPrompt(
         text,
@@ -767,7 +775,7 @@ export function usePiWorkspace() {
         gen
       );
     } catch (err: unknown) {
-      dispatch({ type: "prompt_failed", generation: gen, messageId: optimisticMsg.id, composerEdit, draft: prevDraft, attachments });
+      dispatch({ type: "prompt_failed", generation: gen, messageId: optimisticMsg.id, composerEdit, draft: prevDraft, attachments, nowMs: Date.now() });
       if (stateRef.current.generation === gen) {
         notify(`Failed to send prompt: ${formatErrorMessage(err)}`, "error");
       }

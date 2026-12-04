@@ -147,7 +147,12 @@ export const tauriApi = {
     return listen<PiWorkspaceEvent>("pi:event", ({ payload: event }) => {
       if (event.kind === "pi") {
         const parsed = parsePiUiEventPayload(event.payload);
-        if (parsed) handler({ ...event, payload: parsed });
+        if (parsed) {
+          const rawEvent = event as Record<string, unknown>;
+          const rawSessionId = rawEvent["sessionId"] ?? rawEvent["session_id"];
+          const sessionId = typeof rawSessionId === "string" ? rawSessionId : null;
+          handler({ ...event, ...(sessionId !== null ? { sessionId } : {}), payload: parsed });
+        }
       } else if (event.kind === "bash_finished") {
         const { command, response } = event.payload;
         handler({ ...event, payload: { command, response: parsePiBashResult(response) } });
@@ -200,10 +205,10 @@ export const tauriApi = {
     ipc("pi_prompt", { expectedGeneration, message, images, ...target }, () => previewRuntime.sendPrompt(message, images)),
 
   steer: (message: string, images: readonly PendingAttachment[], expectedGeneration = "0"): Promise<void> =>
-    ipc("pi_steer", { expectedGeneration, message, images }, () => previewRuntime.steer(message)),
+    ipc("pi_steer", { expectedGeneration, message, images }, () => previewRuntime.steer(message, images)),
 
   followUp: (message: string, images: readonly PendingAttachment[], expectedGeneration = "0"): Promise<void> =>
-    ipc("pi_follow_up", { expectedGeneration, message, images }, () => previewRuntime.followUp(message)),
+    ipc("pi_follow_up", { expectedGeneration, message, images }, () => previewRuntime.followUp(message, images)),
 
   clearQueue: (expectedGeneration = "0"): Promise<void> =>
     ipc("pi_clear_queue", { expectedGeneration }, () => previewRuntime.clearQueue()),

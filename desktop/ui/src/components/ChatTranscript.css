@@ -518,13 +518,20 @@
    Deep-Code Worked Header, Borderless Thinking Rows, Hairline Tool Rows & Structured JSON
    -------------------------------------------------------------------------- */
 
-.pi-queued-badge {
-  font-size: 10.5px;
-  font-weight: 500;
-  padding: 1px 7px;
-  border-radius: var(--radius-full);
-  background: var(--md-sys-color-surface-container-high);
+.pi-working-header {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 0 8px;
   color: var(--md-sys-color-on-surface-variant);
+}
+
+.pi-working-label {
+  font-family: var(--font-sans);
+  font-size: var(--text-sm);
+  font-weight: 500;
+  letter-spacing: -0.005em;
+  font-variant-numeric: tabular-nums;
 }
 
 .pi-worked-section {
@@ -564,6 +571,7 @@
   font-size: var(--text-sm);
   font-weight: 500;
   letter-spacing: -0.005em;
+  font-variant-numeric: tabular-nums;
 }
 
 .pi-worked-chevron {

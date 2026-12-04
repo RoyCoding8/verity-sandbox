@@ -217,8 +217,13 @@ export function parsePiUiEventPayload(raw: unknown): PiUiEvent | null {
     case "turn_end":
       return { type: "turn_end", summary: readFirstString(raw, "summary") };
     case "agent_settled":
-    case "agent_end":
       return { type: "agent_settled", summary: readFirstString(raw, "summary") };
+    case "agent_end": {
+      const willRetry = readFirstBool(raw, "willRetry", "will_retry");
+      return willRetry !== null
+        ? { type: "turn_end", summary: readFirstString(raw, "summary") }
+        : { type: "agent_settled", summary: readFirstString(raw, "summary") };
+    }
     case "message_start": {
       const directMsg = isRecord(raw["message"]) ? raw["message"] : null;
       return {
@@ -284,8 +289,23 @@ export function parsePiUiEventPayload(raw: unknown): PiUiEvent | null {
         ...(result !== null ? { result } : {}),
       };
     }
-    case "queue_update":
-      return { type, pending_count: readFirstNumber(raw, "pending_count", "pendingCount", "count") };
+    case "queue_update": {
+      const steering = readStringArray(raw, "steering");
+      const follow_up = readStringArray(raw, "follow_up", "followUp");
+      const rawCount = readFirstNumber(raw, "pending_count", "pendingCount", "count");
+      const pending_count =
+        rawCount !== null
+          ? rawCount
+          : steering !== null || follow_up !== null
+            ? (steering?.length ?? 0) + (follow_up?.length ?? 0)
+            : null;
+      return {
+        type,
+        pending_count,
+        ...(steering !== null ? { steering } : {}),
+        ...(follow_up !== null ? { follow_up } : {}),
+      };
+    }
     case "auto_retry_start":
       return {
         type,
