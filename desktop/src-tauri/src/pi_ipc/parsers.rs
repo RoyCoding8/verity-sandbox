@@ -1,6 +1,9 @@
 use crate::attachments::PendingAttachment;
 use crate::fs_util::opt_str;
-use crate::pi_session::{extract_tool_output_text, truncate_tool_output, PiRpcResponse};
+use crate::pi_session::{
+    extract_tool_command_and_args_summary, extract_tool_output_text, json_value_to_serde,
+    summarize_tool_detail, truncate_tool_output, PiRpcResponse,
+};
 use crate::projects::{PiProject, PiSessionSummary};
 use crate::providers::PublicProviderProfile;
 use serde::{Deserialize, Serialize};
@@ -135,6 +138,8 @@ pub struct PiChatMessage {
         rename = "customType"
     )]
     pub custom_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -274,69 +279,6 @@ fn extract_message_content(val: &JsonValue) -> String {
     }
 }
 
-fn is_shell_tool_name(name: &str) -> bool {
-    matches!(
-        name.trim().to_ascii_lowercase().as_str(),
-        "bash" | "shell" | "run_command" | "pwsh" | "sh" | "zsh" | "cmd" | "powershell"
-    )
-}
-
-fn extract_tool_args_object(item: &JsonValue) -> Option<JsonValue> {
-    let raw = item
-        .get("arguments")
-        .or_else(|| item.get("args"))
-        .or_else(|| item.get("input"))?;
-    match raw {
-        JsonValue::Object(_) => Some(raw.clone()),
-        JsonValue::String(s) => parse_json(s)
-            .ok()
-            .filter(|parsed| parsed.as_object().is_some()),
-        _ => None,
-    }
-}
-
-fn extract_mode_summary(args: &JsonValue) -> Option<String> {
-    match args.get("mode") {
-        Some(JsonValue::String(s)) if !s.trim().is_empty() => Some(s.trim().to_string()),
-        Some(JsonValue::Object(_)) => opt_str(args.get("mode")?, &["kind"])
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty()),
-        _ => None,
-    }
-}
-
-fn summarize_tool_args(args: &JsonValue) -> Option<String> {
-    if let Some(task_id) = opt_str(args, &["task_id", "taskId"]).filter(|s| !s.trim().is_empty()) {
-        let summary = match extract_mode_summary(args) {
-            Some(mode) => format!("{} ({})", task_id.trim(), mode),
-            None => task_id.trim().to_string(),
-        };
-        return summarize_tool_detail(&summary);
-    }
-    if let Some(primary) = opt_str(
-        args,
-        &[
-            "path",
-            "file_path",
-            "filePath",
-            "pattern",
-            "query",
-            "url",
-            "target",
-            "command",
-            "goal",
-        ],
-    )
-    .filter(|s| !s.trim().is_empty())
-    {
-        return summarize_tool_detail(primary.trim());
-    }
-    if let Some(mode) = extract_mode_summary(args) {
-        return summarize_tool_detail(&mode);
-    }
-    None
-}
-
 fn extract_tool_result_exit_code(item: &JsonValue) -> Option<i32> {
     let keys = &["exitCode", "exit_code"];
     opt_i32(item, keys)
@@ -352,28 +294,7 @@ fn extract_tool_result_exit_code(item: &JsonValue) -> Option<i32> {
 fn parse_tool_call_item(item: &JsonValue, fallback_index: usize) -> PiToolCallState {
     let name =
         opt_str(item, &["name", "toolName", "tool_name"]).unwrap_or_else(|| "tool".to_string());
-    let args_obj = extract_tool_args_object(item);
-    let command = opt_str(item, &["command"])
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| {
-            if is_shell_tool_name(&name) {
-                args_obj
-                    .as_ref()
-                    .and_then(|args| opt_str(args, &["command", "cmd"]))
-                    .filter(|s| !s.trim().is_empty())
-            } else {
-                None
-            }
-        });
-    let args_summary = opt_str(item, &["argsSummary", "args_summary"])
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| {
-            if command.is_none() {
-                args_obj.as_ref().and_then(summarize_tool_args)
-            } else {
-                None
-            }
-        });
+    let (command, args_summary) = extract_tool_command_and_args_summary(item, &name);
     let exit_code = extract_tool_result_exit_code(item);
 
     PiToolCallState {
@@ -463,20 +384,6 @@ fn extract_tool_result_output(item: &JsonValue) -> Option<String> {
         }
     }
     None
-}
-
-fn summarize_tool_detail(text: &str) -> Option<String> {
-    let first = text.lines().map(str::trim).find(|line| !line.is_empty())?;
-    const MAX_DETAIL_BYTES: usize = 200;
-    if first.len() > MAX_DETAIL_BYTES {
-        let mut end = MAX_DETAIL_BYTES;
-        while !first.is_char_boundary(end) {
-            end -= 1;
-        }
-        Some(format!("{}...", &first[..end]))
-    } else {
-        Some(first.to_string())
-    }
 }
 
 fn update_tool_call_state(
@@ -715,6 +622,7 @@ pub fn parse_chat_messages(val: &JsonValue) -> Vec<PiChatMessage> {
         let id = opt_str(item, &["id", "messageId", "message_id"])
             .unwrap_or_else(|| format!("msg-{}", idx + 1));
         let custom_type = opt_str(item, &["customType", "custom_type"]);
+        let details = item.get("details").and_then(json_value_to_serde);
         let raw_content = extract_message_content(item);
         let is_notice = raw_role.as_deref() == Some("custom")
             || raw_role.as_deref() == Some("notice")
@@ -744,6 +652,7 @@ pub fn parse_chat_messages(val: &JsonValue) -> Vec<PiChatMessage> {
                 tool_calls,
                 steps,
                 custom_type,
+                details,
             });
         } else {
             out.push(PiChatMessage {
@@ -757,6 +666,7 @@ pub fn parse_chat_messages(val: &JsonValue) -> Vec<PiChatMessage> {
                 tool_calls: parse_tool_calls(item),
                 steps: None,
                 custom_type,
+                details,
             });
         }
     }
@@ -1376,6 +1286,17 @@ mod tests {
         );
         assert_eq!(calls[1].detail.as_deref(), Some("pub mod session;"));
 
+        assert_eq!(
+            summarize_tool_detail("{\n  \"task_id\": \"t-1\",\n  \"status\": \"cleaned\"\n}")
+                .as_deref(),
+            Some("t-1 (cleaned)")
+        );
+        assert_eq!(
+            summarize_tool_detail("{\n  \"count\": 2\n}").as_deref(),
+            Some("\"count\": 2")
+        );
+        assert_eq!(summarize_tool_detail("{\n}"), None);
+
         let oversized = "x".repeat(MAX_TOOL_OUTPUT_BYTES + 2048);
         let capped = truncate_tool_output(oversized);
         assert!(capped.len() <= MAX_TOOL_OUTPUT_BYTES);
@@ -1390,6 +1311,7 @@ mod tests {
                     "id": "n-1",
                     "role": "custom",
                     "customType": "verity-subagent-complete",
+                    "details": { "task_id": "task-1", "status": "completed" },
                     "timestamp": "2026-12-03T10:01:00Z",
                     "content": "[verity-subagent-complete] Background delegation finished (task-1)"
                 },
@@ -1409,6 +1331,11 @@ mod tests {
             parsed[0].custom_type.as_deref(),
             Some("verity-subagent-complete")
         );
+        assert_eq!(
+            parsed[0].details,
+            Some(serde_json::json!({ "task_id": "task-1", "status": "completed" }))
+        );
         assert_eq!(parsed[1].role, "notice");
+        assert_eq!(parsed[1].details, None);
     }
 }

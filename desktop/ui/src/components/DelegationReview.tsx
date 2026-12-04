@@ -21,10 +21,16 @@ export function DelegationReview({ result, onCleanup, onCancel }: {
     try { await onCleanup(expected); setCleanup("removed"); }
     catch (error) { setError(String(error)); setCleanup("idle"); }
   }
+  const checkingLabel =
+    result.checking === "not_checked"
+      ? "Not checked"
+      : result.checking === "pending"
+        ? "Pending"
+        : result.checking;
   return <section className="vr-panel" aria-label="Delegation result review">
     <div className="vr-header"><h2>{result.mode} result</h2></div>
     <div className="vr-spawn-form">
-      <p>{result.lifecycle} · {result.checking === "not_checked" ? "Not checked" : result.checking}</p>
+      <p>{result.lifecycle} · {checkingLabel}{result.phase ? ` · ${result.phase}` : ""}</p>
       <p>{result.reason}</p><p>{result.summary}</p>
       <dl>
         <dt>Task ID</dt><dd>{result.task_id}</dd>

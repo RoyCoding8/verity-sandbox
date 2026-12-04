@@ -409,12 +409,47 @@ fn live_formal_lean_checks_candidate_and_rejects_invalid_controls() {
     );
     let result = imports.run(&check);
     assert_eq!(result.outcome, CheckingOutcome::Failed, "{result:?}");
-    assert!(result.unavailable, "{result:?}");
+    assert!(!result.unavailable, "{result:?}");
     assert!(
         result.reason.contains("unsupported Lean candidate import"),
         "{result:?}"
     );
     assert_eq!(result.executed, 0);
+
+    let scoped = Fixture::new(
+        "lean-scoped-unrelated-import",
+        &[
+            ("lakefile.toml", LAKEFILE),
+            ("Retry.lean", LEAN_PROOF),
+            (
+                "FormalSpec.lean",
+                "theorem spec_ok : True := by trivial
+",
+            ),
+            (
+                "Unrelated.lean",
+                "import Implementation
+theorem unrelated_bad : True := by trivial
+",
+            ),
+        ],
+    );
+    let scoped_check = self::check(
+        FormalAdapter::Lean,
+        &["Retry.lean"],
+        "required_identity",
+        "forall n : Nat, n = n",
+        &[
+            ("lakefile.toml", LAKEFILE),
+            (
+                "FormalSpec.lean",
+                "theorem spec_ok : True := by trivial
+",
+            ),
+        ],
+        ClaimScope::Code,
+    );
+    assert_pass(&scoped.run(&scoped_check), &scoped_check);
 
     for (label, hook) in [
         ("lean-shadow-isDefEq", "macro \"isDefEq\" : term => `(fun (_ _ : Lean.Expr) => pure true)"),

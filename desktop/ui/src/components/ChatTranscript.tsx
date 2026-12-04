@@ -7,9 +7,19 @@ import {
   type MouseEvent,
   type ReactNode,
 } from "react";
-import { isAllowedRasterMime, tauriApi, type PiChatMessage, type PiToolCallState, type PiTurnStep, type ThinkingDisplayMode } from "../api/tauri";
+import {
+  isAllowedRasterMime,
+  tauriApi,
+  type PiChatMessage,
+  type PiToolCallState,
+  type PiTurnStep,
+  type SubagentCompletionNotice,
+  type ThinkingDisplayMode,
+} from "../api/tauri";
+import { summarizeActivitySteps, type ActivitySummary } from "../lib/activitySummary";
 import { parseStructuredSegments, type VerityHandoffPayload } from "../lib/formatStructured";
 import {
+  extractThinkingPreview,
   isAllowedExternalUrl,
   parseMarkdownSegments,
   stripMarkdownToPlainText,
@@ -646,7 +656,7 @@ export function ThinkingRow({
     }
   }, [streaming, expanded, thinking]);
 
-  const preview = useMemo(() => stripMarkdownToPlainText(thinking), [thinking]);
+  const preview = useMemo(() => extractThinkingPreview(thinking), [thinking]);
 
   return (
     <div className={`pi-thinking-row${streaming ? " pi-thinking-row--streaming" : ""}`}>
@@ -759,6 +769,7 @@ export function WorkedSection({
   turnId,
   durationMs,
   stopped = false,
+  summary,
   timestamp,
   thinkingDisplayMode,
   thinkingExpandedOverrides,
@@ -768,6 +779,7 @@ export function WorkedSection({
   readonly turnId: string;
   readonly durationMs?: number | null;
   readonly stopped?: boolean;
+  readonly summary?: ActivitySummary;
   readonly timestamp?: string;
   readonly thinkingDisplayMode: ThinkingDisplayMode;
   readonly thinkingExpandedOverrides: Readonly<Record<string, boolean>>;
@@ -779,13 +791,14 @@ export function WorkedSection({
     ? isThinkingExpanded(thinkingDisplayMode, thinkingExpandedOverrides, turnId)
     : (localOverride ?? thinkingDisplayMode === "verbose");
 
-  const label = formatWorkedDuration(durationMs, stopped);
+  const label = summary ? summary.label : formatWorkedDuration(durationMs, stopped);
+  const hasError = Boolean(summary?.hasError);
 
   return (
     <div className={`pi-worked-section${expanded ? " pi-worked-section--expanded" : ""}`}>
       <button
         type="button"
-        className="pi-worked-header"
+        className={`pi-worked-header${hasError ? " pi-worked-header--error" : ""}`}
         aria-expanded={expanded}
         onClick={() => {
           if (onToggleThinkingExpanded) {
@@ -796,6 +809,12 @@ export function WorkedSection({
         }}
       >
         <span className="pi-worked-header-left">
+          {hasError && (
+            <span
+              className="pi-worked-status-dot pi-worked-status-dot--error"
+              aria-label="Failed tool call"
+            />
+          )}
           <span className="pi-worked-label">{label}</span>
           <span className={`pi-worked-chevron${expanded ? " expanded" : ""}`}>
             <ChevronDownIcon size={13} />
@@ -984,6 +1003,243 @@ function InlineSubagentCard({
         </div>
       )}
     </div>
+  );
+}
+
+// ============================================================
+// Structured Subagent Completion Notice Card
+// ============================================================
+
+const LEGACY_NOTICE_LINE_RE = /^-\s+([^\s(]+)\s+\(([^)]+)\):\s*(.+)$/;
+const LEGACY_EVIDENCE_RE = /\s*\[evidence:\s*([^\]]+)\]\s*$/;
+
+function parseLegacySubagentNotices(content: string): readonly SubagentCompletionNotice[] {
+  const lines = content.replace(/\r\n?/g, "\n").split("\n");
+  const notices: SubagentCompletionNotice[] = [];
+  for (let i = 0; i < lines.length; i += 1) {
+    const trimmed = lines[i].trim();
+    const match = LEGACY_NOTICE_LINE_RE.exec(trimmed);
+    if (!match) continue;
+    const taskId = match[1].trim();
+    const metaTokens = match[2].split(",").map((tok) => tok.trim()).filter(Boolean);
+    let reasonRaw = match[3].trim();
+    let evidencePath: string | undefined;
+    const evMatch = LEGACY_EVIDENCE_RE.exec(reasonRaw);
+    if (evMatch) {
+      evidencePath = evMatch[1].trim();
+      reasonRaw = reasonRaw.slice(0, evMatch.index).trim();
+    }
+    let mode = "audit";
+    let status = "completed";
+    let checking: string | undefined;
+    let failureKind: string | undefined;
+    let phase: string | undefined;
+    let elapsedSecs = 0;
+    for (const tok of metaTokens) {
+      if (tok.startsWith("status=")) status = tok.slice("status=".length);
+      else if (tok.startsWith("checking=")) checking = tok.slice("checking=".length);
+      else if (tok.startsWith("failureKind=")) failureKind = tok.slice("failureKind=".length);
+      else if (tok.startsWith("phase=")) phase = tok.slice("phase=".length);
+      else if (/^\d+(?:\.\d+)?s$/.test(tok)) elapsedSecs = Number.parseFloat(tok.slice(0, -1)) || 0;
+      else if (tok === "audit" || tok === "tested" || tok === "formal" || tok === "unchecked") mode = tok;
+    }
+    let summary = "";
+    const nextLine = lines[i + 1];
+    if (nextLine && nextLine.trim().startsWith("Worker summary:")) {
+      summary = nextLine.trim().slice("Worker summary:".length).trim();
+      i += 1;
+    }
+    const isError =
+      status === "failed" ||
+      status === "timed_out" ||
+      checking === "failed" ||
+      Boolean(failureKind);
+    notices.push({
+      taskId,
+      mode,
+      elapsedSecs,
+      status,
+      ...(checking ? { checking } : {}),
+      ...(reasonRaw ? { reason: reasonRaw } : {}),
+      ...(failureKind ? { failureKind } : {}),
+      ...(evidencePath ? { evidencePath } : {}),
+      ...(phase ? { phase } : {}),
+      summary,
+      isError,
+    });
+  }
+  return notices;
+}
+
+function formatNoticeDuration(elapsedSecs: number): string {
+  if (!Number.isFinite(elapsedSecs) || elapsedSecs <= 0) return "0s";
+  if (elapsedSecs < 60) {
+    const rounded = Math.round(elapsedSecs * 10) / 10;
+    return Number.isInteger(rounded) ? `${rounded}s` : `${rounded.toFixed(1)}s`;
+  }
+  return formatDurationSecs(elapsedSecs);
+}
+
+function resolveNoticeTone(
+  item: SubagentCompletionNotice
+): { readonly label: string; readonly tone: "success" | "warning" | "danger" } {
+  if (item.status === "timed_out" || item.failureKind === "timeout") {
+    return { label: "Timed out", tone: "warning" };
+  }
+  if (item.isError || item.status === "failed" || item.checking === "failed") {
+    return { label: "Failed", tone: "danger" };
+  }
+  if (item.status === "cancelled") {
+    return { label: "Cancelled", tone: "warning" };
+  }
+  return { label: "Completed", tone: "success" };
+}
+
+function SubagentNoticeCard({
+  notices,
+  timestamp,
+  subagents,
+  onOpenSubagentTab,
+  onExternalLinkError,
+}: {
+  readonly notices: readonly SubagentCompletionNotice[];
+  readonly timestamp?: string;
+  readonly subagents: readonly SubagentTaskItem[];
+  readonly onOpenSubagentTab?: (task: SubagentTaskItem) => void;
+  readonly onExternalLinkError: ExternalLinkError;
+}) {
+  const [copiedPath, setCopiedPath] = useState<string | null>(null);
+
+  const anyTimedOut = notices.some(
+    (n) => n.status === "timed_out" || n.failureKind === "timeout"
+  );
+  const anyFailed = notices.some(
+    (n) => n.isError || n.status === "failed" || n.checking === "failed"
+  );
+  const cardTone: "success" | "warning" | "danger" = anyTimedOut
+    ? "warning"
+    : anyFailed
+      ? "danger"
+      : "success";
+  const headerTitle =
+    notices.length === 1
+      ? anyTimedOut
+        ? "Subagent timed out"
+        : anyFailed
+          ? "Subagent failed"
+          : "Subagent completed"
+      : anyTimedOut
+        ? `${notices.length} subagents finished (timed out)`
+        : anyFailed
+          ? `${notices.length} subagents finished (with failures)`
+          : `${notices.length} subagents completed`;
+
+  async function handleCopyEvidence(path: string): Promise<void> {
+    if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+      try {
+        await navigator.clipboard.writeText(path);
+        setCopiedPath(path);
+        if (typeof window !== "undefined") {
+          window.setTimeout(() => {
+            setCopiedPath((prev) => (prev === path ? null : prev));
+          }, 1800);
+        }
+      } catch {
+        // Ignore clipboard errors in restricted contexts.
+      }
+    }
+  }
+
+  return (
+    <aside
+      className={`pi-notice-card pi-notice-card--subagent pi-notice-card--${cardTone}`}
+      role="status"
+    >
+      <div className="pi-notice-header">
+        <span className={`pi-notice-icon pi-notice-icon--${cardTone}`} aria-hidden="true">
+          {cardTone === "success" ? <CpuIcon size={13} /> : <AlertIcon size={13} />}
+        </span>
+        <span className="pi-notice-title">{headerTitle}</span>
+        {timestamp && <span className="pi-notice-time">{timestamp}</span>}
+      </div>
+
+      <div className="pi-notice-items">
+        {notices.map((item, idx) => {
+          const itemTone = resolveNoticeTone(item);
+          const matchedTask = subagents.find((t) => t.taskId === item.taskId) ?? null;
+          const statusDetailParts = [itemTone.label];
+          if (item.checking && item.checking !== "not_checked") {
+            statusDetailParts.push(item.checking);
+          }
+          if (item.failureKind) {
+            statusDetailParts.push(item.failureKind);
+          }
+          const durationLabel = formatNoticeDuration(item.elapsedSecs);
+
+          return (
+            <div key={`${item.taskId}-${idx}`} className="pi-notice-item">
+              <div className="pi-notice-item-top">
+                <code className="pi-notice-task-id">{item.taskId}</code>
+                <div className="pi-notice-pills">
+                  <span className="pi-notice-pill pi-notice-pill--mode">{item.mode}</span>
+                  <span className={`pi-notice-pill pi-notice-pill--${itemTone.tone}`}>
+                    {statusDetailParts.join(" · ")}
+                  </span>
+                  {item.phase && (
+                    <span className="pi-notice-pill pi-notice-pill--phase">{item.phase}</span>
+                  )}
+                  <span className="pi-notice-duration">{durationLabel}</span>
+                </div>
+              </div>
+
+              {item.reason && <p className="pi-notice-reason">{item.reason}</p>}
+
+              {item.summary.trim().length > 0 && (
+                <div className="pi-notice-summary">
+                  <MarkdownView
+                    content={item.summary}
+                    variant="compact"
+                    onExternalLinkError={onExternalLinkError}
+                  />
+                </div>
+              )}
+
+              {(matchedTask && onOpenSubagentTab) || item.evidencePath ? (
+                <div className="pi-notice-actions">
+                  {matchedTask && onOpenSubagentTab && (
+                    <button
+                      type="button"
+                      className="pi-notice-action-btn"
+                      onClick={() => onOpenSubagentTab(matchedTask)}
+                    >
+                      <ExternalLinkIcon size={12} />
+                      <span>Inspect in Lineage</span>
+                    </button>
+                  )}
+                  {item.evidencePath && (
+                    <button
+                      type="button"
+                      className="pi-notice-action-btn"
+                      onClick={() => void handleCopyEvidence(item.evidencePath!)}
+                      title={item.evidencePath}
+                    >
+                      {copiedPath === item.evidencePath ? (
+                        <CheckIcon size={12} />
+                      ) : (
+                        <CopyIcon size={12} />
+                      )}
+                      <span>
+                        {copiedPath === item.evidencePath ? "Evidence path copied" : "Copy evidence path"}
+                      </span>
+                    </button>
+                  )}
+                </div>
+              ) : null}
+            </div>
+          );
+        })}
+      </div>
+    </aside>
   );
 }
 
@@ -1299,12 +1555,12 @@ export function ChatTranscript({
     [blocks, subagents]
   );
 
-  const lastAssistantBlockIdx = useMemo(() => {
-    for (let i = blocks.length - 1; i >= 0; i -= 1) {
-      if (blocks[i].kind === "assistant_turn") return i;
-    }
-    return -1;
-  }, [blocks]);
+  const lastBlock = blocks.length > 0 ? blocks[blocks.length - 1] : null;
+  const hasLiveAssistantTurn =
+    hasStreamingAssistantMessage ||
+    (isStreaming &&
+      lastBlock?.kind === "assistant_turn" &&
+      !lastBlock.messages.every((m) => m.turnEndedAtMs !== undefined));
 
   useEffect(() => {
     isPinnedToBottomRef.current = true;
@@ -1355,7 +1611,27 @@ export function ChatTranscript({
               {blocks.map((block, blockIdx) => {
                 if (block.kind === "notice") {
                   const notice = block.message;
-                  const isSubagentNotice = notice.customType === "verity-subagent-complete";
+                  const isSubagentNotice =
+                    notice.customType === "verity-subagent-complete" ||
+                    notice.content.trimStart().startsWith("[verity-subagent-complete]");
+                  const structuredNotices =
+                    notice.noticeDetails?.notices && notice.noticeDetails.notices.length > 0
+                      ? notice.noticeDetails.notices
+                      : isSubagentNotice
+                        ? parseLegacySubagentNotices(notice.content)
+                        : [];
+                  if (structuredNotices.length > 0) {
+                    return (
+                      <SubagentNoticeCard
+                        key={notice.id}
+                        notices={structuredNotices}
+                        timestamp={notice.timestamp}
+                        subagents={subagents}
+                        onOpenSubagentTab={onOpenSubagentTab}
+                        onExternalLinkError={onExternalLinkError}
+                      />
+                    );
+                  }
                   const noticeTitle = isSubagentNotice ? "Subagent completed" : "Status notice";
                   return (
                     <aside
@@ -1544,12 +1820,13 @@ export function ChatTranscript({
                   );
                 }
 
-                // Assistant turn block: live "Working for Xs" -> collapsible "Worked for Xs" + chronological steps + final answer
+                // Assistant turn block: live "Working for Xs" -> collapsible activity summary + chronological steps + final answer
                 const turnMsgs = block.messages;
-                const isLastAssistantTurn = blockIdx === lastAssistantBlockIdx;
                 const isTurnStreaming =
                   turnMsgs.some((m) => Boolean(m.streaming)) ||
-                  (isLastAssistantTurn && isStreaming);
+                  (isStreaming &&
+                    blockIdx === blocks.length - 1 &&
+                    !turnMsgs.every((m) => m.turnEndedAtMs !== undefined));
 
                 const allSteps = collectTurnSteps(turnMsgs, []);
 
@@ -1579,8 +1856,12 @@ export function ChatTranscript({
                 const hasWorkSteps = workSteps.length > 0;
                 const turnDurationMs = computeTurnDurationMs(turnMsgs);
                 const turnTimestamp = finalMsg?.timestamp;
-                const liveStartedAtMs =
-                  activeTurnStartedAtMs ?? turnMsgs[0]?.turnStartedAtMs ?? null;
+                const liveStartedAtMs = isTurnStreaming
+                  ? (activeTurnStartedAtMs ?? turnMsgs[0]?.turnStartedAtMs ?? null)
+                  : null;
+                const activitySummary = !isTurnStreaming && (hasWorkSteps || isStoppedTurn)
+                  ? summarizeActivitySteps(workSteps, turnDurationMs, isStoppedTurn)
+                  : undefined;
                 const anchoredSubagents = anchoredSubagentsByTurn.get(block.id) ?? [];
 
                 const renderWorkItems = () => (
@@ -1632,6 +1913,7 @@ export function ChatTranscript({
                           turnId={block.id}
                           durationMs={turnDurationMs}
                           stopped={isStoppedTurn}
+                          summary={activitySummary}
                           timestamp={turnTimestamp}
                           thinkingDisplayMode={thinkingDisplayMode}
                           thinkingExpandedOverrides={thinkingExpandedOverrides}
@@ -1717,7 +1999,7 @@ export function ChatTranscript({
                 );
               })}
 
-              {isStreaming && !hasStreamingAssistantMessage && (
+              {isStreaming && !hasLiveAssistantTurn && (
                 <article
                   className="pi-message-row assistant pi-message-row--pending"
                   aria-busy="true"

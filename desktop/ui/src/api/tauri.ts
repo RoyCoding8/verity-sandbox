@@ -3,6 +3,8 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import {
   parsePiBashResult,
   parsePiUiEventPayload,
+  parseSubagentNoticeDetails,
+  parseTrackedDelegations,
   validateExternalSignInUrl,
   validateProviderBaseUrl,
 } from "../lib/piEventParser";
@@ -40,6 +42,7 @@ import {
   RevertTurnResult,
   SessionWithMessages,
   ThinkingLevel,
+  TrackedDelegationSummary,
 } from "../types/pi";
 import {
   isRecord,
@@ -58,6 +61,8 @@ export * from "../types/pi";
 export {
   parsePiBashResult,
   parsePiUiEventPayload,
+  parseSubagentNoticeDetails,
+  parseTrackedDelegations,
   validateExternalSignInUrl,
   validateProviderBaseUrl,
 };
@@ -323,6 +328,16 @@ export const tauriApi = {
     const results = await ipc<unknown>("list_delegation_results", { repoPath }, () => []);
     if (!Array.isArray(results)) throw new Error("Invalid delegation result list");
     return results.map(parseDelegationResult);
+  },
+
+  async listTrackedDelegations(sessionId?: string | null): Promise<readonly TrackedDelegationSummary[]> {
+    try {
+      const args = sessionId ? { sessionId, session_id: sessionId } : {};
+      const raw = await ipc<unknown>("list_tracked_delegations", args, () => []);
+      return parseTrackedDelegations(raw);
+    } catch {
+      return [];
+    }
   },
 
   cancelDelegation: (repoPath: string, taskId: string): Promise<void> =>

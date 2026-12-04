@@ -32,6 +32,7 @@ import {
 import type { SubagentStatus } from "../types/verity";
 import { detectPreferredTheme, type ThemeMode } from "../theme/md3";
 import { isRecord } from "../types/delegation";
+import { parseSubagentNoticeDetails } from "../lib/piEventParser";
 
 // ============================================================
 // Pure State Types
@@ -832,18 +833,103 @@ type AssistantTarget =
   | { readonly kind: "user_message" }
   | { readonly kind: "none" };
 
-function resolveAssistantTarget(messages: readonly PiChatMessage[], targetId: string | null): AssistantTarget {
-  if (targetId) {
-    const exactIdx = messages.findIndex((m) => m.id === targetId);
-    if (exactIdx >= 0) {
-      return messages[exactIdx].role === "user" || messages[exactIdx].role === "notice"
-        ? { kind: "user_message" }
-        : { kind: "found", index: exactIdx };
+const BARE_JSON_DELIM_RE = /^[{}\[\],]+$/;
+
+export function extractToolDetailLine(raw: string): string | undefined {
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  if (trimmed.startsWith("{")) {
+    try {
+      const parsed: unknown = JSON.parse(trimmed);
+      if (isRecord(parsed)) {
+        const summaryParts: string[] = [];
+        for (const key of ["task_id", "taskId", "status", "lifecycle", "mode", "error", "message", "reason"]) {
+          const val = parsed[key];
+          if (typeof val === "string" && val.trim().length > 0) {
+            summaryParts.push(`${key}: ${val.trim()}`);
+            if (summaryParts.length >= 2) break;
+          }
+        }
+        if (summaryParts.length > 0) {
+          return summaryParts.join(" · ").slice(0, 120);
+        }
+      }
+    } catch {
+      // Partial or non-JSON output; fall through to line scan.
     }
   }
+  for (const line of trimmed.split(/\r?\n/)) {
+    const candidate = line.trim();
+    if (!candidate || BARE_JSON_DELIM_RE.test(candidate)) continue;
+    return candidate.slice(0, 120);
+  }
+  return undefined;
+}
+
+function normalizeHydratedMessages(messages: readonly PiChatMessage[]): readonly PiChatMessage[] {
+  let changed = false;
+  const next = messages.map((msg) => {
+    const normalizedCustomType =
+      msg.customType ??
+      (typeof msg.custom_type === "string" && msg.custom_type.trim() ? msg.custom_type.trim() : undefined);
+    const parsedDetails =
+      msg.noticeDetails ??
+      (msg.details !== undefined ? parseSubagentNoticeDetails(msg.details) ?? undefined : undefined);
+    if (normalizedCustomType === msg.customType && parsedDetails === msg.noticeDetails) {
+      return msg;
+    }
+    changed = true;
+    return {
+      ...msg,
+      ...(normalizedCustomType !== undefined ? { customType: normalizedCustomType } : {}),
+      ...(parsedDetails !== undefined ? { noticeDetails: parsedDetails } : {}),
+    };
+  });
+  return changed ? next : messages;
+}
+
+function allocateUniqueMessageId(
+  messages: readonly PiChatMessage[],
+  candidate: string | null | undefined,
+  prefix = "stream"
+): string {
+  if (candidate && !messages.some((m) => m.id === candidate)) {
+    return candidate;
+  }
+  return nextClientId(prefix);
+}
+
+function findLastUserIndex(messages: readonly PiChatMessage[]): number {
   for (let i = messages.length - 1; i >= 0; i -= 1) {
-    if (messages[i].role === "assistant" && messages[i].streaming) return { kind: "found", index: i };
-    if (messages[i].role === "user") break;
+    if (messages[i].role === "user") return i;
+  }
+  return -1;
+}
+
+function resolveAssistantTarget(messages: readonly PiChatMessage[], targetId: string | null): AssistantTarget {
+  const lastUserIdx = findLastUserIndex(messages);
+  if (targetId) {
+    // Prefer a matching message in the current turn that has not been sealed.
+    for (let i = messages.length - 1; i > lastUserIdx; i -= 1) {
+      if (messages[i].id === targetId) {
+        if (messages[i].role === "user" || messages[i].role === "notice") {
+          return { kind: "user_message" };
+        }
+        if (messages[i].turnEndedAtMs === undefined) {
+          return { kind: "found", index: i };
+        }
+      }
+    }
+    // Check if targetId belongs to a user/notice message earlier in history.
+    const earlierIdx = messages.findIndex((m) => m.id === targetId);
+    if (earlierIdx >= 0 && (messages[earlierIdx].role === "user" || messages[earlierIdx].role === "notice")) {
+      return { kind: "user_message" };
+    }
+  }
+  for (let i = messages.length - 1; i > lastUserIdx; i -= 1) {
+    if (messages[i].role === "assistant" && messages[i].streaming && messages[i].turnEndedAtMs === undefined) {
+      return { kind: "found", index: i };
+    }
   }
   return { kind: "none" };
 }
@@ -1020,22 +1106,28 @@ export function applyPiEvent(state: PiWorkspaceState, event: PiUiEvent, nowMsArg
           ? state
           : { ...state, isStreaming: true, activeTurnStartedAtMs: turnStart };
       }
-      const id = event.message_id ?? nextClientId("stream");
+      const lastUserIdx = findLastUserIndex(state.messages);
+      let id = event.message_id ?? nextClientId("stream");
       const existingIdx = state.messages.findIndex((m) => m.id === id);
       if (existingIdx >= 0) {
-        if (state.messages[existingIdx].role === "user") {
+        const existing = state.messages[existingIdx];
+        if (existing.role === "user") {
           return state.isStreaming && state.activeTurnStartedAtMs !== null
             ? state
             : { ...state, isStreaming: true, activeTurnStartedAtMs: turnStart };
         }
-        return {
-          ...state,
-          isStreaming: true,
-          activeTurnStartedAtMs: turnStart,
-          messages: state.messages.map((m, idx) =>
-            idx === existingIdx ? { ...m, streaming: true, turnStartedAtMs: m.turnStartedAtMs ?? turnStart } : m
-          ),
-        };
+        if (existing.turnEndedAtMs === undefined && existingIdx >= lastUserIdx) {
+          return {
+            ...state,
+            isStreaming: true,
+            activeTurnStartedAtMs: turnStart,
+            messages: state.messages.map((m, idx) =>
+              idx === existingIdx ? { ...m, streaming: true, turnStartedAtMs: m.turnStartedAtMs ?? turnStart } : m
+            ),
+          };
+        }
+        // Never reopen or mutate a settled or prior-turn message; allocate a fresh ID.
+        id = nextClientId("stream");
       }
       return {
         ...state,
@@ -1219,7 +1311,7 @@ export function applyPiEvent(state: PiWorkspaceState, event: PiUiEvent, nowMsArg
         messages: [
           ...state.messages,
           {
-            id: event.message_id ?? nextClientId("stream"),
+            id: allocateUniqueMessageId(state.messages, event.message_id, "stream"),
             role: "assistant",
             content: derived.content,
             thinking: derived.thinking,
@@ -1316,6 +1408,7 @@ export function applyPiEvent(state: PiWorkspaceState, event: PiUiEvent, nowMsArg
               id: incomingId ?? nextClientId("notice"),
               role: "notice",
               customType: event.custom_type ?? undefined,
+              ...(event.details ? { noticeDetails: event.details } : {}),
               content: noticeText,
               timestamp: nowTimeLabel(),
             },
@@ -1407,7 +1500,7 @@ export function applyPiEvent(state: PiWorkspaceState, event: PiUiEvent, nowMsArg
         messages: [
           ...baseMessages,
           {
-            id: event.message_id ?? nextClientId("stream"),
+            id: allocateUniqueMessageId(state.messages, event.message_id, "stream"),
             role: "assistant",
             content: finalText ?? "",
             thinking: finalThinking ?? undefined,
@@ -1449,7 +1542,7 @@ export function applyPiEvent(state: PiWorkspaceState, event: PiUiEvent, nowMsArg
     case "tool_execution_update": {
       const partial = event.partial_output;
       if (partial === null) return state;
-      const detail = partial.trim().split(/\r?\n/)[0]?.slice(0, 120) || undefined;
+      const detail = extractToolDetailLine(partial);
       const evCommand = event.command?.trim() || undefined;
       const evArgsSummary = event.args_summary?.trim() || undefined;
       return updateToolCall(
@@ -1484,7 +1577,7 @@ export function applyPiEvent(state: PiWorkspaceState, event: PiUiEvent, nowMsArg
     case "tool_execution_end": {
       const nextStatus: PiToolCallState["status"] = event.is_error ? "error" : "done";
       const endResult = event.result ?? null;
-      const endDetail = endResult !== null ? endResult.trim().split(/\r?\n/)[0]?.slice(0, 120) || undefined : undefined;
+      const endDetail = endResult !== null ? extractToolDetailLine(endResult) : undefined;
       const evCommand = event.command?.trim() || undefined;
       const evArgsSummary = event.args_summary?.trim() || undefined;
       const evExitCode = typeof event.exit_code === "number" && Number.isFinite(event.exit_code) ? event.exit_code : undefined;
@@ -1620,6 +1713,7 @@ export function applyPiEvent(state: PiWorkspaceState, event: PiUiEvent, nowMsArg
       };
     }
 
+    case "delegations_changed":
     case "turn_end":
       return state;
 
@@ -2012,7 +2106,7 @@ function piReducerCore(state: PiWorkspaceState, action: PiAction): PiWorkspaceSt
         sessions: action.data.sessions,
         activeProjectId: action.data.activeProjectId,
         activeSessionId: action.data.activeSessionId,
-        messages: restoreBufferedStream && targetBuffer ? targetBuffer.messages : action.data.messages,
+        messages: restoreBufferedStream && targetBuffer ? targetBuffer.messages : normalizeHydratedMessages(action.data.messages),
         models: normalizeModels(action.data.models, action.data.selectedModel, action.data.providers),
         selectedModel: action.data.selectedModel,
         thinkingLevels: normalizeThinkingLevels(action.data.thinkingLevels, action.data.thinkingLevel),
@@ -2098,8 +2192,8 @@ function piReducerCore(state: PiWorkspaceState, action: PiAction): PiWorkspaceSt
         activeProjectId: session.projectId,
         activeSessionId: session.id,
         messages: restoreBufferedStream && targetBuffer
-          ? (action.messages.length > targetBuffer.messages.length ? action.messages : targetBuffer.messages)
-          : action.messages,
+          ? (action.messages.length > targetBuffer.messages.length ? normalizeHydratedMessages(action.messages) : targetBuffer.messages)
+          : normalizeHydratedMessages(action.messages),
         isStreaming: restoreBufferedStream,
         ignoreStaleTurnEvents: !restoreBufferedStream,
         liveTools: [],

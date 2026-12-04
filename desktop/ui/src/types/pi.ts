@@ -185,10 +185,38 @@ export type PiTurnStep =
       readonly tool: PiToolCallState;
     };
 
+export interface TrackedDelegationSummary {
+  readonly tool_call_id: string;
+  readonly task_id: string;
+  readonly repo_path: string;
+  readonly launch_finished: boolean;
+}
+
+export interface SubagentCompletionNotice {
+  readonly taskId: string;
+  readonly mode: string;
+  readonly elapsedSecs: number;
+  readonly status: string;
+  readonly checking?: string;
+  readonly reason?: string;
+  readonly failureKind?: string;
+  readonly evidencePath?: string;
+  readonly phase?: string;
+  readonly summary: string;
+  readonly isError: boolean;
+}
+
+export interface SubagentNoticeDetails {
+  readonly notices: readonly SubagentCompletionNotice[];
+}
+
 export interface PiChatMessage {
   readonly id: string;
   readonly role: "user" | "assistant" | "system" | "notice";
   readonly customType?: string;
+  readonly custom_type?: string | null;
+  readonly details?: unknown;
+  readonly noticeDetails?: SubagentNoticeDetails;
   readonly content: string;
   readonly thinking?: string;
   readonly thinkingStartedAtMs?: number;
@@ -254,10 +282,12 @@ export type PiUiEvent =
       readonly stop_reason: string | null;
       readonly role?: string | null;
       readonly custom_type?: string | null;
+      readonly details?: SubagentNoticeDetails | null;
       readonly text?: string | null;
       readonly thinking?: string | null;
       readonly error_message?: string | null;
     }
+  | { readonly type: "delegations_changed"; readonly delegations: readonly TrackedDelegationSummary[] }
   | { readonly type: "agent_start" }
   | { readonly type: "turn_start" }
   | { readonly type: "turn_end"; readonly summary: string | null }

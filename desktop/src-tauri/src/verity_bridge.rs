@@ -1,4 +1,5 @@
 use crate::pi_ipc::{run_blocking, PiAppState};
+use crate::pi_session::TrackedDelegationSummary;
 use crate::projects::{normalize_project_path, validate_project_dir};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -473,6 +474,14 @@ pub async fn verity_list_session_links(
 #[tauri::command]
 pub async fn list_delegation_results(repo_path: String) -> Result<Vec<DelegationResult>, String> {
     run_blocking(move || delegation::list_results(Path::new(&repo_path))).await
+}
+
+#[tauri::command]
+pub async fn list_tracked_delegations(
+    state: State<'_, PiAppState>,
+    session_id: Option<String>,
+) -> Result<Vec<TrackedDelegationSummary>, String> {
+    Ok(state.tracked_delegations(session_id.as_deref()))
 }
 
 #[tauri::command]

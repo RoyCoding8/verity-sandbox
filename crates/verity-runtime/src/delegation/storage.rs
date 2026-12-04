@@ -6,7 +6,7 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
-use verity_core::delegation::{DelegationResult, Lifecycle};
+use verity_core::delegation::{CheckingOutcome, DelegationResult, Lifecycle};
 use verity_core::{CommitOid, TaskId};
 
 pub(super) fn repository(path: &Path) -> Result<PathBuf, String> {
@@ -285,6 +285,9 @@ pub fn cleanup(
     result.cleaned_up = true;
     if result.lifecycle == Lifecycle::Running {
         result.lifecycle = Lifecycle::Failed;
+        if result.checking == CheckingOutcome::Pending {
+            result.checking = CheckingOutcome::Failed;
+        }
         result.reason = "controller interrupted before completion".into();
     }
     atomic_write(&directory.join("result.json"), &result.to_json())?;

@@ -519,6 +519,7 @@ fn persisted_passing_mode_result_does_not_authorize_legacy_merge() {
         result.reason
     );
     assert_eq!(result.checked_commit, result.candidate_commit);
+    assert!(result.phase.is_none(), "{result:?}");
     assert_eq!(
         verity_runtime::delegation::load_result(repo.path(), task).unwrap(),
         result
@@ -865,6 +866,7 @@ fn delegation_spends_one_wall_clock_budget_across_baseline_and_worker() {
     let result = delegate_with_options(request, options("budget")).unwrap();
     assert_eq!(result.lifecycle, Lifecycle::TimedOut, "{result:?}");
     assert_eq!(result.checking, CheckingOutcome::Failed);
+    assert_eq!(result.phase.as_deref(), Some("worker"), "{result:?}");
     assert!(
         matches!(
             result.reason.as_str(),

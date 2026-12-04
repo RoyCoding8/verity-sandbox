@@ -483,6 +483,8 @@ pub struct DelegationResult {
     pub cleaned_up: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure_kind: Option<FailureKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase: Option<String>,
 }
 
 impl DelegationResult {

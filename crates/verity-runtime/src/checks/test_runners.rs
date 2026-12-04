@@ -1,7 +1,7 @@
 use super::baseline::resolve_cargo_targets;
 use super::{
-    checker_program, command, evidence_files, external_native_path, failure, inside, run, version,
-    CheckContext,
+    checker_program, command, evidence_files, external_native_path, failure,
+    finalize_check_outcome, inside, run, version, CheckContext,
 };
 use crate::process::{Capture, Deadline};
 use serde_json::Value;
@@ -306,11 +306,7 @@ pub fn run_test(context: &CheckContext<'_>, check: &TestCheck, index: usize) -> 
         accept_counts(observed.0, observed.1, observed.2, output.status.success())
     })();
     result.evidence = evidence_files(context.evidence, &stem);
-    match deadline
-        .remaining(context.cancelled)
-        .map(|_| ())
-        .and(outcome)
-    {
+    match finalize_check_outcome(&deadline, context.cancelled, outcome) {
         Ok(()) => {
             result.outcome = CheckingOutcome::Passed;
             result.reason = "all required targets executed and passed".into();
