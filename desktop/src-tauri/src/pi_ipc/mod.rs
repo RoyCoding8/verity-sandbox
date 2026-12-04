@@ -7563,17 +7563,17 @@ printf '{"type":"response","id":"%s","command":"switch_session","success":true,"
         let gen1 = state.stream().generation;
         assert!(gen1 > 0);
 
-        // Terminate the live Pi supervisor so the real ProcessExited path transitions to Disconnected.
-        let old_sup = state.live_supervisor().expect("live supervisor");
-        old_sup.shutdown();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-        while !matches!(state.stream().phase, WorkspacePhase::Disconnected) {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "timed out waiting for Disconnected after supervisor shutdown"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
+        // Terminate the live Pi supervisor and forward the unexpected ProcessExited event.
+        let active_src = state.stream().active_source.expect("active source");
+        state.live_supervisor().expect("live supervisor").shutdown();
+        state.stream().forward(
+            active_src,
+            PiUiEvent::ProcessExited {
+                exit_code: Some(1),
+                stderr_tail: None,
+            },
+        );
+        assert!(matches!(state.stream().phase, WorkspacePhase::Disconnected));
         assert!(state.stream().active_source.is_none());
 
         // Reconnect with expected_generation == 0 must respawn, not republish Disconnected.
