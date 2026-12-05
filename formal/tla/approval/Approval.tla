@@ -202,18 +202,23 @@ CompareAndSwap(a) ==
 \* Interrupted Git commands and untracked or ignored paths are outside this bound.
 FastForward(a) ==
     LET attempt == attempts[a]
-        ready == HeadOid = attempt.expected
-                 /\ index[1] = HeadOid /\ disk[1] = HeadOid
+        onTarget == branch = "target"
+        targetMatches == refs["target"] = attempt.expected
+        ready == onTarget
+                 /\ targetMatches
+                 /\ index[1] = attempt.expected /\ disk[1] = attempt.expected
                  /\ index[2] # "affected" /\ disk[2] # "affected"
     IN
     /\ attempt.phase = "merge"
-    \* Git acts on its current HEAD. A preceding observation cannot pin it.
+    \* Target ref update is pinned to "target" via CAS; index and disk only advance
+    \* when HEAD is still on "target".
     /\ \/ /\ ready
-          /\ Integration(a, "merge", branch, "applied")
+          /\ Integration(a, "merge", "target", "applied")
           /\ index' = <<attempt.merged, index[2]>>
           /\ disk' = <<attempt.merged, disk[2]>>
-       \/ /\ HeadOid = attempt.merged
-          /\ Integration(a, "merge", "none", "unchanged")
+       \/ /\ ~onTarget
+          /\ (targetMatches \/ ~UseExpectedOid)
+          /\ Integration(a, "merge", "target", "applied")
           /\ UNCHANGED <<index, disk>>
        \/ /\ Integration(a, "merge", "none", "refused")
           /\ UNCHANGED <<index, disk>>
@@ -309,9 +314,9 @@ RepeatHasNoWriteFor(a) ==
 
 StableCheckoutEffectsFor(a) ==
     LET attempt == attempts[a] IN
-    environmentAction # "switch" /\ attempt.written # "none" =>
-        /\ attempt.written = "target"
-        /\ (attempt.route = "cas" => attempt.headBranchAtEffect # "target")
+    /\ (attempt.written # "none" => attempt.written = "target")
+    /\ (environmentAction # "switch" /\ attempt.written # "none" /\ attempt.route = "cas" =>
+            attempt.headBranchAtEffect # "target")
 
 ReviewedEvidence == \A a \in Attempts: ReviewedEvidenceFor(a)
 PreservesRefUpdates == \A a \in Attempts: PreservesRefUpdatesFor(a)
@@ -363,9 +368,8 @@ IntegrationShapes(s, route) ==
                             !.headBranchAtEffect = head]):
               head \in Branches} \cup
        UNION {FinishShapes([routed EXCEPT !.result = "new", !.oid = s.merged,
-                            !.written = ref, !.before = s.expected, !.headBranchAtEffect = head]):
-              <<head, ref>> \in {pair \in heads \X Branches:
-                 pair[2] = (IF route = "cas" THEN "target" ELSE pair[1])}}
+                            !.written = "target", !.before = s.expected, !.headBranchAtEffect = head]):
+              head \in heads}
 
 AttemptShapes(a) ==
     {Fresh} \cup GateShapes \cup TargetShapes \cup

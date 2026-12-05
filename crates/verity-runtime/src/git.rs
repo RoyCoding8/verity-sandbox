@@ -431,6 +431,19 @@ pub fn update_ref_cas(
     Ok(())
 }
 
+fn is_head_on_branch(repo_dir: &Path, branch: &str) -> Result<bool, GitError> {
+    let local_branch = run_git(repo_dir, &["symbolic-ref", "--quiet", "HEAD"])?;
+    match local_branch.status.code() {
+        Some(0) => Ok(local_branch.stdout.trim_ascii_end() == branch.as_bytes()),
+        Some(1) => Ok(false),
+        code => Err(GitError::CommandFailed {
+            args: vec!["symbolic-ref".into(), "--quiet".into(), "HEAD".into()],
+            code,
+            stderr: String::from_utf8_lossy(&local_branch.stderr).into_owned(),
+        }),
+    }
+}
+
 pub(crate) fn integrate_branch(
     repo_dir: &Path,
     branch: &str,
@@ -448,19 +461,9 @@ pub(crate) fn integrate_branch(
         return update_ref_cas(repo_dir, branch, merged, Some(expected));
     }
 
-    let local_branch = run_git(repo_dir, &["symbolic-ref", "--quiet", "HEAD"])?;
-    let on_target_branch = match local_branch.status.code() {
-        Some(0) => local_branch.stdout.trim_ascii_end() == branch.as_bytes(),
-        Some(1) => false,
-        code => {
-            return Err(GitError::CommandFailed {
-                args: vec!["symbolic-ref".into(), "--quiet".into(), "HEAD".into()],
-                code,
-                stderr: String::from_utf8_lossy(&local_branch.stderr).into_owned(),
-            });
-        }
-    };
-    if !on_target_branch || read_ref(repo_dir, "HEAD")?.as_ref() != Some(expected) {
+    if !is_head_on_branch(repo_dir, branch)?
+        || read_ref(repo_dir, "HEAD")?.as_ref() != Some(expected)
+    {
         return Err(GitError::InvalidOutput(
             "target is checked out elsewhere or moved; retry from the target checkout".into(),
         ));
@@ -471,15 +474,24 @@ pub(crate) fn integrate_branch(
             "target checkout contains tracked changes; commit or stash before merging".into(),
         ));
     }
-    require_git_ok(
+
+    // Atomically advance the named target ref via CAS first so a concurrent
+    // `git switch` can never advance an unintended branch.
+    update_ref_cas(repo_dir, branch, merged, Some(expected))?;
+
+    // Only update the local index and working tree if HEAD is still on `branch`.
+    // If HEAD switched away before this check, `branch` has already been safely
+    // advanced via CAS without touching the other branch or its working tree.
+    if !is_head_on_branch(repo_dir, branch)? {
+        return Ok(());
+    }
+
+    if let Err(err) = require_git_ok(
         repo_dir,
-        &[
-            "merge",
-            "--ff-only",
-            "--no-autostash",
-            "--no-overwrite-ignore",
-            merged.as_str(),
-        ],
-    )?;
+        &["read-tree", "-m", "-u", expected.as_str(), merged.as_str()],
+    ) {
+        let _ = update_ref_cas(repo_dir, branch, expected, Some(merged));
+        return Err(err);
+    }
     Ok(())
 }

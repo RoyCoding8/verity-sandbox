@@ -94,15 +94,26 @@ struct Fixture {
     oids: RefCell<HashMap<String, &'static str>>,
     digests: RefCell<HashMap<&'static str, String>>,
     trace: RefCell<Trace>,
+    local_merge: Cell<LocalMergeState>,
 }
 
 #[derive(Clone, Copy)]
 enum Intervention {
     AdvanceTarget,
     SwitchCheckout,
+    LateSwitchCheckout,
     EditBeforeStatus,
     EditAfterStatus { affected: bool },
     CompetingApproval,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LocalMergeState {
+    Idle,
+    AwaitingCas,
+    AwaitingRecheck,
+    AwaitingReadTree,
+    AwaitingRollback,
 }
 
 const TARGET: &str = "refs/heads/target";
@@ -197,6 +208,7 @@ impl Fixture {
                 attempts: Vec::new(),
                 events: Vec::new(),
             }),
+            local_merge: Cell::new(LocalMergeState::Idle),
         })
     }
 
@@ -329,7 +341,9 @@ impl Fixture {
                         | Intervention::CompetingApproval,
                     ) => kind == "lookup",
                     Some(Intervention::EditBeforeStatus) => kind == "head",
-                    Some(Intervention::EditAfterStatus { .. }) => kind == "status",
+                    Some(
+                        Intervention::EditAfterStatus { .. } | Intervention::LateSwitchCheckout,
+                    ) => kind == "status",
                     None => false,
                 };
                 if should_intervene {
@@ -450,40 +464,77 @@ impl Fixture {
                 ("lookup", vec![checkout_label(&self.repo, value)])
             }
             ["symbolic-ref", "--quiet", "HEAD"] | ["symbolic-ref", "HEAD"] if ok => {
-                ("symbolic", vec![branch_label(value)])
+                if self.local_merge.get() == LocalMergeState::AwaitingRecheck {
+                    if value == TARGET {
+                        self.local_merge.set(LocalMergeState::AwaitingReadTree);
+                        return "";
+                    } else {
+                        self.local_merge.set(LocalMergeState::Idle);
+                        ("merge", vec!["applied"])
+                    }
+                } else {
+                    ("symbolic", vec![branch_label(value)])
+                }
             }
             ["rev-parse", "--verify", "--quiet", "--end-of-options", "HEAD"] if ok => {
                 ("head", vec![self.oid(value)])
             }
-            ["status", "--porcelain", "--untracked-files=no"] if ok => (
-                "status",
-                vec![if value.is_empty() { "clean" } else { "dirty" }],
-            ),
-            ["update-ref", "--no-deref", "--", TARGET, merged, expected] => {
-                assert_eq!(self.oid(expected), "base");
-                let actual = read_ref(&self.repo, TARGET).unwrap().unwrap();
-                let movement = if ok {
-                    assert_eq!(actual.as_str(), *merged);
-                    "applied"
+            ["status", "--porcelain", "--untracked-files=no"] if ok => {
+                if value.is_empty() {
+                    self.local_merge.set(LocalMergeState::AwaitingCas);
+                    ("status", vec!["clean"])
                 } else {
-                    assert_ne!(actual.as_str(), *merged);
-                    "refused"
-                };
-                ("cas", vec![movement])
+                    ("status", vec!["dirty"])
+                }
             }
-            ["merge", "--ff-only", "--no-autostash", "--no-overwrite-ignore", merged] => {
-                let actual = read_ref(&self.repo, "HEAD").unwrap().unwrap();
-                let movement = if ok {
-                    assert_eq!(actual.as_str(), *merged);
-                    if value == "Already up to date." {
-                        "unchanged"
-                    } else {
-                        "applied"
+            ["update-ref", "--no-deref", "--", TARGET, new_oid, old_oid] => {
+                match self.local_merge.get() {
+                    LocalMergeState::AwaitingCas => {
+                        assert_eq!(self.oid(old_oid), "base");
+                        let actual = read_ref(&self.repo, TARGET).unwrap().unwrap();
+                        if ok {
+                            assert_eq!(actual.as_str(), *new_oid);
+                            self.local_merge.set(LocalMergeState::AwaitingRecheck);
+                            return "";
+                        } else {
+                            assert_ne!(actual.as_str(), *new_oid);
+                            self.local_merge.set(LocalMergeState::Idle);
+                            ("merge", vec!["refused"])
+                        }
                     }
+                    LocalMergeState::AwaitingRollback => {
+                        assert!(ok, "rollback update-ref failed: {output:?}");
+                        assert_eq!(self.oid(new_oid), "base");
+                        let actual = read_ref(&self.repo, TARGET).unwrap().unwrap();
+                        assert_eq!(actual.as_str(), *new_oid);
+                        self.local_merge.set(LocalMergeState::Idle);
+                        ("merge", vec!["refused"])
+                    }
+                    LocalMergeState::Idle => {
+                        assert_eq!(self.oid(old_oid), "base");
+                        let actual = read_ref(&self.repo, TARGET).unwrap().unwrap();
+                        let movement = if ok {
+                            assert_eq!(actual.as_str(), *new_oid);
+                            "applied"
+                        } else {
+                            assert_ne!(actual.as_str(), *new_oid);
+                            "refused"
+                        };
+                        ("cas", vec![movement])
+                    }
+                    _ => panic!("unexpected update-ref during local merge: {args:?}"),
+                }
+            }
+            ["read-tree", "-m", "-u", expected, _merged] => {
+                assert_eq!(self.local_merge.get(), LocalMergeState::AwaitingReadTree);
+                assert_eq!(self.oid(expected), "base");
+                if ok {
+                    self.local_merge.set(LocalMergeState::Idle);
+                    ("merge", vec!["applied"])
                 } else {
-                    "refused"
-                };
-                ("merge", vec![movement])
+                    self.local_merge.set(LocalMergeState::AwaitingRollback);
+                    return "";
+                }
             }
             _ => panic!("unrecognized production Git operation {args:?}: {output:?}"),
         };
@@ -502,7 +553,7 @@ impl Fixture {
                 self.remember(external.as_str(), "external");
                 self.event("env", "advance", &["target", "external"]);
             }
-            Intervention::SwitchCheckout => {
+            Intervention::SwitchCheckout | Intervention::LateSwitchCheckout => {
                 git(&self.repo, &["switch", "other"]);
                 self.event(
                     "env",
@@ -726,6 +777,13 @@ fn production_traces() -> Vec<Trace> {
             &GIT_ERR,
             &CLEAN_OTHER,
         ),
+        single(
+            "late-switched-checkout",
+            "target",
+            Some(Intervention::LateSwitchCheckout),
+            &["new", "mergeA", "logged"],
+            &["mergeA", "base", "other", "base", "clean", "base", "clean"],
+        ),
         single("other-worktree", "elsewhere", None, &GIT_ERR, &CLEAN_OTHER),
         single(
             "dirty-checkout",
@@ -842,7 +900,7 @@ fn replay_output(output: &Output) -> String {
 #[test]
 fn approval_production_traces_enforce_git_invariants() {
     let traces = production_traces();
-    assert_eq!(traces.len(), 11);
+    assert_eq!(traces.len(), 12);
 }
 
 #[test]
