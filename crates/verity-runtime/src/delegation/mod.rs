@@ -214,17 +214,20 @@ mod tests {
             r#"{"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","delta":"step"}}"#,
             r#"{"type":"tool_call","toolCallId":"tc-1","name":"read","arguments":{"path":"src/lib.rs"}}"#,
             r#"{"type":"tool_execution_start","toolCallId":"tc-1","toolName":"read","args":{"path":"src/lib.rs"}}"#,
+            r#"{"type":"tool_execution_end","toolCallId":"tc-1","toolName":"read","isError":false,"result":{"content":[{"type":"text","text":"pub fn ok() {}"}],"details":{"exitCode":0}}}"#,
+            r#"{"type":"tool_call","toolCallId":"tc-2","name":"bash","arguments":{"command":"false"}}"#,
+            r#"{"type":"tool_execution_end","toolCallId":"tc-2","toolName":"bash","isError":true,"result":{"content":[{"type":"text","text":"command failed"}],"details":{"exitCode":2}}}"#,
+            r#"{"type":"message_end","message":{"role":"toolResult","toolCallId":"tc-3","toolName":"bash","isError":false,"content":[],"details":{"exit_code":127}}}"#,
             r#"{"type":"message_end","message":{"role":"assistant","content":[{"type":"thinking","thinking":"final thought"},{"type":"text","text":"all done"}]}}"#,
         ]
-        .join("
-");
+        .join("\n");
         let raw = super::storage::build_worker_transcript("task-1", "fix bug", &jsonl, 12.3456);
         let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
         assert_eq!(parsed["task_id"], "task-1");
         assert_eq!(parsed["prompt"], "fix bug");
         assert_eq!(parsed["worked_duration_secs"], 12.346);
         let entries = parsed["entries"].as_array().unwrap();
-        assert_eq!(entries.len(), 4);
+        assert_eq!(entries.len(), 6);
         assert_eq!(
             entries[0],
             serde_json::json!({"kind": "thinking", "text": "plan step"})
@@ -233,12 +236,129 @@ mod tests {
         assert_eq!(entries[1]["id"], "tc-1");
         assert_eq!(entries[1]["name"], "read");
         assert_eq!(
-            entries[2],
+            entries[1]["arguments"],
+            serde_json::json!({"path": "src/lib.rs"})
+        );
+        assert_eq!(entries[1]["output"], "pub fn ok() {}");
+        assert_eq!(entries[1]["is_error"], false);
+        assert_eq!(entries[1]["exit_code"], 0);
+        assert!(entries[1]["result"].is_object());
+
+        assert_eq!(entries[2]["kind"], "tool_call");
+        assert_eq!(entries[2]["id"], "tc-2");
+        assert_eq!(
+            entries[2]["arguments"],
+            serde_json::json!({"command": "false"})
+        );
+        assert_eq!(entries[2]["output"], "command failed");
+        assert_eq!(entries[2]["is_error"], true);
+        assert_eq!(entries[2]["exit_code"], 2);
+        assert_ne!(entries[2]["output"], "Done");
+
+        assert_eq!(entries[3]["kind"], "tool_result");
+        assert_eq!(entries[3]["id"], "tc-3");
+        assert_eq!(entries[3]["is_error"], true);
+        assert_eq!(entries[3]["exit_code"], 127);
+        assert_ne!(entries[3]["output"], "Done");
+
+        assert_eq!(
+            entries[4],
             serde_json::json!({"kind": "thinking", "text": "final thought"})
         );
         assert_eq!(
-            entries[3],
+            entries[5],
             serde_json::json!({"kind": "assistant", "text": "all done"})
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn worker_jsonl_and_transcript_flush_incrementally_while_running() {
+        use std::time::{Duration, Instant};
+
+        let root =
+            std::env::temp_dir().join(format!("verity-live-flush-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        assert!(git::run_git(&root, &["init", "-b", "main"])
+            .unwrap()
+            .status
+            .success());
+        fs::write(root.join("README.md"), "hi\n").unwrap();
+        git::commit_worktree_changes(&root, "init").unwrap();
+
+        let release = root.join("release");
+        let script = format!(
+            r#"read -r m
+printf '%s\n' '{{"type":"response","id":"verity-model","success":true}}'
+read -r s
+printf '%s\n' '{{"type":"response","id":"verity-state","success":true,"data":{{"model":{{"provider":"openai","id":"gpt-5"}}}}}}'
+read -r p
+printf '%s\n' '{{"type":"tool_call","toolCallId":"tc-live","name":"bash","arguments":{{"command":"false"}}}}'
+printf '%s\n' '{{"type":"tool_execution_end","toolCallId":"tc-live","toolName":"bash","isError":true,"result":{{"content":[{{"type":"text","text":"live failure"}}],"details":{{"exitCode":9}}}}}}'
+while [ ! -f "{release}" ]; do sleep 0.02; done
+printf '%s\n' '{{"type":"agent_settled","summary":"finished"}}'"#,
+            release = release.display()
+        );
+        let request = DelegationRequest {
+            retry_of: None,
+            repo_path: root.to_string_lossy().into_owned(),
+            task_id: "live-flush".into(),
+            goal: "check live transcript".into(),
+            execution: Execution {
+                provider: "openai".into(),
+                model: "gpt-5".into(),
+                thinking: None,
+                timeout_secs: 10,
+                max_tool_calls: 4,
+            },
+            mode: DelegationMode::Audit,
+        };
+        let mut opts = DelegateOptions {
+            pi_program: Some("/bin/sh".into()),
+            pi_args: vec!["-c".into(), script],
+            ..DelegateOptions::default()
+        };
+        opts.provider_keys
+            .insert("OPENAI_API_KEY".into(), "test".into());
+
+        let repo_canon = repository(&root).unwrap();
+        let dir = task_dir(&repo_canon, &TaskId::parse("live-flush").unwrap()).unwrap();
+        let handle = std::thread::spawn(move || delegate_with_options(request, opts));
+
+        let until = Instant::now() + Duration::from_secs(5);
+        let mut saw_live = false;
+        while Instant::now() < until {
+            let jsonl_ok = fs::read_to_string(dir.join("worker.jsonl"))
+                .map(|raw| raw.contains("live failure"))
+                .unwrap_or(false);
+            let transcript_ok = load_transcript(&root, "live-flush")
+                .ok()
+                .flatten()
+                .and_then(|doc| {
+                    doc["entries"].as_array().and_then(|entries| {
+                        entries.iter().find(|e| e["id"] == "tc-live").map(|e| {
+                            e["output"] == "live failure"
+                                && e["is_error"] == true
+                                && e["exit_code"] == 9
+                        })
+                    })
+                })
+                .unwrap_or(false);
+            if jsonl_ok && transcript_ok {
+                saw_live = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        fs::write(&release, "go").unwrap();
+        let result = handle.join().unwrap().unwrap();
+        assert!(
+            saw_live,
+            "expected live worker.jsonl and transcript.json while running"
+        );
+        assert_eq!(result.lifecycle, Lifecycle::Completed);
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

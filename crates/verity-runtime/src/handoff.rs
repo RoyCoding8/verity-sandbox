@@ -37,7 +37,8 @@ impl RunLog {
             escape_json_string(kind),
             escape_json_string(detail)
         );
-        file.write_all(line.as_bytes())
+        file.write_all(line.as_bytes())?;
+        file.sync_all()
     }
 
     pub fn read_lines(&self) -> Result<Vec<String>, std::io::Error> {

@@ -211,6 +211,29 @@ pub fn run_selected_pi_prompt(
     cancelled: &AtomicBool,
     evidence: &std::path::Path,
 ) -> Result<PiPromptResult, PiRpcError> {
+    run_selected_pi_prompt_with_listener(
+        cfg,
+        execution,
+        environment,
+        prompt_text,
+        cancelled,
+        evidence,
+        |_| {},
+    )
+}
+
+pub fn run_selected_pi_prompt_with_listener<F>(
+    cfg: &PiRpcConfig,
+    execution: &verity_core::delegation::Execution,
+    environment: &[(String, String)],
+    prompt_text: &str,
+    cancelled: &AtomicBool,
+    evidence: &std::path::Path,
+    mut on_line: F,
+) -> Result<PiPromptResult, PiRpcError>
+where
+    F: FnMut(&str),
+{
     let watchdog = Watchdog::new(Instant::now(), cfg.timeout, cfg.inactivity_timeout);
     watchdog.remaining(cancelled)?;
     let mut cmd = Command::new(resolve_pi_program(&cfg.program));
@@ -302,8 +325,10 @@ pub fn run_selected_pi_prompt(
                 }
                 transcript
                     .write_all(line.as_bytes())
+                    .and_then(|_| transcript.flush())
                     .map_err(|e| PiRpcError::Io(e.to_string()))?;
                 check_record_depth(&line)?;
+                on_line(&line);
                 return parse_json(&line).map_err(|e| PiRpcError::protocol(e.to_string()));
             }
         };
