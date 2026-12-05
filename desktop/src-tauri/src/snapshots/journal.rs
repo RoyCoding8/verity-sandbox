@@ -688,13 +688,22 @@ impl RestoreJournal {
             pending_removals.push(rel.clone());
         }
 
+        let removals_keys: HashSet<String> = self.removals.iter().map(|r| fs_key(r)).collect();
         let mut pending_restores = Vec::new();
         for rel in &self.restores {
             let key = fs_key(rel);
             let actual = EntryDigest::read(project, rel)?;
             if recovering {
                 match &actual {
-                    EntryDigest::Missing => {}
+                    EntryDigest::Missing => {
+                        if matches!(self.before.get(&key), Some(EntryDigest::File(_)))
+                            && !removals_keys.contains(&key)
+                        {
+                            return Err(format!(
+                                "interrupted restore conflicts with changes at '{rel}'"
+                            ));
+                        }
+                    }
                     EntryDigest::Dir => {
                         if self.before.get(&key) != Some(&EntryDigest::Dir) {
                             return Err(format!(
@@ -997,6 +1006,7 @@ fn check_stale_redo(
     shadow: &Path,
     expected_tree_oid: &str,
     affected: &HashSet<String>,
+    affected_paths: &[(String, PathBuf)],
 ) -> Result<(), String> {
     let expected = validate_tree_oid(expected_tree_oid)?;
     verify_tree_exists(shadow, &expected)?;
@@ -1007,6 +1017,45 @@ fn check_stale_redo(
             return Err(format!(
                 "stale redo: affected path '{changed}' changed after revert"
             ));
+        }
+    }
+    if affected_paths.is_empty() {
+        return Ok(());
+    }
+    let expected_entries = list_tree_entries(shadow, &expected)?;
+    let mut expected_blobs = Vec::new();
+    for (rel, _) in affected_paths {
+        if expected_entries.get(rel).map(String::as_str) == Some("blob") {
+            expected_blobs.push(rel.clone());
+        } else if EntryDigest::read(project, rel)? != EntryDigest::Missing {
+            return Err(format!(
+                "stale redo: affected path '{rel}' changed after revert"
+            ));
+        }
+    }
+    if !expected_blobs.is_empty() {
+        let stage = fresh_stage_dir(shadow)?;
+        run_git(Some(shadow), None, &["read-tree", &expected])?;
+        let mut stdin_bytes = Vec::new();
+        for rel in &expected_blobs {
+            stdin_bytes.extend_from_slice(rel.as_bytes());
+            stdin_bytes.push(0);
+        }
+        let prefix = format!("--prefix={}/", stage.0.to_string_lossy().replace('\\', "/"));
+        run_git_with_stdin(
+            Some(shadow),
+            Some(project),
+            &["checkout-index", "--force", &prefix, "--stdin", "-z"],
+            Some(stdin_bytes),
+        )?;
+        for rel in &expected_blobs {
+            let actual = EntryDigest::read(project, rel)?;
+            let staged = EntryDigest::read(&stage.0, rel)?;
+            if actual != staged {
+                return Err(format!(
+                    "stale redo: affected path '{rel}' changed after revert"
+                ));
+            }
         }
     }
     Ok(())
@@ -1030,7 +1079,7 @@ pub(super) fn redo_targeted_revert_locked(
         }
     }
     if let Some(expected) = expected_tree_oid {
-        check_stale_redo(project, shadow, expected, &seen)?;
+        check_stale_redo(project, shadow, expected, &seen, &validated)?;
     }
     if validated.is_empty() {
         return Ok(Vec::new());

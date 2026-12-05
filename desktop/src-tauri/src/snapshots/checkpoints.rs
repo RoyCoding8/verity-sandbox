@@ -4,7 +4,9 @@ use super::{
     checkpoints_path_for_project, shadow_git_dir_for_project, validate_tree_oid, CheckpointStore,
     LastRedoState, TurnCheckpoint, SNAPSHOT_GIT_LOCK,
 };
-use crate::fs_util::{atomic_write_bytes_with_tmp, read_json_or_default_typed, JsonReadError};
+use crate::fs_util::{
+    acquire_store_lock, atomic_write_bytes_with_tmp, read_json_or_default_typed, JsonReadError,
+};
 use crate::projects::normalize_project_path;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -131,6 +133,7 @@ pub fn record_turn_checkpoint(
 ) -> Result<TurnCheckpoint, String> {
     let tree_oid = validate_tree_oid(&tree_oid)?;
     let _guard = SNAPSHOT_GIT_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let _file_lock = acquire_store_lock(&checkpoints_path_for_project(project_dir))?;
     let mut store = load_checkpoint_store_unlocked(project_dir)?;
     let cp = TurnCheckpoint {
         session_id,
@@ -160,6 +163,7 @@ pub fn save_last_redo(
             .to_string(),
     );
     let _guard = SNAPSHOT_GIT_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let _file_lock = acquire_store_lock(&checkpoints_path_for_project(project_dir))?;
     let mut store = load_checkpoint_store_unlocked(project_dir)?;
     store.last_redo = Some(LastRedoState {
         redo_tree_oid,
@@ -175,6 +179,7 @@ pub fn redo_last_revert(
     session_id: Option<&str>,
 ) -> Result<Vec<String>, String> {
     let _guard = SNAPSHOT_GIT_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let _file_lock = acquire_store_lock(&checkpoints_path_for_project(project_dir))?;
     let mut store = load_checkpoint_store_unlocked(project_dir)?;
     let redo = store
         .last_redo

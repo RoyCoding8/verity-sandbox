@@ -92,7 +92,7 @@ pub fn parse_git_status_porcelain_v2(stdout: &str) -> GitRepoStatus {
             }
         } else if line.starts_with("? ") {
             status.untracked_count += 1;
-        } else if line.starts_with("1 ") || line.starts_with("2 ") || line.starts_with("u ") {
+        } else if line.starts_with("1 ") || line.starts_with("2 ") {
             if let Some(xy) = line.split_whitespace().nth(1) {
                 let bytes = xy.as_bytes();
                 if bytes.len() >= 2 {
@@ -104,10 +104,18 @@ pub fn parse_git_status_porcelain_v2(stdout: &str) -> GitRepoStatus {
                     }
                 }
             }
+        } else if line.starts_with("u ") {
+            status.dirty_count += 1;
         }
     }
 
     status
+}
+
+fn is_bare_git_repo(dir: &Path) -> Result<bool, String> {
+    let probe = verity_runtime::git::run_git(dir, &["rev-parse", "--is-bare-repository"])
+        .map_err(|e| format!("failed to probe git repository: {e}"))?;
+    Ok(probe.status.success() && String::from_utf8_lossy(&probe.stdout).trim() == "true")
 }
 
 pub fn read_git_repo_status(project_dir: &Path) -> Result<GitRepoStatus, String> {
@@ -116,6 +124,12 @@ pub fn read_git_repo_status(project_dir: &Path) -> Result<GitRepoStatus, String>
         .map_err(|e| format!("failed to probe git repository: {e}"))?;
 
     if !probe.status.success() || String::from_utf8_lossy(&probe.stdout).trim() != "true" {
+        if is_bare_git_repo(&dir)? {
+            return Ok(GitRepoStatus {
+                is_git_repo: true,
+                ..GitRepoStatus::default()
+            });
+        }
         return Ok(GitRepoStatus::default());
     }
 
@@ -132,6 +146,9 @@ pub fn read_git_repo_status(project_dir: &Path) -> Result<GitRepoStatus, String>
 
 pub fn init_git_repo_at(project_dir: &Path) -> Result<GitRepoStatus, String> {
     let dir = validate_project_dir(project_dir)?;
+    if is_bare_git_repo(&dir)? {
+        return Err("directory is already a bare git repository".to_string());
+    }
     let output = verity_runtime::git::run_git(&dir, &["init"])
         .map_err(|e| format!("failed to run git init: {e}"))?;
     if !output.status.success() {
@@ -202,7 +219,7 @@ mod tests {
                     branch: None,
                     detached: true,
                     dirty_count: 3,
-                    staged_count: 4,
+                    staged_count: 3,
                     untracked_count: 2,
                     ahead: 0,
                     behind: 0,
@@ -242,6 +259,17 @@ mod tests {
         assert!(!after.detached);
         assert_eq!(after.untracked_count, 1);
 
+        let bare = unique_temp_dir("git-inspector-bare");
+        assert!(verity_runtime::git::run_git(&bare, &["init", "--bare"])
+            .unwrap()
+            .status
+            .success());
+        let bare_status = read_git_repo_status(&bare).unwrap();
+        assert!(bare_status.is_git_repo);
+        assert!(init_git_repo_at(&bare).is_err());
+        assert!(!bare.join(".git").exists());
+
+        let _ = fs::remove_dir_all(&bare);
         let _ = fs::remove_dir_all(&dir);
     }
 }

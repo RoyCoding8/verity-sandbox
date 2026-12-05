@@ -16,8 +16,9 @@ use crate::pi_session::{
 use crate::projects::{
     default_pi_sessions_root, default_projects_store_path, default_session_meta_path,
     delete_session_file_with_root, load_archived_session_ids_from, load_or_init_projects,
-    merge_live_and_disk_sessions, project_from_path, scan_project_sessions_with_archived,
-    set_session_archived_at, try_load_archived_session_ids_from, ProjectRegistry,
+    merge_live_and_disk_sessions, normalize_project_path, project_from_path,
+    scan_project_sessions_with_archived, set_session_archived_at,
+    try_load_archived_session_ids_from, ProjectRegistry,
 };
 use crate::providers::{
     build_pi_provider_env, default_store_path, ensure_verity_pi_extension_path, ProviderStore,
@@ -39,7 +40,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 #[cfg(any(test, target_os = "macos", target_os = "linux", windows))]
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use tauri::{AppHandle, Emitter, Runtime, State};
 #[cfg(test)]
@@ -791,6 +792,8 @@ struct PiAppStateInner {
     base_config: Option<PiSessionConfig>,
     preferences: Mutex<Preferences>,
     provider_reload_pending: Arc<AtomicBool>,
+    provider_config_rev: AtomicU64,
+    abort_epoch: AtomicU64,
     active_session_id: Mutex<Option<String>>,
     session_parents: Mutex<HashMap<String, String>>,
 }
@@ -817,7 +820,10 @@ impl PiAppStateInner {
         Ok(())
     }
 
-    fn stop_pooled_supervisors(&self) -> Result<(), String> {
+    fn stop_pooled_supervisors(
+        &self,
+        already_stopped: &[Arc<PiSessionSupervisor>],
+    ) -> Result<(), String> {
         let entries: Vec<(String, Arc<PiSessionSupervisor>)> = self
             .session_pool
             .lock()
@@ -826,9 +832,13 @@ impl PiAppStateInner {
             .iter()
             .map(|(k, v)| (k.clone(), Arc::clone(&v.supervisor)))
             .collect();
+        let mut seen: Vec<Arc<PiSessionSupervisor>> = already_stopped.to_vec();
         let mut first_err: Option<String> = None;
         for (key, sup) in entries {
-            sup.shutdown();
+            if !seen.iter().any(|prev| Arc::ptr_eq(prev, &sup)) {
+                sup.shutdown();
+                seen.push(Arc::clone(&sup));
+            }
             if sup.shutdown_status() == ShutdownState::Stopped {
                 let mut pool = self
                     .session_pool
@@ -853,9 +863,41 @@ impl PiAppStateInner {
 
     fn shutdown(&self) -> Result<(), String> {
         let _transition = self.lock_supervisors()?;
+        let mut seen: Vec<Arc<PiSessionSupervisor>> = Vec::new();
+        let pending_sup = self
+            .pending_supervisor
+            .lock()
+            .expect("pending supervisor lock poisoned")
+            .clone();
         let pending = Self::stop_supervisor(&self.pending_supervisor);
-        let active = Self::stop_supervisor(&self.supervisor);
-        let pooled = self.stop_pooled_supervisors();
+        if let Some(sup) = pending_sup {
+            seen.push(sup);
+        }
+        let active_sup = self
+            .supervisor
+            .lock()
+            .expect("supervisor lock poisoned")
+            .clone();
+        let active = if let Some(ref sup) = active_sup {
+            if seen.iter().any(|prev| Arc::ptr_eq(prev, sup)) {
+                if sup.shutdown_status() == ShutdownState::Stopped {
+                    let mut guard = self.supervisor.lock().expect("supervisor lock poisoned");
+                    if guard.as_ref().is_some_and(|owner| Arc::ptr_eq(owner, sup)) {
+                        guard.take();
+                    }
+                    Ok(())
+                } else {
+                    Err("Pi shutdown has not settled. Its supervisor was retained; retry shutdown before continuing.".to_string())
+                }
+            } else {
+                let res = Self::stop_supervisor(&self.supervisor);
+                seen.push(Arc::clone(sup));
+                res
+            }
+        } else {
+            Ok(())
+        };
+        let pooled = self.stop_pooled_supervisors(&seen);
         pending.and(active).and(pooled)
     }
 }
@@ -953,6 +995,8 @@ impl PiAppState {
                 base_config,
                 preferences: Mutex::new(Preferences::default()),
                 provider_reload_pending: Arc::new(AtomicBool::new(false)),
+                provider_config_rev: AtomicU64::new(0),
+                abort_epoch: AtomicU64::new(0),
                 active_session_id: Mutex::new(None),
                 session_parents: Mutex::new(HashMap::new()),
             }),
@@ -1015,7 +1059,11 @@ impl PiAppState {
     /// environment variables once idle (or immediately if already idle).
     pub fn notify_providers_changed(&self) {
         let _workspace = self.lock_workspace();
-        let live = {
+        self.inner
+            .provider_config_rev
+            .fetch_add(1, Ordering::AcqRel);
+
+        let active = {
             let guard = self
                 .inner
                 .supervisor
@@ -1023,24 +1071,85 @@ impl PiAppState {
                 .expect("supervisor lock poisoned");
             guard.as_ref().filter(|s| s.is_alive()).cloned()
         };
-        let Some(sup) = live else {
-            return;
-        };
-        match sup.request_provider_reload() {
-            Ok(ReloadDisposition::ExecutedImmediately) => {
-                self.inner
-                    .provider_reload_pending
-                    .store(true, Ordering::Release);
-                self.shutdown();
+        let mut to_shutdown: Vec<Arc<PiSessionSupervisor>> = Vec::new();
+
+        if let Some(ref sup) = active {
+            match sup.request_provider_reload() {
+                Ok(ReloadDisposition::ExecutedImmediately) => {
+                    self.inner
+                        .provider_reload_pending
+                        .store(true, Ordering::Release);
+                    if let Ok(_transition) = self.inner.lock_supervisors() {
+                        let mut guard = self
+                            .inner
+                            .supervisor
+                            .lock()
+                            .expect("supervisor lock poisoned");
+                        if guard.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, sup)) {
+                            guard.take();
+                        }
+                        self.inner
+                            .session_pool
+                            .lock()
+                            .expect("session_pool lock poisoned")
+                            .remove_ptr(sup);
+                        to_shutdown.push(Arc::clone(sup));
+                    }
+                }
+                Ok(ReloadDisposition::DeferredUntilSettled) => {
+                    // `reload_hook` will set `provider_reload_pending` once `agent_settled` or `abort` arrives.
+                }
+                Err(_) => {
+                    self.inner
+                        .provider_reload_pending
+                        .store(true, Ordering::Release);
+                }
             }
-            Ok(ReloadDisposition::DeferredUntilSettled) => {
-                // `reload_hook` will set `provider_reload_pending` once `agent_settled` or `abort` arrives.
+        }
+
+        // Shut down any idle pooled supervisors while leaving streaming/busy ones running.
+        let pooled_candidates: Vec<(String, Arc<PiSessionSupervisor>)> = self
+            .inner
+            .session_pool
+            .lock()
+            .expect("session_pool lock poisoned")
+            .entries
+            .iter()
+            .filter(|(_, entry)| {
+                active
+                    .as_ref()
+                    .is_none_or(|a| !Arc::ptr_eq(a, &entry.supervisor))
+            })
+            .map(|(k, entry)| (k.clone(), Arc::clone(&entry.supervisor)))
+            .collect();
+
+        for (key, sup) in pooled_candidates {
+            if !sup.is_alive() {
+                continue;
             }
-            Err(_) => {
-                self.inner
-                    .provider_reload_pending
-                    .store(true, Ordering::Release);
+            if sup.shutdown_status() == ShutdownState::Running && sup.activity().is_idle() {
+                let mut pool = self
+                    .inner
+                    .session_pool
+                    .lock()
+                    .expect("session_pool lock poisoned");
+                if pool
+                    .entries
+                    .get(&key)
+                    .is_some_and(|e| Arc::ptr_eq(&e.supervisor, &sup))
+                {
+                    pool.entries.remove(&key);
+                }
+                if !to_shutdown.iter().any(|prev| Arc::ptr_eq(prev, &sup)) {
+                    to_shutdown.push(sup);
+                }
+            } else {
+                let _ = sup.request_provider_reload();
             }
+        }
+
+        for sup in to_shutdown {
+            sup.shutdown();
         }
     }
 
@@ -1080,7 +1189,11 @@ impl PiAppState {
             .lock()
             .expect("supervisor lock poisoned")
             .clone();
-        let reload_requested = self.inner.provider_reload_pending.load(Ordering::Acquire);
+        let current_rev = self.inner.provider_config_rev.load(Ordering::Acquire);
+        let reload_requested = self.inner.provider_reload_pending.load(Ordering::Acquire)
+            || existing
+                .as_ref()
+                .is_some_and(|sup| sup.provider_config_rev() != current_rev);
         let (was_connected, may_replace) = {
             let stream = self.inner.stream.lock().expect("workspace stream poisoned");
             let connected = matches!(stream.phase, WorkspacePhase::Connected);
@@ -1237,6 +1350,7 @@ impl PiAppState {
         project_path: PathBuf,
         event_sink: EventSink,
     ) -> Result<Arc<PiSessionSupervisor>, String> {
+        let config_rev = self.inner.provider_config_rev.load(Ordering::Acquire);
         let store = ProviderStore::load(&self.inner.provider_store_path).unwrap_or_default();
         let verity_bin = resolve_verity_mcp_bin();
         let mut launch_env = build_pi_launch_env(
@@ -1296,6 +1410,7 @@ impl PiAppState {
         let spawned = Arc::new(
             PiSessionSupervisor::spawn(config, sink, reload_hook).map_err(|e| e.to_string())?,
         );
+        spawned.set_provider_config_rev(config_rev);
         if let Some(source) = source {
             self.inner
                 .stream
@@ -1360,6 +1475,32 @@ impl PiAppState {
         {
             return Err(
                 "Wait for the active chat to finish before modifying its history.".to_string(),
+            );
+        }
+        Ok(())
+    }
+
+    fn require_no_other_busy_supervisor_in_project(
+        &self,
+        project_id: &str,
+        project_dir: &Path,
+    ) -> Result<(), String> {
+        let canonical_project = normalize_project_path(project_dir);
+        let pool = self
+            .inner
+            .session_pool
+            .lock()
+            .expect("session_pool lock poisoned");
+        let busy = pool.entries.values().any(|entry| {
+            entry.supervisor.is_alive()
+                && !entry.supervisor.activity().is_idle()
+                && (entry.project_id == project_id
+                    || normalize_project_path(entry.supervisor.cwd()) == canonical_project)
+        });
+        if busy {
+            return Err(
+                "Cannot revert project code while another chat in this project is still running."
+                    .to_string(),
             );
         }
         Ok(())
@@ -1929,6 +2070,10 @@ impl PiAppState {
         let disk_sessions = self.scan_all_project_sessions(&projects, &archived_ids);
 
         let target_disk = disk_sessions.iter().find(|s| s.id == session_id);
+        let target_project_path = target_disk
+            .and_then(|s| projects.iter().find(|p| p.id == s.project_id))
+            .map(|p| PathBuf::from(&p.path))
+            .unwrap_or_else(|| PathBuf::from(&active_project.path));
         let mut target_path = target_disk.map(|s| s.path.clone()).unwrap_or_default();
 
         let tracked_active_id = self
@@ -2012,11 +2157,7 @@ impl PiAppState {
                     session_id
                 ));
             }
-            crate::verity_bridge::purge_session_subagents(
-                Path::new(&active_project.path),
-                &session_id,
-                false,
-            );
+            crate::verity_bridge::purge_session_subagents(&target_project_path, &session_id);
             set_session_archived_at(&self.inner.session_meta_path, &session_id, false)?;
             return self.bootstrap_with_sink(event_sink);
         }
@@ -2064,11 +2205,7 @@ impl PiAppState {
                     Some(&registry),
                 )?;
             }
-            crate::verity_bridge::purge_session_subagents(
-                Path::new(&active_project.path),
-                &session_id,
-                replacement.is_none(),
-            );
+            crate::verity_bridge::purge_session_subagents(&target_project_path, &session_id);
             *self
                 .inner
                 .active_session_id
@@ -2162,11 +2299,7 @@ impl PiAppState {
                 .active_session_id
                 .lock()
                 .expect("active_session_id lock poisoned") = Some(next_id.clone());
-            crate::verity_bridge::purge_session_subagents(
-                Path::new(&active_project.path),
-                &session_id,
-                false,
-            );
+            crate::verity_bridge::purge_session_subagents(&target_project_path, &session_id);
             self.register_session_supervisor(&next_id, &active_project.id, &next_sup);
             set_session_archived_at(&self.inner.session_meta_path, &session_id, false)?;
             return self.bootstrap_with_sink(event_sink);
@@ -2245,11 +2378,7 @@ impl PiAppState {
                         "{first_err}; retry after shutdown failed: {retry_err}"
                     ));
                 }
-                crate::verity_bridge::purge_session_subagents(
-                    Path::new(&active_project.path),
-                    &session_id,
-                    replacement.is_none(),
-                );
+                crate::verity_bridge::purge_session_subagents(&target_project_path, &session_id);
                 *self
                     .inner
                     .active_session_id
@@ -2259,11 +2388,7 @@ impl PiAppState {
                 return self.bootstrap_with_sink(event_sink);
             }
         }
-        crate::verity_bridge::purge_session_subagents(
-            Path::new(&active_project.path),
-            &session_id,
-            replacement.is_none(),
-        );
+        crate::verity_bridge::purge_session_subagents(&target_project_path, &session_id);
         *self
             .inner
             .active_session_id
@@ -2486,14 +2611,38 @@ impl PiAppState {
         };
         self.require_no_draining_supervisor()?;
 
-        // Fast path: reuse an already-live supervisor for the target session from the pool.
+        // Fast path: reuse an already-live supervisor for the target session from the pool
+        // unless its provider configuration is stale and it is idle.
         if let Some(target_sid) = expected_session_id {
+            let current_rev = self.inner.provider_config_rev.load(Ordering::Acquire);
             let pooled = self
                 .inner
                 .session_pool
                 .lock()
                 .expect("session_pool lock poisoned")
                 .get_live(target_sid, &target.id);
+            let pooled = match pooled {
+                Some(reused)
+                    if reused.provider_config_rev() != current_rev
+                        && reused.activity().is_idle() =>
+                {
+                    self.inner
+                        .session_pool
+                        .lock()
+                        .expect("session_pool lock poisoned")
+                        .remove_ptr(&reused);
+                    let is_active = self
+                        .live_supervisor()
+                        .is_some_and(|cur| Arc::ptr_eq(&cur, &reused));
+                    if is_active {
+                        let _ = PiAppStateInner::stop_supervisor(&self.inner.supervisor);
+                    } else {
+                        reused.shutdown();
+                    }
+                    None
+                }
+                other => other,
+            };
             if let Some(reused) = pooled {
                 let confirmed = self.confirmed_session(&reused, &target.id)?;
                 if confirmed.session.id == target_sid {
@@ -2688,14 +2837,47 @@ impl PiAppState {
         self.finish_staged(&candidate, result)
     }
 
+    fn resolve_supervisor(
+        &self,
+        sup: Option<Arc<PiSessionSupervisor>>,
+        event_sink: EventSink,
+    ) -> Result<Arc<PiSessionSupervisor>, String> {
+        match sup {
+            Some(sup) => Ok(sup),
+            None => self.ensure_supervisor_with_sink(event_sink),
+        }
+    }
+
+    pub fn get_tree_on_supervisor(
+        &self,
+        sup: Option<Arc<PiSessionSupervisor>>,
+        event_sink: EventSink,
+    ) -> Result<Vec<HistoryTreeNode>, String> {
+        let sup = self.resolve_supervisor(sup, event_sink)?;
+        let resp = sup.rpc(PiRpcCommand::GetTree).map_err(|e| e.to_string())?;
+        Ok(parse_data_json(&resp)
+            .map(|v| parse_history_tree(&v))
+            .unwrap_or_default())
+    }
+
     pub fn get_tree_with_sink(
         &self,
         event_sink: EventSink,
     ) -> Result<Vec<HistoryTreeNode>, String> {
-        let sup = self.ensure_supervisor_with_sink(event_sink)?;
-        let resp = sup.rpc(PiRpcCommand::GetTree).map_err(|e| e.to_string())?;
+        self.get_tree_on_supervisor(None, event_sink)
+    }
+
+    pub fn get_fork_messages_on_supervisor(
+        &self,
+        sup: Option<Arc<PiSessionSupervisor>>,
+        event_sink: EventSink,
+    ) -> Result<Vec<ForkCandidate>, String> {
+        let sup = self.resolve_supervisor(sup, event_sink)?;
+        let resp = sup
+            .rpc(PiRpcCommand::GetForkMessages)
+            .map_err(|e| e.to_string())?;
         Ok(parse_data_json(&resp)
-            .map(|v| parse_history_tree(&v))
+            .map(|v| parse_fork_candidates(&v))
             .unwrap_or_default())
     }
 
@@ -2703,13 +2885,7 @@ impl PiAppState {
         &self,
         event_sink: EventSink,
     ) -> Result<Vec<ForkCandidate>, String> {
-        let sup = self.ensure_supervisor_with_sink(event_sink)?;
-        let resp = sup
-            .rpc(PiRpcCommand::GetForkMessages)
-            .map_err(|e| e.to_string())?;
-        Ok(parse_data_json(&resp)
-            .map(|v| parse_fork_candidates(&v))
-            .unwrap_or_default())
+        self.get_fork_messages_on_supervisor(None, event_sink)
     }
 
     fn branch_session_with_sink(
@@ -2762,18 +2938,19 @@ impl PiAppState {
         self.branch_session_with_sink(event_sink, |sup| sup.rpc(PiRpcCommand::Clone { entry_id }))
     }
 
-    pub fn export_html_with_sink(
+    pub fn export_html_on_supervisor(
         &self,
+        sup: Option<Arc<PiSessionSupervisor>>,
         event_sink: EventSink,
         output_path: Option<String>,
     ) -> Result<ExportHtmlResult, String> {
-        let sup = self.ensure_supervisor_with_sink(event_sink)?;
+        let sup = self.resolve_supervisor(sup, event_sink)?;
+        let project_root = sup.cwd().to_path_buf();
         let resp = sup
             .rpc(PiRpcCommand::ExportHtml {
                 output_path: output_path.clone(),
             })
             .map_err(|e| e.to_string())?;
-        let project_root = self.project_path();
         Ok(parse_data_json(&resp)
             .map(|v| parse_export_html(&v, output_path.as_deref(), Some(&project_root)))
             .unwrap_or_else(|| ExportHtmlResult {
@@ -2782,8 +2959,17 @@ impl PiAppState {
             }))
     }
 
-    pub fn set_model_with_sink(
+    pub fn export_html_with_sink(
         &self,
+        event_sink: EventSink,
+        output_path: Option<String>,
+    ) -> Result<ExportHtmlResult, String> {
+        self.export_html_on_supervisor(None, event_sink, output_path)
+    }
+
+    pub fn set_model_on_supervisor(
+        &self,
+        sup: Option<Arc<PiSessionSupervisor>>,
         event_sink: EventSink,
         provider: String,
         model_id: String,
@@ -2796,7 +2982,7 @@ impl PiAppState {
             model_id: model_id.clone(),
         };
 
-        let Ok(sup) = self.ensure_supervisor_with_sink(event_sink) else {
+        let Ok(sup) = self.resolve_supervisor(sup, event_sink) else {
             let mut prefs = self.prefs();
             prefs.selected_model = Some(updated_model.clone());
             prefs.model_pending_sync = true;
@@ -2818,12 +3004,22 @@ impl PiAppState {
         Ok(confirmed)
     }
 
-    pub fn set_thinking_level_with_sink(
+    pub fn set_model_with_sink(
         &self,
+        event_sink: EventSink,
+        provider: String,
+        model_id: String,
+    ) -> Result<ModelOption, String> {
+        self.set_model_on_supervisor(None, event_sink, provider, model_id)
+    }
+
+    pub fn set_thinking_level_on_supervisor(
+        &self,
+        sup: Option<Arc<PiSessionSupervisor>>,
         event_sink: EventSink,
         level: ThinkingLevel,
     ) -> Result<ThinkingLevel, String> {
-        let Ok(sup) = self.ensure_supervisor_with_sink(event_sink) else {
+        let Ok(sup) = self.resolve_supervisor(sup, event_sink) else {
             let mut prefs = self.prefs();
             prefs.thinking_level = level;
             prefs.thinking_level_pending_sync = true;
@@ -2845,6 +3041,14 @@ impl PiAppState {
         Ok(confirmed)
     }
 
+    pub fn set_thinking_level_with_sink(
+        &self,
+        event_sink: EventSink,
+        level: ThinkingLevel,
+    ) -> Result<ThinkingLevel, String> {
+        self.set_thinking_level_on_supervisor(None, event_sink, level)
+    }
+
     pub fn prompt_with_sink(
         &self,
         event_sink: EventSink,
@@ -2864,8 +3068,12 @@ impl PiAppState {
             return Err("The active chat changed. Reopen the chat before sending.".to_string());
         }
         let project_dir = PathBuf::from(current_project.path);
+        let abort_epoch_before = self.inner.abort_epoch.load(Ordering::Acquire);
         let tree_oid = capture_snapshot(&project_dir).ok();
         let history = checkpoint_candidates(&sup);
+        if self.inner.abort_epoch.load(Ordering::Acquire) != abort_epoch_before {
+            return Err("Prompt was aborted before being sent.".to_string());
+        }
         let response = sup
             .rpc(PiRpcCommand::Prompt {
                 message: message.clone(),
@@ -2923,13 +3131,15 @@ impl PiAppState {
         let entry_id = require_non_empty("entryId", &entry_id)?;
         let _workspace = self.lock_workspace();
         self.require_active_supervisor_idle()?;
-        let project_dir = self.project_path();
+        let project = self.snapshot_projects().1;
+        let project_dir = PathBuf::from(&project.path);
+        if revert_code {
+            self.require_no_other_busy_supervisor_in_project(&project.id, &project_dir)?;
+        }
         let checkpoint_store = revert_code
             .then(|| load_checkpoint_store(&project_dir))
             .transpose()?;
         let sup = self.ensure_supervisor_with_sink(Arc::clone(&event_sink))?;
-
-        let project = self.snapshot_projects().1;
         let parent = self.active_session_summary(&sup, &project.id)?;
         self.require_confirmed_parent(&parent)?;
 
@@ -3156,9 +3366,11 @@ impl PiAppState {
     pub fn redo_revert_with_sink(&self) -> Result<RedoRevertResult, String> {
         let _workspace = self.lock_workspace();
         self.require_active_supervisor_idle()?;
-        let project_dir = self.project_path();
+        let project = self.snapshot_projects().1;
+        let project_dir = PathBuf::from(&project.path);
+        self.require_no_other_busy_supervisor_in_project(&project.id, &project_dir)?;
         let sup = self.ensure_supervisor_with_sink(Arc::new(|_| {}))?;
-        let session = self.active_session_summary(&sup, &project_from_path(&project_dir).id)?;
+        let session = self.active_session_summary(&sup, &project.id)?;
         self.require_confirmed_parent(&session)?;
         let restored_files = redo_last_revert(&project_dir, Some(&session.id))?;
         Ok(RedoRevertResult { restored_files })
@@ -3178,31 +3390,38 @@ impl PiAppState {
         Ok(())
     }
 
-    fn send_rpc_unit(&self, event_sink: EventSink, cmd: PiRpcCommand) -> Result<(), String> {
-        self.send_rpc_unit_on_supervisor(None, event_sink, cmd)
-    }
-
-    fn send_abort(&self, event_sink: EventSink, cmd: PiRpcCommand) -> Result<(), String> {
-        let Some(sup) = self.abort_target() else {
+    fn send_abort_on_supervisor(
+        &self,
+        sup: Option<Arc<PiSessionSupervisor>>,
+        event_sink: EventSink,
+        cmd: PiRpcCommand,
+        clear_queue: bool,
+    ) -> Result<(), String> {
+        let target = sup.or_else(|| self.abort_target());
+        let Some(sup) = target else {
             event_sink(PiUiEvent::AgentSettled {
                 summary: Some("aborted".to_string()),
                 raw_json: r#"{"type":"agent_settled","summary":"aborted"}"#.to_string(),
             });
             return Ok(());
         };
+        if clear_queue {
+            let _ = sup.rpc(PiRpcCommand::ClearQueue);
+        }
         sup.rpc(cmd).map_err(|e| e.to_string())?;
         Ok(())
     }
 
-    fn set_queue_mode_with_sink(
+    fn set_queue_mode_on_supervisor(
         &self,
+        sup: Option<Arc<PiSessionSupervisor>>,
         event_sink: EventSink,
         field: &str,
         mode: String,
         build: fn(String) -> PiRpcCommand,
     ) -> Result<(), String> {
         let mode = validate_queue_mode(field, &mode)?;
-        self.send_rpc_unit(event_sink, build(mode))
+        self.send_rpc_unit_on_supervisor(sup, event_sink, build(mode))
     }
 
     pub fn compact_on_supervisor(
@@ -3228,15 +3447,41 @@ impl PiAppState {
         self.compact_on_supervisor(None, event_sink, custom_instructions)
     }
 
-    pub fn steer_with_sink(
+    pub fn steer_on_supervisor(
         &self,
+        sup: Option<Arc<PiSessionSupervisor>>,
         event_sink: EventSink,
         message: String,
         images: Vec<PendingAttachment>,
     ) -> Result<(), String> {
         validate_pending_attachments(&images)?;
         let _workspace = self.lock_workspace();
-        self.send_rpc_unit(event_sink, PiRpcCommand::Steer { message, images })
+        self.send_rpc_unit_on_supervisor(sup, event_sink, PiRpcCommand::Steer { message, images })
+    }
+
+    pub fn steer_with_sink(
+        &self,
+        event_sink: EventSink,
+        message: String,
+        images: Vec<PendingAttachment>,
+    ) -> Result<(), String> {
+        self.steer_on_supervisor(None, event_sink, message, images)
+    }
+
+    pub fn follow_up_on_supervisor(
+        &self,
+        sup: Option<Arc<PiSessionSupervisor>>,
+        event_sink: EventSink,
+        message: String,
+        images: Vec<PendingAttachment>,
+    ) -> Result<(), String> {
+        validate_pending_attachments(&images)?;
+        let _workspace = self.lock_workspace();
+        self.send_rpc_unit_on_supervisor(
+            sup,
+            event_sink,
+            PiRpcCommand::FollowUp { message, images },
+        )
     }
 
     pub fn follow_up_with_sink(
@@ -3245,13 +3490,19 @@ impl PiAppState {
         message: String,
         images: Vec<PendingAttachment>,
     ) -> Result<(), String> {
-        validate_pending_attachments(&images)?;
-        let _workspace = self.lock_workspace();
-        self.send_rpc_unit(event_sink, PiRpcCommand::FollowUp { message, images })
+        self.follow_up_on_supervisor(None, event_sink, message, images)
+    }
+
+    pub fn clear_queue_on_supervisor(
+        &self,
+        sup: Option<Arc<PiSessionSupervisor>>,
+        event_sink: EventSink,
+    ) -> Result<(), String> {
+        self.send_rpc_unit_on_supervisor(sup, event_sink, PiRpcCommand::ClearQueue)
     }
 
     pub fn clear_queue_with_sink(&self, event_sink: EventSink) -> Result<(), String> {
-        self.send_rpc_unit(event_sink, PiRpcCommand::ClearQueue)
+        self.clear_queue_on_supervisor(None, event_sink)
     }
 
     fn abort_target(&self) -> Option<Arc<PiSessionSupervisor>> {
@@ -3272,22 +3523,40 @@ impl PiAppState {
             .cloned()
     }
 
+    pub fn abort_on_supervisor(
+        &self,
+        sup: Option<Arc<PiSessionSupervisor>>,
+        event_sink: EventSink,
+    ) -> Result<(), String> {
+        self.inner.abort_epoch.fetch_add(1, Ordering::AcqRel);
+        self.send_abort_on_supervisor(sup, event_sink, PiRpcCommand::Abort, true)
+    }
+
     pub fn abort_with_sink(&self, event_sink: EventSink) -> Result<(), String> {
-        self.send_abort(event_sink, PiRpcCommand::Abort)
+        self.abort_on_supervisor(None, event_sink)
+    }
+
+    pub fn abort_retry_on_supervisor(
+        &self,
+        sup: Option<Arc<PiSessionSupervisor>>,
+        event_sink: EventSink,
+    ) -> Result<(), String> {
+        self.send_abort_on_supervisor(sup, event_sink, PiRpcCommand::AbortRetry, false)
     }
 
     pub fn abort_retry_with_sink(&self, event_sink: EventSink) -> Result<(), String> {
-        self.send_abort(event_sink, PiRpcCommand::AbortRetry)
+        self.abort_retry_on_supervisor(None, event_sink)
     }
 
-    pub fn bash_with_sink(
+    pub fn bash_on_supervisor(
         &self,
+        sup: Option<Arc<PiSessionSupervisor>>,
         event_sink: EventSink,
         command: String,
         exclude_from_context: bool,
     ) -> Result<serde_json::Value, String> {
         let command = require_non_empty("command", &command)?;
-        let sup = self.ensure_supervisor_with_sink(event_sink)?;
+        let sup = self.resolve_supervisor(sup, event_sink)?;
         let resp = sup
             .rpc(PiRpcCommand::Bash {
                 command,
@@ -3297,26 +3566,52 @@ impl PiAppState {
         Ok(rpc_response_to_serde_value(&resp))
     }
 
-    pub fn abort_bash_with_sink(&self, event_sink: EventSink) -> Result<(), String> {
-        self.send_rpc_unit(event_sink, PiRpcCommand::AbortBash)
-    }
-
-    pub fn get_session_stats_with_sink(
+    pub fn bash_with_sink(
         &self,
         event_sink: EventSink,
+        command: String,
+        exclude_from_context: bool,
     ) -> Result<serde_json::Value, String> {
-        let sup = self.ensure_supervisor_with_sink(event_sink)?;
+        self.bash_on_supervisor(None, event_sink, command, exclude_from_context)
+    }
+
+    pub fn abort_bash_on_supervisor(
+        &self,
+        sup: Option<Arc<PiSessionSupervisor>>,
+        event_sink: EventSink,
+    ) -> Result<(), String> {
+        self.send_rpc_unit_on_supervisor(sup, event_sink, PiRpcCommand::AbortBash)
+    }
+
+    pub fn abort_bash_with_sink(&self, event_sink: EventSink) -> Result<(), String> {
+        self.abort_bash_on_supervisor(None, event_sink)
+    }
+
+    pub fn get_session_stats_on_supervisor(
+        &self,
+        sup: Option<Arc<PiSessionSupervisor>>,
+        event_sink: EventSink,
+    ) -> Result<serde_json::Value, String> {
+        let sup = self.resolve_supervisor(sup, event_sink)?;
         let resp = sup
             .rpc(PiRpcCommand::GetSessionStats)
             .map_err(|e| e.to_string())?;
         Ok(rpc_response_to_serde_value(&resp))
     }
 
-    pub fn get_last_assistant_text_with_sink(
+    pub fn get_session_stats_with_sink(
         &self,
         event_sink: EventSink,
+    ) -> Result<serde_json::Value, String> {
+        self.get_session_stats_on_supervisor(None, event_sink)
+    }
+
+    pub fn get_last_assistant_text_on_supervisor(
+        &self,
+        sup: Option<Arc<PiSessionSupervisor>>,
+        event_sink: EventSink,
     ) -> Result<Option<String>, String> {
-        let sup = self.ensure_supervisor_with_sink(event_sink)?;
+        let sup = self.resolve_supervisor(sup, event_sink)?;
         let resp = sup
             .rpc(PiRpcCommand::GetLastAssistantText)
             .map_err(|e| e.to_string())?;
@@ -3327,12 +3622,41 @@ impl PiAppState {
         }))
     }
 
+    pub fn get_last_assistant_text_with_sink(
+        &self,
+        event_sink: EventSink,
+    ) -> Result<Option<String>, String> {
+        self.get_last_assistant_text_on_supervisor(None, event_sink)
+    }
+
+    pub fn set_auto_compaction_on_supervisor(
+        &self,
+        sup: Option<Arc<PiSessionSupervisor>>,
+        event_sink: EventSink,
+        enabled: bool,
+    ) -> Result<(), String> {
+        self.send_rpc_unit_on_supervisor(
+            sup,
+            event_sink,
+            PiRpcCommand::SetAutoCompaction { enabled },
+        )
+    }
+
     pub fn set_auto_compaction_with_sink(
         &self,
         event_sink: EventSink,
         enabled: bool,
     ) -> Result<(), String> {
-        self.send_rpc_unit(event_sink, PiRpcCommand::SetAutoCompaction { enabled })
+        self.set_auto_compaction_on_supervisor(None, event_sink, enabled)
+    }
+
+    pub fn set_auto_retry_on_supervisor(
+        &self,
+        sup: Option<Arc<PiSessionSupervisor>>,
+        event_sink: EventSink,
+        enabled: bool,
+    ) -> Result<(), String> {
+        self.send_rpc_unit_on_supervisor(sup, event_sink, PiRpcCommand::SetAutoRetry { enabled })
     }
 
     pub fn set_auto_retry_with_sink(
@@ -3340,7 +3664,18 @@ impl PiAppState {
         event_sink: EventSink,
         enabled: bool,
     ) -> Result<(), String> {
-        self.send_rpc_unit(event_sink, PiRpcCommand::SetAutoRetry { enabled })
+        self.set_auto_retry_on_supervisor(None, event_sink, enabled)
+    }
+
+    pub fn set_steering_mode_on_supervisor(
+        &self,
+        sup: Option<Arc<PiSessionSupervisor>>,
+        event_sink: EventSink,
+        mode: String,
+    ) -> Result<(), String> {
+        self.set_queue_mode_on_supervisor(sup, event_sink, "steeringMode", mode, |mode| {
+            PiRpcCommand::SetSteeringMode { mode }
+        })
     }
 
     pub fn set_steering_mode_with_sink(
@@ -3348,8 +3683,17 @@ impl PiAppState {
         event_sink: EventSink,
         mode: String,
     ) -> Result<(), String> {
-        self.set_queue_mode_with_sink(event_sink, "steeringMode", mode, |mode| {
-            PiRpcCommand::SetSteeringMode { mode }
+        self.set_steering_mode_on_supervisor(None, event_sink, mode)
+    }
+
+    pub fn set_follow_up_mode_on_supervisor(
+        &self,
+        sup: Option<Arc<PiSessionSupervisor>>,
+        event_sink: EventSink,
+        mode: String,
+    ) -> Result<(), String> {
+        self.set_queue_mode_on_supervisor(sup, event_sink, "followUpMode", mode, |mode| {
+            PiRpcCommand::SetFollowUpMode { mode }
         })
     }
 
@@ -3358,9 +3702,7 @@ impl PiAppState {
         event_sink: EventSink,
         mode: String,
     ) -> Result<(), String> {
-        self.set_queue_mode_with_sink(event_sink, "followUpMode", mode, |mode| {
-            PiRpcCommand::SetFollowUpMode { mode }
-        })
+        self.set_follow_up_mode_on_supervisor(None, event_sink, mode)
     }
 
     fn available_merged_models(&self, sup: Option<&PiSessionSupervisor>) -> Vec<ModelOption> {
@@ -3376,11 +3718,12 @@ impl PiAppState {
         merge_models_with_fallback(rpc_models, provider_models, agent_models)
     }
 
-    pub fn cycle_model_with_sink(
+    pub fn cycle_model_on_supervisor(
         &self,
+        sup: Option<Arc<PiSessionSupervisor>>,
         event_sink: EventSink,
     ) -> Result<serde_json::Value, String> {
-        let sup = self.ensure_supervisor_with_sink(Arc::clone(&event_sink))?;
+        let sup = self.resolve_supervisor(sup, Arc::clone(&event_sink))?;
         let current_model = self.prefs().selected_model.clone();
 
         let rpc_result = sup.rpc(PiRpcCommand::CycleModel);
@@ -3425,7 +3768,8 @@ impl PiAppState {
                         0
                     };
                     let next = &models[next_idx];
-                    let mut switched = self.set_model_with_sink(
+                    let mut switched = self.set_model_on_supervisor(
+                        Some(Arc::clone(&sup)),
                         event_sink,
                         next.provider.clone(),
                         next.model_id.clone(),
@@ -3462,11 +3806,19 @@ impl PiAppState {
         }))
     }
 
-    pub fn cycle_thinking_level_with_sink(
+    pub fn cycle_model_with_sink(
         &self,
         event_sink: EventSink,
     ) -> Result<serde_json::Value, String> {
-        let sup = self.ensure_supervisor_with_sink(Arc::clone(&event_sink))?;
+        self.cycle_model_on_supervisor(None, event_sink)
+    }
+
+    pub fn cycle_thinking_level_on_supervisor(
+        &self,
+        sup: Option<Arc<PiSessionSupervisor>>,
+        event_sink: EventSink,
+    ) -> Result<serde_json::Value, String> {
+        let sup = self.resolve_supervisor(sup, Arc::clone(&event_sink))?;
         let current_level = self.prefs().thinking_level;
 
         let rpc_level = sup
@@ -3487,7 +3839,7 @@ impl PiAppState {
                 let levels = ThinkingLevel::all();
                 let cur_idx = levels.iter().position(|&l| l == current_level).unwrap_or(0);
                 let next = levels[(cur_idx + 1) % levels.len()];
-                self.set_thinking_level_with_sink(event_sink, next)?
+                self.set_thinking_level_on_supervisor(Some(Arc::clone(&sup)), event_sink, next)?
             }
         };
 
@@ -3495,6 +3847,13 @@ impl PiAppState {
             "level": final_level.as_str(),
             "thinkingLevel": final_level.as_str(),
         }))
+    }
+
+    pub fn cycle_thinking_level_with_sink(
+        &self,
+        event_sink: EventSink,
+    ) -> Result<serde_json::Value, String> {
+        self.cycle_thinking_level_on_supervisor(None, event_sink)
     }
 
     fn require_confirmed_parent(&self, session: &PiSessionSummary) -> Result<(), String> {
@@ -3848,6 +4207,29 @@ macro_rules! pi_sink_commands {
     };
 }
 
+macro_rules! pi_bound_commands {
+    ($(
+        $cmd:ident ( $($arg:ident : $arg_ty:ty),* $(,)? ) -> $ret:ty => $method:ident ;
+    )*) => {
+        $(
+            #[tauri::command]
+            pub async fn $cmd(
+                state: State<'_, PiAppState>,
+                expected_generation: String,
+                $($arg: $arg_ty),*
+            ) -> Result<$ret, String> {
+                let app_state = state.inner().clone();
+                let expected = parse_generation(&expected_generation)?;
+                run_blocking(move || {
+                    app_state.workspace_request_with_supervisor(expected, |sup, sink| {
+                        app_state.$method(sup, sink $(, $arg)*)
+                    })
+                }).await
+            }
+        )*
+    };
+}
+
 fn parse_generation(value: &str) -> Result<u64, String> {
     value
         .parse()
@@ -3888,26 +4270,29 @@ pi_switch_commands! {
 }
 
 pi_sink_commands! {
-    pi_get_tree() -> Vec<HistoryTreeNode> => get_tree_with_sink;
-    pi_get_fork_messages() -> Vec<ForkCandidate> => get_fork_messages_with_sink;
-    pi_export_html(output_path: Option<String>) -> ExportHtmlResult => export_html_with_sink;
-    pi_set_model(provider: String, model_id: String) -> ModelOption => set_model_with_sink;
-    pi_set_thinking_level(level: ThinkingLevel) -> ThinkingLevel => set_thinking_level_with_sink;
     pi_prompt(message: String, images: Vec<PendingAttachment>, project_id: String, session_id: String) -> () => prompt_with_sink;
-    pi_steer(message: String, images: Vec<PendingAttachment>) -> () => steer_with_sink;
-    pi_follow_up(message: String, images: Vec<PendingAttachment>) -> () => follow_up_with_sink;
-    pi_clear_queue() -> () => clear_queue_with_sink;
-    pi_abort() -> () => abort_with_sink;
-    pi_abort_retry() -> () => abort_retry_with_sink;
-    pi_abort_bash() -> () => abort_bash_with_sink;
-    pi_get_session_stats() -> serde_json::Value => get_session_stats_with_sink;
-    pi_get_last_assistant_text() -> Option<String> => get_last_assistant_text_with_sink;
-    pi_set_auto_compaction(enabled: bool) -> () => set_auto_compaction_with_sink;
-    pi_set_auto_retry(enabled: bool) -> () => set_auto_retry_with_sink;
-    pi_set_steering_mode(mode: String) -> () => set_steering_mode_with_sink;
-    pi_set_follow_up_mode(mode: String) -> () => set_follow_up_mode_with_sink;
-    pi_cycle_model() -> serde_json::Value => cycle_model_with_sink;
-    pi_cycle_thinking_level() -> serde_json::Value => cycle_thinking_level_with_sink;
+}
+
+pi_bound_commands! {
+    pi_get_tree() -> Vec<HistoryTreeNode> => get_tree_on_supervisor;
+    pi_get_fork_messages() -> Vec<ForkCandidate> => get_fork_messages_on_supervisor;
+    pi_export_html(output_path: Option<String>) -> ExportHtmlResult => export_html_on_supervisor;
+    pi_set_model(provider: String, model_id: String) -> ModelOption => set_model_on_supervisor;
+    pi_set_thinking_level(level: ThinkingLevel) -> ThinkingLevel => set_thinking_level_on_supervisor;
+    pi_steer(message: String, images: Vec<PendingAttachment>) -> () => steer_on_supervisor;
+    pi_follow_up(message: String, images: Vec<PendingAttachment>) -> () => follow_up_on_supervisor;
+    pi_clear_queue() -> () => clear_queue_on_supervisor;
+    pi_abort() -> () => abort_on_supervisor;
+    pi_abort_retry() -> () => abort_retry_on_supervisor;
+    pi_abort_bash() -> () => abort_bash_on_supervisor;
+    pi_get_session_stats() -> serde_json::Value => get_session_stats_on_supervisor;
+    pi_get_last_assistant_text() -> Option<String> => get_last_assistant_text_on_supervisor;
+    pi_set_auto_compaction(enabled: bool) -> () => set_auto_compaction_on_supervisor;
+    pi_set_auto_retry(enabled: bool) -> () => set_auto_retry_on_supervisor;
+    pi_set_steering_mode(mode: String) -> () => set_steering_mode_on_supervisor;
+    pi_set_follow_up_mode(mode: String) -> () => set_follow_up_mode_on_supervisor;
+    pi_cycle_model() -> serde_json::Value => cycle_model_on_supervisor;
+    pi_cycle_thinking_level() -> serde_json::Value => cycle_thinking_level_on_supervisor;
 }
 
 #[tauri::command]
@@ -4009,9 +4394,10 @@ pub async fn pi_bash(
     let app_state = state.inner().clone();
     let expected = parse_generation(&expected_generation)?;
     run_blocking(move || {
-        app_state.workspace_request(expected, |sink| {
+        app_state.workspace_request_with_supervisor(expected, |sup, sink| {
             app_state.stream().send("bash_started", &command);
-            let result = app_state.bash_with_sink(sink, command.clone(), exclude_from_context);
+            let result =
+                app_state.bash_on_supervisor(sup, sink, command.clone(), exclude_from_context);
             let stream = app_state.stream();
             match &result {
                 Ok(response) => stream.send(
@@ -6135,8 +6521,8 @@ lines.on("line", (line) => {
         let img = PendingAttachment {
             filename: "shot.png".to_string(),
             mime_type: "image/png".to_string(),
-            base64_data: "cG5nZGF0YQ==".to_string(),
-            size_bytes: 7,
+            base64_data: "iVBORw0KGgo=".to_string(),
+            size_bytes: 8,
         };
         state
             .prompt_with_sink(

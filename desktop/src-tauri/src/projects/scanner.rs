@@ -77,7 +77,11 @@ fn scan_sessions_in_dir(
         if !file_path.is_file() {
             continue;
         }
-        if file_path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+        if !file_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("jsonl"))
+        {
             continue;
         }
         let norm_file = normalize_project_path(&file_path);
@@ -106,16 +110,19 @@ pub fn scan_project_sessions_with_root_and_archived(
     let mut sessions = Vec::new();
 
     let project_local = canonical_cwd.join(".pi").join("sessions");
-    if project_local.is_dir() && seen_dirs.insert(normalize_project_path(&project_local)) {
-        scan_sessions_in_dir(
-            &project_local,
-            project_id,
-            &canonical_cwd,
-            false,
-            archived_ids,
-            &mut seen_files,
-            &mut sessions,
-        );
+    if project_local.is_dir() {
+        let canonical_local = normalize_project_path(&project_local);
+        if seen_dirs.insert(canonical_local.clone()) {
+            scan_sessions_in_dir(
+                &canonical_local,
+                project_id,
+                &canonical_cwd,
+                false,
+                archived_ids,
+                &mut seen_files,
+                &mut sessions,
+            );
+        }
     }
 
     if let Some(root) = pi_sessions_root.filter(|r| r.is_dir()) {
@@ -280,6 +287,14 @@ fn file_mtime_string(path: &Path) -> String {
 
 /// Parses a Pi `.jsonl` session file header and scans lightweight metadata (latest session name,
 /// message count, parent session) without loading full conversation content into memory.
+fn read_lossy_line(reader: &mut BufReader<File>, buf: &mut Vec<u8>) -> Option<String> {
+    buf.clear();
+    match reader.read_until(b'\n', buf) {
+        Ok(0) | Err(_) => None,
+        Ok(_) => Some(String::from_utf8_lossy(buf).into_owned()),
+    }
+}
+
 pub fn parse_jsonl_session_file(
     file_path: &Path,
     project_id: &str,
@@ -287,11 +302,17 @@ pub fn parse_jsonl_session_file(
     require_cwd_match: bool,
 ) -> Option<PiSessionSummary> {
     let file = File::open(file_path).ok()?;
-    let reader = BufReader::new(file);
-    let mut lines = reader.lines();
+    let mut reader = BufReader::new(file);
+    let mut line_buf = Vec::new();
 
-    // Find first non-empty line (session header).
-    let header_line = lines.find_map(|l| l.ok().filter(|s| !s.trim().is_empty()))?;
+    // Find first non-empty line (session header), decoding lossily so invalid UTF-8 bytes
+    // in a line never abort scanning subsequent metadata lines.
+    let header_line = loop {
+        let line = read_lossy_line(&mut reader, &mut line_buf)?;
+        if !line.trim().is_empty() {
+            break line;
+        }
+    };
     let header = parse_json(&header_line).ok()?;
 
     match opt_non_empty_str(&header, &["cwd"]) {
@@ -317,10 +338,7 @@ pub fn parse_jsonl_session_file(
     );
 
     let mut message_count: usize = 0;
-    for line_res in lines {
-        let Ok(line) = line_res else {
-            break;
-        };
+    while let Some(line) = read_lossy_line(&mut reader, &mut line_buf) {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
