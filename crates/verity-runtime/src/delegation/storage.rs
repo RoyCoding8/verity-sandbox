@@ -491,131 +491,335 @@ pub fn cleanup(
     Ok(result)
 }
 
-fn extract_tool_call_entry(
-    value: &serde_json::Value,
-    seen_ids: &mut std::collections::BTreeSet<String>,
-) -> Option<serde_json::Value> {
-    let id = value
-        .get("toolCallId")
-        .or_else(|| value.get("tool_call_id"))
-        .or_else(|| value.get("id"))
-        .and_then(serde_json::Value::as_str)
-        .filter(|s| !s.is_empty());
-    if let Some(call_id) = id {
-        if !seen_ids.insert(call_id.to_string()) {
-            return None;
+fn extract_tool_output_text(value: &serde_json::Value) -> Option<String> {
+    match value {
+        serde_json::Value::Null => None,
+        serde_json::Value::String(s) => Some(s.clone()),
+        serde_json::Value::Object(_) => {
+            if let Some(content) = value.get("content") {
+                match content {
+                    serde_json::Value::String(s) => return Some(s.clone()),
+                    serde_json::Value::Array(blocks) => {
+                        let mut parts = Vec::new();
+                        for block in blocks {
+                            if let Some(s) = block.as_str() {
+                                parts.push(s.to_string());
+                            } else if block.is_object() {
+                                let is_text = matches!(
+                                    block.get("type").and_then(serde_json::Value::as_str),
+                                    Some("text") | None
+                                );
+                                if is_text {
+                                    if let Some(text) = block
+                                        .get("text")
+                                        .or_else(|| block.get("content"))
+                                        .and_then(serde_json::Value::as_str)
+                                    {
+                                        parts.push(text.to_string());
+                                    }
+                                }
+                            }
+                        }
+                        if !parts.is_empty() {
+                            return Some(parts.join("\n"));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            for key in ["output", "text", "error", "message"] {
+                if let Some(s) = value.get(key).and_then(serde_json::Value::as_str) {
+                    return Some(s.to_string());
+                }
+            }
+            Some(value.to_string())
         }
+        other => Some(other.to_string()),
     }
-    let name = value
-        .get("toolName")
-        .or_else(|| value.get("name"))
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or("unknown");
-    let arguments = value
-        .get("arguments")
-        .or_else(|| value.get("args"))
-        .or_else(|| value.get("input"))
-        .cloned()
-        .unwrap_or(serde_json::Value::Null);
-    Some(serde_json::json!({
-        "kind": "tool_call",
-        "id": id,
-        "name": name,
-        "arguments": arguments,
-    }))
 }
 
-fn push_assistant_content(
-    content: &[serde_json::Value],
-    entries: &mut Vec<serde_json::Value>,
-    seen_ids: &mut std::collections::BTreeSet<String>,
-    saw_assistant_text: &mut bool,
+fn opt_i32_from_obj(value: &serde_json::Value, keys: &[&str]) -> Option<i32> {
+    keys.iter().find_map(|key| {
+        value
+            .get(*key)
+            .and_then(serde_json::Value::as_i64)
+            .and_then(|n| i32::try_from(n).ok())
+    })
+}
+
+fn extract_tool_exit_code(value: &serde_json::Value) -> Option<i32> {
+    const KEYS: &[&str] = &["exitCode", "exit_code"];
+    if let Some(code) = opt_i32_from_obj(value, KEYS) {
+        return Some(code);
+    }
+    for container in ["details", "metadata"] {
+        if let Some(nested) = value.get(container) {
+            if let Some(code) = opt_i32_from_obj(nested, KEYS) {
+                return Some(code);
+            }
+        }
+    }
+    for wrapper in ["result", "output", "partialResult", "partial_result"] {
+        if let Some(wrapped) = value.get(wrapper) {
+            if let Some(code) = opt_i32_from_obj(wrapped, KEYS) {
+                return Some(code);
+            }
+            for container in ["details", "metadata"] {
+                if let Some(nested) = wrapped.get(container) {
+                    if let Some(code) = opt_i32_from_obj(nested, KEYS) {
+                        return Some(code);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn apply_tool_result_fields(
+    target: &mut serde_json::Value,
+    raw_result: Option<serde_json::Value>,
+    output: Option<String>,
+    is_error: bool,
+    exit_code: Option<i32>,
 ) {
-    for part in content {
-        match part.get("type").and_then(serde_json::Value::as_str) {
-            Some("thinking") => {
-                if let Some(text) = part
-                    .get("thinking")
-                    .or_else(|| part.get("text"))
-                    .and_then(serde_json::Value::as_str)
-                    .filter(|s| !s.is_empty())
-                {
-                    entries.push(serde_json::json!({ "kind": "thinking", "text": text }));
-                }
-            }
-            Some("text") => {
-                if let Some(text) = part
-                    .get("text")
-                    .and_then(serde_json::Value::as_str)
-                    .filter(|s| !s.is_empty())
-                {
-                    *saw_assistant_text = true;
-                    entries.push(serde_json::json!({ "kind": "assistant", "text": text }));
-                }
-            }
-            Some("toolCall" | "tool_call" | "tool_use") => {
-                if let Some(entry) = extract_tool_call_entry(part, seen_ids) {
-                    entries.push(entry);
-                }
-            }
-            _ => {}
+    let Some(obj) = target.as_object_mut() else {
+        return;
+    };
+    let already_error = obj
+        .get("is_error")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    obj.insert(
+        "is_error".to_string(),
+        serde_json::Value::Bool(already_error || is_error),
+    );
+    if let Some(code) = exit_code {
+        if !obj.contains_key("exit_code") {
+            obj.insert("exit_code".to_string(), serde_json::json!(code));
+        }
+    }
+    if let Some(res) = raw_result {
+        if obj.get("result").is_none_or(serde_json::Value::is_null) {
+            obj.insert("result".to_string(), res);
+        }
+    }
+    if let Some(out) = output {
+        if obj
+            .get("output")
+            .and_then(serde_json::Value::as_str)
+            .is_none_or(str::is_empty)
+        {
+            obj.insert("output".to_string(), serde_json::Value::String(out));
         }
     }
 }
 
-/// Builds a compact JSON worker transcript from raw Pi RPC JSONL events so the
-/// Desktop UI subagent tab can render prompt, thinking, assistant messages,
-/// tool calls, and worked duration without re-parsing raw RPC frames.
-pub(super) fn build_worker_transcript(
-    task_id: &str,
-    prompt: &str,
-    raw_jsonl: &str,
-    worked_duration_secs: f64,
-) -> String {
-    let mut entries: Vec<serde_json::Value> = Vec::new();
-    let mut seen_tool_call_ids = std::collections::BTreeSet::new();
-    let mut pending_thinking = String::new();
-    let mut pending_text = String::new();
-    let mut saw_assistant_text = false;
+/// Incremental builder for compact JSON worker transcripts from raw Pi RPC JSONL events.
+pub(super) struct TranscriptBuilder {
+    task_id: String,
+    prompt: String,
+    entries: Vec<serde_json::Value>,
+    tool_call_indices: std::collections::BTreeMap<String, usize>,
+    pending_thinking: String,
+    pending_text: String,
+    saw_assistant_text: bool,
+}
 
-    let flush_buffers = |entries: &mut Vec<serde_json::Value>,
-                         pending_thinking: &mut String,
-                         pending_text: &mut String,
-                         saw_assistant_text: &mut bool| {
-        if !pending_thinking.is_empty() {
-            entries.push(serde_json::json!({
+impl TranscriptBuilder {
+    pub(super) fn new(task_id: &str, prompt: &str) -> Self {
+        Self {
+            task_id: task_id.to_string(),
+            prompt: prompt.to_string(),
+            entries: Vec::new(),
+            tool_call_indices: std::collections::BTreeMap::new(),
+            pending_thinking: String::new(),
+            pending_text: String::new(),
+            saw_assistant_text: false,
+        }
+    }
+
+    fn flush_buffers(&mut self) {
+        if !self.pending_thinking.is_empty() {
+            self.entries.push(serde_json::json!({
                 "kind": "thinking",
-                "text": std::mem::take(pending_thinking),
+                "text": std::mem::take(&mut self.pending_thinking),
             }));
         }
-        if !pending_text.is_empty() {
-            *saw_assistant_text = true;
-            entries.push(serde_json::json!({
+        if !self.pending_text.is_empty() {
+            self.saw_assistant_text = true;
+            self.entries.push(serde_json::json!({
                 "kind": "assistant",
-                "text": std::mem::take(pending_text),
+                "text": std::mem::take(&mut self.pending_text),
             }));
         }
-    };
+    }
 
-    for line in raw_jsonl.lines() {
+    fn record_tool_call(&mut self, value: &serde_json::Value) {
+        let id = value
+            .get("toolCallId")
+            .or_else(|| value.get("tool_call_id"))
+            .or_else(|| value.get("id"))
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.is_empty());
+        let name = value
+            .get("toolName")
+            .or_else(|| value.get("tool_name"))
+            .or_else(|| value.get("name"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("unknown");
+        let arguments = value
+            .get("arguments")
+            .or_else(|| value.get("args"))
+            .or_else(|| value.get("input"))
+            .cloned()
+            .unwrap_or(serde_json::Value::Null);
+        if let Some(call_id) = id {
+            if let Some(&idx) = self.tool_call_indices.get(call_id) {
+                if let Some(obj) = self.entries[idx].as_object_mut() {
+                    if obj.get("arguments").is_none_or(serde_json::Value::is_null)
+                        && !arguments.is_null()
+                    {
+                        obj.insert("arguments".to_string(), arguments);
+                    }
+                    if obj.get("name").and_then(serde_json::Value::as_str) == Some("unknown")
+                        && name != "unknown"
+                    {
+                        obj.insert("name".to_string(), serde_json::json!(name));
+                    }
+                }
+                return;
+            }
+        }
+        let idx = self.entries.len();
+        self.entries.push(serde_json::json!({
+            "kind": "tool_call",
+            "id": id,
+            "name": name,
+            "arguments": arguments,
+        }));
+        if let Some(call_id) = id {
+            self.tool_call_indices.insert(call_id.to_string(), idx);
+        }
+    }
+
+    fn record_tool_result(&mut self, value: &serde_json::Value) {
+        let id = value
+            .get("toolCallId")
+            .or_else(|| value.get("tool_call_id"))
+            .or_else(|| value.get("id"))
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.is_empty());
+        let name = value
+            .get("toolName")
+            .or_else(|| value.get("tool_name"))
+            .or_else(|| value.get("name"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("unknown");
+        let exit_code = extract_tool_exit_code(value);
+        let raw_is_error = value
+            .get("isError")
+            .or_else(|| value.get("is_error"))
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        let is_error = raw_is_error || exit_code.is_some_and(|code| code != 0);
+        let raw_result = value
+            .get("result")
+            .or_else(|| value.get("output"))
+            .or_else(|| value.get("content"))
+            .or_else(|| value.get("error"))
+            .filter(|v| !v.is_null())
+            .cloned();
+        let output = value
+            .get("result")
+            .and_then(extract_tool_output_text)
+            .or_else(|| value.get("output").and_then(extract_tool_output_text))
+            .or_else(|| value.get("content").and_then(extract_tool_output_text))
+            .or_else(|| value.get("error").and_then(extract_tool_output_text));
+
+        if let Some(call_id) = id {
+            if let Some(&idx) = self.tool_call_indices.get(call_id) {
+                if let Some(obj) = self.entries[idx].as_object_mut() {
+                    if obj.get("name").and_then(serde_json::Value::as_str) == Some("unknown")
+                        && name != "unknown"
+                    {
+                        obj.insert("name".to_string(), serde_json::json!(name));
+                    }
+                }
+                apply_tool_result_fields(
+                    &mut self.entries[idx],
+                    raw_result,
+                    output,
+                    is_error,
+                    exit_code,
+                );
+                return;
+            }
+        }
+
+        let mut entry = serde_json::json!({
+            "kind": "tool_result",
+            "id": id,
+            "name": name,
+        });
+        apply_tool_result_fields(&mut entry, raw_result, output, is_error, exit_code);
+        let idx = self.entries.len();
+        self.entries.push(entry);
+        if let Some(call_id) = id {
+            self.tool_call_indices.insert(call_id.to_string(), idx);
+        }
+    }
+
+    fn push_assistant_content(&mut self, content: &[serde_json::Value]) {
+        for part in content {
+            match part.get("type").and_then(serde_json::Value::as_str) {
+                Some("thinking") => {
+                    if let Some(text) = part
+                        .get("thinking")
+                        .or_else(|| part.get("text"))
+                        .and_then(serde_json::Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        self.entries
+                            .push(serde_json::json!({ "kind": "thinking", "text": text }));
+                    }
+                }
+                Some("text") => {
+                    if let Some(text) = part
+                        .get("text")
+                        .and_then(serde_json::Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        self.saw_assistant_text = true;
+                        self.entries
+                            .push(serde_json::json!({ "kind": "assistant", "text": text }));
+                    }
+                }
+                Some("toolCall" | "tool_call" | "tool_use") => {
+                    self.record_tool_call(part);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Consumes one JSONL event line and returns `true` for milestone events
+    /// that should trigger an immediate transcript flush.
+    pub(super) fn push_line(&mut self, line: &str) -> bool {
         let trimmed = line.trim();
         if trimmed.is_empty() {
-            continue;
+            return false;
         }
         let Ok(event) = serde_json::from_str::<serde_json::Value>(trimmed) else {
-            continue;
+            return false;
         };
         let Some(event_type) = event.get("type").and_then(serde_json::Value::as_str) else {
-            continue;
+            return false;
         };
         match event_type {
             "agent_start" | "message_start" => {
-                flush_buffers(
-                    &mut entries,
-                    &mut pending_thinking,
-                    &mut pending_text,
-                    &mut saw_assistant_text,
-                );
+                self.flush_buffers();
+                false
             }
             "message_update" => {
                 if let Some(ame) = event.get("assistantMessageEvent") {
@@ -626,7 +830,7 @@ pub(super) fn build_worker_transcript(
                                 .or_else(|| ame.get("text"))
                                 .and_then(serde_json::Value::as_str)
                             {
-                                pending_text.push_str(delta);
+                                self.pending_text.push_str(delta);
                             }
                         }
                         Some("thinking_delta") => {
@@ -635,119 +839,132 @@ pub(super) fn build_worker_transcript(
                                 .or_else(|| ame.get("text"))
                                 .and_then(serde_json::Value::as_str)
                             {
-                                pending_thinking.push_str(delta);
+                                self.pending_thinking.push_str(delta);
                             }
                         }
                         _ => {}
                     }
                 } else if let Some(delta) = event.get("delta").and_then(serde_json::Value::as_str) {
-                    pending_text.push_str(delta);
+                    self.pending_text.push_str(delta);
                 }
+                false
             }
             "message_end" => {
                 if let Some(message) = event.get("message") {
-                    if message.get("role").and_then(serde_json::Value::as_str) == Some("assistant")
-                    {
-                        if let Some(content) =
-                            message.get("content").and_then(serde_json::Value::as_array)
-                        {
-                            pending_thinking.clear();
-                            pending_text.clear();
-                            push_assistant_content(
-                                content,
-                                &mut entries,
-                                &mut seen_tool_call_ids,
-                                &mut saw_assistant_text,
-                            );
-                        } else {
-                            flush_buffers(
-                                &mut entries,
-                                &mut pending_thinking,
-                                &mut pending_text,
-                                &mut saw_assistant_text,
-                            );
+                    match message.get("role").and_then(serde_json::Value::as_str) {
+                        Some("assistant") => {
+                            if let Some(content) =
+                                message.get("content").and_then(serde_json::Value::as_array)
+                            {
+                                self.pending_thinking.clear();
+                                self.pending_text.clear();
+                                self.push_assistant_content(content);
+                            } else {
+                                self.flush_buffers();
+                            }
                         }
+                        Some("toolResult" | "tool_result" | "tool") => {
+                            self.flush_buffers();
+                            self.record_tool_result(message);
+                        }
+                        _ => {}
                     }
                 }
+                true
             }
             "tool_call" | "tool_execution_start" => {
-                flush_buffers(
-                    &mut entries,
-                    &mut pending_thinking,
-                    &mut pending_text,
-                    &mut saw_assistant_text,
-                );
-                if let Some(entry) = extract_tool_call_entry(&event, &mut seen_tool_call_ids) {
-                    entries.push(entry);
-                }
+                self.flush_buffers();
+                self.record_tool_call(&event);
+                true
+            }
+            "tool_execution_end" | "tool_result" => {
+                self.flush_buffers();
+                self.record_tool_result(&event);
+                true
             }
             "agent_end" => {
-                flush_buffers(
-                    &mut entries,
-                    &mut pending_thinking,
-                    &mut pending_text,
-                    &mut saw_assistant_text,
-                );
-                if !saw_assistant_text {
-                    if let Some(messages) =
-                        event.get("messages").and_then(serde_json::Value::as_array)
-                    {
-                        for message in messages {
-                            if message.get("role").and_then(serde_json::Value::as_str)
-                                == Some("assistant")
-                            {
+                self.flush_buffers();
+                if let Some(messages) = event.get("messages").and_then(serde_json::Value::as_array)
+                {
+                    let replay_assistant = !self.saw_assistant_text;
+                    for message in messages {
+                        match message.get("role").and_then(serde_json::Value::as_str) {
+                            Some("assistant") if replay_assistant => {
                                 if let Some(content) =
                                     message.get("content").and_then(serde_json::Value::as_array)
                                 {
-                                    push_assistant_content(
-                                        content,
-                                        &mut entries,
-                                        &mut seen_tool_call_ids,
-                                        &mut saw_assistant_text,
-                                    );
+                                    self.push_assistant_content(content);
                                 }
                             }
+                            Some("toolResult" | "tool_result" | "tool") => {
+                                self.record_tool_result(message);
+                            }
+                            _ => {}
                         }
                     }
                 }
+                true
             }
             "agent_settled" => {
-                flush_buffers(
-                    &mut entries,
-                    &mut pending_thinking,
-                    &mut pending_text,
-                    &mut saw_assistant_text,
-                );
-                if !saw_assistant_text {
+                self.flush_buffers();
+                if !self.saw_assistant_text {
                     if let Some(summary) = event
                         .get("summary")
                         .and_then(serde_json::Value::as_str)
                         .filter(|s| !s.is_empty())
                     {
-                        saw_assistant_text = true;
-                        entries.push(serde_json::json!({ "kind": "assistant", "text": summary }));
+                        self.saw_assistant_text = true;
+                        self.entries
+                            .push(serde_json::json!({ "kind": "assistant", "text": summary }));
                     }
                 }
+                true
             }
-            _ => {}
+            _ => false,
         }
     }
-    flush_buffers(
-        &mut entries,
-        &mut pending_thinking,
-        &mut pending_text,
-        &mut saw_assistant_text,
-    );
 
-    let rounded_secs = (worked_duration_secs.max(0.0) * 1000.0).round() / 1000.0;
-    serde_json::to_string_pretty(&serde_json::json!({
-        "schema_version": 1,
-        "task_id": task_id,
-        "prompt": prompt,
-        "worked_duration_secs": rounded_secs,
-        "entries": entries,
-    }))
-    .unwrap_or_else(|_| "{}".to_string())
+    pub(super) fn render(&self, worked_duration_secs: f64) -> String {
+        let mut entries = self.entries.clone();
+        if !self.pending_thinking.is_empty() {
+            entries.push(serde_json::json!({
+                "kind": "thinking",
+                "text": self.pending_thinking,
+            }));
+        }
+        if !self.pending_text.is_empty() {
+            entries.push(serde_json::json!({
+                "kind": "assistant",
+                "text": self.pending_text,
+            }));
+        }
+        let rounded_secs = (worked_duration_secs.max(0.0) * 1000.0).round() / 1000.0;
+        serde_json::to_string_pretty(&serde_json::json!({
+            "schema_version": 1,
+            "task_id": self.task_id,
+            "prompt": self.prompt,
+            "worked_duration_secs": rounded_secs,
+            "entries": entries,
+        }))
+        .unwrap_or_else(|_| "{}".to_string())
+    }
+}
+
+/// Builds a compact JSON worker transcript from raw Pi RPC JSONL events so the
+/// Desktop UI subagent tab can render prompt, thinking, assistant messages,
+/// tool calls/results, and worked duration without re-parsing raw RPC frames.
+#[cfg(test)]
+pub(super) fn build_worker_transcript(
+    task_id: &str,
+    prompt: &str,
+    raw_jsonl: &str,
+    worked_duration_secs: f64,
+) -> String {
+    let mut builder = TranscriptBuilder::new(task_id, prompt);
+    for line in raw_jsonl.lines() {
+        builder.push_line(line);
+    }
+    builder.render(worked_duration_secs)
 }
 
 pub fn load_transcript(repo: &Path, task_id: &str) -> Result<Option<serde_json::Value>, String> {

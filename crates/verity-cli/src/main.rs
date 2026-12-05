@@ -152,6 +152,9 @@ fn main() {
             let result = verity_runtime::delegation::delegate_with_options(request, options)
                 .unwrap_or_else(|error| fail(&error));
             println!("{}", result.to_json());
+            if result.lifecycle != verity_core::delegation::Lifecycle::Completed {
+                process::exit(1);
+            }
         }
         "results" | "delegation-results" => {
             if args.len() != 2 {

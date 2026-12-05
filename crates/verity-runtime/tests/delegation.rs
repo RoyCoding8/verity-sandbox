@@ -1298,6 +1298,29 @@ fn native_failures_retain_work_and_never_become_checked_passes() {
         Some(FailureKind::UpstreamUnavailable),
         "{upstream_res:?}"
     );
+
+    // V078: terminal delegation outcomes are recorded durably in RunLog across restarts.
+    let log_lines = verity_runtime::handoff::RunLog::open(repo.path())
+        .unwrap()
+        .read_lines()
+        .unwrap();
+    let entries: Vec<serde_json::Value> = log_lines
+        .iter()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    for (task_id, expected_kind) in [
+        ("crash", "delegation_failed"),
+        ("unchecked", "delegation_completed"),
+        ("timeout", "delegation_timed_out"),
+        ("cancelled", "delegation_cancelled"),
+    ] {
+        assert!(
+            entries
+                .iter()
+                .any(|e| e["task_id"] == task_id && e["kind"] == expected_kind),
+            "missing RunLog entry ({task_id}, {expected_kind}) in {entries:?}"
+        );
+    }
 }
 
 #[test]

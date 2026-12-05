@@ -438,3 +438,148 @@ fn mcp_stdio_routes_protocol_and_tool_errors_and_continues_after_invalid_input()
     );
     assert!(replies[13].get("result").is_some());
 }
+
+#[cfg(unix)]
+#[test]
+fn cli_and_mcp_delegate_return_error_status_with_full_receipt_on_non_completed_lifecycles() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = TempDir::new("delegate-exit-contract");
+    let repo = temp.0.join("repo");
+    fs::create_dir(&repo).unwrap();
+    git(&repo, &["init", "-b", "main"]);
+    git(&repo, &["config", "user.name", "Test"]);
+    git(&repo, &["config", "user.email", "test@local"]);
+    fs::write(repo.join("README.md"), "fixture\n").unwrap();
+    commit_worktree_changes(&repo, "base").unwrap();
+
+    let pi_script = temp.0.join("fake-pi.sh");
+    fs::write(
+        &pi_script,
+        r#"#!/bin/sh
+read -r m
+printf '%s\n' '{"type":"response","id":"verity-model","success":true}'
+read -r s
+printf '%s\n' '{"type":"response","id":"verity-state","success":true,"data":{"model":{"provider":"openai","id":"gpt-5"}}}'
+read -r p
+case "$p" in
+  *MODE_PASS*)
+    printf '%s\n' '{"type":"agent_settled","summary":"audit ok"}'
+    ;;
+  *MODE_FAIL*)
+    printf '%s\n' '{"type":"message_end","message":{"role":"assistant","stopReason":"error","errorMessage":"simulated worker failure"}}'
+    printf '%s\n' '{"type":"agent_end","willRetry":false}'
+    printf '%s\n' '{"type":"agent_settled"}'
+    ;;
+  *MODE_TIMEOUT*)
+    sleep 5
+    ;;
+esac
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&pi_script, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let repo_json = escape_json_string(repo.to_str().unwrap());
+    let make_req = |task_id: &str, goal: &str, timeout_secs: u64| {
+        format!(
+            r#"{{"repo_path":{repo_json},"task_id":"{task_id}","goal":"{goal}","execution":{{"provider":"openai","model":"gpt-5","max_tool_calls":2,"timeout_secs":{timeout_secs}}},"mode":{{"kind":"audit"}}}}"#
+        )
+    };
+
+    for (label, goal, timeout_secs, expected_lifecycle, expect_ok) in [
+        ("pass", "MODE_PASS", 5, "completed", true),
+        ("fail", "MODE_FAIL", 5, "failed", false),
+        ("timeout", "MODE_TIMEOUT", 1, "timed_out", false),
+    ] {
+        // CLI boundary
+        let cli_req = make_req(&format!("cli-{label}"), goal, timeout_secs);
+        let out = Command::new(env!("CARGO_BIN_EXE_verity"))
+            .args(["delegate", &cli_req])
+            .env("VERITY_PI_BIN", &pi_script)
+            .env("OPENAI_API_KEY", "test-key")
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.success(),
+            expect_ok,
+            "cli {label}: {:?}",
+            out.status
+        );
+        let receipt = parse_json(std::str::from_utf8(&out.stdout).unwrap()).unwrap();
+        assert_eq!(
+            receipt.get("task_id").and_then(JsonValue::as_str),
+            Some(format!("cli-{label}").as_str())
+        );
+        assert_eq!(
+            receipt.get("lifecycle").and_then(JsonValue::as_str),
+            Some(expected_lifecycle)
+        );
+
+        // MCP boundary (keep stdin open until response arrives so EOF does not cancel the delegate)
+        let mcp_req = make_req(&format!("mcp-{label}"), goal, timeout_secs);
+        let mut child = Command::new(env!("CARGO_BIN_EXE_verity"))
+            .arg("mcp")
+            .env("VERITY_PI_BIN", &pi_script)
+            .env("OPENAI_API_KEY", "test-key")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        let mut stdout = std::io::BufReader::new(child.stdout.take().unwrap());
+        writeln!(stdin, "{}", call(1, "verity_delegate", &mcp_req)).unwrap();
+        stdin.flush().unwrap();
+        let mut line = String::new();
+        std::io::BufRead::read_line(&mut stdout, &mut line).unwrap();
+        drop(stdin);
+        let status = child.wait().unwrap();
+        assert!(status.success());
+        let reply = parse_json(line.trim()).unwrap();
+        let text = tool_text(&reply, !expect_ok);
+        let mcp_receipt = parse_json(text).unwrap();
+        assert_eq!(
+            mcp_receipt.get("task_id").and_then(JsonValue::as_str),
+            Some(format!("mcp-{label}").as_str())
+        );
+        assert_eq!(
+            mcp_receipt.get("lifecycle").and_then(JsonValue::as_str),
+            Some(expected_lifecycle)
+        );
+    }
+
+    // Cancelled lifecycle via MCP notifications/cancelled also returns isError: true with receipt.
+    let cancel_req = make_req("mcp-cancel", "MODE_TIMEOUT", 10);
+    let mut child = Command::new(env!("CARGO_BIN_EXE_verity"))
+        .arg("mcp")
+        .env("VERITY_PI_BIN", &pi_script)
+        .env("OPENAI_API_KEY", "test-key")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = std::io::BufReader::new(child.stdout.take().unwrap());
+    writeln!(stdin, "{}", call(42, "verity_delegate", &cancel_req)).unwrap();
+    stdin.flush().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    writeln!(
+        stdin,
+        r#"{{"jsonrpc":"2.0","method":"notifications/cancelled","params":{{"requestId":42}}}}"#
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    let mut cancel_line = String::new();
+    std::io::BufRead::read_line(&mut stdout, &mut cancel_line).unwrap();
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+    let cancel_reply = parse_json(cancel_line.trim()).unwrap();
+    let cancel_text = tool_text(&cancel_reply, true);
+    let cancel_receipt = parse_json(cancel_text).unwrap();
+    assert_eq!(
+        cancel_receipt.get("lifecycle").and_then(JsonValue::as_str),
+        Some("cancelled")
+    );
+}

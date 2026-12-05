@@ -1,12 +1,13 @@
 use super::locks::{with_cleanup_git, CancellationMonitor, CheckerTree};
 use super::storage::{
-    atomic_write, build_worker_transcript, private_directory, repository, reserve_task_directory,
-    task_dir,
+    atomic_write, private_directory, repository, reserve_task_directory, task_dir,
+    TranscriptBuilder,
 };
 use super::{candidate_ref_for, ge, io, DelegateOptions};
 use crate::checks::{self, CheckContext};
 use crate::git;
-use crate::pi_rpc::{run_selected_pi_prompt, PiRpcConfig, PiRpcError};
+use crate::handoff::RunLog;
+use crate::pi_rpc::{run_selected_pi_prompt_with_listener, PiRpcConfig, PiRpcError};
 use crate::process::Deadline;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -219,7 +220,34 @@ pub fn delegate_with_options(
     }
     result.elapsed_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
     atomic_write(&directory.join("result.json"), &result.to_json())?;
+    record_terminal_run_log(&repo, &result);
     Ok(result)
+}
+
+fn record_terminal_run_log(repo: &Path, result: &DelegationResult) {
+    let kind = match result.lifecycle {
+        Lifecycle::Completed => "delegation_completed",
+        Lifecycle::Failed => "delegation_failed",
+        Lifecycle::Cancelled => "delegation_cancelled",
+        Lifecycle::TimedOut => "delegation_timed_out",
+        Lifecycle::Running => return,
+    };
+    let checking = match result.checking {
+        CheckingOutcome::NotChecked => "not_checked",
+        CheckingOutcome::Pending => "pending",
+        CheckingOutcome::Passed => "passed",
+        CheckingOutcome::Failed => "failed",
+    };
+    let detail = match result.candidate_commit.as_deref() {
+        Some(commit) => format!(
+            "{} ({}, {}): {}",
+            result.mode, checking, commit, result.reason
+        ),
+        None => format!("{} ({}): {}", result.mode, checking, result.reason),
+    };
+    if let Ok(log) = RunLog::open(repo) {
+        let _ = log.append_event(&result.task_id, kind, &detail);
+    }
 }
 
 fn worker_environment(
@@ -546,19 +574,33 @@ fn execute(
     result.phase = Some("worker".into());
     atomic_write(&directory.join("result.json"), &result.to_json())?;
     let worker_started = Instant::now();
-    let worker_outcome = run_selected_pi_prompt(
+    let transcript_path = directory.join("transcript.json");
+    let mut transcript_builder = TranscriptBuilder::new(task.as_str(), &prompt);
+    let _ = atomic_write(&transcript_path, &transcript_builder.render(0.0));
+    let mut last_transcript_flush = Instant::now();
+    let worker_outcome = run_selected_pi_prompt_with_listener(
         &cfg,
         &request.execution,
         &environment,
         &prompt,
         &options.cancelled,
         &directory.join("worker"),
+        |line| {
+            let milestone = transcript_builder.push_line(line);
+            if milestone || last_transcript_flush.elapsed() >= Duration::from_millis(250) {
+                let _ = atomic_write(
+                    &transcript_path,
+                    &transcript_builder.render(worker_started.elapsed().as_secs_f64()),
+                );
+                last_transcript_flush = Instant::now();
+            }
+        },
     );
     let worked_duration_secs = worker_started.elapsed().as_secs_f64();
-    let raw_jsonl = fs::read_to_string(directory.join("worker.jsonl")).unwrap_or_default();
-    let transcript_json =
-        build_worker_transcript(task.as_str(), &prompt, &raw_jsonl, worked_duration_secs);
-    let _ = atomic_write(&directory.join("transcript.json"), &transcript_json);
+    let _ = atomic_write(
+        &transcript_path,
+        &transcript_builder.render(worked_duration_secs),
+    );
     let worker = worker_outcome.map_err(|error| {
         result.tool_calls = error.tool_calls();
         match error {
