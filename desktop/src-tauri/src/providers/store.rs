@@ -139,8 +139,8 @@ pub fn normalize_provider_base_url(api: ProviderApi, raw: &str) -> String {
     let Some(prefix) = trimmed.strip_suffix("/v1") else {
         return raw.to_string();
     };
-    let normalized_path = prefix.trim_end_matches('/');
-    url.set_path(normalized_path);
+    let normalized_path = prefix.trim_end_matches('/').to_string();
+    url.set_path(&normalized_path);
     if url.query().is_none() && url.fragment().is_none() {
         url.as_str().trim_end_matches('/').to_string()
     } else {

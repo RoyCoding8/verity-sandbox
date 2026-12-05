@@ -321,20 +321,25 @@ fn parse_image_attachment(item: &JsonValue, index: usize) -> Option<PendingAttac
 }
 
 fn extract_message_attachments(item: &JsonValue) -> Option<Vec<PendingAttachment>> {
-    let mut out = Vec::new();
-    let mut seen: HashSet<(String, String)> = HashSet::new();
-    let mut push_unique = |att: PendingAttachment| {
+    fn push_unique(
+        out: &mut Vec<PendingAttachment>,
+        seen: &mut HashSet<(String, String)>,
+        att: PendingAttachment,
+    ) {
         let key = (att.filename.clone(), att.base64_data.clone());
         if seen.insert(key) {
             out.push(att);
         }
-    };
+    }
+
+    let mut out = Vec::new();
+    let mut seen: HashSet<(String, String)> = HashSet::new();
 
     if let Some(JsonValue::Array(blocks)) = item.get("content") {
         for block in blocks {
             if block.get("type").and_then(JsonValue::as_str) == Some("image") {
                 if let Some(att) = parse_image_attachment(block, out.len() + 1) {
-                    push_unique(att);
+                    push_unique(&mut out, &mut seen, att);
                 }
             }
         }
@@ -343,7 +348,7 @@ fn extract_message_attachments(item: &JsonValue) -> Option<Vec<PendingAttachment
         if let Some(JsonValue::Array(items)) = item.get(key) {
             for img in items {
                 if let Some(att) = parse_image_attachment(img, out.len() + 1) {
-                    push_unique(att);
+                    push_unique(&mut out, &mut seen, att);
                 }
             }
         }
@@ -1031,7 +1036,7 @@ fn flatten_history_tree_nodes(
                     if idx + 1 < slice.len() {
                         stack.push((&slice[idx + 1..], depth));
                     }
-                    stack.push((children.as_slice(), next_depth));
+                    stack.push((children, next_depth));
                     break;
                 }
             }
@@ -1041,7 +1046,7 @@ fn flatten_history_tree_nodes(
 
 pub fn parse_history_tree(val: &JsonValue) -> Vec<HistoryTreeNode> {
     let (items, leaf_id) = match val {
-        JsonValue::Array(arr) => (arr, None),
+        JsonValue::Array(arr) => (arr.as_slice(), None),
         JsonValue::Object(_) => {
             let leaf = opt_str(
                 val,

@@ -2201,9 +2201,20 @@ impl PiAppState {
         self.require_no_draining_supervisor()?;
         let trimmed = require_non_empty("path", &path)?;
         let mut removed_project: Option<PiProject> = None;
+        let target_canonical = normalize_project_path(Path::new(&trimmed));
         let startup_err = self.update_projects(|next| {
+            let matching = next
+                .projects()
+                .iter()
+                .find(|p| {
+                    p.path == trimmed
+                        || normalize_project_path(Path::new(&p.path)) == target_canonical
+                })
+                .cloned();
             let (removed, active_was_removed, _next) = next.remove_project(Path::new(&trimmed))?;
-            removed_project = Some(removed);
+            if removed {
+                removed_project = matching;
+            }
             Ok(active_was_removed)
         })?;
         if let Some(removed) = removed_project {
