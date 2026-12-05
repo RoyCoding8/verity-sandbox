@@ -787,15 +787,7 @@ impl RestoreJournal {
                 }
                 Ok(stage)
             })();
-            match stage_result {
-                Ok(stage) => Some(stage),
-                Err(err) => {
-                    if !recovering {
-                        let _ = fs::remove_file(Self::path(shadow));
-                    }
-                    return Err(err);
-                }
-            }
+            Some(stage_result?)
         } else {
             None
         };
