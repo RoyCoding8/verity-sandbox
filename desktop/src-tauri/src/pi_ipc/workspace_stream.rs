@@ -146,8 +146,53 @@ impl WorkspaceStream {
         }
     }
 
+    pub(super) fn close_source_dialogs(
+        &mut self,
+        source: u64,
+        reason: &str,
+        session_id: Option<&str>,
+    ) {
+        let mut closed_routes: Vec<String> = Vec::new();
+        self.dialogs.retain(|route, dialog| {
+            if dialog.source == source {
+                closed_routes.push(route.clone());
+                false
+            } else {
+                true
+            }
+        });
+        for route in closed_routes {
+            self.send_pi(
+                PiUiEvent::ExtensionUiClosed {
+                    id: route,
+                    reason: Some(reason.to_string()),
+                },
+                session_id,
+            );
+        }
+    }
+
     pub(super) fn prune_dead_children(&mut self) {
         self.children.retain(|_, child| child.upgrade().is_some());
+        let mut dead_dialogs: Vec<(String, Option<String>)> = Vec::new();
+        self.dialogs.retain(|route, dialog| {
+            if self.children.contains_key(&dialog.source) {
+                true
+            } else {
+                let sid = self.source_sessions.get(&dialog.source).cloned();
+                dead_dialogs.push((route.clone(), sid));
+                false
+            }
+        });
+        for (route, sid) in dead_dialogs {
+            self.send_pi(
+                PiUiEvent::ExtensionUiClosed {
+                    id: route,
+                    reason: Some("process_exited".to_string()),
+                },
+                sid.as_deref(),
+            );
+        }
         self.source_sessions
             .retain(|source, _| self.children.contains_key(source));
         self.streaming_sources
@@ -215,6 +260,7 @@ impl WorkspaceStream {
                 exit_code,
                 stderr_tail,
             } => {
+                self.close_source_dialogs(source, "process_exited", session_id.as_deref());
                 self.streaming_sources.remove(&source);
                 self.source_sessions.remove(&source);
                 self.children.remove(&source);

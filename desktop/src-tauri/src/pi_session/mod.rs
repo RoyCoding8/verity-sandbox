@@ -647,18 +647,18 @@ impl PiSessionSupervisor {
                             ShutdownState::Stopped;
                     }
                     drop(tasks);
-                    if drained {
-                        {
-                            let mut act = r_activity.lock().expect("activity lock poisoned");
-                            if let Ok(tr) = transition_session(*act, SessionCommand::ProcessExited)
-                            {
-                                *act = tr.activity;
-                            }
+                    // V065: Transport is already closed; transition activity and clear
+                    // extension UI immediately even if a tracked delegation keeps the
+                    // supervisor in Draining state.
+                    {
+                        let mut act = r_activity.lock().expect("activity lock poisoned");
+                        if let Ok(tr) = transition_session(*act, SessionCommand::ProcessExited) {
+                            *act = tr.activity;
                         }
-                        {
-                            let mut tracker = r_ext_ui.lock().expect("extension_ui lock poisoned");
-                            *tracker = ExtensionUiTracker::new();
-                        }
+                    }
+                    {
+                        let mut tracker = r_ext_ui.lock().expect("extension_ui lock poisoned");
+                        *tracker = ExtensionUiTracker::new();
                     }
                 }
 
@@ -672,9 +672,10 @@ impl PiSessionSupervisor {
                     }
                 }
 
-                if !was_shutdown
-                    && *r_shutdown.lock().expect("shutdown lock poisoned") == ShutdownState::Stopped
-                {
+                // V065: Emit ProcessExited immediately on unexpected transport loss even when
+                // a draining supervisor still owns a tracked delegation so the UI never stays
+                // stranded in Working.
+                if !was_shutdown {
                     emit_process_exited(&r_sink, &r_exit_emitted, exit_code, tail);
                 }
             }) {
@@ -1159,7 +1160,7 @@ impl PiSessionSupervisor {
         let until = cleanup_deadline();
         let exit_code = close_transport(&self.child, &self.stdin, until);
         self.shutdown_until(until);
-        if self.shutdown_status() == ShutdownState::Stopped {
+        if self.shutdown_status() == ShutdownState::Stopped || emit_exit {
             let mut activity = self.activity.lock().expect("activity lock poisoned");
             if let Ok(transition) = transition_session(*activity, SessionCommand::ProcessExited) {
                 *activity = transition.activity;
@@ -2724,17 +2725,32 @@ done
                 Some(2500),
             ),
         ] {
-            assert_eq!(
-                parse_pi_ui_event(&parse_json(raw).unwrap(), raw).unwrap(),
+            match parse_pi_ui_event(&parse_json(raw).unwrap(), raw).unwrap() {
                 PiUiEvent::ExtensionUiRequest {
-                    id: id.to_string(),
-                    kind: DialogKind::Confirm,
-                    title: Some(title.to_string()),
-                    options: Vec::new(),
-                    timeout_ms: expected_timeout,
-                    raw_json: raw.to_string(),
+                    id: parsed_id,
+                    kind,
+                    title: parsed_title,
+                    message,
+                    placeholder,
+                    prefill,
+                    options,
+                    timeout_ms,
+                    deadline_ms,
+                    raw_json,
+                } => {
+                    assert_eq!(parsed_id, id);
+                    assert_eq!(kind, DialogKind::Confirm);
+                    assert_eq!(parsed_title.as_deref(), Some(title));
+                    assert_eq!(message, None);
+                    assert_eq!(placeholder, None);
+                    assert_eq!(prefill, None);
+                    assert!(options.is_empty());
+                    assert_eq!(timeout_ms, expected_timeout);
+                    assert_eq!(deadline_ms.is_some(), expected_timeout.is_some());
+                    assert_eq!(raw_json, raw);
                 }
-            );
+                other => panic!("unexpected event: {other:?}"),
+            }
         }
     }
 
