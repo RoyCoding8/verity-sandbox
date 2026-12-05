@@ -2204,7 +2204,7 @@ impl PiAppState {
         let target_canonical = normalize_project_path(Path::new(&trimmed));
         let startup_err = self.update_projects(|next| {
             let matching = next
-                .projects()
+                .projects
                 .iter()
                 .find(|p| {
                     p.path == trimmed
