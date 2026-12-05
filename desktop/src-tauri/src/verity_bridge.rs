@@ -429,16 +429,17 @@ pub fn purge_session_subagents(
         // Best-effort cancel if the worker is still running.
         let _ = delegation::cancel(repo_dir, tid);
 
-        // Best-effort remove any retained git worktree under `.verity/worktrees/<tid>`.
+        // Remove any retained git worktree under `.verity/worktrees/<tid>` via git so its
+        // registration is cleaned up atomically; if locked or busy, keep the task record and
+        // session link so a later retry can clean it up safely.
         let worktree_dir = repo_dir.join(".verity").join("worktrees").join(tid);
         if worktree_dir.exists() {
-            let mut cmd = std::process::Command::new("git");
-            cmd.current_dir(repo_dir)
-                .args(["worktree", "remove", "--force"])
-                .arg(&worktree_dir);
-            let _ = cmd.output();
-            if worktree_dir.exists() {
-                let _ = fs::remove_dir_all(&worktree_dir);
+            if let Err(err) = verity_runtime::git::remove_worktree(repo_dir, &worktree_dir) {
+                eprintln!(
+                    "[verity] failed to remove worktree '{}' for subagent '{tid}': {err}",
+                    worktree_dir.display()
+                );
+                continue;
             }
         }
 

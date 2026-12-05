@@ -6,7 +6,7 @@ pub use checkpoints::*;
 pub use git::capture_snapshot;
 pub use journal::{
     discard_interrupted_restore, recover_project_restore, redo_targeted_revert,
-    redo_targeted_revert_checked, revert_to_snapshot,
+    redo_targeted_revert_checked, revert_to_snapshot, revert_to_snapshot_for_session,
 };
 
 use crate::fs_util::default_verity_home;
@@ -1100,14 +1100,6 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", (l
         let revert =
             || state.revert_turn_with_sink(Arc::clone(&sink), "u-1".into(), true, None, None);
 
-        let error = revert().unwrap_err();
-        assert!(
-            error.contains("failed to parse checkpoints file"),
-            "{error}"
-        );
-        assert_eq!(fs::read(&path).unwrap(), corrupt);
-
-        fs::remove_file(&path).unwrap();
         let result = revert().unwrap();
         assert_eq!(result.session.id, "forked-chat");
         assert!(!result.code_reverted);
@@ -1115,11 +1107,24 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", (l
             result.code_revert_note.as_deref(),
             Some("No code snapshot was recorded for this turn.")
         );
+        assert!(!path.exists());
+        let quarantined: Vec<PathBuf> = fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("checkpoints.corrupt.") && n.ends_with(".json"))
+            })
+            .collect();
+        assert_eq!(quarantined.len(), 1);
+        assert_eq!(fs::read(&quarantined[0]).unwrap(), corrupt);
         state.shutdown();
     }
 
     #[test]
-    fn mutating_checkpoint_ops_propagate_corrupt_store_without_overwriting() {
+    fn corrupt_checkpoints_store_is_quarantined_and_recovers_for_future_turns() {
         let env = TestEnv::new("corrupt-store", false);
         env.write("a.txt", "v1");
         let oid = env.capture();
@@ -1127,19 +1132,35 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", (l
         fs::create_dir_all(cp_path.parent().unwrap()).unwrap();
         fs::write(&cp_path, "{not valid json").unwrap();
 
-        assert!(save_checkpoint_store(&env.project, &CheckpointStore::default()).is_err());
-        assert!(record_turn_checkpoint(
+        let cp = record_turn_checkpoint(
             &env.project,
             "sess-1".into(),
             "e-1".into(),
             Some(0),
             "prompt".into(),
-            oid.clone(),
+            oid,
         )
-        .is_err());
-        assert!(save_last_redo(&env.project, oid.clone(), vec![], oid, "sess-1").is_err());
-        assert!(redo_last_revert(&env.project, Some("sess-1")).is_err());
-        assert_eq!(fs::read_to_string(&cp_path).unwrap(), "{not valid json");
+        .expect("corrupt store should quarantine and allow recording new checkpoints");
+        assert_eq!(cp.entry_id, "e-1");
+
+        let quarantined: Vec<PathBuf> = fs::read_dir(cp_path.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("checkpoints.corrupt.") && n.ends_with(".json"))
+            })
+            .collect();
+        assert_eq!(quarantined.len(), 1);
+        assert_eq!(
+            fs::read_to_string(&quarantined[0]).unwrap(),
+            "{not valid json"
+        );
+        let reloaded = load_checkpoint_store(&env.project).unwrap();
+        assert_eq!(reloaded.checkpoints.len(), 1);
+        assert_eq!(reloaded.checkpoints[0].entry_id, "e-1");
     }
 
     #[test]

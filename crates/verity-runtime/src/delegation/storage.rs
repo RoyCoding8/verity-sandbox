@@ -185,6 +185,44 @@ pub fn list_results(repo: &Path) -> Result<Vec<DelegationResult>, String> {
     Ok(results)
 }
 
+const CLEANUP_INTENT_FILE: &str = "cleanup_intent.json";
+
+fn write_cleanup_intent(
+    path: &Path,
+    expected_candidate: &str,
+    expected_path: &Path,
+) -> Result<(), String> {
+    let payload = serde_json::to_string_pretty(&serde_json::json!({
+        "expected_candidate": expected_candidate,
+        "expected_path": expected_path.to_string_lossy(),
+    }))
+    .map_err(|e| e.to_string())?;
+    atomic_write(path, &payload)
+}
+
+fn cleanup_intent_matches(
+    path: &Path,
+    expected_candidate: &str,
+    expected_path: &Path,
+) -> Result<bool, String> {
+    let raw = match fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(io(error)),
+    };
+    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return Ok(false);
+    };
+    Ok(parsed
+        .get("expected_candidate")
+        .and_then(serde_json::Value::as_str)
+        == Some(expected_candidate)
+        && parsed
+            .get("expected_path")
+            .and_then(serde_json::Value::as_str)
+            == Some(expected_path.to_string_lossy().as_ref()))
+}
+
 pub fn cleanup(
     repo: &Path,
     task_id: &str,
@@ -220,48 +258,70 @@ pub fn cleanup(
     if worktree != expected_path {
         return Err("refusing unknown or redirected worker path".into());
     }
+    let intent_path = directory.join(CLEANUP_INTENT_FILE);
     let ref_present = match fs::symlink_metadata(&worktree) {
-        Ok(_) => {
-            if checks::external_native_path(&worktree.canonicalize().map_err(io)?) != expected_path
-            {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
                 return Err("refusing unknown or redirected worker path".into());
             }
-            if checks::external_native_path(
-                &git::git_common_dir(&worktree)
-                    .map_err(ge)?
-                    .canonicalize()
-                    .map_err(io)?,
-            ) != checks::external_native_path(
-                &git::git_common_dir(&repo)
-                    .map_err(ge)?
-                    .canonicalize()
-                    .map_err(io)?,
-            ) {
-                return Err("worker belongs to a different repository".into());
+            let canonical_worktree =
+                checks::external_native_path(&worktree.canonicalize().map_err(io)?);
+            if canonical_worktree != expected_path {
+                return Err("refusing unknown or redirected worker path".into());
             }
-            if git::read_ref(&worktree, "HEAD").map_err(ge)?.as_ref() != Some(&expected)
-                || git::read_ref(&repo, &candidate_reference)
-                    .map_err(ge)?
-                    .as_ref()
-                    != Some(&expected)
+            let worktree_git_missing = matches!(
+                fs::symlink_metadata(worktree.join(".git")),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound
+            );
+            if worktree_git_missing
+                && cleanup_intent_matches(&intent_path, expected_candidate, &canonical_worktree)?
             {
-                return Err("cleanup candidate ref or worker HEAD changed".into());
+                let ref_present = match git::read_ref(&repo, &candidate_reference).map_err(ge)? {
+                    Some(actual) if actual == expected => true,
+                    Some(_) => return Err("cleanup candidate ref or worker HEAD changed".into()),
+                    None => false,
+                };
+                fs::remove_dir_all(&worktree).map_err(io)?;
+                ref_present
+            } else {
+                if checks::external_native_path(
+                    &git::git_common_dir(&worktree)
+                        .map_err(ge)?
+                        .canonicalize()
+                        .map_err(io)?,
+                ) != checks::external_native_path(
+                    &git::git_common_dir(&repo)
+                        .map_err(ge)?
+                        .canonicalize()
+                        .map_err(io)?,
+                ) {
+                    return Err("worker belongs to a different repository".into());
+                }
+                if git::read_ref(&worktree, "HEAD").map_err(ge)?.as_ref() != Some(&expected)
+                    || git::read_ref(&repo, &candidate_reference)
+                        .map_err(ge)?
+                        .as_ref()
+                        != Some(&expected)
+                {
+                    return Err("cleanup candidate ref or worker HEAD changed".into());
+                }
+                let status = git::run_git(
+                    &worktree,
+                    &[
+                        "status",
+                        "--porcelain=v1",
+                        "--untracked-files=all",
+                        "--ignored=matching",
+                    ],
+                )
+                .map_err(ge)?;
+                if !status.status.success() || !status.stdout.is_empty() {
+                    return Err("refusing cleanup of dirty worker, including ignored files".into());
+                }
+                write_cleanup_intent(&intent_path, expected_candidate, &canonical_worktree)?;
+                git::remove_worktree(&repo, &worktree).map_err(ge)?;
+                true
             }
-            let status = git::run_git(
-                &worktree,
-                &[
-                    "status",
-                    "--porcelain=v1",
-                    "--untracked-files=all",
-                    "--ignored=matching",
-                ],
-            )
-            .map_err(ge)?;
-            if !status.status.success() || !status.stdout.is_empty() {
-                return Err("refusing cleanup of dirty worker, including ignored files".into());
-            }
-            git::remove_worktree(&repo, &worktree).map_err(ge)?;
-            true
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             match git::read_ref(&repo, &candidate_reference).map_err(ge)? {
@@ -292,6 +352,11 @@ pub fn cleanup(
     }
     atomic_write(&directory.join("result.json"), &result.to_json())?;
     match fs::remove_file(active) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(io(error)),
+    }
+    match fs::remove_file(&intent_path) {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(io(error)),
@@ -568,4 +633,173 @@ pub fn load_transcript(repo: &Path, task_id: &str) -> Result<Option<serde_json::
     };
     let parsed: serde_json::Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
     Ok(Some(parsed))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            loop {
+                let unique = NEXT.fetch_add(1, Ordering::Relaxed);
+                let path = std::env::temp_dir().join(format!(
+                    "verity-storage-cleanup-{}-{unique}-{label}",
+                    std::process::id()
+                ));
+                match fs::create_dir(&path) {
+                    Ok(()) => return Self(path),
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(error) => panic!("create {}: {error}", path.display()),
+                }
+            }
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn setup_partial_removal_fixture(
+        label: &str,
+        task_name: &str,
+        write_intent: bool,
+    ) -> (TempDir, PathBuf, PathBuf, PathBuf, CommitOid, String) {
+        let temp = TempDir::new(label);
+        let repo = temp.0.join("repo");
+        fs::create_dir(&repo).unwrap();
+        assert!(git::run_git(&repo, &["init", "-b", "main"])
+            .unwrap()
+            .status
+            .success());
+        fs::write(
+            repo.join(".gitignore"),
+            ".verity/
+",
+        )
+        .unwrap();
+        fs::write(
+            repo.join("file.txt"),
+            "base
+",
+        )
+        .unwrap();
+        let base = git::commit_worktree_changes(&repo, "base").unwrap();
+
+        let repo = repository(&repo).unwrap();
+        let task = TaskId::parse(task_name).unwrap();
+        let worktree = repo.join(".verity/worktrees").join(task.as_str());
+        git::create_worktree(&repo, &worktree, &task, &base).unwrap();
+        fs::write(
+            worktree.join("file.txt"),
+            "candidate
+",
+        )
+        .unwrap();
+        let candidate = git::commit_worktree_changes(&worktree, "candidate").unwrap();
+
+        let candidate_ref = candidate_ref_for(&task);
+        git::update_ref_cas(&repo, &candidate_ref, &candidate, None).unwrap();
+
+        let directory = task_dir(&repo, &task).unwrap();
+        private_directory(&directory).unwrap();
+        let result = DelegationResult {
+            schema_version: verity_core::delegation::SCHEMA_VERSION,
+            task_id: task.as_str().into(),
+            mode: "unchecked".into(),
+            lifecycle: Lifecycle::Completed,
+            checking: CheckingOutcome::NotChecked,
+            reason: "unchecked complete".into(),
+            provider: "openai".into(),
+            model: "gpt-5".into(),
+            thinking: None,
+            worktree_path: Some(worktree.to_string_lossy().into_owned()),
+            base_commit: Some(base.as_str().into()),
+            candidate_commit: Some(candidate.as_str().into()),
+            checked_commit: None,
+            request_digest: "0".repeat(64),
+            checks: vec![],
+            evidence: vec![],
+            summary: String::new(),
+            elapsed_ms: 0,
+            tool_calls: 0,
+            claim_limits: vec![],
+            cleaned_up: false,
+            failure_kind: None,
+            phase: None,
+        };
+        atomic_write(&directory.join("result.json"), &result.to_json()).unwrap();
+
+        let intent_path = directory.join(CLEANUP_INTENT_FILE);
+        if write_intent {
+            let canonical_worktree =
+                checks::external_native_path(&worktree.canonicalize().unwrap());
+            write_cleanup_intent(&intent_path, candidate.as_str(), &canonical_worktree).unwrap();
+        }
+
+        // Simulate a partial Windows worktree removal: `.git` file and git worktree
+        // metadata are gone, while the directory and a previously locked file remain.
+        fs::remove_file(worktree.join(".git")).unwrap();
+        let admin_dir = git::git_common_dir(&repo)
+            .unwrap()
+            .join("worktrees")
+            .join(task.as_str());
+        if admin_dir.exists() {
+            fs::remove_dir_all(&admin_dir).unwrap();
+        }
+        fs::write(
+            worktree.join("remnant.txt"),
+            "locked-during-first-attempt
+",
+        )
+        .unwrap();
+
+        (temp, repo, worktree, intent_path, candidate, candidate_ref)
+    }
+
+    #[test]
+    fn cleanup_retries_after_partial_worktree_removal_with_matching_intent() {
+        let (_temp, repo, worktree, intent_path, candidate, candidate_ref) =
+            setup_partial_removal_fixture("retry-ok", "partial-retry", true);
+
+        let cleaned = cleanup(&repo, "partial-retry", candidate.as_str()).unwrap();
+        assert!(cleaned.cleaned_up);
+        assert!(!worktree.exists());
+        assert!(!intent_path.exists());
+        assert_eq!(git::read_ref(&repo, &candidate_ref).unwrap(), None);
+    }
+
+    #[test]
+    fn cleanup_partial_removal_retry_rejects_mismatched_candidate_ref() {
+        let (_temp, repo, worktree, intent_path, candidate, candidate_ref) =
+            setup_partial_removal_fixture("retry-mismatch", "partial-mismatch", true);
+
+        // Advance candidate ref to a different commit before retry.
+        let other = git::read_ref(&repo, "HEAD").unwrap().unwrap();
+        assert_ne!(other, candidate);
+        git::update_ref_cas(&repo, &candidate_ref, &other, Some(&candidate)).unwrap();
+
+        let err = cleanup(&repo, "partial-mismatch", candidate.as_str()).unwrap_err();
+        assert!(
+            err.contains("cleanup candidate ref or worker HEAD changed"),
+            "{err}"
+        );
+        assert!(worktree.exists());
+        assert!(intent_path.exists());
+    }
+
+    #[test]
+    fn cleanup_partial_removal_without_intent_fails_safely() {
+        let (_temp, repo, worktree, _intent_path, candidate, _candidate_ref) =
+            setup_partial_removal_fixture("retry-no-intent", "partial-no-intent", false);
+
+        assert!(cleanup(&repo, "partial-no-intent", candidate.as_str()).is_err());
+        assert!(worktree.exists());
+    }
 }

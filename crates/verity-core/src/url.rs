@@ -221,8 +221,8 @@ fn validate_url_bytes_inner(
         i += 1;
     }
 
-    let is_https = bytes.starts_with(b"https://");
-    let is_http = bytes.starts_with(b"http://");
+    let is_https = bytes.len() >= 8 && bytes[..8].eq_ignore_ascii_case(b"https://");
+    let is_http = bytes.len() >= 7 && bytes[..7].eq_ignore_ascii_case(b"http://");
     let scheme_len = if require_https {
         if is_https {
             8
@@ -496,6 +496,30 @@ mod tests {
         assert_eq!(
             validate_external_open_url("https://example.com/\x00"),
             Err(ProviderError::ControlCharNotAllowed)
+        );
+    }
+
+    #[test]
+    fn accepts_ascii_case_insensitive_http_and_https_schemes() {
+        assert_eq!(
+            validate_external_open_url("HTTPS://example.test/report"),
+            Ok("HTTPS://example.test/report".to_string())
+        );
+        assert!(validate_provider_url("HTTPS://example.test/report").is_ok());
+        assert!(validate_provider_url("HtTpS://example.test/v1").is_ok());
+        assert!(validate_provider_url("HTTP://127.0.0.1:8080/v1").is_ok());
+        assert_eq!(
+            validate_external_open_url("HTTP://127.0.0.1:8080/v1"),
+            Ok("HTTP://127.0.0.1:8080/v1".to_string())
+        );
+        assert!(validate_external_sign_in_url("HTTPS://example.test/auth").is_ok());
+        assert_eq!(
+            validate_external_sign_in_url("HTTP://127.0.0.1:8080/v1"),
+            Err(ProviderError::HttpsRequired)
+        );
+        assert_eq!(
+            validate_provider_url("HTTP://example.test/v1"),
+            Err(ProviderError::HttpsRequired)
         );
     }
 }

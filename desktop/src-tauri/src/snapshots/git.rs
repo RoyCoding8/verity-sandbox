@@ -15,7 +15,7 @@ const GIT_COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
 pub(super) fn clean_git_command() -> Command {
     let mut cmd = Command::new("git");
     cmd.stdin(Stdio::null())
-        .args(["-c", "core.autocrlf=false"])
+        .args(["-c", "core.autocrlf=false", "-c", "core.longpaths=true"])
         .env("GIT_TERMINAL_PROMPT", "0");
     for v in [
         "GIT_DIR",
@@ -195,8 +195,38 @@ pub(super) fn ensure_shadow_git_dir(project_dir: &Path) -> Result<(PathBuf, Path
     Ok((canonical, shadow))
 }
 
+fn git_add_skipped_path_warning(stderr: &str) -> Option<&str> {
+    stderr.lines().map(str::trim).find(|line| {
+        if line.is_empty() {
+            return false;
+        }
+        let lower = line.to_ascii_lowercase();
+        lower.contains("filename too long")
+            || lower.contains("unable to stat")
+            || lower.contains("failed to insert into database")
+            || lower.contains("unable to index")
+            || (lower.starts_with("warning:")
+                && (lower.contains("could not open")
+                    || lower.contains("permission denied")
+                    || lower.contains("not a regular file")))
+    })
+}
+
 pub(super) fn capture_snapshot_in(project: &Path, shadow: &Path) -> Result<String, String> {
-    run_git(Some(shadow), Some(project), &["add", "-A"])?;
+    let out = git_output(Some(shadow), Some(project), &["add", "-A"])?;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if !out.status.success() {
+        return Err(format!(
+            "git add -A failed (exit {:?}): {}",
+            out.status.code(),
+            stderr.trim()
+        ));
+    }
+    if let Some(skipped_line) = git_add_skipped_path_warning(&stderr) {
+        return Err(format!(
+            "snapshot incomplete: git add -A skipped path(s): {skipped_line}"
+        ));
+    }
     validate_tree_oid(&String::from_utf8_lossy(&run_git(
         Some(shadow),
         None,

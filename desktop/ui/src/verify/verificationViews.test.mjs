@@ -125,7 +125,7 @@ test("InspectorPanel, SubagentTabView, and unified SettingsModal render cleanly"
   const { InspectorPanel } = await server.ssrLoadModule("/src/components/InspectorPanel.tsx");
   const { SubagentTabView } = await server.ssrLoadModule("/src/components/SubagentTabView.tsx");
   const { SettingsModal } = await server.ssrLoadModule("/src/components/settings/SettingsModal.tsx");
-  const { ChatTranscript, ThinkingRow, ToolCallRow } = await server.ssrLoadModule("/src/components/ChatTranscript.tsx");
+  const { ChatTranscript, StructuredContent, ThinkingRow, ToolCallRow } = await server.ssrLoadModule("/src/components/ChatTranscript.tsx");
 
   const doneTask = {
     taskId: "sub-1",
@@ -220,6 +220,16 @@ test("InspectorPanel, SubagentTabView, and unified SettingsModal render cleanly"
   });
   assert.match(noticeHtml, /Subagent completed/);
   assert.match(noticeHtml, /<strong>done<\/strong>/);
+
+  const mdHtml = render(StructuredContent, {
+    content: "[win](C:/Temp/report.md) [uri](file:///C:/Temp/report.md) [readme](README.md:10) [q](https://example.com/r?view=full&page=2) ![bad](file:///C:/Temp/x.png)",
+    workspacePath: "/workspace/verity",
+  });
+  assert.match(mdHtml, /data-verity-path="C:\/Temp\/report\.md"/);
+  assert.match(mdHtml, /data-verity-path="file:\/\/\/C:\/Temp\/report\.md"/);
+  assert.match(mdHtml, /data-verity-path="README\.md:10"/);
+  assert.match(mdHtml, /href="https:\/\/example\.com\/r\?view=full&amp;page=2"/);
+  assert.doesNotMatch(mdHtml, /&amp;amp;|<img/);
   assert.match(inspectorHtml, /Workspace Actions/);
   assert.match(inspectorHtml, /Copy chat/);
   assert.match(inspectorHtml, /Merge Queue/);

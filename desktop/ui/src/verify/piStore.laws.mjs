@@ -249,6 +249,7 @@ async function main() {
     const structuredMod = await server.ssrLoadModule("/src/lib/formatStructured.ts");
     const { classifyMarkdownHref, parseMarkdownSegments, stripMarkdownToPlainText, extractThinkingPreview } = await server.ssrLoadModule("/src/lib/markdown.ts");
     const { summarizeActivitySteps } = await server.ssrLoadModule("/src/lib/activitySummary.ts");
+    const { parseSubagentTranscriptView } = await server.ssrLoadModule("/src/types/verity.ts");
 
     const { parsePiUiEventPayload, parsePiBashResult, tauriApi } = tauriMod;
     const { createInitialPiState, piReducer, resolveCycledModel, resolveCycledThinkingLevel, formatChatTranscriptMarkdown, isThinkingExpanded, mainTabId, subagentTabId, workspaceTabId, displaySessionName } = storeMod;
@@ -1515,12 +1516,44 @@ async function main() {
       ]) {
         assert.equal(classifyMarkdownHref(href).kind, expectedKind, `classifyMarkdownHref(${href})`);
       }
+      const queryTarget = classifyMarkdownHref("https://example.com/report?view=full&page=2");
+      assert.deepEqual(queryTarget, { kind: "external", href: "https://example.com/report?view=full&page=2" });
+
       const linkSegs = parseMarkdownSegments(
-        "[repo](https://github.com/RoyCoding8/verity-sandbox) [`url.rs`](crates/verity-core/src/url.rs:355) [bad](javascript:alert(1))"
+        [
+          "[repo](https://github.com/RoyCoding8/verity-sandbox)",
+          "[query](https://example.com/report?view=full&page=2)",
+          "[`url.rs`](crates/verity-core/src/url.rs:355)",
+          "[win](C:/Temp/report.md)",
+          "[fileuri](file:///C:/Temp/report.md)",
+          "[readme](README.md:10)",
+          "[bad](javascript:alert(1))",
+          "![ok-https](https://example.com/a.png?w=1&h=2)",
+          "![ok-loopback](http://127.0.0.1:8080/p.png)",
+          "![bad-file](file:///C:/Temp/secret.png)",
+          "![bad-http](http://example.com/p.png)",
+          "![bad-data](data:image/svg+xml,<svg/>)",
+        ].join(" ")
       );
-      assert.match(linkSegs[0].html, /data-verity-link="external"/);
-      assert.match(linkSegs[0].html, /href="#" data-verity-link="local" data-verity-path="crates\/verity-core\/src\/url\.rs:355"/);
-      assert.match(linkSegs[0].html, /<span class="pi-md-blocked-link">bad<\/span>/);
+      const html = linkSegs[0].html;
+      assert.match(html, /data-verity-link="external"/);
+      assert.match(html, /href="https:\/\/example\.com\/report\?view=full&amp;page=2"/);
+      assert.doesNotMatch(html, /&amp;amp;/);
+      for (const expectedPath of [
+        "crates/verity-core/src/url.rs:355",
+        "C:/Temp/report.md",
+        "file:///C:/Temp/report.md",
+        "README.md:10",
+      ]) {
+        assert.ok(
+          html.includes(`href="#" data-verity-link="local" data-verity-path="${expectedPath}"`),
+          `expected rendered local link for ${expectedPath}`
+        );
+      }
+      assert.match(html, /<span class="pi-md-blocked-link">bad<\/span>/);
+      assert.match(html, /<img[^>]*src="https:\/\/example\.com\/a\.png\?w=1&amp;h=2"/);
+      assert.match(html, /<img[^>]*src="http:\/\/127\.0\.0\.1:8080\/p\.png"/);
+      assert.doesNotMatch(html, /secret\.png|example\.com\/p\.png|data:image/);
     }]);
 
     // Scenario: Interleaved chronological steps, agent_end(willRetry) semantics, turn timing, and background sessionId routing
@@ -1593,6 +1626,82 @@ async function main() {
       assert.equal(bg.sessionBuffers[sessB.id]?.isStreaming, true);
       assert.equal(bg.sessionBuffers[sessB.id]?.messages[0]?.content, "Background output");
       assert.deepEqual(bg.streamingSessionIds, [sessB.id]);
+
+      // 3b. Background extension_ui_request persists in sessionBuffers and restores on session switch
+      bg = dispatchAction(bg, {
+        type: "workspace_event",
+        event: {
+          kind: "pi",
+          generation: bg.generation,
+          sessionId: sessB.id,
+          payload: {
+            type: "extension_ui_request",
+            id: "bg-dlg-1",
+            kind: "confirm",
+            title: "Approve background step?",
+            options: ["Yes", "No"],
+            timeout_ms: null,
+          },
+        },
+        nowMs: 20_600,
+      }, "bg.dialog");
+      assert.deepEqual(bg.extensionDialogs, []);
+      assert.equal(bg.sessionBuffers[sessB.id]?.extensionDialogs.length, 1);
+      assert.equal(bg.sessionBuffers[sessB.id]?.extensionDialogs[0]?.id, "bg-dlg-1");
+      bg = dispatchAction(bg, { type: "session_switched", session: sessB, messages: [] }, "bg.switch_to_b");
+      assert.equal(bg.extensionDialogs.length, 1);
+      assert.equal(bg.extensionDialogs[0]?.title, "Approve background step?");
+      bg = dispatchAction(bg, { type: "session_switched", session: sessA, messages: [userMsg("ua", "Hi A")] }, "bg.switch_back_a");
+      assert.deepEqual(bg.extensionDialogs, []);
+      assert.equal(bg.sessionBuffers[sessB.id]?.extensionDialogs.length, 1);
+      bg = dispatchAction(bg, { type: "session_switched", session: sessB, messages: [] }, "bg.switch_to_b_again");
+      bg = dispatchAction(bg, { type: "shift_extension_dialog", dialogId: "bg-dlg-1" }, "bg.answer_dialog");
+      assert.deepEqual(bg.extensionDialogs, []);
+      bg = dispatchAction(bg, { type: "session_switched", session: sessA, messages: [userMsg("ua", "Hi A")] }, "bg.switch_a_after_answer");
+      assert.deepEqual(bg.sessionBuffers[sessB.id]?.extensionDialogs, []);
+
+      // 3c. parseSubagentTranscriptView decodes native Rust wire fields (text, timestampMs, workedDurationSecs)
+      for (const tc of [
+        {
+          label: "camelCase native Rust wire shape",
+          raw: {
+            taskId: "sub-native",
+            prompt: "Audit URL parser",
+            summary: "All good",
+            workedDurationSecs: 12.345,
+            entries: [
+              { id: "e1", role: "tool", text: "cargo test passed", toolName: "bash", timestampMs: 1_700_000_000_000 },
+              { id: "e2", role: "assistant", text: "Final answer.", thinking: "Checked bounds", timestampMs: 1_700_000_005_000 },
+            ],
+          },
+          expectedDurationMs: 12345,
+          expectedToolContent: "cargo test passed",
+          expectedAnswer: "Final answer.",
+          expectedTs: new Date(1_700_000_005_000).toISOString(),
+        },
+        {
+          label: "snake_case + legacy content fallback",
+          raw: {
+            task_id: "sub-legacy",
+            goal: "Legacy task",
+            worked_duration_secs: 4.5,
+            entries: [
+              { id: "l1", role: "tool", content: "tool output", tool_name: "read", timestamp_ms: 1_700_000_010_000 },
+              { id: "l2", role: "assistant", content: "Legacy answer.", timestamp_ms: 1_700_000_020_000 },
+            ],
+          },
+          expectedDurationMs: 4500,
+          expectedToolContent: "tool output",
+          expectedAnswer: "Legacy answer.",
+          expectedTs: new Date(1_700_000_020_000).toISOString(),
+        },
+      ]) {
+        const parsed = parseSubagentTranscriptView(tc.raw, "fallback");
+        assert.equal(parsed.durationMs, tc.expectedDurationMs, tc.label);
+        assert.equal(parsed.entries[0]?.content, tc.expectedToolContent, tc.label);
+        assert.equal(parsed.entries[1]?.content, tc.expectedAnswer, tc.label);
+        assert.equal(parsed.entries[1]?.timestamp, tc.expectedTs, tc.label);
+      }
 
       // 4. prompt_submitted after a settled turn never reopens/mutates prior turn; reused message_id allocates fresh ID
       let settled = piReducer(s, { type: "pi_event", event: parsePiUiEventPayload({ type: "agent_settled", summary: "done" }), nowMs: 14_500 });
