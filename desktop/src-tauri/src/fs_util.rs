@@ -3,9 +3,15 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime};
 use verity_core::json::JsonValue;
 
 static ATOMIC_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+const STORE_LOCK_TIMEOUT: Duration = Duration::from_secs(10);
+const STORE_LOCK_STALE_AGE: Duration = Duration::from_secs(30);
+#[cfg(target_os = "linux")]
+const STORE_LOCK_PID_GRACE: Duration = Duration::from_millis(100);
 
 #[derive(Debug)]
 pub(crate) enum JsonReadError {
@@ -172,6 +178,96 @@ pub fn atomic_write_bytes(path: &Path, bytes: &[u8], owner_only_unix: bool) -> R
     let seq = ATOMIC_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let tmp_path = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
     atomic_write_bytes_with_tmp(path, &tmp_path, bytes, owner_only_unix)
+}
+
+/// Portable interprocess advisory lock backed by an exclusive `.lock` file created with
+/// `OpenOptions::create_new`. Cleans up on drop and breaks stale locks from crashed processes.
+pub(crate) struct FileLockGuard {
+    path: PathBuf,
+}
+
+impl Drop for FileLockGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+fn store_lock_is_stale(lock_path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(lock_path) else {
+        return false;
+    };
+    let age = meta
+        .modified()
+        .ok()
+        .and_then(|mtime| SystemTime::now().duration_since(mtime).ok());
+    if age.is_some_and(|d| d >= STORE_LOCK_STALE_AGE) {
+        return true;
+    }
+    #[cfg(target_os = "linux")]
+    if age.is_some_and(|d| d >= STORE_LOCK_PID_GRACE) {
+        if let Ok(raw) = fs::read_to_string(lock_path) {
+            if let Ok(pid) = raw.trim().parse::<u32>() {
+                if pid > 0
+                    && pid != std::process::id()
+                    && !Path::new(&format!("/proc/{pid}")).exists()
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Acquires a portable per-store interprocess lockfile (`<parent>/.<name>.lock`) with bounded
+/// retry and stale-lock recovery.
+pub(crate) fn acquire_store_lock(store_path: &Path) -> Result<FileLockGuard, String> {
+    let parent = store_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)
+        .map_err(|e| format!("failed to create directory {}: {e}", parent.display()))?;
+    let file_name = store_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| format!("invalid store filename: {}", store_path.display()))?;
+    let lock_path = parent.join(format!(".{file_name}.lock"));
+
+    let deadline = Instant::now() + STORE_LOCK_TIMEOUT;
+    let mut sleep_ms = 5u64;
+    loop {
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&lock_path)
+        {
+            Ok(mut file) => {
+                let _ = write!(file, "{}", std::process::id());
+                return Ok(FileLockGuard { path: lock_path });
+            }
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                if store_lock_is_stale(&lock_path) {
+                    let _ = fs::remove_file(&lock_path);
+                    continue;
+                }
+                if Instant::now() >= deadline {
+                    return Err(format!(
+                        "timed out waiting for store lock {}",
+                        lock_path.display()
+                    ));
+                }
+                thread::sleep(Duration::from_millis(sleep_ms));
+                sleep_ms = (sleep_ms * 2).min(50);
+            }
+            Err(e) => {
+                return Err(format!(
+                    "failed to acquire store lock {}: {e}",
+                    lock_path.display()
+                ));
+            }
+        }
+    }
 }
 
 #[cfg(test)]

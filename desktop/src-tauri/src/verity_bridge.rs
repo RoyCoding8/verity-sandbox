@@ -369,60 +369,35 @@ pub fn record_session_subagent_link(repo_dir: &Path, task_id: &str, parent_sessi
     let _ = save_session_subagent_links(repo_dir, &links);
 }
 
-fn resolve_git_dir_for_purge(repo_dir: &Path) -> Option<PathBuf> {
+fn resolve_git_common_dir_for_purge(repo_dir: &Path) -> Option<PathBuf> {
+    if let Ok(common) = verity_runtime::git::git_common_dir(repo_dir) {
+        return Some(common);
+    }
     let dot_git = repo_dir.join(".git");
     if dot_git.is_dir() {
         return Some(dot_git);
     }
-    let raw = fs::read_to_string(&dot_git).ok()?;
-    let rel = raw.trim().strip_prefix("gitdir:")?.trim();
-    let candidate = PathBuf::from(rel);
-    Some(if candidate.is_absolute() {
-        candidate
-    } else {
-        repo_dir.join(candidate)
-    })
+    None
 }
 
-/// Cancels and removes all subagent delegation records and worktrees owned by `session_id`.
-/// When `include_unlinked_legacy` is true (e.g. deleting the last non-archived chat in a project),
-/// also removes legacy delegations that have no recorded parent session link.
-pub fn purge_session_subagents(
-    repo_dir: &Path,
-    session_id: &str,
-    include_unlinked_legacy: bool,
-) -> Vec<String> {
+/// Cancels and removes subagent delegation records, worktrees, and candidate refs explicitly
+/// linked to `session_id`. Unlinked CLI/manual delegations are never touched.
+pub fn purge_session_subagents(repo_dir: &Path, session_id: &str) -> Vec<String> {
     let sid = session_id.trim();
     if sid.is_empty() || !repo_dir.is_dir() {
         return Vec::new();
     }
     let mut links = load_session_subagent_links(repo_dir);
-    let mut target_ids: std::collections::BTreeSet<String> = links
+    let target_ids: std::collections::BTreeSet<String> = links
         .iter()
         .filter(|(_, owner)| owner.as_str() == sid)
         .map(|(tid, _)| tid.clone())
         .collect();
 
-    let git_dir = resolve_git_dir_for_purge(repo_dir);
-    let delegations_root = git_dir.as_ref().map(|g| g.join("verity-delegations"));
-
-    if include_unlinked_legacy {
-        if let Some(ref root) = delegations_root {
-            if let Ok(entries) = fs::read_dir(root) {
-                for entry in entries.flatten() {
-                    if !entry.path().is_dir() {
-                        continue;
-                    }
-                    let Some(name) = entry.file_name().to_str().map(str::to_string) else {
-                        continue;
-                    };
-                    if !links.contains_key(&name) {
-                        target_ids.insert(name);
-                    }
-                }
-            }
-        }
-    }
+    let git_common_dir = resolve_git_common_dir_for_purge(repo_dir);
+    let delegations_root = git_common_dir
+        .as_ref()
+        .map(|g| g.join("verity-delegations"));
 
     let mut purged = Vec::new();
     for tid in &target_ids {
@@ -443,7 +418,11 @@ pub fn purge_session_subagents(
             }
         }
 
-        // Remove the persisted delegation record directory `.git/verity-delegations/<tid>`.
+        // Delete any candidate ref created for this delegation.
+        let candidate_ref = format!("refs/verity/candidates/{tid}");
+        let _ = verity_runtime::git::run_git(repo_dir, &["update-ref", "-d", &candidate_ref]);
+
+        // Remove the persisted delegation record directory `<git-common-dir>/verity-delegations/<tid>`.
         if let Some(ref root) = delegations_root {
             let task_dir = root.join(tid);
             if task_dir.exists() {
@@ -456,9 +435,7 @@ pub fn purge_session_subagents(
     }
 
     if !purged.is_empty() {
-        let mut prune = std::process::Command::new("git");
-        prune.current_dir(repo_dir).args(["worktree", "prune"]);
-        let _ = prune.output();
+        let _ = verity_runtime::git::run_git(repo_dir, &["worktree", "prune"]);
         let _ = save_session_subagent_links(repo_dir, &links);
     }
 
@@ -1170,7 +1147,7 @@ mod tests {
     }
 
     #[test]
-    fn purge_session_subagents_removes_owned_and_optional_legacy_delegations() {
+    fn purge_session_subagents_removes_only_owned_delegations() {
         let repo = unique_temp_dir("bridge-purge-session-subagents");
         let deleg_root = repo.join(".git").join("verity-delegations");
         fs::create_dir_all(deleg_root.join("task-owned")).unwrap();
@@ -1179,19 +1156,16 @@ mod tests {
         record_session_subagent_link(&repo, "task-owned", "sess-a");
         record_session_subagent_link(&repo, "task-other", "sess-b");
 
-        let purged_scoped = purge_session_subagents(&repo, "sess-a", false);
+        let purged_scoped = purge_session_subagents(&repo, "sess-a");
         assert_eq!(purged_scoped, vec!["task-owned".to_string()]);
         assert!(!deleg_root.join("task-owned").exists());
         assert!(deleg_root.join("task-other").exists());
         assert!(deleg_root.join("task-legacy").exists());
 
-        let purged_last = purge_session_subagents(&repo, "sess-b", true);
-        assert_eq!(
-            purged_last,
-            vec!["task-legacy".to_string(), "task-other".to_string()]
-        );
+        let purged_last = purge_session_subagents(&repo, "sess-b");
+        assert_eq!(purged_last, vec!["task-other".to_string()]);
         assert!(!deleg_root.join("task-other").exists());
-        assert!(!deleg_root.join("task-legacy").exists());
+        assert!(deleg_root.join("task-legacy").exists());
         assert!(load_session_subagent_links(&repo).is_empty());
 
         let _ = fs::remove_dir_all(&repo);

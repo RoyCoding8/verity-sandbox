@@ -291,6 +291,7 @@ pub struct PiSessionSupervisor {
     shutdown_lock: Mutex<()>,
     exit_emitted: Arc<AtomicBool>,
     delegations: Arc<Mutex<HashMap<String, TrackedDelegation>>>,
+    provider_config_rev: AtomicU64,
 }
 
 fn emit_process_exited(
@@ -695,6 +696,7 @@ impl PiSessionSupervisor {
             shutdown_lock: Mutex::new(()),
             exit_emitted,
             delegations,
+            provider_config_rev: AtomicU64::new(0),
         })
     }
 
@@ -735,6 +737,18 @@ impl PiSessionSupervisor {
 
     pub(crate) fn shutdown_status(&self) -> ShutdownState {
         *self.shutdown_state.lock().expect("shutdown lock poisoned")
+    }
+
+    pub(crate) fn cwd(&self) -> &Path {
+        &self.config.cwd
+    }
+
+    pub(crate) fn provider_config_rev(&self) -> u64 {
+        self.provider_config_rev.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn set_provider_config_rev(&self, rev: u64) {
+        self.provider_config_rev.store(rev, Ordering::Release);
     }
 
     /// Returns the recent captured stderr lines from the Pi child process, if any.

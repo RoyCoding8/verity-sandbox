@@ -15,7 +15,14 @@ const GIT_COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
 pub(super) fn clean_git_command() -> Command {
     let mut cmd = Command::new("git");
     cmd.stdin(Stdio::null())
-        .args(["-c", "core.autocrlf=false", "-c", "core.longpaths=true"])
+        .args([
+            "-c",
+            "core.autocrlf=false",
+            "-c",
+            "core.ignorecase=false",
+            "-c",
+            "core.longpaths=true",
+        ])
         .env("GIT_TERMINAL_PROMPT", "0");
     for v in [
         "GIT_DIR",
@@ -213,6 +220,13 @@ fn git_add_skipped_path_warning(stderr: &str) -> Option<&str> {
 }
 
 pub(super) fn capture_snapshot_in(project: &Path, shadow: &Path) -> Result<String, String> {
+    #[cfg(windows)]
+    {
+        // Rebuild the shadow index from disk on Windows so case-only renames
+        // (e.g. `Foo.txt` -> `foo.txt`) are captured with exact on-disk casing
+        // instead of keeping stale index entries.
+        run_git(Some(shadow), None, &["read-tree", "--empty"])?;
+    }
     let out = git_output(Some(shadow), Some(project), &["add", "-A"])?;
     let stderr = String::from_utf8_lossy(&out.stderr);
     if !out.status.success() {
