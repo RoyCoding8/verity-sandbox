@@ -203,7 +203,7 @@ export const tauriApi = {
   setModel: (provider: string, modelId: string, expectedGeneration = "0"): Promise<ModelOption> =>
     ipc("pi_set_model", { expectedGeneration, provider, modelId }, () => previewRuntime.setModel(provider, modelId)),
 
-  setThinkingLevel: (level: ThinkingLevel, expectedGeneration = "0"): Promise<ThinkingLevel> =>
+  setThinkingLevel: (level: ThinkingLevel, expectedGeneration = "0"): Promise<ThinkingLevel | null> =>
     ipc("pi_set_thinking_level", { expectedGeneration, level }, () => previewRuntime.setThinkingLevel(level)),
 
   sendPrompt: (message: string, images: readonly PendingAttachment[], target: { readonly projectId: string; readonly sessionId: string }, expectedGeneration = "0"): Promise<void> =>

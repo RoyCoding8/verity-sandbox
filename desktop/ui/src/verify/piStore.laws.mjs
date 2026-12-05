@@ -192,7 +192,7 @@ function assertStepInvariants(prevState, action, nextState, context, rawPayload 
     }
   }
 
-  // Law 7: No tool.partialOutput or tool.detail begins with '{"content":[' when unwrapped from a Pi content-block wrapper.
+  // Law 7: Tool partialOutput/detail preserve literal strings without throwing or corrupting type.
   const allTools = [...nextState.liveTools];
   for (const msg of nextState.messages) {
     if (msg.toolCalls) {
@@ -200,19 +200,11 @@ function assertStepInvariants(prevState, action, nextState, context, rawPayload 
     }
   }
   for (const tool of allTools) {
-    if (typeof tool.partialOutput === "string") {
-      assert.equal(
-        tool.partialOutput.trimStart().startsWith('{"content":['),
-        false,
-        `${context}: Law 7 violated (tool "${tool.id}" partialOutput still JSON-wrapped)`
-      );
+    if (tool.partialOutput !== undefined) {
+      assert.equal(typeof tool.partialOutput, "string", `${context}: Law 7 violated (non-string partialOutput)`);
     }
-    if (typeof tool.detail === "string") {
-      assert.equal(
-        tool.detail.trimStart().startsWith('{"content":['),
-        false,
-        `${context}: Law 7 violated (tool "${tool.id}" detail still JSON-wrapped)`
-      );
+    if (tool.detail !== undefined) {
+      assert.equal(typeof tool.detail, "string", `${context}: Law 7 violated (non-string detail)`);
     }
   }
 
@@ -251,7 +243,7 @@ async function main() {
     const { summarizeActivitySteps } = await server.ssrLoadModule("/src/lib/activitySummary.ts");
     const { parseSubagentTranscriptView } = await server.ssrLoadModule("/src/types/verity.ts");
 
-    const { parsePiUiEventPayload, parsePiBashResult, tauriApi } = tauriMod;
+    const { parsePiUiEventPayload, parsePiBashResult, resolveContextUsage, tauriApi } = tauriMod;
     const { createInitialPiState, piReducer, matchModelOption, resolveCycledModel, resolveCycledThinkingLevel, formatChatTranscriptMarkdown, isThinkingExpanded, mainTabId, subagentTabId, workspaceTabId, displaySessionName } = storeMod;
     const { parseStructuredSegments } = structuredMod;
     const {
@@ -263,6 +255,7 @@ async function main() {
       localCommandQueueRejection,
       parseBashPrefix,
       parseBuiltinSlashInvocation,
+      parseOptionalPathArg,
     } = slashMod;
 
     function dispatchEvent(state, rawPayload, label) {
@@ -803,11 +796,11 @@ async function main() {
       assert.equal(getTool(s, "tc-stream-1")?.partialOutput, "running test 1/3...");
       assert.equal(getTool(s, "tc-stream-1")?.detail, "running test 1/3...");
 
+      const literalJson = JSON.stringify({ content: [{ text: "literal-json-output" }] });
       s = dispatchEvent(s, toolEvent("update", "tc-stream-1", "bash", {
-        partial_output: JSON.stringify({ content: [{ text: "running test 2/3..." }] }),
-      }), "S15.update_wrapped_str");
-      assert.equal(getTool(s, "tc-stream-1")?.partialOutput, "running test 2/3...");
-      assert.equal(getTool(s, "tc-stream-1")?.detail, "running test 2/3...");
+        partial_output: literalJson,
+      }), "S15.update_literal_json_str");
+      assert.equal(getTool(s, "tc-stream-1")?.partialOutput, literalJson);
 
       s = dispatchEvent(s, toolEvent("update", "tc-stream-1", "bash", { partial_output: "running test 3/3... ok" }), "S15.update2");
       assert.equal(getTool(s, "tc-stream-1")?.partialOutput, "running test 3/3... ok");
@@ -818,8 +811,8 @@ async function main() {
       s = dispatchEvent(s, toolEvent("start", "tc-stream-2", "read"), "S15.start2");
       s = dispatchEvent(s, toolEvent("end", "tc-stream-2", "read", {
         is_error: false,
-        result: JSON.stringify({ content: [{ text: "fn main() {}\nline 2" }] }),
-      }), "S15.end2");
+        result: { content: [{ text: "fn main() {}\nline 2" }] },
+      }, true), "S15.end2");
       const t2 = getTool(s, "tc-stream-2");
       assert.equal(t2?.status, "done");
       assert.equal(t2?.partialOutput, "fn main() {}\nline 2");
@@ -890,21 +883,20 @@ async function main() {
       assert.equal(flat.kind, "cycled");
       assert.deepEqual(flat.model, { provider: "anthropic", modelId: "claude-opus-5", label: "Claude Opus 5" });
 
-      const fallbackNull = resolveCycledModel(models, models[0], null);
-      assert.equal(fallbackNull.kind, "fallback_set_model");
-      assert.equal(fallbackNull.model.modelId, "gpt-6.1-sol");
+      const nullReply = resolveCycledModel(models, models[0], null);
+      assert.equal(nullReply.kind, "no_change");
 
-      const fallbackWrap = resolveCycledModel(models, models[2], { model: { provider: "google", modelId: "gemini-2.5-pro" } });
-      assert.equal(fallbackWrap.kind, "fallback_set_model");
-      assert.equal(fallbackWrap.model.modelId, "claude-sonnet-5-5");
+      const unchangedReply = resolveCycledModel(models, models[2], { model: { provider: "google", modelId: "gemini-2.5-pro" } });
+      assert.equal(unchangedReply.kind, "unchanged");
+      assert.equal(unchangedReply.model.modelId, "gemini-2.5-pro");
 
-      assert.equal(resolveCycledModel([models[0]], models[0], null).kind, "single_model");
-      assert.equal(resolveCycledModel([models[0]], models[0], { provider: "anthropic", id: "claude-sonnet-5-5" }).kind, "single_model");
+      assert.equal(resolveCycledModel([models[0]], models[0], null).kind, "no_change");
+      assert.equal(resolveCycledModel([models[0]], models[0], { provider: "anthropic", id: "claude-sonnet-5-5" }).kind, "unchanged");
 
       const thinkingLevels = ["off", "low", "medium", "high"];
       assert.deepEqual(resolveCycledThinkingLevel(thinkingLevels, "medium", { thinkingLevel: "high" }), { kind: "cycled", level: "high" });
-      assert.deepEqual(resolveCycledThinkingLevel(thinkingLevels, "high", { level: "high" }), { kind: "fallback_set_thinking", level: "off" });
-      assert.deepEqual(resolveCycledThinkingLevel(thinkingLevels, "low", null), { kind: "fallback_set_thinking", level: "medium" });
+      assert.deepEqual(resolveCycledThinkingLevel(thinkingLevels, "high", { level: "high" }), { kind: "unchanged", level: "high" });
+      assert.deepEqual(resolveCycledThinkingLevel(thinkingLevels, "low", null), { kind: "no_change" });
     }]);
 
     // Scenario 18: Revert turn + redo state transitions & copy markdown formatting
@@ -1773,7 +1765,7 @@ async function main() {
       assert.equal(cmdTool?.command, "cargo test -p verity-core");
       assert.equal(cmdTool?.exitCode, 101);
       assert.equal(cmdTool?.status, "error");
-      assert.match(cmdTool?.partialOutput ?? "", /running 4 tests/);
+      assert.equal(cmdTool?.partialOutput, "test result: FAILED");
 
       s = dispatchEvent(s, {
         type: "tool_execution_start",
@@ -1959,6 +1951,131 @@ async function main() {
       assert.equal(parsedDelegations?.type, "delegations_changed");
       assert.equal(parsedDelegations?.delegations.length, 1);
       assert.equal(parsedDelegations?.delegations[0]?.task_id, "live-1");
+    }]);
+
+    // Scenario 40: Wave 2B wire-parity table (V019, V021, V026, V031, V036, V037, V047-V049, V052, V055, V060, V063)
+    scenarios.push(["Wave 2B wire-parity fixes (catalog, queue, drafts, contextUsage, retry, bash, export)", async () => {
+      // V019: initial empty catalog keeps selectedModel null
+      const fresh = createInitialPiState();
+      assert.deepEqual(fresh.models, []);
+      assert.equal(fresh.selectedModel, null);
+
+      const { state: base, data: fixture } = await bootstrappedState("1");
+      // V036: bootstrap_loaded hydrates optional Pi runtime settings
+      const hydrated = dispatchAction(base, {
+        type: "bootstrap_loaded",
+        data: {
+          ...fixture,
+          autoCompactionEnabled: false,
+          autoRetryEnabled: false,
+          steeringMode: "all",
+          followUpMode: "all",
+        },
+      }, "w2b.v036");
+      assert.equal(hydrated.autoCompactionEnabled, false);
+      assert.equal(hydrated.autoRetryEnabled, false);
+      assert.equal(hydrated.steeringMode, "all");
+      assert.equal(hydrated.followUpMode, "all");
+
+      // V021: providers_updated removes stale custom provider models and updates selectedModel
+      let prov = dispatchAction(hydrated, {
+        type: "providers_updated",
+        providers: [{ id: "custom-a", name: "Custom A", api: "openai-completions", base_url: "http://127.0.0.1:8080/v1", models: ["m-old", "m-keep"], sign_in_url: null, has_api_key: true }],
+      }, "w2b.v021.add");
+      prov = dispatchAction(prov, { type: "model_selected", model: { provider: "custom-a", modelId: "m-old", label: "m-old" } }, "w2b.v021.sel");
+      prov = dispatchAction(prov, {
+        type: "providers_updated",
+        providers: [{ id: "custom-a", name: "Custom A", api: "openai-completions", base_url: "http://127.0.0.1:8080/v1", models: ["m-keep"], sign_in_url: null, has_api_key: true }],
+      }, "w2b.v021.trim");
+      assert.equal(prov.models.some((m) => m.provider === "custom-a" && m.modelId === "m-old"), false);
+      assert.notEqual(prov.selectedModel?.modelId, "m-old");
+
+      // V026: same-session bootstrap_loaded preserves live pendingQueue even when server messages grew
+      let liveQ = dispatchAction(hydrated, { type: "prompt_submitted", message: userMsg("local-q1", "Start"), nowMs: 100 }, "w2b.v026.start");
+      liveQ = dispatchAction(liveQ, { type: "queued_prompt_submitted", item: { id: "st-1", kind: "steer", text: "Steer now", createdAtMs: 120 }, nowMs: 120 }, "w2b.v026.q");
+      liveQ = dispatchAction(liveQ, {
+        type: "bootstrap_loaded",
+        data: { ...fixture, messages: [...liveQ.messages, { id: "a-extra", role: "assistant", content: "Partial", timestamp: "10:01" }] },
+      }, "w2b.v026.refresh");
+      assert.equal(liveQ.isStreaming, true);
+      assert.equal(liveQ.pendingQueue.length, 1);
+      assert.equal(liveQ.pendingQueue[0].text, "Steer now");
+
+      // V031: per-session draft and attachments isolated across session_switched
+      const imgA = { filename: "a.png", mime_type: "image/png", base64_data: "AA==", size_bytes: 2 };
+      const imgB = { filename: "b.png", mime_type: "image/png", base64_data: "BB==", size_bytes: 2 };
+      let d = dispatchAction(hydrated, { type: "set_draft", draft: "Draft in A" }, "w2b.v031.draftA");
+      d = dispatchAction(d, { type: "add_attachment", attachment: imgA }, "w2b.v031.attA");
+      const sessA = d.sessions.find((s) => s.id === d.activeSessionId);
+      const sessB = { id: "sess-b", projectId: d.activeProjectId, name: "Chat B", path: "/tmp/b.jsonl", updatedAt: "Just now", messageCount: 0 };
+      d = dispatchAction(d, { type: "session_switched", session: sessB, messages: [] }, "w2b.v031.toB");
+      assert.equal(d.draft, "");
+      assert.deepEqual(d.attachments, []);
+      d = dispatchAction(d, { type: "session_switched", session: sessA, messages: d.messages }, "w2b.v031.backA");
+      assert.equal(d.draft, "Draft in A");
+      assert.deepEqual(d.attachments, [imgA]);
+
+      // V037: resolveContextUsage prefers nested contextUsage and never substitutes cumulative tokens.total
+      for (const [stats, expected] of [
+        [{ tokens: { total: 95000 }, contextWindow: 200000, contextUsage: { tokens: 12000, contextWindow: 200000, percent: 6 } }, { tokens: 12000, contextWindow: 200000, percent: 6 }],
+        [{ tokens: { total: 95000 }, contextWindow: 200000 }, { tokens: null, contextWindow: 200000, percent: null }],
+        [{ contextTokens: 50000, contextWindow: 100000 }, { tokens: 50000, contextWindow: 100000, percent: 50 }],
+      ]) {
+        assert.deepEqual(resolveContextUsage(stats), expected);
+      }
+
+      // V047: optimistic prompt settles cleanly on agent_settled with no assistant turn
+      let extCmd = dispatchAction(hydrated, { type: "prompt_submitted", message: userMsg("local-ext", "/custom-ext"), nowMs: 200 }, "w2b.v047.sub");
+      extCmd = dispatchEvent(extCmd, { type: "agent_settled", summary: null }, "w2b.v047.settle");
+      assert.equal(extCmd.isStreaming, false);
+      assert.equal(extCmd.activeTurnStartedAtMs, null);
+
+      // V048+V049: duplicate captions with distinct images, image-only queue preservation, and expanded /skill correlation
+      let qState = dispatchAction(hydrated, { type: "prompt_submitted", message: userMsg("local-sk", "/skill:audit"), nowMs: 300 }, "w2b.v049.sub");
+      qState = dispatchEvent(qState, { type: "message_end", message_id: "srv-sk", role: "user", text: "Expanded audit instructions..." }, "w2b.v049.echo");
+      assert.equal(qState.messages.filter((m) => m.role === "user" && (m.id === "srv-sk" || m.id === "local-sk")).length, 1);
+      qState = dispatchAction(qState, { type: "queued_prompt_submitted", item: { id: "q-1", kind: "followUp", text: "Check", attachments: [imgA], createdAtMs: 310 }, nowMs: 310 }, "w2b.v048.q1");
+      qState = dispatchAction(qState, { type: "queued_prompt_submitted", item: { id: "q-2", kind: "followUp", text: "Check", attachments: [imgB], createdAtMs: 320 }, nowMs: 320 }, "w2b.v048.q2");
+      qState = dispatchEvent(qState, { type: "queue_update", steering: [], follow_up: ["Check"], pending_count: 1 }, "w2b.v048.fifo");
+      assert.equal(qState.pendingQueue.length, 1);
+      assert.deepEqual(qState.pendingQueue[0].attachments, [imgB]);
+
+      // V052: fork/revert prefill preserves attachments alongside text
+      let forked = dispatchAction(hydrated, { type: "session_created", session: sessB, messages: [], restoredPrompt: "Retry image", restoredAttachments: [imgA] }, "w2b.v052.fork");
+      assert.equal(forked.editorPrefillText, "Retry image");
+      assert.deepEqual(forked.editorPrefillAttachments, [imgA]);
+      forked = dispatchAction(forked, { type: "consume_editor_prefill" }, "w2b.v052.consume");
+      assert.equal(forked.editorPrefillText, null);
+      assert.equal(forked.editorPrefillAttachments, null);
+
+      // V055: bash_execution_update streams output and bash_finished preserves truncated + fullOutputPath
+      let bState = dispatchAction(hydrated, { type: "bash_started", command: "cat big.log" }, "w2b.v055.start");
+      bState = dispatchEvent(bState, { type: "bash_execution_update", output: "line 1\n", done: false }, "w2b.v055.chunk");
+      assert.equal(bState.bashRunning, true);
+      assert.ok(bState.bashOutput.includes("line 1"));
+      bState = dispatchAction(bState, { type: "bash_finished", command: "cat big.log", result: parsePiBashResult({ output: "tail", exit_code: 0, cancelled: false, truncated: true, full_output_path: "/tmp/full.log" }) }, "w2b.v055.end");
+      assert.equal(bState.bashRunning, false);
+      assert.ok(bState.messages[bState.messages.length - 1].content.includes("/tmp/full.log"));
+
+      // V060: parseOptionalPathArg handles quoted Windows paths and bare paths
+      for (const [raw, expected] of [
+        ["", undefined],
+        ["   ", undefined],
+        ["report.html", "report.html"],
+        ['"C:\\Users\\Jane Doe\\session export.html"', "C:\\Users\\Jane Doe\\session export.html"],
+        ["'out/my file.html'", "out/my file.html"],
+      ]) {
+        assert.equal(parseOptionalPathArg(raw), expected);
+      }
+
+      // V063: auto_retry_end(true) & subsequent assistant success clear earlier transient retry errors
+      let retry = dispatchAction(hydrated, { type: "prompt_submitted", message: userMsg("u-r1", "Hi"), nowMs: 400 }, "w2b.v063.sub");
+      retry = dispatchEvent(retry, { type: "message_end", message_id: "a-err", role: "assistant", stop_reason: "error", error_message: "429 rate limited" }, "w2b.v063.err");
+      retry = dispatchEvent(retry, { type: "auto_retry_start", attempt: 1, max_attempts: 3, delay_ms: 1000 }, "w2b.v063.start");
+      retry = dispatchEvent(retry, { type: "auto_retry_end", success: true }, "w2b.v063.ok");
+      retry = dispatchEvent(retry, { type: "message_end", message_id: "a-ok", role: "assistant", text: "Recovered answer", stop_reason: "stop" }, "w2b.v063.ans");
+      assert.equal(retry.messages.some((m) => m.stopReason === "error" || Boolean(m.errorMessage)), false);
+      assert.equal(retry.messages[retry.messages.length - 1].content, "Recovered answer");
     }]);
 
     let scenariosPassed = 0;

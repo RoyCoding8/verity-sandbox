@@ -291,11 +291,11 @@ test("InspectorPanel, SubagentTabView, and unified SettingsModal render cleanly"
   };
 
   const sectionCases = [
-    ["general", [/Settings/, /placeholder="Search"/, /Auto-background after \(seconds\)/, /Thinking display mode/, /Concise/, /Verbose/]],
+    ["general", [/Settings/, /placeholder="Search"/, /Auto-background subagents after \(seconds\)/, /subagent delegations/, /Thinking display mode/, /Concise/, /Verbose/]],
     ["appearance", [/Color theme/, /Dark/, /Light/]],
     ["providers", [/Local LLM/, /Key saved/, /Scan for models/]],
     ["session", [/Auto-Compaction/, /Auto-Retry/, /Steering Mode/, /Follow-Up Mode/, /Session Stats/, /Slash Commands/]],
-    ["snapshots", [/History Tree/, /Fork from Checkpoint/, /Redo revert/, /src\/App\.tsx/]],
+    ["snapshots", [/History Tree/, /Inspect session branches and fork from any user checkpoint/, /Fork from Checkpoint/, /Redo revert/, /src\/App\.tsx/]],
     ["archive", [/Archived thread/, /Restore/, /Delete/]],
   ];
   for (const [section, patterns] of sectionCases) {
@@ -304,4 +304,51 @@ test("InspectorPanel, SubagentTabView, and unified SettingsModal render cleanly"
       assert.match(html, pattern, `section=${section} missing ${pattern}`);
     }
   }
+
+  // V037: nested contextUsage renders current occupancy instead of cumulative tokens.total
+  const nestedStatsHtml = render(InspectorPanel, {
+    activeTitle: "Main chat",
+    projectName: "verity",
+    projectPath: "/workspace/verity",
+    stats: {
+      tokens: { total: 150000 },
+      contextUsage: { tokens: 12000, contextWindow: 200000, percent: 6 },
+    },
+    isCompacting: false,
+    onCompactContext: noop,
+    onOpenInFileExplorer: noop,
+    subagents: [],
+    activeTab: { kind: "main", sessionId: "s-1", title: "Main chat" },
+    parentTitle: null,
+    parentRunning: false,
+    onJumpToParent: noop,
+    onOpenSubagentTab: noop,
+    onOpenSpecReview: noop,
+    onOpenMergeQueue: noop,
+    mergeQueueCount: 0,
+    onToggleRunLog: noop,
+    runLogOpen: false,
+    verificationOpen: false,
+    onToggleVerification: noop,
+    pendingHandoffCount: 0,
+  });
+  assert.match(nestedStatsHtml, /6\.0%/);
+  assert.match(nestedStatsHtml, /12k\/200k/);
+  assert.doesNotMatch(nestedStatsHtml, /150k/);
+
+  // V057+V058: HistoryTreeModal renders Active from isActive, gates Fork on canFork/role, and shows entryKind/summary
+  const { HistoryTreeModal } = await server.ssrLoadModule("/src/components/HistoryTreeModal.tsx");
+  const historyHtml = render(HistoryTreeModal, {
+    open: true,
+    onForkFromNode: noop,
+    onClose: noop,
+    nodes: [
+      { id: "n-1", parentId: null, role: "user", preview: "Start", timestamp: "10:00", depth: 0, isActiveBranch: false, isActive: true, canFork: true },
+      { id: "n-2", parentId: "n-1", role: "system", preview: "Compacted", timestamp: "10:01", depth: 1, isActiveBranch: false, isActive: false, canFork: false, entryKind: "compaction", summary: "Summarized 12 turns" },
+    ],
+  });
+  assert.match(historyHtml, /Active/);
+  assert.match(historyHtml, /compaction/);
+  assert.match(historyHtml, /Summarized 12 turns/);
+  assert.equal((historyHtml.match(/>Fork</g) ?? []).length, 1);
 });

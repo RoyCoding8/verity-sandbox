@@ -27,6 +27,7 @@ import {
   filterSlashCommands,
   mergeSlashCommands,
   parseBashPrefix,
+  parseBuiltinSlashInvocation,
   sourceBadgeMeta,
   type MergedSlashCommand,
 } from "../lib/slashCommands";
@@ -46,7 +47,7 @@ export interface ComposerProps {
   readonly draft: string;
   readonly attachments: readonly PendingAttachment[];
   readonly models: readonly ModelOption[];
-  readonly selectedModel: ModelOption;
+  readonly selectedModel: ModelOption | null;
   readonly thinkingLevels: readonly ThinkingLevel[];
   readonly thinkingLevel: ThinkingLevel;
   readonly commands: readonly SlashOrSkillCommand[];
@@ -54,10 +55,18 @@ export interface ComposerProps {
   readonly pendingQueue?: readonly PendingQueueItem[];
   readonly pendingQueueCount: number;
   readonly bashRunning?: boolean;
+  readonly bashOutput?: string;
   readonly editorPrefillText?: string | null;
+  readonly editorPrefillAttachments?: readonly PendingAttachment[] | null;
   readonly variant?: "hero" | "docked";
   readonly onDraftChange: (value: string) => void;
-  readonly onConsumeEditorPrefill?: () => string | null;
+  readonly onConsumeEditorPrefill?: () =>
+    | string
+    | null
+    | {
+        readonly text: string | null;
+        readonly attachments: readonly PendingAttachment[] | null;
+      };
   readonly onRecallUp: () => void;
   readonly onRecallDown: () => void;
   readonly onAddAttachment: (attachment: PendingAttachment) => void;
@@ -197,7 +206,9 @@ export function Composer({
   pendingQueue = [],
   pendingQueueCount,
   bashRunning = false,
+  bashOutput = "",
   editorPrefillText = null,
+  editorPrefillAttachments = null,
   variant = "docked",
   onDraftChange,
   onConsumeEditorPrefill,
@@ -250,13 +261,17 @@ export function Composer({
     ? Math.min(selectedCompletionIdx, completion.items.length - 1)
     : 0;
 
-  const canSubmit = draft.trim().length > 0 || attachments.length > 0;
-  const selectedModelKey = modelKey(selectedModel);
-
   const effectiveModels = useMemo<readonly ModelOption[]>(
     () => normalizeModels(models, selectedModel),
     [models, selectedModel]
   );
+  const hasRunnableModel = selectedModel !== null && effectiveModels.length > 0;
+  const isLocalCommand =
+    bashPrefix !== null || parseBuiltinSlashInvocation(draft.trim()) !== null;
+  const canSubmit =
+    (draft.trim().length > 0 || attachments.length > 0) &&
+    (hasRunnableModel || isLocalCommand);
+  const selectedModelKey = selectedModel ? modelKey(selectedModel) : "";
 
   const modelOptions = useMemo<readonly Md3SelectOption[]>(
     () =>
@@ -292,16 +307,41 @@ export function Composer({
   }, []);
 
   useEffect(() => {
-    if (editorPrefillText === null) return;
-    const consumed = onConsumeEditorPrefill ? onConsumeEditorPrefill() : editorPrefillText;
-    if (consumed === null) return;
-    pendingCaretRef.current = consumed.length;
-    setCaretPos(consumed.length);
-    setCompletionDismissed(true);
-    setSelectedCompletionIdx(0);
-    onDraftChange(consumed);
+    const hasPrefillAttachments = Boolean(
+      editorPrefillAttachments && editorPrefillAttachments.length > 0
+    );
+    if (editorPrefillText === null && !hasPrefillAttachments) return;
+    const rawConsumed = onConsumeEditorPrefill
+      ? onConsumeEditorPrefill()
+      : { text: editorPrefillText, attachments: editorPrefillAttachments };
+    const consumedText =
+      typeof rawConsumed === "string" || rawConsumed === null
+        ? rawConsumed
+        : rawConsumed.text;
+    const consumedAttachments =
+      typeof rawConsumed === "string" || rawConsumed === null
+        ? editorPrefillAttachments
+        : rawConsumed.attachments;
+    if (consumedText !== null) {
+      pendingCaretRef.current = consumedText.length;
+      setCaretPos(consumedText.length);
+      setCompletionDismissed(true);
+      setSelectedCompletionIdx(0);
+      onDraftChange(consumedText);
+    }
+    if (consumedAttachments && consumedAttachments.length > 0) {
+      for (const att of consumedAttachments) {
+        onAddAttachment(att);
+      }
+    }
     textareaRef.current?.focus();
-  }, [editorPrefillText, onConsumeEditorPrefill, onDraftChange]);
+  }, [
+    editorPrefillText,
+    editorPrefillAttachments,
+    onConsumeEditorPrefill,
+    onDraftChange,
+    onAddAttachment,
+  ]);
 
   useLayoutEffect(() => {
     syncTextareaHeight();
@@ -707,6 +747,12 @@ export function Composer({
           </div>
         )}
 
+        {bashRunning && bashOutput.trim().length > 0 && (
+          <pre className="pi-composer-bash-live" aria-live="polite">
+            {bashOutput}
+          </pre>
+        )}
+
         {(pendingQueue.length > 0 || pendingQueueCount > 0) && (
           <div className="pi-composer-queue-dock" role="status" aria-label="Queued messages">
             <div className="pi-composer-queue-header">
@@ -847,11 +893,11 @@ export function Composer({
               placement="top"
               align="start"
               ariaLabel="Select model"
-              placeholder={selectedModel.label}
+              placeholder={selectedModel ? selectedModel.label : "No model configured"}
               leadingIcon={<CpuIcon size={14} />}
               value={selectedModelKey}
               options={modelOptions}
-              disabled={isStreaming}
+              disabled={isStreaming || effectiveModels.length === 0}
               onChange={(nextValue) => {
                 const matched = effectiveModels.find(
                   (m) => modelKey(m) === nextValue
@@ -928,7 +974,11 @@ export function Composer({
                 type="button"
                 className="pi-composer-send-circle"
                 disabled={!canSubmit}
-                title="Send message"
+                title={
+                  hasRunnableModel || isLocalCommand
+                    ? "Send message"
+                    : "Configure a provider and model in Provider Settings first"
+                }
                 aria-label="Send message"
                 onClick={onSend}
               >

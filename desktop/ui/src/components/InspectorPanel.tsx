@@ -5,6 +5,7 @@ import {
   type GitRepoStatus,
   type PiSessionStats,
 } from "../api/tauri";
+import { resolveContextUsage } from "../types/pi";
 import type { WorkspaceTab } from "../state/piStore";
 import { useVisibleElapsedSeconds } from "../hooks/useVisibleTimer";
 import { formatDurationSecs, type SubagentStatus, type SubagentTaskItem } from "../types/verity";
@@ -59,24 +60,8 @@ function computeContextSummary(stats: PiSessionStats | null): {
   used: number | null;
   limit: number | null;
 } {
-  if (!stats) return { percent: null, used: null, limit: null };
-  const used =
-    typeof stats.contextTokens === "number" && Number.isFinite(stats.contextTokens)
-      ? stats.contextTokens
-      : typeof stats.tokens?.total === "number" && Number.isFinite(stats.tokens.total)
-        ? stats.tokens.total
-        : null;
-  const limit =
-    typeof stats.contextWindow === "number" && Number.isFinite(stats.contextWindow) && stats.contextWindow > 0
-      ? stats.contextWindow
-      : null;
-  const percent =
-    typeof stats.contextUsagePercent === "number" && Number.isFinite(stats.contextUsagePercent)
-      ? Math.max(0, Math.min(100, stats.contextUsagePercent))
-      : used !== null && limit !== null
-        ? Math.max(0, Math.min(100, (used / limit) * 100))
-        : null;
-  return { percent, used, limit };
+  const usage = resolveContextUsage(stats);
+  return { percent: usage.percent, used: usage.tokens, limit: usage.contextWindow };
 }
 
 function lineageStatusLabel(status: SubagentStatus): string {
