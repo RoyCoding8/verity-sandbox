@@ -97,7 +97,7 @@ export function SubagentTabView({
     let idx = -1;
     for (let i = entries.length - 1; i >= 0; i -= 1) {
       const entry = entries[i];
-      if (entry.role !== "tool" && entry.content.trim().length > 0) {
+      if (entry.role === "assistant" && entry.content.trim().length > 0) {
         idx = i;
         break;
       }
@@ -174,13 +174,23 @@ export function SubagentTabView({
                           idx !== finalEntryIdx &&
                           entry.role !== "tool" &&
                           entry.content.trim().length > 0;
+                        const isToolError =
+                          entry.toolStatus === "error" ||
+                          entry.isError === true ||
+                          (typeof entry.exitCode === "number" && entry.exitCode !== 0);
                         const toolState: PiToolCallState | null =
                           entry.role === "tool"
                             ? {
                                 id: entry.id,
                                 name: entry.toolName ?? "tool",
-                                status: entry.toolStatus ?? "done",
-                                detail: entry.content.trim().split(/\r?\n/)[0]?.slice(0, 120) || undefined,
+                                status: isToolError ? "error" : (entry.toolStatus ?? "done"),
+                                ...(entry.command ? { command: entry.command } : {}),
+                                ...(entry.argsSummary ? { argsSummary: entry.argsSummary } : {}),
+                                ...(entry.exitCode !== undefined ? { exitCode: entry.exitCode } : {}),
+                                detail:
+                                  entry.argsSummary ||
+                                  entry.content.trim().split(/\r?\n/)[0]?.slice(0, 120) ||
+                                  undefined,
                                 partialOutput: entry.content || undefined,
                               }
                             : null;

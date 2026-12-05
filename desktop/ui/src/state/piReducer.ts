@@ -49,6 +49,8 @@ export interface SessionBuffer {
   readonly pendingQueueCount: number;
   readonly activeTurnStartedAtMs: number | null;
   readonly extensionDialogs: readonly QueuedExtensionDialog[];
+  readonly extensionWidgets: readonly ExtensionWidget[];
+  readonly extensionStatus: Readonly<Record<string, string>>;
   readonly canRedoRevert: boolean;
   readonly lastRevertedFiles: readonly string[];
   readonly draft: string;
@@ -69,8 +71,12 @@ export interface QueuedExtensionDialog {
   readonly id: string;
   readonly kind: DialogKind;
   readonly title: string;
+  readonly description?: string | null;
+  readonly placeholder?: string | null;
+  readonly prefill?: string | null;
   readonly options: readonly string[];
   readonly timeoutMs: number | null;
+  readonly deadlineMs?: number | null;
 }
 
 export interface ExtensionSnackbar {
@@ -1192,6 +1198,27 @@ function upsertWidgetState(state: PiWorkspaceState, widget: ExtensionWidget): re
     : [...state.extensionWidgets, widget];
 }
 
+function removeExtensionDialog(state: PiWorkspaceState, dialogId: string): PiWorkspaceState {
+  const nextDialogs = state.extensionDialogs.filter((d) => d.id !== dialogId);
+  let buffersChanged = false;
+  const nextBuffers: Record<string, SessionBuffer> = {};
+  for (const [sid, buf] of Object.entries(state.sessionBuffers)) {
+    const filtered = buf.extensionDialogs.filter((d) => d.id !== dialogId);
+    if (filtered.length !== buf.extensionDialogs.length) {
+      buffersChanged = true;
+      nextBuffers[sid] = { ...buf, extensionDialogs: filtered };
+    } else {
+      nextBuffers[sid] = buf;
+    }
+  }
+  if (nextDialogs.length === state.extensionDialogs.length && !buffersChanged) return state;
+  return {
+    ...state,
+    extensionDialogs: nextDialogs,
+    ...(buffersChanged ? { sessionBuffers: nextBuffers } : {}),
+  };
+}
+
 export function applyPiEvent(state: PiWorkspaceState, event: PiUiEvent, nowMsArg?: number): PiWorkspaceState {
   if (state.ignoreStaleTurnEvents && TURN_SCOPED_EVENTS.has(event.type)) return state;
   const nowMs = resolveNowMs(nowMsArg);
@@ -1895,15 +1922,36 @@ export function applyPiEvent(state: PiWorkspaceState, event: PiUiEvent, nowMsArg
         }).filter(isNonEmptyAssistantMessage),
       };
 
-    case "extension_ui_request":
+    case "extension_ui_request": {
       if (state.extensionDialogs.some((d) => d.id === event.id)) return state;
+      const description = event.description ?? event.message ?? undefined;
+      const deadlineMs =
+        typeof event.deadline_ms === "number" && Number.isFinite(event.deadline_ms)
+          ? event.deadline_ms
+          : typeof event.timeout_ms === "number" && Number.isFinite(event.timeout_ms)
+            ? (nowMsArg !== undefined ? nowMs : Date.now()) + event.timeout_ms
+            : null;
       return {
         ...state,
         extensionDialogs: [
           ...state.extensionDialogs,
-          { id: event.id, kind: event.kind, title: event.title ?? "Extension prompt", options: event.options, timeoutMs: event.timeout_ms },
+          {
+            id: event.id,
+            kind: event.kind,
+            title: event.title ?? "Extension prompt",
+            ...(description !== undefined ? { description } : {}),
+            ...(event.placeholder !== undefined ? { placeholder: event.placeholder } : {}),
+            ...(event.prefill !== undefined ? { prefill: event.prefill } : {}),
+            options: event.options,
+            timeoutMs: event.timeout_ms,
+            deadlineMs,
+          },
         ],
       };
+    }
+
+    case "extension_ui_closed":
+      return removeExtensionDialog(state, event.id);
 
     case "extension_snackbar":
       return {
@@ -1987,6 +2035,12 @@ export function applyPiEvent(state: PiWorkspaceState, event: PiUiEvent, nowMsArg
       if (method === "set_editor_text" || method === "setEditorText") {
         return { ...state, editorPrefillText: event.text ?? event.message ?? "" };
       }
+      if (
+        (method === "close_dialog" || method === "closeDialog" || method === "cancel_dialog" || method === "cancelDialog") &&
+        event.requestId
+      ) {
+        return removeExtensionDialog(state, event.requestId);
+      }
       return state;
     }
 
@@ -2066,6 +2120,8 @@ const EMPTY_SESSION_BUFFER: SessionBuffer = {
   pendingQueueCount: 0,
   activeTurnStartedAtMs: null,
   extensionDialogs: [],
+  extensionWidgets: [],
+  extensionStatus: {},
   canRedoRevert: false,
   lastRevertedFiles: [],
   draft: "",
@@ -2096,6 +2152,8 @@ function snapshotActiveSession(state: PiWorkspaceState): {
         pendingQueueCount: state.pendingQueueCount,
         activeTurnStartedAtMs: state.activeTurnStartedAtMs,
         extensionDialogs: state.extensionDialogs,
+        extensionWidgets: state.extensionWidgets,
+        extensionStatus: state.extensionStatus,
         canRedoRevert: state.canRedoRevert,
         lastRevertedFiles: state.lastRevertedFiles,
         draft: state.draft,
@@ -2107,6 +2165,34 @@ function snapshotActiveSession(state: PiWorkspaceState): {
       state.activeSessionId,
       state.isStreaming
     ),
+  };
+}
+
+function applyWorkspaceCatalog(state: PiWorkspaceState, data: PiBootstrapData): PiWorkspaceState {
+  const validIds = new Set(data.sessions.map((s) => s.id));
+  const pruneByCatalog = validIds.size > 0 || state.sessions.length > 0;
+  const nextBuffers: Record<string, SessionBuffer> = {};
+  for (const [id, buf] of Object.entries(state.sessionBuffers)) {
+    if (!pruneByCatalog || validIds.has(id) || buf.isStreaming) nextBuffers[id] = buf;
+  }
+  const nextStreamingIds = state.streamingSessionIds.filter(
+    (id) => !pruneByCatalog || validIds.has(id) || Boolean(nextBuffers[id]?.isStreaming)
+  );
+  const nextOpenTabs = pruneByCatalog
+    ? state.openTabs.filter((tab) =>
+        tab.kind === "main" ? validIds.has(tab.sessionId) : validIds.has(tab.parentSessionId)
+      )
+    : state.openTabs;
+  const stillActive = nextOpenTabs.some((tab) => workspaceTabId(tab) === state.activeTabId);
+  const fallbackTab = nextOpenTabs.find((tab) => tab.kind === "main") ?? nextOpenTabs[0];
+  return {
+    ...state,
+    projects: data.projects,
+    sessions: data.sessions,
+    openTabs: nextOpenTabs,
+    activeTabId: stillActive ? state.activeTabId : (fallbackTab ? workspaceTabId(fallbackTab) : ""),
+    sessionBuffers: nextBuffers,
+    streamingSessionIds: nextStreamingIds,
   };
 }
 
@@ -2131,6 +2217,9 @@ function applyBackgroundPiEvent(
     pendingQueueCount: existing.pendingQueueCount,
     activeTurnStartedAtMs: existing.activeTurnStartedAtMs,
     extensionDialogs: existing.extensionDialogs,
+    extensionWidgets: existing.extensionWidgets,
+    extensionStatus: existing.extensionStatus,
+    extensionToasts: state.extensionToasts,
     canRedoRevert: existing.canRedoRevert,
     lastRevertedFiles: existing.lastRevertedFiles,
   };
@@ -2146,17 +2235,43 @@ function applyBackgroundPiEvent(
     pendingQueueCount: nextProjected.pendingQueueCount,
     activeTurnStartedAtMs: nextProjected.activeTurnStartedAtMs,
     extensionDialogs: nextProjected.extensionDialogs,
+    extensionWidgets: nextProjected.extensionWidgets,
+    extensionStatus: nextProjected.extensionStatus,
     canRedoRevert: nextProjected.canRedoRevert,
     lastRevertedFiles: nextProjected.lastRevertedFiles,
     draft: existing.draft,
     attachments: existing.attachments,
   };
+  let nextToasts = state.extensionToasts;
+  if (nextProjected.extensionToasts !== state.extensionToasts) {
+    const prevIds = new Set(state.extensionToasts.map((t) => t.id));
+    const bgSession = state.sessions.find((s) => s.id === sessionId);
+    const label = bgSession ? displaySessionName(bgSession.name) : sessionId;
+    nextToasts = nextProjected.extensionToasts.map((toast) => {
+      if (prevIds.has(toast.id)) return toast;
+      const prefix = `[${label}] `;
+      const message = toast.message.startsWith(prefix) ? toast.message : `${prefix}${toast.message}`;
+      return { ...toast, message, sessionId };
+    });
+  }
+  const closedDialogId =
+    event.type === "extension_ui_closed"
+      ? event.id
+      : event.type === "extension_ui_effect" &&
+          (event.method === "close_dialog" || event.method === "closeDialog" || event.method === "cancel_dialog" || event.method === "cancelDialog")
+        ? (event.requestId ?? null)
+        : null;
+  const nextActiveDialogs = closedDialogId
+    ? state.extensionDialogs.filter((d) => d.id !== closedDialogId)
+    : state.extensionDialogs;
   return {
     ...state,
     sessions: nextProjected.sessions,
     openTabs: nextProjected.openTabs,
+    extensionToasts: nextToasts,
+    extensionDialogs: nextActiveDialogs,
     sessionBuffers: {
-      ...state.sessionBuffers,
+      ...nextProjected.sessionBuffers,
       [sessionId]: nextBuffer,
     },
     streamingSessionIds: syncStreamingSessionIds(
@@ -2175,8 +2290,10 @@ function piReducerCore(state: PiWorkspaceState, action: PiAction): PiWorkspaceSt
         if (BigInt(event.generation) < BigInt(state.generation)) return state;
         const { data, phase, streaming } = event.payload;
         const changed = event.generation !== state.generation;
-        const confirmed = data && (changed || state.projects.length === 0)
-          ? piReducer(state, { type: "bootstrap_loaded", data })
+        const confirmed = data
+          ? (changed || state.projects.length === 0
+              ? piReducer(state, { type: "bootstrap_loaded", data })
+              : applyWorkspaceCatalog(state, data))
           : state;
         // Preserve live turns during same-generation updates or in-flight switch attempts (before a new session commits).
         const preserveLiveTurn =
@@ -2251,12 +2368,13 @@ function piReducerCore(state: PiWorkspaceState, action: PiAction): PiWorkspaceSt
         ? snapshotActiveSession(state)
         : { sessionBuffers: state.sessionBuffers, streamingSessionIds: state.streamingSessionIds };
       const validIds = new Set(action.data.sessions.map((s) => s.id));
+      const pruneByCatalog = validIds.size > 0 || state.sessions.length > 0;
       const nextBuffers: Record<string, SessionBuffer> = {};
       for (const [id, buf] of Object.entries(snapshot.sessionBuffers)) {
-        if (validIds.size === 0 || validIds.has(id) || buf.isStreaming) nextBuffers[id] = buf;
+        if (!pruneByCatalog || validIds.has(id) || buf.isStreaming) nextBuffers[id] = buf;
       }
       const nextStreamingIds = snapshot.streamingSessionIds.filter(
-        (id) => validIds.size === 0 || validIds.has(id) || Boolean(nextBuffers[id]?.isStreaming)
+        (id) => !pruneByCatalog || validIds.has(id) || Boolean(nextBuffers[id]?.isStreaming)
       );
       const targetBuffer = action.data.activeSessionId ? nextBuffers[action.data.activeSessionId] : undefined;
       const restoreBufferedStream = Boolean(
@@ -2278,12 +2396,11 @@ function piReducerCore(state: PiWorkspaceState, action: PiAction): PiWorkspaceSt
         action.data.sessions.find((s) => s.id === action.data.activeSessionId)?.name
       );
       const rawBaseTabs = state.activeProjectId !== action.data.activeProjectId ? [] : state.openTabs;
-      const baseTabs =
-        validIds.size === 0
-          ? rawBaseTabs
-          : rawBaseTabs.filter((tab) =>
-              tab.kind === "main" ? validIds.has(tab.sessionId) : validIds.has(tab.parentSessionId)
-            );
+      const baseTabs = !pruneByCatalog
+        ? rawBaseTabs
+        : rawBaseTabs.filter((tab) =>
+            tab.kind === "main" ? validIds.has(tab.sessionId) : validIds.has(tab.parentSessionId)
+          );
       const nextOpenTabs = upsertMainTab(baseTabs, action.data.activeSessionId, activeSessionName);
       const priorStillOpen = nextOpenTabs.some((tab) => workspaceTabId(tab) === state.activeTabId);
       const fallbackActiveTabId = action.data.activeSessionId
@@ -2314,6 +2431,8 @@ function piReducerCore(state: PiWorkspaceState, action: PiAction): PiWorkspaceSt
         ...(changed
           ? {
               extensionDialogs: !listenerAlreadyFailed && targetBuffer ? targetBuffer.extensionDialogs : [],
+              extensionWidgets: !listenerAlreadyFailed && targetBuffer ? targetBuffer.extensionWidgets : [],
+              extensionStatus: !listenerAlreadyFailed && targetBuffer ? targetBuffer.extensionStatus : {},
               draft: targetBuffer?.draft ?? "",
               attachments: targetBuffer?.attachments ?? [],
               recall: { ...state.recall, index: null },
@@ -2439,6 +2558,8 @@ function piReducerCore(state: PiWorkspaceState, action: PiAction): PiWorkspaceSt
         ...state,
         ...resetWorkspaceEffects(),
         extensionDialogs: targetBuffer?.extensionDialogs ?? [],
+        extensionWidgets: targetBuffer?.extensionWidgets ?? [],
+        extensionStatus: targetBuffer?.extensionStatus ?? {},
         generation: String(BigInt(state.generation) + 1n),
         sessions,
         activeProjectId: session.projectId,

@@ -33,14 +33,26 @@ export function ExtensionUiLayer({
 }: ExtensionUiLayerProps) {
   const activeDialog = dialogs[0] ?? null;
   const activeDialogId = activeDialog?.id ?? null;
+  const activeDialogKind = activeDialog?.kind ?? null;
   const activeDialogDefaultOption = activeDialog?.options[0] ?? "";
+  const activeDialogPrefill = activeDialog?.prefill ?? "";
   const activeDialogTimeoutMs = activeDialog?.timeoutMs ?? null;
+  const activeDialogDeadlineMs = activeDialog?.deadlineMs ?? null;
 
-  const [textValue, setTextValue] = useState("");
-  const [selectedOption, setSelectedOption] = useState("");
-  const [remainingMs, setRemainingMs] = useState<number | null>(null);
+  const [textValue, setTextValue] = useState(() => activeDialogPrefill);
+  const [selectedOption, setSelectedOption] = useState(() => activeDialogDefaultOption);
+  const [remainingMs, setRemainingMs] = useState<number | null>(() =>
+    activeDialogDeadlineMs !== null
+      ? Math.max(0, activeDialogDeadlineMs - Date.now())
+      : activeDialogTimeoutMs
+  );
   const [respondingId, setRespondingId] = useState<string | null>(null);
 
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  const textValueRef = useRef(textValue);
+  textValueRef.current = textValue;
+  const selectedOptionRef = useRef(selectedOption);
+  selectedOptionRef.current = selectedOption;
   const respondingIdRef = useRef<string | null>(null);
   const snackbarTimersRef = useRef<Map<string, number>>(new Map());
   const onRespondRef = useRef(onRespond);
@@ -62,43 +74,93 @@ export function ExtensionUiLayer({
 
   const isResponding = activeDialogId !== null && respondingId === activeDialogId;
 
-  // Reset form state whenever the head of the FIFO dialog queue changes
+  // Reset form state and focus the topmost dialog whenever the head of the FIFO queue changes
   useEffect(() => {
-    setTextValue("");
+    setTextValue(activeDialogPrefill);
     setSelectedOption(activeDialogDefaultOption);
-    setRemainingMs(activeDialogTimeoutMs);
-  }, [activeDialogId, activeDialogDefaultOption, activeDialogTimeoutMs]);
+    setRemainingMs(
+      activeDialogDeadlineMs !== null
+        ? Math.max(0, activeDialogDeadlineMs - Date.now())
+        : activeDialogTimeoutMs
+    );
+    if (activeDialogId && dialogRef.current) {
+      const focusTarget = dialogRef.current.querySelector<HTMLElement>(
+        "input, textarea, button.md3-btn-filled, button"
+      );
+      (focusTarget ?? dialogRef.current).focus();
+    }
+  }, [activeDialogId, activeDialogDefaultOption, activeDialogPrefill, activeDialogTimeoutMs, activeDialogDeadlineMs]);
 
-  // Countdown + auto-cancel when a dialog specifies a timeoutMs deadline
+  // Countdown + auto-cancel using absolute deadlineMs when present (or receipt-time timeoutMs fallback)
   useEffect(() => {
-    if (!activeDialogId || activeDialogTimeoutMs === null) return;
-    const deadline = Date.now() + activeDialogTimeoutMs;
+    if (!activeDialogId) return;
+    const deadline =
+      activeDialogDeadlineMs !== null
+        ? activeDialogDeadlineMs
+        : activeDialogTimeoutMs !== null
+          ? Date.now() + activeDialogTimeoutMs
+          : null;
+    if (deadline === null) return;
+    const initialLeft = deadline - Date.now();
+    if (initialLeft <= 0) {
+      setRemainingMs(0);
+      submitResponse(activeDialogId, { kind: "cancelled" });
+      return;
+    }
+    setRemainingMs(initialLeft);
     const interval = window.setInterval(() => {
       const left = deadline - Date.now();
       if (left <= 0) {
         window.clearInterval(interval);
+        setRemainingMs(0);
         submitResponse(activeDialogId, { kind: "cancelled" });
       } else {
         setRemainingMs(left);
       }
     }, 250);
     return () => window.clearInterval(interval);
-  }, [activeDialogId, activeDialogTimeoutMs, submitResponse]);
+  }, [activeDialogId, activeDialogTimeoutMs, activeDialogDeadlineMs, submitResponse]);
 
-  // Escape key cancels the active FIFO dialog
+  // Capture-phase Escape/Enter handling so Composer cannot intercept keys while a dialog is open
   useEffect(() => {
-    if (!activeDialogId) return;
+    if (!activeDialogId || !activeDialogKind) return;
     const dialogId = activeDialogId;
+    const kind = activeDialogKind;
     function handleKeyDown(e: KeyboardEvent) {
-      if (e.defaultPrevented) return;
+      if (e.isComposing || e.keyCode === 229) return;
       if (e.key === "Escape") {
         e.preventDefault();
+        e.stopPropagation();
         submitResponse(dialogId, { kind: "cancelled" });
+        return;
+      }
+      if (e.key === "Enter" && !e.shiftKey) {
+        const target = e.target;
+        const insideDialog = Boolean(
+          dialogRef.current && target instanceof Node && dialogRef.current.contains(target)
+        );
+        if (insideDialog && target instanceof HTMLTextAreaElement) {
+          e.stopPropagation();
+          return;
+        }
+        if (insideDialog && target instanceof HTMLButtonElement) {
+          e.stopPropagation();
+          return;
+        }
+        e.preventDefault();
+        e.stopPropagation();
+        if (kind === "input") {
+          submitResponse(dialogId, { kind: "value", data: textValueRef.current });
+        } else if (kind === "select" && selectedOptionRef.current) {
+          submitResponse(dialogId, { kind: "value", data: selectedOptionRef.current });
+        } else if (kind === "confirm") {
+          submitResponse(dialogId, { kind: "confirmed", data: true });
+        }
       }
     }
-    window.addEventListener("keydown", handleKeyDown);
-    return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [activeDialogId, submitResponse]);
+    window.addEventListener("keydown", handleKeyDown, true);
+    return () => window.removeEventListener("keydown", handleKeyDown, true);
+  }, [activeDialogId, activeDialogKind, submitResponse]);
 
   // Track per-snackbar timers so adding a new snackbar never resets existing timers
   useEffect(() => {
@@ -181,6 +243,9 @@ export function ExtensionUiLayer({
           onClick={() => submitResponse(activeDialog.id, { kind: "cancelled" })}
         >
           <div
+            ref={dialogRef}
+            tabIndex={-1}
+            data-extension-dialog="true"
             className="md3-dialog"
             role="dialog"
             aria-modal="true"
@@ -228,10 +293,15 @@ export function ExtensionUiLayer({
             </header>
 
             <div className="md3-dialog-body">
-              {activeDialog.kind === "confirm" && (
+              {activeDialog.kind === "confirm" ? (
                 <p className="vo-ext-confirm-copy">
-                  Confirm whether Pi should proceed with this extension action.
+                  {activeDialog.description?.trim() ||
+                    "Confirm whether Pi should proceed with this extension action."}
                 </p>
+              ) : (
+                activeDialog.description?.trim() && (
+                  <p className="vo-ext-confirm-copy">{activeDialog.description}</p>
+                )
               )}
 
               {activeDialog.kind === "select" &&
@@ -278,12 +348,13 @@ export function ExtensionUiLayer({
                 <input
                   className="md3-input"
                   autoFocus
-                  placeholder="Enter value..."
+                  placeholder={activeDialog.placeholder || "Enter value..."}
                   value={textValue}
                   onChange={(e) => setTextValue(e.target.value)}
                   onKeyDown={(e) => {
                     if (e.key === "Enter" && !e.nativeEvent.isComposing) {
                       e.preventDefault();
+                      e.stopPropagation();
                       submitResponse(activeDialog.id, {
                         kind: "value",
                         data: textValue,
@@ -297,7 +368,7 @@ export function ExtensionUiLayer({
                 <textarea
                   className="md3-textarea"
                   autoFocus
-                  placeholder="Enter multiline text..."
+                  placeholder={activeDialog.placeholder || "Enter multiline text..."}
                   value={textValue}
                   onChange={(e) => setTextValue(e.target.value)}
                 />
