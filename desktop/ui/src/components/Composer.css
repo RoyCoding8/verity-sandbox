@@ -614,3 +614,17 @@
   text-align: right;
 }
 
+
+.pi-composer-bash-live {
+  margin: 0;
+  padding: 8px 12px;
+  max-height: 120px;
+  overflow: auto;
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 12px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-word;
+  background: var(--md-sys-color-surface-container-low, rgba(0, 0, 0, 0.04));
+  border-bottom: 1px solid var(--md-sys-color-outline-variant, rgba(128, 128, 128, 0.2));
+}

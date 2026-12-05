@@ -54,7 +54,7 @@ export function SnapshotsPane({
               <span className="sm-action-icon" aria-hidden="true"><GitBranchIcon size={15} /></span>
               <span className="sm-action-text">
                 <span className="sm-action-title">History Tree</span>
-                <span className="sm-action-sub">Browse turn checkpoints and jump to any branch</span>
+                <span className="sm-action-sub">Inspect session branches and fork from any user checkpoint</span>
               </span>
             </span>
             <ChevronRightIcon size={14} className="sm-action-chevron" />

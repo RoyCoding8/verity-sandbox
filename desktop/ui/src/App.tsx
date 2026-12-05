@@ -5,6 +5,7 @@ import {
   isTauriRuntime,
   tauriApi,
   type ExtensionUiAnswer,
+  type PendingAttachment,
 } from "./api/tauri";
 import { ChatTranscript, STARTER_SUGGESTIONS } from "./components/ChatTranscript";
 import { Composer } from "./components/Composer";
@@ -37,6 +38,16 @@ import {
 } from "./state/piStore";
 import type { SubagentTaskItem } from "./types/verity";
 
+function extractInterruptedRestoreProjectDir(
+  errorText: string | null,
+  fallbackProjectPath: string | null
+): string | null {
+  if (!errorText || !/interrupted restore/i.test(errorText)) return null;
+  const quoted = /Could not recover interrupted restore in '([^']+)'/i.exec(errorText);
+  if (quoted && quoted[1].trim().length > 0) return quoted[1].trim();
+  return fallbackProjectPath && fallbackProjectPath.trim().length > 0 ? fallbackProjectPath.trim() : null;
+}
+
 export function App() {
   const workspace = usePiWorkspace();
   return <ProjectShell key={workspace.state.activeProjectId} workspace={workspace} />;
@@ -59,11 +70,14 @@ function ProjectShell({ workspace }: { workspace: ReturnType<typeof usePiWorkspa
   const [dismissedStoreError, setDismissedStoreError] = useState<string | null>(
     null
   );
+  const [confirmDiscardRestore, setConfirmDiscardRestore] = useState(false);
+  const [discardingRestore, setDiscardingRestore] = useState(false);
 
   useEffect(() => {
     if (state.error === null) {
       setDismissedStoreError(null);
     }
+    setConfirmDiscardRestore(false);
   }, [state.error]);
 
   useEffect(() => {
@@ -173,12 +187,17 @@ function ProjectShell({ workspace }: { workspace: ReturnType<typeof usePiWorkspa
   );
 
   const effectiveEditorPrefill = pendingComposerInsert ?? state.editorPrefillText;
+  const effectiveEditorPrefillAttachments =
+    pendingComposerInsert !== null ? null : state.editorPrefillAttachments;
 
-  const handleConsumeEditorPrefill = useCallback((): string | null => {
+  const handleConsumeEditorPrefill = useCallback((): {
+    readonly text: string | null;
+    readonly attachments: readonly PendingAttachment[] | null;
+  } => {
     if (pendingComposerInsert !== null) {
       const next = pendingComposerInsert;
       setPendingComposerInsert(null);
-      return next;
+      return { text: next, attachments: null };
     }
     return actions.consumeEditorPrefill();
   }, [pendingComposerInsert, actions.consumeEditorPrefill]);
@@ -206,7 +225,24 @@ function ProjectShell({ workspace }: { workspace: ReturnType<typeof usePiWorkspa
       ? state.error
       : null);
 
+  const interruptedRestoreDir = useMemo(
+    () => extractInterruptedRestoreProjectDir(visibleError, activeProjectPath),
+    [visibleError, activeProjectPath]
+  );
+
+  async function handleConfirmDiscardRestore() {
+    if (!interruptedRestoreDir || discardingRestore) return;
+    setDiscardingRestore(true);
+    try {
+      const ok = await actions.discardInterruptedRestore(interruptedRestoreDir);
+      if (ok) setConfirmDiscardRestore(false);
+    } finally {
+      setDiscardingRestore(false);
+    }
+  }
+
   function handleDismissError() {
+    setConfirmDiscardRestore(false);
     if (delegation.shellError !== null) {
       delegation.setShellError(null);
     } else if (state.error !== null) {
@@ -215,7 +251,7 @@ function ProjectShell({ workspace }: { workspace: ReturnType<typeof usePiWorkspa
   }
 
   const hasMessages = state.messages.length > 0;
-  const isHeroEmpty = !hasMessages && state.liveTools.length === 0;
+  const isHeroEmpty = !hasMessages && state.liveTools.length === 0 && !state.bashRunning;
   const rightRailOpen = inspectorOpen || verityPanelOpen || runLogOpen;
   const activeTabTitle =
     activeTab?.title ?? state.extensionTitle ?? activeSession?.name ?? "Verity";
@@ -235,7 +271,9 @@ function ProjectShell({ workspace }: { workspace: ReturnType<typeof usePiWorkspa
       pendingQueue={state.pendingQueue}
       pendingQueueCount={state.pendingQueueCount}
       bashRunning={state.bashRunning}
+      bashOutput={state.bashOutput}
       editorPrefillText={effectiveEditorPrefill}
+      editorPrefillAttachments={effectiveEditorPrefillAttachments}
       variant={variant}
       onDraftChange={actions.setDraft}
       onConsumeEditorPrefill={handleConsumeEditorPrefill}
@@ -450,6 +488,38 @@ function ProjectShell({ workspace }: { workspace: ReturnType<typeof usePiWorkspa
               <AlertIcon size={15} className="verity-error-banner-icon" />
               <span>{visibleError}</span>
             </span>
+            {interruptedRestoreDir && (
+              <span className="verity-error-banner-actions">
+                {confirmDiscardRestore ? (
+                  <>
+                    <button
+                      type="button"
+                      className="md3-btn-tonal"
+                      disabled={discardingRestore}
+                      onClick={() => void handleConfirmDiscardRestore()}
+                    >
+                      {discardingRestore ? "Discarding..." : "Confirm discard"}
+                    </button>
+                    <button
+                      type="button"
+                      className="md3-btn-text"
+                      disabled={discardingRestore}
+                      onClick={() => setConfirmDiscardRestore(false)}
+                    >
+                      Cancel
+                    </button>
+                  </>
+                ) : (
+                  <button
+                    type="button"
+                    className="md3-btn-outlined"
+                    onClick={() => setConfirmDiscardRestore(true)}
+                  >
+                    Discard interrupted restore
+                  </button>
+                )}
+              </span>
+            )}
             <button
               type="button"
               className="md3-icon-btn md3-icon-btn-sm"
@@ -541,6 +611,8 @@ function ProjectShell({ workspace }: { workspace: ReturnType<typeof usePiWorkspa
                 retryBanner={state.retryBanner}
                 onExternalLinkError={actions.notify}
                 isCompacting={state.isCompacting}
+                bashRunning={state.bashRunning}
+                bashOutput={state.bashOutput}
                 canRedoRevert={state.canRedoRevert}
                 lastRevertedFiles={state.lastRevertedFiles}
                 thinkingDisplayMode={state.thinkingDisplayMode}

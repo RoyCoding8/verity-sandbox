@@ -20,7 +20,7 @@ export interface UseDelegationWorkspaceParams {
   readonly activeProjectPath: string | null;
   readonly generation: string;
   readonly isStreaming: boolean;
-  readonly selectedModel: ModelOption;
+  readonly selectedModel: ModelOption | null;
   readonly thinkingLevel: ThinkingLevel;
   readonly onSpecApproved?: () => void;
 }
@@ -344,6 +344,9 @@ export function useDelegationWorkspace({
         if (!desktopRuntime) {
           throw new Error("Native delegation is unavailable in browser preview. No worker or checker ran.");
         }
+        if (!selectedModel) {
+          throw new Error("Configure a provider and model before delegating.");
+        }
         setSelectedTaskId(req.taskId);
         setManualTask({ taskId: req.taskId, repoPath: activeProjectPath });
         setCancellingManual(false);
@@ -375,7 +378,7 @@ export function useDelegationWorkspace({
         setManualTask(null);
       }
     },
-    [activeProjectPath, desktopRuntime, selectedModel.provider, selectedModel.modelId, thinkingLevel]
+    [activeProjectPath, desktopRuntime, selectedModel, thinkingLevel]
   );
 
   const handleCancelManualTask = useCallback(async () => {

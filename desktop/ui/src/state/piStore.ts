@@ -17,7 +17,7 @@ import {
   type UiSettings,
 } from "../api/tauri";
 import type { SubagentStatus } from "../types/verity";
-import { localCommandQueueRejection, parseBashPrefix, parseBuiltinSlashInvocation } from "../lib/slashCommands";
+import { localCommandQueueRejection, parseBashPrefix, parseBuiltinSlashInvocation, parseOptionalPathArg } from "../lib/slashCommands";
 import { applyMd3Theme } from "../theme/md3";
 import {
   computeCloseTabState,
@@ -137,6 +137,25 @@ export function usePiWorkspace() {
   }, []);
 
   const retryBootstrap = useCallback(() => setBootstrapNonce((n) => n + 1), []);
+
+  const discardInterruptedRestore = useCallback(
+    async (projectDir: string): Promise<boolean> => {
+      const trimmed = projectDir.trim();
+      if (!trimmed) return false;
+      try {
+        const discarded = await tauriApi.piDiscardInterruptedRestore(trimmed, stateRef.current.generation);
+        if (discarded) {
+          pushToast("Discarded interrupted restore journal. Retrying workspace load.");
+          retryBootstrap();
+        }
+        return discarded;
+      } catch (err: unknown) {
+        notify(`Failed to discard interrupted restore: ${formatErrorMessage(err)}`, "error");
+        return false;
+      }
+    },
+    [notify, pushToast, retryBootstrap]
+  );
 
   const hydrateBootstrap = useCallback((data: PiBootstrapData) => {
     lastConfirmedSettingsRef.current = {};
@@ -309,8 +328,23 @@ export function usePiWorkspace() {
   const forkAtEntry = useCallback(
     async (entryId: string): Promise<void> => {
       await runWorkspaceOp("Failed to fork session", async (gen) => {
+        const matchedTurn = stateRef.current.messages.find((m) => m.role === "user" && m.id === entryId);
         const result = await tauriApi.forkSession(entryId, gen);
-        if (result) dispatch({ type: "session_created", ...result });
+        if (result) {
+          const restoredPrompt = result.restoredPrompt ?? matchedTurn?.content ?? null;
+          const restoredAttachments =
+            result.restoredAttachments && result.restoredAttachments.length > 0
+              ? result.restoredAttachments
+              : matchedTurn?.attachments && matchedTurn.attachments.length > 0
+                ? matchedTurn.attachments
+                : null;
+          dispatch({
+            type: "session_created",
+            ...result,
+            restoredPrompt,
+            restoredAttachments,
+          });
+        }
         notify(result ? `Forked session "${result.session.name}"` : "Forked session.");
       });
     },
@@ -327,8 +361,8 @@ export function usePiWorkspace() {
   );
 
   const exportSessionHtml = useCallback(
-    () => runGuardedOp("Failed to export HTML", async (gen) => {
-      const exported = await tauriApi.exportSessionHtml(undefined, gen);
+    (outputPath?: string) => runGuardedOp("Failed to export HTML", async (gen) => {
+      const exported = await tauriApi.exportSessionHtml(outputPath, gen);
       if (!tauriApi.isDesktop() && typeof document !== "undefined") {
         const url = URL.createObjectURL(new Blob([exported.html], { type: "text/html;charset=utf-8" }));
         const link = document.createElement("a");
@@ -446,13 +480,14 @@ export function usePiWorkspace() {
 
   const selectModel = useCallback(
     (provider: string, modelId: string) => {
-      const optimistic = stateRef.current.models.find((m) => m.provider === provider && m.modelId === modelId) ?? { provider, modelId, label: modelId };
-      return updateOptimisticSetting(
+      const optimistic: ModelOption =
+        stateRef.current.models.find((m) => m.provider === provider && m.modelId === modelId) ?? { provider, modelId, label: modelId };
+      return updateOptimisticSetting<ModelOption | null>(
         "model",
         optimistic,
         () => stateRef.current.selectedModel,
         (model) => dispatch({ type: "model_selected", model }),
-        (m, gen) => tauriApi.setModel(m.provider, m.modelId, gen),
+        (m, gen) => (m ? tauriApi.setModel(m.provider, m.modelId, gen) : Promise.resolve(null)),
         "model"
       );
     },
@@ -460,16 +495,35 @@ export function usePiWorkspace() {
   );
 
   const selectThinkingLevel = useCallback(
-    (level: ThinkingLevel) =>
-      updateOptimisticSetting(
-        "thinkingLevel",
-        level,
-        () => stateRef.current.thinkingLevel,
-        (next) => dispatch({ type: "thinking_selected", level: next }),
-        tauriApi.setThinkingLevel,
-        "thinking level"
-      ),
-    [updateOptimisticSetting]
+    async (level: ThinkingLevel): Promise<boolean> => {
+      const gen = stateRef.current.generation;
+      const key = "thinkingLevel";
+      if (!(key in lastConfirmedSettingsRef.current)) {
+        lastConfirmedSettingsRef.current[key] = stateRef.current.thinkingLevel;
+      }
+      const reqId = (settingRequestIdsRef.current[key] ?? 0) + 1;
+      settingRequestIdsRef.current[key] = reqId;
+      dispatch({ type: "thinking_selected", level });
+      try {
+        const confirmed = await tauriApi.setThinkingLevel(level, gen);
+        if (stateRef.current.generation !== gen || reqId !== settingRequestIdsRef.current[key]) return false;
+        if (confirmed === null) {
+          const rollback = lastConfirmedSettingsRef.current[key] as ThinkingLevel;
+          dispatch({ type: "thinking_selected", level: rollback });
+          pushToast(`Thinking level "${level}" is not supported by the current model.`, "warning");
+          return false;
+        }
+        lastConfirmedSettingsRef.current[key] = confirmed;
+        dispatch({ type: "thinking_selected", level: confirmed });
+        return true;
+      } catch (err: unknown) {
+        if (stateRef.current.generation !== gen || reqId !== settingRequestIdsRef.current[key]) return false;
+        dispatch({ type: "thinking_selected", level: lastConfirmedSettingsRef.current[key] as ThinkingLevel });
+        notify(`Failed to update thinking level: ${formatErrorMessage(err)}`, "error");
+        return false;
+      }
+    },
+    [notify, pushToast]
   );
 
   const cycleModel = useCallback(async () => {
@@ -490,19 +544,23 @@ export function usePiWorkspace() {
           dispatch({ type: "thinking_selected", level: resolution.thinkingLevel });
         }
         pushToast(`Switched model to ${resolution.model.label}`);
-      } else if (resolution.kind === "fallback_set_model") {
-        if (await selectModel(resolution.model.provider, resolution.model.modelId)) {
-          pushToast(`Switched model to ${resolution.model.label}`);
+      } else if (resolution.kind === "unchanged") {
+        lastConfirmedSettingsRef.current["model"] = resolution.model;
+        if (resolution.thinkingLevel) {
+          settingRequestIdsRef.current["thinkingLevel"] = (settingRequestIdsRef.current["thinkingLevel"] ?? 0) + 1;
+          lastConfirmedSettingsRef.current["thinkingLevel"] = resolution.thinkingLevel;
+          dispatch({ type: "thinking_selected", level: resolution.thinkingLevel });
         }
+        pushToast(`Model unchanged (${resolution.model.label}).`, "info");
       } else {
-        pushToast("Only one model is configured. Add more models in Provider Settings.", "warning");
+        pushToast("No other models available to cycle.", "warning");
       }
     } catch (err: unknown) {
       if (stateRef.current.generation === gen && reqId === settingRequestIdsRef.current["model"]) {
         notify(`Failed to cycle model: ${formatErrorMessage(err)}`, "error");
       }
     }
-  }, [notify, pushToast, selectModel]);
+  }, [notify, pushToast]);
 
   const cycleThinkingLevel = useCallback(async () => {
     const gen = stateRef.current.generation;
@@ -517,31 +575,46 @@ export function usePiWorkspace() {
         lastConfirmedSettingsRef.current["thinkingLevel"] = resolution.level;
         dispatch({ type: "thinking_selected", level: resolution.level });
         pushToast(`Thinking level set to ${resolution.level}`);
-      } else if (resolution.kind === "fallback_set_thinking") {
-        if (await selectThinkingLevel(resolution.level)) {
-          pushToast(`Thinking level set to ${resolution.level}`);
-        }
+      } else if (resolution.kind === "unchanged") {
+        lastConfirmedSettingsRef.current["thinkingLevel"] = resolution.level;
+      } else {
+        pushToast("Current model does not support cycling thinking levels.", "warning");
       }
     } catch (err: unknown) {
       if (stateRef.current.generation === gen && reqId === settingRequestIdsRef.current["thinkingLevel"]) {
         notify(`Failed to cycle thinking level: ${formatErrorMessage(err)}`, "error");
       }
     }
-  }, [notify, pushToast, selectThinkingLevel]);
+  }, [notify, pushToast]);
 
   const revertTurn = useCallback(
     (entryId: string, revertCode: boolean, fallbackPromptText?: string, userTurnIndex?: number) =>
       runWorkspaceOp("Failed to revert turn", async (gen) => {
+        const userMessages = stateRef.current.messages.filter((m) => m.role === "user");
         const resolvedIdx =
           userTurnIndex !== undefined
             ? userTurnIndex
             : (() => {
-                const idx = stateRef.current.messages.filter((m) => m.role === "user").findIndex((m) => m.id === entryId);
+                const idx = userMessages.findIndex((m) => m.id === entryId);
                 return idx >= 0 ? idx : undefined;
               })();
+        const matchedTurn =
+          userMessages.find((m) => m.id === entryId) ??
+          (resolvedIdx !== undefined ? userMessages[resolvedIdx] : undefined);
         const result = await tauriApi.piRevertTurn(entryId, revertCode, resolvedIdx, fallbackPromptText, gen);
         if ("session" in result) {
-          dispatch({ ...result, type: "turn_reverted", restoredPrompt: result.restoredPrompt ?? fallbackPromptText ?? null });
+          const restoredAttachments =
+            result.restoredAttachments && result.restoredAttachments.length > 0
+              ? result.restoredAttachments
+              : matchedTurn?.attachments && matchedTurn.attachments.length > 0
+                ? matchedTurn.attachments
+                : undefined;
+          dispatch({
+            ...result,
+            type: "turn_reverted",
+            restoredPrompt: result.restoredPrompt ?? fallbackPromptText ?? matchedTurn?.content ?? null,
+            restoredAttachments,
+          });
         }
         if (result.codeRevertNote) {
           pushToast(result.codeRevertNote, "warning");
@@ -598,10 +671,16 @@ export function usePiWorkspace() {
   const closeSettingsModal = useCallback(() => dispatch({ type: "close_settings_modal" }), []);
   const dismissToast = useCallback((id: string) => dispatch({ type: "dismiss_toast", id }), []);
 
-  const consumeEditorPrefill = useCallback((): string | null => {
-    const current = stateRef.current.editorPrefillText;
-    if (current !== null) dispatch({ type: "consume_editor_prefill" });
-    return current;
+  const consumeEditorPrefill = useCallback((): {
+    readonly text: string | null;
+    readonly attachments: readonly PendingAttachment[] | null;
+  } => {
+    const text = stateRef.current.editorPrefillText;
+    const attachments = stateRef.current.editorPrefillAttachments;
+    if (text !== null || (attachments && attachments.length > 0)) {
+      dispatch({ type: "consume_editor_prefill" });
+    }
+    return { text, attachments };
   }, []);
 
   const submitQueuedPrompt = useCallback(
@@ -744,7 +823,7 @@ export function usePiWorkspace() {
           case "compact": await compactSession(slashInvocation.args || undefined); return;
           case "fork": await openForkModal(); return;
           case "tree": await openHistoryTree(); return;
-          case "export": await exportSessionHtml(); return;
+          case "export": await exportSessionHtml(parseOptionalPathArg(slashInvocation.args)); return;
           case "session": openSettingsModal("stats"); return;
           case "copy": await copyLastAssistantText(); return;
           case "model": {
@@ -772,6 +851,11 @@ export function usePiWorkspace() {
         slashExecutingRef.current = false;
         submittingRef.current = false;
       }
+    }
+
+    if (!stateRef.current.selectedModel || stateRef.current.models.length === 0) {
+      pushToast("Configure a provider and model in Provider Settings before sending a message.", "warning");
+      return;
     }
 
     submittingRef.current = true;
@@ -952,6 +1036,7 @@ export function usePiWorkspace() {
     () => ({
       toggleTheme,
       retryBootstrap,
+      discardInterruptedRestore,
       selectProject,
       pickAndAddProject,
       addProject,
@@ -1014,6 +1099,7 @@ export function usePiWorkspace() {
     [
       toggleTheme,
       retryBootstrap,
+      discardInterruptedRestore,
       selectProject,
       pickAndAddProject,
       addProject,
