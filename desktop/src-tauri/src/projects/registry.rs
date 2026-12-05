@@ -21,6 +21,8 @@ pub struct PiProject {
     pub id: String,
     pub name: String,
     pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_session_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -350,6 +352,7 @@ pub fn project_from_path(path: &Path) -> PiProject {
         id: derive_project_id(&canonical),
         name,
         path: canonical.to_string_lossy().to_string(),
+        last_session_id: None,
     }
 }
 
@@ -456,6 +459,22 @@ impl ProjectRegistry {
     /// If the directory is already registered, activates it; otherwise registers and activates it.
     pub fn set_active_project(&mut self, path: &Path) -> Result<PiProject, String> {
         self.add_project(path)
+    }
+
+    /// Updates the last confirmed session ID for `project_id`. Returns `true` if changed.
+    pub fn set_last_session_id(&mut self, project_id: &str, session_id: Option<&str>) -> bool {
+        let normalized = session_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let Some(project) = self.projects.iter_mut().find(|p| p.id == project_id) else {
+            return false;
+        };
+        if project.last_session_id == normalized {
+            return false;
+        }
+        project.last_session_id = normalized;
+        true
     }
 }
 

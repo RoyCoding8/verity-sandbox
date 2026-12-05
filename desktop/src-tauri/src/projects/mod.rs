@@ -17,7 +17,7 @@ pub use registry::{
 };
 pub use scanner::{
     default_pi_sessions_root, encode_pi_session_dir_name, merge_live_and_disk_sessions,
-    parse_jsonl_session_file, scan_project_sessions_with_archived,
+    merge_live_sessions_and_disk, parse_jsonl_session_file, scan_project_sessions_with_archived,
     scan_project_sessions_with_root_and_archived,
 };
 

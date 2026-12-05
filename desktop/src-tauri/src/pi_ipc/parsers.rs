@@ -844,6 +844,197 @@ pub fn parse_chat_messages(val: &JsonValue) -> Vec<PiChatMessage> {
     out
 }
 
+fn is_synthetic_entry_id(id: &str) -> bool {
+    let trimmed = id.trim();
+    trimmed.is_empty()
+        || trimmed.starts_with("local-")
+        || trimmed.starts_with("stream-")
+        || trimmed.starts_with("msg-")
+}
+
+fn normalize_reconcile_text(raw: &str) -> String {
+    raw.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn reconcile_texts_compatible(msg_norm: &str, canon_norm: &str) -> bool {
+    if msg_norm.is_empty() && canon_norm.is_empty() {
+        return true;
+    }
+    if msg_norm.is_empty() || canon_norm.is_empty() {
+        return false;
+    }
+    msg_norm == canon_norm || msg_norm.starts_with(canon_norm) || canon_norm.starts_with(msg_norm)
+}
+
+/// Extracts chronological `(entry_id, text)` pairs for user message turns on the active branch
+/// of a Pi session `.jsonl` file (including image-only user turns whose text is empty).
+pub fn extract_jsonl_active_user_entries(session_path: &Path) -> Vec<(String, String)> {
+    let Ok(bytes) = fs::read(session_path) else {
+        return Vec::new();
+    };
+    let raw = String::from_utf8_lossy(&bytes);
+    let mut entries: HashMap<String, (Option<String>, Option<String>)> = HashMap::new();
+    let mut ordered_ids: Vec<String> = Vec::new();
+    let mut last_id: Option<String> = None;
+    let mut any_parent = false;
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(entry) = parse_json(trimmed) else {
+            continue;
+        };
+        let Some(id) = opt_str(&entry, &["id", "entryId", "entry_id"]) else {
+            continue;
+        };
+        if is_synthetic_entry_id(&id) {
+            continue;
+        }
+        let parent_id = opt_str(&entry, &["parentId", "parent_id"]);
+        if parent_id.is_some() {
+            any_parent = true;
+        }
+        let entry_type = opt_str(&entry, &["type"]);
+        let msg_obj = entry
+            .get("message")
+            .filter(|v| v.as_object().is_some())
+            .unwrap_or(&entry);
+        let role = opt_str(msg_obj, &["role"]);
+        let is_user_msg = role.as_deref() == Some("user")
+            && matches!(entry_type.as_deref(), None | Some("message"));
+        let user_text = is_user_msg.then(|| extract_message_content(msg_obj));
+
+        if !entries.contains_key(&id) {
+            ordered_ids.push(id.clone());
+        }
+        entries.insert(id.clone(), (parent_id, user_text));
+        last_id = Some(id);
+    }
+
+    let branch_ids: Vec<String> = if any_parent {
+        if let Some(leaf) = last_id {
+            let mut chain = Vec::new();
+            let mut visited = HashSet::new();
+            let mut cursor = Some(leaf);
+            while let Some(cur) = cursor {
+                if !visited.insert(cur.clone()) {
+                    break;
+                }
+                let parent = entries.get(&cur).and_then(|(p, _)| p.clone());
+                chain.push(cur);
+                cursor = parent;
+            }
+            chain.reverse();
+            chain
+        } else {
+            ordered_ids
+        }
+    } else {
+        ordered_ids
+    };
+
+    branch_ids
+        .into_iter()
+        .filter_map(|id| {
+            entries
+                .get(&id)
+                .and_then(|(_, user_text)| user_text.as_ref().map(|t| (id, t.clone())))
+        })
+        .collect()
+}
+
+/// Reconciles canonical user `entry_id`s from `.jsonl` / tree / fork candidates onto hydrated
+/// `PiChatMessage`s so repeated prompts and image-only user turns carry real entry IDs.
+pub fn reconcile_user_entry_ids(
+    messages: &mut [PiChatMessage],
+    canonical_user_entries: &[(String, String)],
+) {
+    let canonical: Vec<(&str, String)> = canonical_user_entries
+        .iter()
+        .filter(|(id, _)| !is_synthetic_entry_id(id))
+        .map(|(id, text)| (id.as_str(), normalize_reconcile_text(text)))
+        .collect();
+    if canonical.is_empty() {
+        return;
+    }
+
+    let user_indices: Vec<usize> = messages
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| m.role == "user")
+        .map(|(i, _)| i)
+        .collect();
+    if user_indices.is_empty() {
+        return;
+    }
+
+    // Fast path 1: exact 1-to-1 count match (handles repeated prompts & image-only turns).
+    if user_indices.len() == canonical.len() {
+        let all_compatible =
+            user_indices
+                .iter()
+                .zip(canonical.iter())
+                .all(|(&idx, (_, canon_norm))| {
+                    let msg_norm = normalize_reconcile_text(&messages[idx].content);
+                    reconcile_texts_compatible(&msg_norm, canon_norm)
+                });
+        if all_compatible {
+            for (&idx, (canon_id, _)) in user_indices.iter().zip(canonical.iter()) {
+                if is_synthetic_entry_id(&messages[idx].id) {
+                    messages[idx].id = (*canon_id).to_string();
+                }
+            }
+            return;
+        }
+    }
+
+    // Fast path 2: tail alignment after compaction (fewer hydrated user turns than canonical).
+    if user_indices.len() < canonical.len() {
+        let tail = &canonical[canonical.len() - user_indices.len()..];
+        let tail_compatible =
+            user_indices
+                .iter()
+                .zip(tail.iter())
+                .all(|(&idx, (_, canon_norm))| {
+                    let msg_norm = normalize_reconcile_text(&messages[idx].content);
+                    reconcile_texts_compatible(&msg_norm, canon_norm)
+                });
+        if tail_compatible {
+            for (&idx, (canon_id, _)) in user_indices.iter().zip(tail.iter()) {
+                if is_synthetic_entry_id(&messages[idx].id) {
+                    messages[idx].id = (*canon_id).to_string();
+                }
+            }
+            return;
+        }
+    }
+
+    // Ordered fallback: greedily match each user turn in chronological order.
+    let mut cursor = 0usize;
+    for &idx in &user_indices {
+        if !is_synthetic_entry_id(&messages[idx].id) {
+            if let Some(pos) = canonical[cursor..]
+                .iter()
+                .position(|(cid, _)| *cid == messages[idx].id.as_str())
+            {
+                cursor += pos + 1;
+            }
+            continue;
+        }
+        let msg_norm = normalize_reconcile_text(&messages[idx].content);
+        if let Some(pos) = canonical[cursor..]
+            .iter()
+            .position(|(_, canon_norm)| reconcile_texts_compatible(&msg_norm, canon_norm))
+        {
+            let matched = cursor + pos;
+            messages[idx].id = canonical[matched].0.to_string();
+            cursor = matched + 1;
+        }
+    }
+}
+
 /// Returns the next unused `"Untitled"` session title (case-insensitive):
 /// `"Untitled"`, `"Untitled 2"`, `"Untitled 3"`, ...
 pub fn next_untitled_session_name(existing_names: &[String]) -> String {
