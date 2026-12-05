@@ -352,6 +352,8 @@ pub enum PiUiEvent {
         tool_name: Option<String>,
         is_error: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
+        exit_code: Option<i32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
         result: Option<String>,
         raw_json: String,
     },
@@ -582,6 +584,7 @@ pub fn parse_pi_ui_event(val: &JsonValue, raw_json: &str) -> Option<PiUiEvent> {
                 .or_else(|| val.get("is_error"))
                 .and_then(JsonValue::as_bool)
                 .unwrap_or(false),
+            exit_code: extract_tool_exit_code(val),
             result: opt_tool_output_text(
                 val,
                 &[
@@ -806,6 +809,51 @@ pub fn extract_tool_output_text(val: &JsonValue) -> Option<String> {
         }
         other => Some(to_json_string(other)),
     }
+}
+
+fn opt_i32_from_obj(val: &JsonValue, keys: &[&str]) -> Option<i32> {
+    keys.iter().find_map(|k| match val.get(k) {
+        Some(JsonValue::Number(n))
+            if n.is_finite()
+                && n.fract() == 0.0
+                && *n >= i32::MIN as f64
+                && *n <= i32::MAX as f64 =>
+        {
+            Some(*n as i32)
+        }
+        _ => None,
+    })
+}
+
+/// Extracts a numeric `exitCode` / `exit_code` from a tool result or `tool_execution_end`
+/// payload before nested result envelopes are flattened into text.
+pub fn extract_tool_exit_code(val: &JsonValue) -> Option<i32> {
+    const KEYS: &[&str] = &["exitCode", "exit_code"];
+    if let Some(code) = opt_i32_from_obj(val, KEYS) {
+        return Some(code);
+    }
+    for container in ["details", "metadata"] {
+        if let Some(nested) = val.get(container) {
+            if let Some(code) = opt_i32_from_obj(nested, KEYS) {
+                return Some(code);
+            }
+        }
+    }
+    for wrapper in ["result", "output", "partialResult", "partial_result"] {
+        if let Some(wrapped) = val.get(wrapper) {
+            if let Some(code) = opt_i32_from_obj(wrapped, KEYS) {
+                return Some(code);
+            }
+            for container in ["details", "metadata"] {
+                if let Some(nested) = wrapped.get(container) {
+                    if let Some(code) = opt_i32_from_obj(nested, KEYS) {
+                        return Some(code);
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 fn opt_tool_output_text(val: &JsonValue, keys: &[&str]) -> Option<String> {
@@ -1250,4 +1298,150 @@ pub(super) fn parse_idless_response_error(val: &JsonValue, raw_json: &str) -> Op
     } else {
         None
     }
+}
+
+fn skip_json_ws(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n') {
+        i += 1;
+    }
+    i
+}
+
+fn scan_json_string(bytes: &[u8], start: usize) -> Option<usize> {
+    if bytes.get(start) != Some(&b'"') {
+        return None;
+    }
+    let mut i = start + 1;
+    let mut escaped = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if escaped {
+            escaped = false;
+        } else if b == b'\\' {
+            escaped = true;
+        } else if b == b'"' {
+            return Some(i + 1);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn scan_json_value(bytes: &[u8], start: usize) -> Option<usize> {
+    match bytes.get(start)? {
+        b'"' => scan_json_string(bytes, start),
+        b'{' | b'[' => {
+            let mut i = start;
+            let mut depth: usize = 0;
+            let mut in_string = false;
+            let mut escaped = false;
+            while i < bytes.len() {
+                let b = bytes[i];
+                if in_string {
+                    if escaped {
+                        escaped = false;
+                    } else if b == b'\\' {
+                        escaped = true;
+                    } else if b == b'"' {
+                        in_string = false;
+                    }
+                } else {
+                    match b {
+                        b'"' => in_string = true,
+                        b'{' | b'[' => depth += 1,
+                        b'}' | b']' => {
+                            depth = depth.checked_sub(1)?;
+                            if depth == 0 {
+                                return Some(i + 1);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                i += 1;
+            }
+            None
+        }
+        _ => {
+            let mut i = start;
+            while i < bytes.len()
+                && !matches!(bytes[i], b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n')
+            {
+                i += 1;
+            }
+            (i > start).then_some(i)
+        }
+    }
+}
+
+/// Zero-recursion fallback parser for correlated Pi RPC response lines whose `data` payload
+/// exceeds `verity_core::json::MAX_JSON_DEPTH` / `serde_json` recursion limits (e.g. deep `get_tree`).
+pub(super) fn parse_deep_rpc_response(raw: &str) -> Option<PiRpcResponse> {
+    let trimmed = raw.trim().trim_start_matches('\u{feff}');
+    let bytes = trimmed.as_bytes();
+    if bytes.first() != Some(&b'{') {
+        return None;
+    }
+
+    let mut i = 1;
+    let mut msg_type: Option<String> = None;
+    let mut id_str: Option<String> = None;
+    let mut command: Option<String> = None;
+    let mut success_flag: Option<bool> = None;
+    let mut error: Option<String> = None;
+    let mut data_json: Option<String> = None;
+
+    loop {
+        i = skip_json_ws(bytes, i);
+        if i >= bytes.len() {
+            return None;
+        }
+        if bytes[i] == b'}' {
+            break;
+        }
+        let key_end = scan_json_string(bytes, i)?;
+        let key: String = serde_json::from_str(&trimmed[i..key_end]).ok()?;
+        i = skip_json_ws(bytes, key_end);
+        if bytes.get(i) != Some(&b':') {
+            return None;
+        }
+        i = skip_json_ws(bytes, i + 1);
+        let val_start = i;
+        let val_end = scan_json_value(bytes, val_start)?;
+        let val_slice = &trimmed[val_start..val_end];
+
+        match key.as_str() {
+            "type" => msg_type = serde_json::from_str::<String>(val_slice).ok(),
+            "id" => id_str = serde_json::from_str::<String>(val_slice).ok(),
+            "command" => command = serde_json::from_str::<String>(val_slice).ok(),
+            "success" => success_flag = serde_json::from_str::<bool>(val_slice).ok(),
+            "error" | "errorMessage" | "error_message" => {
+                if error.is_none() {
+                    error = serde_json::from_str::<String>(val_slice).ok();
+                }
+            }
+            "data" => data_json = Some(val_slice.to_string()),
+            _ => {}
+        }
+
+        i = skip_json_ws(bytes, val_end);
+        match bytes.get(i) {
+            Some(b',') => i += 1,
+            Some(b'}') => break,
+            _ => return None,
+        }
+    }
+
+    if msg_type.as_deref() != Some("response") {
+        return None;
+    }
+    let id = RequestId::parse(id_str?).ok()?;
+    let success = success_flag.unwrap_or(false) && error.is_none();
+    Some(PiRpcResponse {
+        id,
+        command,
+        success,
+        data_json,
+        error,
+    })
 }

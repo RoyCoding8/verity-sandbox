@@ -1,13 +1,13 @@
 use crate::attachments::PendingAttachment;
 use crate::fs_util::opt_str;
 use crate::pi_session::{
-    extract_tool_command_and_args_summary, extract_tool_output_text, json_value_to_serde,
-    summarize_tool_detail, truncate_tool_output, PiRpcResponse,
+    extract_tool_command_and_args_summary, extract_tool_exit_code, extract_tool_output_text,
+    json_value_to_serde, summarize_tool_detail, truncate_tool_output, PiRpcResponse,
 };
 use crate::projects::{PiProject, PiSessionSummary};
 use crate::providers::PublicProviderProfile;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -140,6 +140,10 @@ pub struct PiChatMessage {
     pub custom_type: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub details: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_message: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -152,6 +156,10 @@ pub struct HistoryTreeNode {
     pub timestamp: String,
     pub depth: usize,
     pub is_active_branch: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry_kind: Option<String>,
+    #[serde(default)]
+    pub can_fork: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -195,7 +203,7 @@ pub struct RedoRevertResult {
     pub restored_files: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PiBootstrapData {
     pub projects: Vec<PiProject>,
@@ -210,6 +218,16 @@ pub struct PiBootstrapData {
     pub thinking_level: ThinkingLevel,
     pub commands: Vec<SlashOrSkillCommand>,
     pub providers: Vec<PublicProviderProfile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_compaction_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_retry_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steering_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub follow_up_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection_error: Option<String>,
 }
 
 pub(super) fn parse_data_json(resp: &PiRpcResponse) -> Option<JsonValue> {
@@ -255,10 +273,83 @@ fn opt_i32(val: &JsonValue, keys: &[&str]) -> Option<i32> {
 fn normalize_role(raw: Option<String>) -> String {
     match raw.as_deref() {
         Some("user") => "user".to_string(),
-        Some("system") => "system".to_string(),
+        Some("system") | Some("bashExecution") | Some("bash_execution") => "system".to_string(),
         Some("custom") | Some("notice") => "notice".to_string(),
         _ => "assistant".to_string(),
     }
+}
+
+fn parse_image_attachment(item: &JsonValue, index: usize) -> Option<PendingAttachment> {
+    let source = item.get("source").filter(|v| v.as_object().is_some());
+    let raw_data = opt_str(item, &["base64_data", "base64Data", "data"])
+        .or_else(|| source.and_then(|s| opt_str(s, &["data", "base64_data", "base64Data"])))?;
+    let (parsed_mime, base64_data) = if let Some(rest) = raw_data.strip_prefix("data:") {
+        if let Some((meta, payload)) = rest.split_once(";base64,") {
+            (Some(meta.trim().to_string()), payload.trim().to_string())
+        } else {
+            (None, raw_data.trim().to_string())
+        }
+    } else {
+        (None, raw_data.trim().to_string())
+    };
+    if base64_data.is_empty() {
+        return None;
+    }
+    let mime_type = opt_str(item, &["mime_type", "mimeType", "media_type", "mediaType"])
+        .or_else(|| {
+            source.and_then(|s| opt_str(s, &["media_type", "mediaType", "mime_type", "mimeType"]))
+        })
+        .or(parsed_mime)
+        .unwrap_or_else(|| "image/png".to_string());
+    let ext = match mime_type.to_ascii_lowercase().as_str() {
+        "image/jpeg" | "image/jpg" => "jpg",
+        "image/webp" => "webp",
+        "image/gif" => "gif",
+        _ => "png",
+    };
+    let filename = opt_str(item, &["filename", "name"])
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| format!("image-{index}.{ext}"));
+    let size_bytes = opt_usize(item, &["size_bytes", "sizeBytes"])
+        .unwrap_or_else(|| (base64_data.len().saturating_mul(3)) / 4);
+    Some(PendingAttachment {
+        filename,
+        mime_type,
+        base64_data,
+        size_bytes,
+    })
+}
+
+fn extract_message_attachments(item: &JsonValue) -> Option<Vec<PendingAttachment>> {
+    let mut out = Vec::new();
+    let mut seen: HashSet<(String, String)> = HashSet::new();
+    let mut push_unique = |att: PendingAttachment| {
+        let key = (att.filename.clone(), att.base64_data.clone());
+        if seen.insert(key) {
+            out.push(att);
+        }
+    };
+
+    if let Some(JsonValue::Array(blocks)) = item.get("content") {
+        for block in blocks {
+            if block.get("type").and_then(JsonValue::as_str) == Some("image") {
+                if let Some(att) = parse_image_attachment(block, out.len() + 1) {
+                    push_unique(att);
+                }
+            }
+        }
+    }
+    for key in ["images", "attachments"] {
+        if let Some(JsonValue::Array(items)) = item.get(key) {
+            for img in items {
+                if let Some(att) = parse_image_attachment(img, out.len() + 1) {
+                    push_unique(att);
+                }
+            }
+        }
+    }
+
+    (!out.is_empty()).then_some(out)
 }
 
 fn extract_message_content(val: &JsonValue) -> String {
@@ -280,15 +371,7 @@ fn extract_message_content(val: &JsonValue) -> String {
 }
 
 fn extract_tool_result_exit_code(item: &JsonValue) -> Option<i32> {
-    let keys = &["exitCode", "exit_code"];
-    opt_i32(item, keys)
-        .or_else(|| item.get("details").and_then(|d| opt_i32(d, keys)))
-        .or_else(|| item.get("metadata").and_then(|m| opt_i32(m, keys)))
-        .or_else(|| {
-            item.get("result").and_then(|r| {
-                opt_i32(r, keys).or_else(|| r.get("details").and_then(|d| opt_i32(d, keys)))
-            })
-        })
+    extract_tool_exit_code(item)
 }
 
 fn parse_tool_call_item(item: &JsonValue, fallback_index: usize) -> PiToolCallState {
@@ -624,9 +707,88 @@ pub fn parse_chat_messages(val: &JsonValue) -> Vec<PiChatMessage> {
             &["entryId", "entry_id", "id", "messageId", "message_id"],
         )
         .unwrap_or_else(|| format!("msg-{}", idx + 1));
+        let timestamp = opt_timestamp(item, &["timestamp", "createdAt", "created_at"])
+            .unwrap_or_else(|| "now".to_string());
+        let streaming = opt_bool(item, &["streaming"]);
+
+        if matches!(
+            raw_role.as_deref(),
+            Some("bashExecution" | "bash_execution")
+        ) {
+            let command = opt_str(item, &["command"]).unwrap_or_default();
+            let raw_output =
+                opt_str(item, &["output", "text"]).unwrap_or_else(|| extract_message_content(item));
+            let exit_code = opt_i32(item, &["exitCode", "exit_code"]);
+            let cancelled = opt_bool(item, &["cancelled"]).unwrap_or(false);
+            let truncated = opt_bool(item, &["truncated"]).unwrap_or(false);
+            let excluded = opt_bool(
+                item,
+                &[
+                    "excludeFromContext",
+                    "excludedFromContext",
+                    "exclude_from_context",
+                    "excluded_from_context",
+                ],
+            )
+            .unwrap_or(false);
+            let exit_label = if cancelled {
+                "cancelled".to_string()
+            } else if let Some(code) = exit_code {
+                format!("exit {code}")
+            } else {
+                "finished".to_string()
+            };
+            let mut flags = Vec::new();
+            if truncated {
+                flags.push("truncated");
+            }
+            if excluded {
+                flags.push("excluded from context");
+            }
+            let status_suffix = if flags.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", flags.join(", "))
+            };
+            let body_text = if raw_output.trim().is_empty() {
+                "(no output)".to_string()
+            } else {
+                truncate_tool_output(raw_output)
+            };
+            let content =
+                format!("`$ {command}` — {exit_label}{status_suffix}\n\n```\n{body_text}\n```");
+            let details = Some(serde_json::json!({
+                "command": command,
+                "output": body_text,
+                "exitCode": exit_code,
+                "cancelled": cancelled,
+                "truncated": truncated,
+                "excludedFromContext": excluded,
+            }));
+            out.push(PiChatMessage {
+                id,
+                role: "system".to_string(),
+                content,
+                thinking: None,
+                timestamp,
+                streaming,
+                attachments: None,
+                tool_calls: None,
+                steps: None,
+                custom_type: Some("bashExecution".to_string()),
+                details,
+                stop_reason: None,
+                error_message: None,
+            });
+            continue;
+        }
+
         let custom_type = opt_str(item, &["customType", "custom_type"]);
         let details = item.get("details").and_then(json_value_to_serde);
         let raw_content = extract_message_content(item);
+        let attachments = extract_message_attachments(item);
+        let stop_reason = opt_str(item, &["stopReason", "stop_reason"]);
+        let error_message = opt_str(item, &["errorMessage", "error_message", "error"]);
         let is_notice = raw_role.as_deref() == Some("custom")
             || raw_role.as_deref() == Some("notice")
             || custom_type.as_deref() == Some("verity-subagent-complete")
@@ -638,9 +800,6 @@ pub fn parse_chat_messages(val: &JsonValue) -> Vec<PiChatMessage> {
         } else {
             normalize_role(raw_role)
         };
-        let timestamp = opt_timestamp(item, &["timestamp", "createdAt", "created_at"])
-            .unwrap_or_else(|| "now".to_string());
-        let streaming = opt_bool(item, &["streaming"]);
 
         if role == "assistant" {
             let (content, thinking, tool_calls, steps) = parse_assistant_message_parts(&id, item);
@@ -651,11 +810,13 @@ pub fn parse_chat_messages(val: &JsonValue) -> Vec<PiChatMessage> {
                 thinking,
                 timestamp,
                 streaming,
-                attachments: None,
+                attachments,
                 tool_calls,
                 steps,
                 custom_type,
                 details,
+                stop_reason,
+                error_message,
             });
         } else {
             out.push(PiChatMessage {
@@ -665,11 +826,13 @@ pub fn parse_chat_messages(val: &JsonValue) -> Vec<PiChatMessage> {
                 thinking: None,
                 timestamp,
                 streaming,
-                attachments: None,
+                attachments,
                 tool_calls: parse_tool_calls(item),
                 steps: None,
                 custom_type,
                 details,
+                stop_reason,
+                error_message,
             });
         }
     }
@@ -741,78 +904,394 @@ pub fn parse_session_summary(
     }
 }
 
+fn build_history_tree_node(
+    item: &JsonValue,
+    default_depth: usize,
+    fallback_index: usize,
+) -> HistoryTreeNode {
+    let node_obj = item
+        .get("entry")
+        .filter(|v| v.as_object().is_some())
+        .unwrap_or(item);
+    let msg_obj = node_obj.get("message").filter(|v| v.as_object().is_some());
+
+    let id = opt_str(node_obj, &["id", "entryId", "entry_id"])
+        .unwrap_or_else(|| format!("node-{fallback_index}"));
+    let parent_id = opt_str(node_obj, &["parentId", "parent_id"]);
+    let custom_type = opt_str(node_obj, &["customType", "custom_type"])
+        .or_else(|| msg_obj.and_then(|m| opt_str(m, &["customType", "custom_type"])));
+    let raw_entry_type = opt_str(node_obj, &["type"]);
+    let raw_role =
+        opt_str(node_obj, &["role"]).or_else(|| msg_obj.and_then(|m| opt_str(m, &["role"])));
+
+    let (role, entry_kind, can_fork) = match raw_entry_type.as_deref() {
+        Some("compaction") => ("system".to_string(), Some("compaction".to_string()), false),
+        Some("branch_summary") => (
+            "system".to_string(),
+            Some("branch_summary".to_string()),
+            false,
+        ),
+        _ if custom_type.as_deref() == Some("verity-subagent-complete")
+            || raw_role.as_deref() == Some("custom")
+            || raw_role.as_deref() == Some("notice")
+            || raw_entry_type.as_deref() == Some("custom_message") =>
+        {
+            (
+                "notice".to_string(),
+                Some(raw_entry_type.unwrap_or_else(|| "custom".to_string())),
+                false,
+            )
+        }
+        _ if matches!(
+            raw_role.as_deref(),
+            Some("bashExecution" | "bash_execution")
+        ) =>
+        {
+            (
+                "system".to_string(),
+                Some("bashExecution".to_string()),
+                false,
+            )
+        }
+        _ => {
+            let normalized = normalize_role(raw_role.clone());
+            let kind = raw_role
+                .or(raw_entry_type)
+                .or_else(|| Some(normalized.clone()));
+            let forkable = normalized == "user" && kind.as_deref() == Some("user");
+            (normalized, kind, forkable)
+        }
+    };
+
+    let preview = opt_str(node_obj, &["preview", "summary", "text", "content"])
+        .or_else(|| msg_obj.map(extract_message_content))
+        .unwrap_or_default();
+    let timestamp = opt_timestamp(node_obj, &["timestamp", "createdAt", "created_at"])
+        .or_else(|| {
+            msg_obj.and_then(|m| opt_timestamp(m, &["timestamp", "createdAt", "created_at"]))
+        })
+        .unwrap_or_else(|| "now".to_string());
+    let depth = opt_usize(item, &["depth"])
+        .or_else(|| opt_usize(node_obj, &["depth"]))
+        .unwrap_or(default_depth);
+    let is_active_branch = opt_bool(item, &["isActiveBranch", "is_active_branch"])
+        .or_else(|| opt_bool(node_obj, &["isActiveBranch", "is_active_branch"]))
+        .unwrap_or(true);
+
+    HistoryTreeNode {
+        id,
+        parent_id,
+        role,
+        preview,
+        timestamp,
+        depth,
+        is_active_branch,
+        entry_kind,
+        can_fork,
+    }
+}
+
+fn mark_active_branch(nodes: &mut [HistoryTreeNode], leaf_id: Option<&str>) {
+    let Some(leaf) = leaf_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        return;
+    };
+    let parent_by_id: HashMap<String, Option<String>> = nodes
+        .iter()
+        .map(|n| (n.id.clone(), n.parent_id.clone()))
+        .collect();
+    if !parent_by_id.contains_key(leaf) {
+        return;
+    }
+    let mut active_ids = HashSet::new();
+    let mut cursor = Some(leaf.to_string());
+    while let Some(id) = cursor {
+        if !active_ids.insert(id.clone()) {
+            break;
+        }
+        cursor = parent_by_id.get(&id).cloned().flatten();
+    }
+    for node in nodes.iter_mut() {
+        node.is_active_branch = active_ids.contains(&node.id);
+    }
+}
+
 fn flatten_history_tree_nodes(
     items: &[JsonValue],
     default_depth: usize,
     out: &mut Vec<HistoryTreeNode>,
 ) {
-    for item in items {
-        let node_obj = item
-            .get("entry")
-            .filter(|v| v.as_object().is_some())
-            .unwrap_or(item);
-        let msg_obj = node_obj.get("message").filter(|v| v.as_object().is_some());
-
-        let id = opt_str(node_obj, &["id", "entryId", "entry_id"])
-            .unwrap_or_else(|| format!("node-{}", out.len() + 1));
-        let parent_id = opt_str(node_obj, &["parentId", "parent_id"]);
-        let custom_type = opt_str(node_obj, &["customType", "custom_type"])
-            .or_else(|| msg_obj.and_then(|m| opt_str(m, &["customType", "custom_type"])));
-        let raw_role =
-            opt_str(node_obj, &["role"]).or_else(|| msg_obj.and_then(|m| opt_str(m, &["role"])));
-        let role = if custom_type.as_deref() == Some("verity-subagent-complete") {
-            "notice".to_string()
-        } else {
-            normalize_role(raw_role)
-        };
-        let preview = opt_str(node_obj, &["preview", "text", "content"])
-            .or_else(|| msg_obj.map(extract_message_content))
-            .unwrap_or_default();
-        let timestamp = opt_timestamp(node_obj, &["timestamp", "createdAt", "created_at"])
-            .or_else(|| {
-                msg_obj.and_then(|m| opt_timestamp(m, &["timestamp", "createdAt", "created_at"]))
-            })
-            .unwrap_or_else(|| "now".to_string());
-        let depth = opt_usize(item, &["depth"])
-            .or_else(|| opt_usize(node_obj, &["depth"]))
-            .unwrap_or(default_depth);
-        let is_active_branch = opt_bool(item, &["isActiveBranch", "is_active_branch"])
-            .or_else(|| opt_bool(node_obj, &["isActiveBranch", "is_active_branch"]))
-            .unwrap_or(true);
-
-        out.push(HistoryTreeNode {
-            id,
-            parent_id,
-            role,
-            preview,
-            timestamp,
-            depth,
-            is_active_branch,
-        });
-
-        if let Some(children) = item.get("children").and_then(JsonValue::as_array) {
-            flatten_history_tree_nodes(children, depth + 1, out);
+    let mut stack: Vec<(&[JsonValue], usize)> = vec![(items, default_depth)];
+    while let Some((slice, depth)) = stack.pop() {
+        for (idx, item) in slice.iter().enumerate() {
+            let node = build_history_tree_node(item, depth, out.len() + 1);
+            let next_depth = node.depth + 1;
+            out.push(node);
+            if let Some(children) = item.get("children").and_then(JsonValue::as_array) {
+                if !children.is_empty() {
+                    if idx + 1 < slice.len() {
+                        stack.push((&slice[idx + 1..], depth));
+                    }
+                    stack.push((children.as_slice(), next_depth));
+                    break;
+                }
+            }
         }
     }
 }
 
 pub fn parse_history_tree(val: &JsonValue) -> Vec<HistoryTreeNode> {
-    let items = match val {
-        JsonValue::Array(arr) => arr,
-        JsonValue::Object(_) => match val
-            .get("nodes")
-            .or_else(|| val.get("tree"))
-            .or_else(|| val.get("entries"))
-            .and_then(JsonValue::as_array)
-        {
-            Some(arr) => arr,
-            None => return Vec::new(),
-        },
+    let (items, leaf_id) = match val {
+        JsonValue::Array(arr) => (arr, None),
+        JsonValue::Object(_) => {
+            let leaf = opt_str(
+                val,
+                &["leafId", "leaf_id", "activeLeafId", "active_leaf_id"],
+            );
+            match val
+                .get("nodes")
+                .or_else(|| val.get("tree"))
+                .or_else(|| val.get("entries"))
+                .and_then(JsonValue::as_array)
+            {
+                Some(arr) => (arr, leaf),
+                None => return Vec::new(),
+            }
+        }
         _ => return Vec::new(),
     };
 
     let mut out = Vec::new();
     flatten_history_tree_nodes(items, 0, &mut out);
+    mark_active_branch(&mut out, leaf_id.as_deref());
+    out
+}
+
+fn tree_skip_ws(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n') {
+        i += 1;
+    }
+    i
+}
+
+fn tree_scan_string(bytes: &[u8], start: usize) -> Option<usize> {
+    if bytes.get(start) != Some(&b'"') {
+        return None;
+    }
+    let mut i = start + 1;
+    let mut escaped = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if escaped {
+            escaped = false;
+        } else if b == b'\\' {
+            escaped = true;
+        } else if b == b'"' {
+            return Some(i + 1);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn tree_scan_value(bytes: &[u8], start: usize) -> Option<usize> {
+    match bytes.get(start)? {
+        b'"' => tree_scan_string(bytes, start),
+        b'{' | b'[' => {
+            let mut i = start;
+            let mut depth: usize = 0;
+            let mut in_string = false;
+            let mut escaped = false;
+            while i < bytes.len() {
+                let b = bytes[i];
+                if in_string {
+                    if escaped {
+                        escaped = false;
+                    } else if b == b'\\' {
+                        escaped = true;
+                    } else if b == b'"' {
+                        in_string = false;
+                    }
+                } else {
+                    match b {
+                        b'"' => in_string = true,
+                        b'{' | b'[' => depth += 1,
+                        b'}' | b']' => {
+                            depth = depth.checked_sub(1)?;
+                            if depth == 0 {
+                                return Some(i + 1);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                i += 1;
+            }
+            None
+        }
+        _ => {
+            let mut i = start;
+            while i < bytes.len()
+                && !matches!(bytes[i], b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n')
+            {
+                i += 1;
+            }
+            (i > start).then_some(i)
+        }
+    }
+}
+
+fn tree_object_fields(raw: &str) -> Option<Vec<(String, &str, &str)>> {
+    let bytes = raw.as_bytes();
+    let mut i = tree_skip_ws(bytes, 0);
+    if bytes.get(i) != Some(&b'{') {
+        return None;
+    }
+    i += 1;
+    let mut fields = Vec::new();
+    loop {
+        i = tree_skip_ws(bytes, i);
+        if i >= bytes.len() {
+            return None;
+        }
+        if bytes[i] == b'}' {
+            break;
+        }
+        let key_end = tree_scan_string(bytes, i)?;
+        let key_raw = &raw[i..key_end];
+        let key: String = serde_json::from_str(key_raw).ok()?;
+        i = tree_skip_ws(bytes, key_end);
+        if bytes.get(i) != Some(&b':') {
+            return None;
+        }
+        i = tree_skip_ws(bytes, i + 1);
+        let val_end = tree_scan_value(bytes, i)?;
+        fields.push((key, key_raw, &raw[i..val_end]));
+        i = tree_skip_ws(bytes, val_end);
+        match bytes.get(i) {
+            Some(b',') => i += 1,
+            Some(b'}') => break,
+            _ => return None,
+        }
+    }
+    Some(fields)
+}
+
+fn tree_array_elements(raw: &str) -> Option<Vec<&str>> {
+    let bytes = raw.as_bytes();
+    let mut i = tree_skip_ws(bytes, 0);
+    if bytes.get(i) != Some(&b'[') {
+        return None;
+    }
+    i += 1;
+    let mut out = Vec::new();
+    loop {
+        i = tree_skip_ws(bytes, i);
+        if i >= bytes.len() {
+            return None;
+        }
+        if bytes[i] == b']' {
+            break;
+        }
+        let val_end = tree_scan_value(bytes, i)?;
+        out.push(&raw[i..val_end]);
+        i = tree_skip_ws(bytes, val_end);
+        match bytes.get(i) {
+            Some(b',') => i += 1,
+            Some(b']') => break,
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+/// Parses a `get_tree` JSON payload, falling back to a zero-recursion iterative tree walker
+/// when deeply nested `children` arrays exceed `verity_core::json::MAX_JSON_DEPTH`.
+pub fn parse_history_tree_raw(raw: &str) -> Vec<HistoryTreeNode> {
+    let trimmed = raw.trim().trim_start_matches('\u{feff}');
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    if let Ok(val) = parse_json(trimmed) {
+        return parse_history_tree(&val);
+    }
+
+    let (root_array, leaf_id) = if trimmed.starts_with('[') {
+        (trimmed, None)
+    } else if trimmed.starts_with('{') {
+        let Some(fields) = tree_object_fields(trimmed) else {
+            return Vec::new();
+        };
+        let mut leaf = None;
+        let mut arr_slice = None;
+        for (key, _, val_slice) in fields {
+            match key.as_str() {
+                "leafId" | "leaf_id" | "activeLeafId" | "active_leaf_id" if leaf.is_none() => {
+                    leaf = serde_json::from_str::<String>(val_slice).ok();
+                }
+                "nodes" | "tree" | "entries" if arr_slice.is_none() => {
+                    if val_slice.trim_start().starts_with('[') {
+                        arr_slice = Some(val_slice);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let Some(arr_slice) = arr_slice else {
+            return Vec::new();
+        };
+        (arr_slice, leaf)
+    } else {
+        return Vec::new();
+    };
+
+    let mut out = Vec::new();
+    let mut stack: Vec<(&str, usize)> = Vec::new();
+    if let Some(elems) = tree_array_elements(root_array) {
+        for elem in elems.into_iter().rev() {
+            stack.push((elem, 0));
+        }
+    }
+
+    while let Some((item_raw, depth)) = stack.pop() {
+        let Some(fields) = tree_object_fields(item_raw) else {
+            continue;
+        };
+        let mut children_raw: Option<&str> = None;
+        let mut shallow = String::with_capacity(item_raw.len().min(4096));
+        shallow.push('{');
+        let mut first = true;
+        for (key, key_raw, val_slice) in fields {
+            if key == "children" {
+                children_raw = Some(val_slice);
+                continue;
+            }
+            if !first {
+                shallow.push(',');
+            }
+            first = false;
+            shallow.push_str(key_raw);
+            shallow.push(':');
+            shallow.push_str(val_slice);
+        }
+        shallow.push('}');
+
+        let Ok(shallow_val) = parse_json(&shallow) else {
+            continue;
+        };
+        let node = build_history_tree_node(&shallow_val, depth, out.len() + 1);
+        let next_depth = node.depth + 1;
+        out.push(node);
+
+        if let Some(children_slice) = children_raw {
+            if let Some(children) = tree_array_elements(children_slice) {
+                for child in children.into_iter().rev() {
+                    stack.push((child, next_depth));
+                }
+            }
+        }
+    }
+
+    mark_active_branch(&mut out, leaf_id.as_deref());
     out
 }
 
@@ -948,7 +1427,11 @@ pub fn parse_commands_list(val: &JsonValue) -> Vec<SlashOrSkillCommand> {
             let insert_text = opt_str(item, &["insertText", "insert_text"])
                 .unwrap_or_else(|| format!("{}{} ", trigger, name));
             let source = opt_str(item, &["source"]);
-            let location = opt_str(item, &["location", "path"]);
+            let location = opt_str(item, &["location", "path"]).or_else(|| {
+                item.get("sourceInfo")
+                    .or_else(|| item.get("source_info"))
+                    .and_then(|info| opt_str(info, &["path", "location"]))
+            });
             Some(SlashOrSkillCommand {
                 trigger,
                 name,
@@ -968,6 +1451,54 @@ pub(super) fn rpc_response_to_serde_value(resp: &PiRpcResponse) -> serde_json::V
         .unwrap_or(serde_json::Value::Null)
 }
 
+/// Preserves Pi's nested `contextUsage` (`{ tokens, contextWindow, percent }`) while
+/// also exposing top-level convenience fields when absent.
+pub(super) fn normalize_session_stats_value(mut value: serde_json::Value) -> serde_json::Value {
+    let Some(obj) = value.as_object_mut() else {
+        return value;
+    };
+    let context_usage = obj
+        .get("contextUsage")
+        .or_else(|| obj.get("context_usage"))
+        .and_then(|v| v.as_object())
+        .cloned();
+    if let Some(cu) = context_usage {
+        let tokens = cu.get("tokens").cloned();
+        let window = cu
+            .get("contextWindow")
+            .or_else(|| cu.get("context_window"))
+            .cloned();
+        let percent = cu.get("percent").cloned();
+        let mut normalized_cu = serde_json::Map::new();
+        if let Some(ref t) = tokens {
+            normalized_cu.insert("tokens".to_string(), t.clone());
+        }
+        if let Some(ref w) = window {
+            normalized_cu.insert("contextWindow".to_string(), w.clone());
+        }
+        if let Some(ref p) = percent {
+            normalized_cu.insert("percent".to_string(), p.clone());
+        }
+        for (k, v) in &cu {
+            normalized_cu.entry(k.clone()).or_insert_with(|| v.clone());
+        }
+        obj.insert(
+            "contextUsage".to_string(),
+            serde_json::Value::Object(normalized_cu),
+        );
+        if let Some(t) = tokens {
+            obj.entry("contextTokens".to_string()).or_insert(t);
+        }
+        if let Some(w) = window {
+            obj.entry("contextWindow".to_string()).or_insert(w);
+        }
+        if let Some(p) = percent {
+            obj.entry("contextUsagePercent".to_string()).or_insert(p);
+        }
+    }
+    value
+}
+
 pub(super) fn validate_queue_mode(field: &str, mode: &str) -> Result<String, String> {
     let trimmed = mode.trim();
     match trimmed {
@@ -979,20 +1510,30 @@ pub(super) fn validate_queue_mode(field: &str, mode: &str) -> Result<String, Str
     }
 }
 
-fn read_allowed_export_html(raw_path: &str, project_root: Option<&Path>) -> Option<String> {
+pub(super) fn resolve_export_html_path(raw_path: &str, project_root: Option<&Path>) -> PathBuf {
     let candidate = Path::new(raw_path);
-    let ext_ok = candidate
+    if candidate.is_relative() {
+        if let Some(root) = project_root {
+            return root.join(candidate);
+        }
+    }
+    candidate.to_path_buf()
+}
+
+fn read_allowed_export_html(raw_path: &str, project_root: Option<&Path>) -> Option<String> {
+    let resolved = resolve_export_html_path(raw_path, project_root);
+    let ext_ok = resolved
         .extension()
         .and_then(|ext| ext.to_str())
         .is_some_and(|ext| ext.eq_ignore_ascii_case("html") || ext.eq_ignore_ascii_case("htm"));
     if !ext_ok {
         return None;
     }
-    let meta = fs::symlink_metadata(candidate).ok()?;
+    let meta = fs::symlink_metadata(&resolved).ok()?;
     if !meta.file_type().is_file() {
         return None;
     }
-    let canonical = fs::canonicalize(candidate).ok()?;
+    let canonical = fs::canonicalize(&resolved).ok()?;
     let mut allowed_roots = Vec::new();
     if let Ok(tmp) = fs::canonicalize(env::temp_dir()) {
         allowed_roots.push(tmp);
@@ -1013,9 +1554,16 @@ pub fn parse_export_html(
     fallback_path: Option<&str>,
     project_root: Option<&Path>,
 ) -> ExportHtmlResult {
-    let path = opt_str(val, &["path", "outputPath", "output_path"])
+    let raw_path = opt_str(val, &["path", "outputPath", "output_path"])
         .or_else(|| fallback_path.map(ToString::to_string))
         .unwrap_or_default();
+    let path = if raw_path.is_empty() {
+        raw_path
+    } else {
+        resolve_export_html_path(&raw_path, project_root)
+            .to_string_lossy()
+            .to_string()
+    };
     let html = opt_str(val, &["html", "content"]).unwrap_or_else(|| {
         if !path.is_empty() {
             read_allowed_export_html(&path, project_root).unwrap_or_default()

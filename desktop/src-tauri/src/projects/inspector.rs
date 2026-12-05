@@ -20,6 +20,12 @@ pub struct GitRepoStatus {
     pub untracked_count: usize,
     pub ahead: usize,
     pub behind: usize,
+    #[serde(default)]
+    pub is_bare: bool,
+    #[serde(default)]
+    pub has_head_commit: bool,
+    #[serde(default)]
+    pub is_repo_root: bool,
 }
 
 #[cfg(windows)]
@@ -69,7 +75,10 @@ pub fn parse_git_status_porcelain_v2(stdout: &str) -> GitRepoStatus {
 
     for raw_line in stdout.lines() {
         let line = raw_line.trim_end_matches('\r');
-        if let Some(head) = line.strip_prefix("# branch.head ") {
+        if let Some(oid) = line.strip_prefix("# branch.oid ") {
+            let oid = oid.trim();
+            status.has_head_commit = !oid.is_empty() && oid != "(initial)";
+        } else if let Some(head) = line.strip_prefix("# branch.head ") {
             let head = head.trim();
             if head == "(detached)" {
                 status.detached = true;
@@ -118,6 +127,24 @@ fn is_bare_git_repo(dir: &Path) -> Result<bool, String> {
     Ok(probe.status.success() && String::from_utf8_lossy(&probe.stdout).trim() == "true")
 }
 
+fn has_git_head_commit(dir: &Path) -> bool {
+    verity_runtime::git::run_git(dir, &["rev-parse", "--verify", "HEAD"])
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+fn is_bare_repo_root(dir: &Path) -> bool {
+    verity_runtime::git::run_git(dir, &["rev-parse", "--git-dir"])
+        .map(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == ".")
+        .unwrap_or(false)
+}
+
+fn is_worktree_repo_root(dir: &Path) -> bool {
+    verity_runtime::git::run_git(dir, &["rev-parse", "--show-prefix"])
+        .map(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim().is_empty())
+        .unwrap_or(false)
+}
+
 pub fn read_git_repo_status(project_dir: &Path) -> Result<GitRepoStatus, String> {
     let dir = validate_project_dir(project_dir)?;
     let probe = verity_runtime::git::run_git(&dir, &["rev-parse", "--is-inside-work-tree"])
@@ -127,6 +154,9 @@ pub fn read_git_repo_status(project_dir: &Path) -> Result<GitRepoStatus, String>
         if is_bare_git_repo(&dir)? {
             return Ok(GitRepoStatus {
                 is_git_repo: true,
+                is_bare: true,
+                has_head_commit: has_git_head_commit(&dir),
+                is_repo_root: is_bare_repo_root(&dir),
                 ..GitRepoStatus::default()
             });
         }
@@ -141,7 +171,9 @@ pub fn read_git_repo_status(project_dir: &Path) -> Result<GitRepoStatus, String>
     }
 
     let stdout = String::from_utf8_lossy(&output.stdout);
-    Ok(parse_git_status_porcelain_v2(&stdout))
+    let mut status = parse_git_status_porcelain_v2(&stdout);
+    status.is_repo_root = is_worktree_repo_root(&dir);
+    Ok(status)
 }
 
 pub fn init_git_repo_at(project_dir: &Path) -> Result<GitRepoStatus, String> {
@@ -198,6 +230,9 @@ mod tests {
                     untracked_count: 0,
                     ahead: 3,
                     behind: 1,
+                    is_bare: false,
+                    has_head_commit: true,
+                    is_repo_root: false,
                 },
             ),
             (
@@ -223,6 +258,9 @@ mod tests {
                     untracked_count: 2,
                     ahead: 0,
                     behind: 0,
+                    is_bare: false,
+                    has_head_commit: true,
+                    is_repo_root: false,
                 },
             ),
             (
@@ -237,6 +275,9 @@ mod tests {
                     untracked_count: 0,
                     ahead: 0,
                     behind: 0,
+                    is_bare: false,
+                    has_head_commit: false,
+                    is_repo_root: false,
                 },
             ),
         ];
@@ -257,7 +298,16 @@ mod tests {
         let after = init_git_repo_at(&dir).unwrap();
         assert!(after.is_git_repo);
         assert!(!after.detached);
+        assert!(!after.is_bare);
+        assert!(!after.has_head_commit);
+        assert!(after.is_repo_root);
         assert_eq!(after.untracked_count, 1);
+
+        let nested = dir.join("nested");
+        fs::create_dir_all(&nested).unwrap();
+        let nested_status = read_git_repo_status(&nested).unwrap();
+        assert!(nested_status.is_git_repo);
+        assert!(!nested_status.is_repo_root);
 
         let bare = unique_temp_dir("git-inspector-bare");
         assert!(verity_runtime::git::run_git(&bare, &["init", "--bare"])
@@ -266,6 +316,9 @@ mod tests {
             .success());
         let bare_status = read_git_repo_status(&bare).unwrap();
         assert!(bare_status.is_git_repo);
+        assert!(bare_status.is_bare);
+        assert!(!bare_status.has_head_commit);
+        assert!(bare_status.is_repo_root);
         assert!(init_git_repo_at(&bare).is_err());
         assert!(!bare.join(".git").exists());
 
