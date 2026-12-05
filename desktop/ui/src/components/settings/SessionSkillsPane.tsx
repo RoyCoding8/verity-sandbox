@@ -1,5 +1,5 @@
 import { useMemo, useState } from "react";
-import type { PiQueueMode, PiSessionStats, SlashOrSkillCommand } from "../../types/pi";
+import { resolveContextUsage, type PiQueueMode, type PiSessionStats, type SlashOrSkillCommand } from "../../types/pi";
 import {
   displaySlashName,
   mergeSlashCommands,
@@ -76,17 +76,9 @@ function computeTotalTokens(stats: PiSessionStats): number | undefined {
   return parts.length > 0 ? parts.reduce((sum, n) => sum + n, 0) : undefined;
 }
 
-function computeContextPercent(
-  stats: PiSessionStats,
-  totalTokens: number | undefined
-): number | undefined {
-  if (typeof stats.contextUsagePercent === "number" && Number.isFinite(stats.contextUsagePercent)) {
-    return Math.min(100, Math.max(0, stats.contextUsagePercent));
-  }
-  if (totalTokens !== undefined && typeof stats.contextWindow === "number" && stats.contextWindow > 0) {
-    return Math.min(100, Math.max(0, (totalTokens / stats.contextWindow) * 100));
-  }
-  return undefined;
+function computeContextPercent(stats: PiSessionStats): number | undefined {
+  const usage = resolveContextUsage(stats);
+  return usage.percent ?? undefined;
 }
 
 function StatTile({ label, value, sub }: { label: string; value: string; sub: string }) {
@@ -167,7 +159,8 @@ export function SessionSkillsPane({
   }, [directoryCommands, commandQuery, sourceFilter]);
 
   const totalTokens = stats ? computeTotalTokens(stats) : undefined;
-  const contextPercent = stats ? computeContextPercent(stats, totalTokens) : undefined;
+  const contextUsage = resolveContextUsage(stats);
+  const contextPercent = stats ? computeContextPercent(stats) : undefined;
   const totalMessages = stats
     ? stats.totalMessages ??
       (stats.userMessages !== undefined || stats.assistantMessages !== undefined
@@ -290,8 +283,8 @@ export function SessionSkillsPane({
                     {contextPercent !== undefined ? `${contextPercent.toFixed(1)}%` : "—"}
                   </span>
                   <span className="sm-context-tokens">
-                    {formatCount(totalTokens)}
-                    {stats.contextWindow != null ? ` / ${formatCount(stats.contextWindow)} tokens` : " tokens"}
+                    {formatCount(contextUsage.tokens)}
+                    {contextUsage.contextWindow != null ? ` / ${formatCount(contextUsage.contextWindow)} tokens` : " tokens"}
                   </span>
                 </span>
               </div>
@@ -314,7 +307,7 @@ export function SessionSkillsPane({
               <StatTile
                 label="Total Tokens"
                 value={formatCount(totalTokens)}
-                sub={stats.contextWindow != null ? `Window: ${formatCount(stats.contextWindow)}` : "Across current session"}
+                sub={contextUsage.contextWindow != null ? `Window: ${formatCount(contextUsage.contextWindow)}` : "Across current session"}
               />
               <StatTile label="Estimated Cost" value={formatCost(stats.cost)} sub="Session cumulative" />
               <StatTile

@@ -202,35 +202,17 @@ function isDialogKind(raw: string | null): raw is DialogKind {
   return raw === "select" || raw === "confirm" || raw === "input" || raw === "editor";
 }
 
-function unwrapToolOutputString(rawStr: string): string {
-  const trimmed = rawStr.trim();
-  if (trimmed.startsWith("{")) {
-    try {
-      const parsed: unknown = JSON.parse(trimmed);
-      if (isRecord(parsed)) {
-        const extracted = extractMessageContentParts(parsed);
-        if (extracted.text !== null) return extracted.text;
-        const fallback = readFirstString(parsed, "output", "text");
-        if (fallback !== null) return fallback;
-      }
-    } catch {
-      // Not valid JSON; preserve the raw string.
-    }
-  }
-  return rawStr;
-}
-
 function extractPartialToolOutput(raw: Record<string, unknown>): string | null {
   const direct = readFirstString(raw, "partial_output", "partialOutput", "output", "delta", "text", "result");
-  if (direct !== null) return unwrapToolOutputString(direct);
+  if (direct !== null) return direct;
 
   const partialResult = raw["partialResult"] ?? raw["partial_result"] ?? raw["result"];
-  if (typeof partialResult === "string") return unwrapToolOutputString(partialResult);
+  if (typeof partialResult === "string") return partialResult;
   if (isRecord(partialResult)) {
     const extracted = extractMessageContentParts(partialResult);
     if (extracted.text !== null) return extracted.text;
     const resultText = readFirstString(partialResult, "output", "text");
-    if (resultText !== null) return unwrapToolOutputString(resultText);
+    if (resultText !== null) return resultText;
   }
   return null;
 }
@@ -547,7 +529,9 @@ export function parsePiUiEventPayload(raw: unknown): PiUiEvent | null {
         summary: readFirstString(raw, "result", "summary"),
       };
     case "bash_execution_update": {
-      const output = readFirstString(raw, "output", "chunk", "delta");
+      const output = readFirstString(raw, "chunk", "delta", "output", "partial_output", "partialOutput", "stdout", "stderr");
+      const fullOutputPath = readFirstString(raw, "full_output_path", "fullOutputPath");
+      const truncated = readFirstBool(raw, "truncated");
       return {
         type,
         command: readFirstString(raw, "command"),
@@ -556,6 +540,8 @@ export function parsePiUiEventPayload(raw: unknown): PiUiEvent | null {
         chunk: output,
         done: readFirstBool(raw, "done") ?? false,
         exit_code: readFirstNumber(raw, "exit_code", "exitCode"),
+        ...(truncated !== null ? { truncated } : {}),
+        ...(fullOutputPath !== null ? { full_output_path: fullOutputPath } : {}),
       };
     }
     case "session_info_changed":
@@ -593,10 +579,10 @@ export function parsePiBashResult(raw: unknown): PiBashResult {
   const data = isRecord(raw) ? raw : {};
   return {
     output: readFirstString(data, "output") ?? "",
-    exitCode: readFirstNumber(data, "exitCode"),
+    exitCode: readFirstNumber(data, "exitCode", "exit_code"),
     cancelled: data.cancelled === true,
     truncated: data.truncated === true,
-    fullOutputPath: readFirstString(data, "fullOutputPath"),
+    fullOutputPath: readFirstString(data, "fullOutputPath", "full_output_path"),
   };
 }
 

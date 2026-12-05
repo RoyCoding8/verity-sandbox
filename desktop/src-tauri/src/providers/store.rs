@@ -1,4 +1,4 @@
-use super::model_scan::models_url;
+use super::model_scan::models_url_for;
 use super::{VERITY_PI_EXTENSION_FILENAME, VERITY_PI_EXTENSION_SOURCE};
 use crate::fs_util::{atomic_write_bytes, default_verity_home};
 use serde::{Deserialize, Serialize};
@@ -45,7 +45,7 @@ impl fmt::Debug for StoredProviderProfile {
 
 /// WebView-safe projection of a provider profile.
 /// Structurally omits raw `api_key` so secrets can never cross the IPC boundary.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PublicProviderProfile {
     pub id: String,
     pub name: String,
@@ -126,6 +126,26 @@ pub fn parse_provider_api(raw: &str) -> Result<ProviderApi, String> {
 
 pub fn validate_provider_id(raw: &str) -> Result<String, String> {
     verity_core::provider::validate_provider_id(raw).map_err(|e| e.to_string())
+}
+
+pub fn normalize_provider_base_url(api: ProviderApi, raw: &str) -> String {
+    if api != ProviderApi::AnthropicMessages {
+        return raw.to_string();
+    }
+    let Ok(mut url) = reqwest::Url::parse(raw) else {
+        return raw.to_string();
+    };
+    let trimmed = url.path().trim_end_matches('/');
+    let Some(prefix) = trimmed.strip_suffix("/v1") else {
+        return raw.to_string();
+    };
+    let normalized_path = prefix.trim_end_matches('/').to_string();
+    url.set_path(&normalized_path);
+    if url.query().is_none() && url.fragment().is_none() {
+        url.as_str().trim_end_matches('/').to_string()
+    } else {
+        url.into()
+    }
 }
 
 pub fn default_store_path() -> PathBuf {
@@ -271,6 +291,7 @@ impl ProviderStore {
             }
             let api = parse_provider_api(&item.api)?;
             validate_provider_url(&item.base_url).map_err(|e| e.to_string())?;
+            let base_url = normalize_provider_base_url(api, &item.base_url);
             let sign_in_url = validate_optional_sign_in_url(item.sign_in_url)?;
             let models = sanitize_models(item.models.unwrap_or_default());
             let api_key = item.api_key.filter(|k| !k.is_empty());
@@ -279,7 +300,7 @@ impl ProviderStore {
                 id,
                 name,
                 api,
-                base_url: item.base_url,
+                base_url,
                 sign_in_url,
                 models,
                 api_key,
@@ -336,7 +357,7 @@ impl ProviderStore {
             .find(|profile| {
                 profile.id == id
                     && profile.api == api
-                    && models_url(&profile.base_url).ok().as_ref() == Some(url)
+                    && models_url_for(profile.api, &profile.base_url).ok().as_ref() == Some(url)
             })
             .and_then(|profile| profile.api_key.clone())
     }
@@ -361,13 +382,14 @@ impl ProviderStore {
         }
         let api = parse_provider_api(&input.api)?;
         validate_provider_url(&input.base_url).map_err(|e| e.to_string())?;
+        let base_url = normalize_provider_base_url(api, &input.base_url);
         let sign_in_url = validate_optional_sign_in_url(input.sign_in_url)?;
         let models = sanitize_models(input.models);
 
         let api_key = match input.api_key {
             Some(k) if k.is_empty() => None,
             Some(k) => Some(k),
-            None => models_url(&input.base_url)
+            None => models_url_for(api, &base_url)
                 .ok()
                 .and_then(|url| self.saved_key_for(&id, api, &url)),
         };
@@ -376,7 +398,7 @@ impl ProviderStore {
             id: id.clone(),
             name,
             api,
-            base_url: input.base_url,
+            base_url,
             sign_in_url,
             models,
             api_key,

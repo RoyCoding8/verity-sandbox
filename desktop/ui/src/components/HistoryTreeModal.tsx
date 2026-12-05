@@ -48,7 +48,9 @@ function buildTreeRows(
       if (
         node.preview.toLowerCase().includes(q) ||
         node.id.toLowerCase().includes(q) ||
-        node.role.toLowerCase().includes(q)
+        node.role.toLowerCase().includes(q) ||
+        (node.entryKind?.toLowerCase().includes(q) ?? false) ||
+        (node.summary?.toLowerCase().includes(q) ?? false)
       ) {
         matches.add(node.id);
       }
@@ -267,9 +269,18 @@ export function HistoryTreeModal({
             <div className="vo-tree-list">
               {rows.map(({ node, isContextOnly, parentPreview, guides }) => {
                 const isForkingNode = forkingId === node.id;
+                const isActiveNode = Boolean(node.isActive ?? node.isActiveBranch);
+                const isForkable =
+                  node.canFork !== undefined ? node.canFork : node.role === "user";
+                const showEntryKind =
+                  Boolean(node.entryKind) &&
+                  node.entryKind!.toLowerCase() !== node.role.toLowerCase();
+                const summaryText = node.summary?.trim() || "";
+                const showSummary =
+                  summaryText.length > 0 && summaryText !== node.preview.trim();
                 const nodeCardClass = [
                   "vo-tree-node-card",
-                  node.isActiveBranch ? "vo-tree-node-card--active" : "",
+                  isActiveNode ? "vo-tree-node-card--active" : "",
                   isContextOnly ? "vo-tree-node-card--context" : "",
                 ]
                   .filter(Boolean)
@@ -287,7 +298,7 @@ export function HistoryTreeModal({
                             guideKind === "elbow-continues"
                               ? "vo-tree-guide--elbow vo-tree-guide--continues"
                               : "",
-                            node.isActiveBranch && idx === guides.length - 1
+                            isActiveNode && idx === guides.length - 1
                               ? "vo-tree-guide--active"
                               : "",
                           ]
@@ -311,7 +322,12 @@ export function HistoryTreeModal({
                             >
                               {node.role}
                             </span>
-                            {node.isActiveBranch && (
+                            {showEntryKind && (
+                              <span className="verity-badge verity-badge--neutral">
+                                {node.entryKind}
+                              </span>
+                            )}
+                            {isActiveNode && (
                               <span className="verity-badge verity-badge--success">
                                 <GitBranchIcon size={11} />
                                 Active
@@ -329,6 +345,9 @@ export function HistoryTreeModal({
                             </span>
                           </div>
                           <div className="vo-preview-text">{node.preview}</div>
+                          {showSummary && (
+                            <div className="vo-tree-parent-label">{summaryText}</div>
+                          )}
                           {trimmedQuery && !isContextOnly && parentPreview && (
                             <div
                               className="vo-tree-parent-label"
@@ -338,15 +357,17 @@ export function HistoryTreeModal({
                             </div>
                           )}
                         </div>
-                        <button
-                          type="button"
-                          className="md3-btn-tonal"
-                          disabled={forkingId !== null}
-                          onClick={() => void handleFork(node.id)}
-                        >
-                          <GitForkIcon size={14} />
-                          {isForkingNode ? "Forking..." : "Fork"}
-                        </button>
+                        {isForkable && (
+                          <button
+                            type="button"
+                            className="md3-btn-tonal"
+                            disabled={forkingId !== null}
+                            onClick={() => void handleFork(node.id)}
+                          >
+                            <GitForkIcon size={14} />
+                            {isForkingNode ? "Forking..." : "Fork"}
+                          </button>
+                        )}
                       </div>
                     </div>
                   </div>

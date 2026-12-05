@@ -8,18 +8,33 @@ use verity_core::provider::validate_provider_url;
 
 pub(super) const MODEL_SCAN_BODY_LIMIT: u64 = 1024 * 1024;
 
-pub(super) fn models_url(base_url: &str) -> Result<reqwest::Url, String> {
+pub(super) fn models_url_for(api: ProviderApi, base_url: &str) -> Result<reqwest::Url, String> {
     validate_provider_url(base_url).map_err(|_| "Invalid provider base URL".to_string())?;
     let mut url =
         reqwest::Url::parse(base_url).map_err(|_| "Invalid provider base URL".to_string())?;
     let path = url.path().trim_end_matches('/');
-    let path = if path.is_empty() {
+    let path = if api == ProviderApi::AnthropicMessages {
+        let prefix = path
+            .strip_suffix("/v1")
+            .unwrap_or(path)
+            .trim_end_matches('/');
+        if prefix.is_empty() {
+            "/v1/models".to_string()
+        } else {
+            format!("{prefix}/v1/models")
+        }
+    } else if path.is_empty() {
         "/v1/models".to_string()
     } else {
         format!("{path}/models")
     };
     url.set_path(&path);
     Ok(url)
+}
+
+#[cfg(test)]
+pub(super) fn models_url(base_url: &str) -> Result<reqwest::Url, String> {
+    models_url_for(ProviderApi::OpenAiCompletions, base_url)
 }
 
 pub(super) fn scan_models_at(
@@ -34,7 +49,7 @@ pub(super) fn scan_models_at(
                 .to_string(),
         );
     }
-    let url = models_url(&input.base_url)?;
+    let url = models_url_for(api, &input.base_url)?;
     let key = match input.api_key {
         Some(key) => Some(key),
         None => match input.provider_id.as_deref() {

@@ -101,8 +101,8 @@ export const BUILTIN_SLASH_COMMANDS: readonly MergedSlashCommand[] = [
     name: "/export",
     normalizedName: "export",
     description: "Export current session to HTML",
-    usage: "/export",
-    insertText: "/export",
+    usage: "/export [path]",
+    insertText: "/export ",
     source: "builtin",
   },
   {
@@ -295,7 +295,7 @@ export function parseBashPrefix(input: string): BashPrefixInvocation | null {
 
 /**
  * Parses built-in slash command invocations such as `/new`, `/name <title>`,
- * `/compact [instructions]`, `/fork`, `/tree`, `/export`, `/session`,
+ * `/compact [instructions]`, `/fork`, `/tree`, `/export [path]`, `/session`,
  * `/copy`, `/model [name]`, `/thinking [level]`, and `/settings`.
  */
 export function parseBuiltinSlashInvocation(
@@ -319,6 +319,23 @@ export function parseBuiltinSlashInvocation(
     command: rawName,
     args,
   };
+}
+
+/**
+ * Parses an optional filesystem path argument (e.g. for `/export [path]`),
+ * unwrapping matching surrounding double or single quotes while preserving
+ * Windows backslashes and interior spaces.
+ */
+export function parseOptionalPathArg(rawArgs: string): string | undefined {
+  const trimmed = rawArgs.trim();
+  if (!trimmed) return undefined;
+  const first = trimmed[0];
+  const last = trimmed[trimmed.length - 1];
+  const unwrapped =
+    trimmed.length >= 2 && ((first === '"' && last === '"') || (first === "'" && last === "'"))
+      ? trimmed.slice(1, -1).trim()
+      : trimmed;
+  return unwrapped.length > 0 ? unwrapped : undefined;
 }
 
 /**

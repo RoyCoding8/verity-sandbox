@@ -51,6 +51,8 @@ export interface SessionBuffer {
   readonly extensionDialogs: readonly QueuedExtensionDialog[];
   readonly canRedoRevert: boolean;
   readonly lastRevertedFiles: readonly string[];
+  readonly draft: string;
+  readonly attachments: readonly PendingAttachment[];
 }
 
 export function displaySessionName(name?: string | null): string {
@@ -150,7 +152,7 @@ export interface PiWorkspaceState {
   readonly pendingQueueCount: number;
   readonly activeTurnStartedAtMs: number | null;
   readonly models: readonly ModelOption[];
-  readonly selectedModel: ModelOption;
+  readonly selectedModel: ModelOption | null;
   readonly thinkingLevels: readonly ThinkingLevel[];
   readonly thinkingLevel: ThinkingLevel;
   readonly commands: readonly SlashOrSkillCommand[];
@@ -167,6 +169,7 @@ export interface PiWorkspaceState {
   readonly extensionToasts: readonly ExtensionToastItem[];
   readonly extensionStatus: Readonly<Record<string, string>>;
   readonly editorPrefillText: string | null;
+  readonly editorPrefillAttachments: readonly PendingAttachment[] | null;
   readonly autoCompactionEnabled: boolean;
   readonly autoRetryEnabled: boolean;
   readonly steeringMode: PiQueueMode;
@@ -189,12 +192,6 @@ export interface PiWorkspaceState {
 }
 
 const THEME_STORAGE_KEY = "verity.desktop.theme";
-
-const FALLBACK_MODEL: ModelOption = {
-  provider: "anthropic",
-  modelId: "claude-sonnet-5-5",
-  label: "Claude Sonnet 5.5",
-};
 
 const DEFAULT_THINKING_LEVELS: readonly ThinkingLevel[] = [
   "off",
@@ -275,13 +272,15 @@ function collectModels(
 
 export function normalizeModels(
   models: readonly ModelOption[],
-  selectedModel: ModelOption,
+  selectedModel: ModelOption | null | undefined,
   providers: readonly PublicProviderProfile[] = []
 ): readonly ModelOption[] {
   const collected = collectModels(models, providers);
-  const selectedKey = modelKey(selectedModel);
-  if (!collected.some((m) => modelKey(m) === selectedKey)) collected.push(selectedModel);
-  return collected.length > 0 ? collected : [selectedModel];
+  if (selectedModel && selectedModel.provider.trim() && selectedModel.modelId.trim()) {
+    const selectedKey = modelKey(selectedModel);
+    if (!collected.some((m) => modelKey(m) === selectedKey)) collected.push(selectedModel);
+  }
+  return collected;
 }
 
 export function matchModelOption(
@@ -335,14 +334,17 @@ function readNonEmptyString(obj: Record<string, unknown>, ...keys: string[]): st
 
 export type ResolveCycledModelResult =
   | { readonly kind: "cycled"; readonly model: ModelOption; readonly thinkingLevel?: ThinkingLevel }
-  | { readonly kind: "fallback_set_model"; readonly model: ModelOption }
-  | { readonly kind: "single_model" };
+  | { readonly kind: "unchanged"; readonly model: ModelOption; readonly thinkingLevel?: ThinkingLevel }
+  | { readonly kind: "no_change" };
 
 export function resolveCycledModel(
   models: readonly ModelOption[],
-  selectedModel: ModelOption,
+  selectedModel: ModelOption | null,
   wirePayload: unknown
 ): ResolveCycledModelResult {
+  if (wirePayload === null || wirePayload === undefined) {
+    return { kind: "no_change" };
+  }
   let parsedProvider: string | null = null;
   let parsedModelId: string | null = null;
   let parsedLabel: string | null = null;
@@ -360,43 +362,56 @@ export function resolveCycledModel(
   }
 
   if (parsedModelId && !parsedProvider) {
-    parsedProvider = models.find((m) => m.modelId === parsedModelId)?.provider ?? selectedModel.provider;
+    parsedProvider = models.find((m) => m.modelId === parsedModelId)?.provider ?? selectedModel?.provider ?? null;
   }
 
-  if (!parsedProvider || !parsedModelId || (parsedProvider === selectedModel.provider && parsedModelId === selectedModel.modelId)) {
-    if (models.length >= 2) {
-      const idx = models.findIndex((m) => modelKey(m) === modelKey(selectedModel));
-      return { kind: "fallback_set_model", model: models[(idx + 1) % models.length] };
-    }
-    return { kind: "single_model" };
+  if (!parsedProvider || !parsedModelId) {
+    return { kind: "no_change" };
   }
 
   const existing = models.find((m) => m.provider === parsedProvider && m.modelId === parsedModelId);
   const model: ModelOption = existing ?? { provider: parsedProvider, modelId: parsedModelId, label: parsedLabel ?? parsedModelId };
+
+  if (selectedModel && parsedProvider === selectedModel.provider && parsedModelId === selectedModel.modelId) {
+    return parsedThinkingLevel ? { kind: "unchanged", model, thinkingLevel: parsedThinkingLevel } : { kind: "unchanged", model };
+  }
+
   return parsedThinkingLevel ? { kind: "cycled", model, thinkingLevel: parsedThinkingLevel } : { kind: "cycled", model };
 }
 
 export type ResolveCycledThinkingResult =
   | { readonly kind: "cycled"; readonly level: ThinkingLevel }
-  | { readonly kind: "fallback_set_thinking"; readonly level: ThinkingLevel }
-  | { readonly kind: "single_level" };
+  | { readonly kind: "unchanged"; readonly level: ThinkingLevel }
+  | { readonly kind: "no_change" };
 
 export function resolveCycledThinkingLevel(
-  thinkingLevels: readonly ThinkingLevel[],
+  _thinkingLevels: readonly ThinkingLevel[],
   currentLevel: ThinkingLevel,
   wirePayload: unknown
 ): ResolveCycledThinkingResult {
+  if (wirePayload === null || wirePayload === undefined) {
+    return { kind: "no_change" };
+  }
   const raw = isRecord(wirePayload) ? readNonEmptyString(wirePayload, "level", "thinkingLevel", "thinking_level") : null;
   const parsedLevel = isThinkingLevel(raw) ? raw : undefined;
 
-  if (!parsedLevel || parsedLevel === currentLevel) {
-    if (thinkingLevels.length >= 2) {
-      const idx = thinkingLevels.indexOf(currentLevel);
-      return { kind: "fallback_set_thinking", level: thinkingLevels[(idx + 1) % thinkingLevels.length] };
-    }
-    return { kind: "single_level" };
+  if (!parsedLevel) {
+    return { kind: "no_change" };
+  }
+  if (parsedLevel === currentLevel) {
+    return { kind: "unchanged", level: parsedLevel };
   }
   return { kind: "cycled", level: parsedLevel };
+}
+
+export function extractInterruptedRestoreProjectDir(
+  error: string | null,
+  fallbackProjectPath: string | null
+): string | null {
+  if (!error || !/interrupted restore/i.test(error)) return null;
+  const match = /Could not recover interrupted restore in '([^']+)'/i.exec(error);
+  if (match && match[1].trim().length > 0) return match[1].trim();
+  return fallbackProjectPath && fallbackProjectPath.trim().length > 0 ? fallbackProjectPath.trim() : null;
 }
 
 export function formatChatTranscriptMarkdown(messages: readonly PiChatMessage[]): string {
@@ -430,8 +445,8 @@ export function createInitialPiState(): PiWorkspaceState {
     serverPendingQueueCount: 0,
     pendingQueueCount: 0,
     activeTurnStartedAtMs: null,
-    models: [FALLBACK_MODEL],
-    selectedModel: FALLBACK_MODEL,
+    models: [],
+    selectedModel: null,
     thinkingLevels: DEFAULT_THINKING_LEVELS,
     thinkingLevel: "medium",
     commands: [],
@@ -448,6 +463,7 @@ export function createInitialPiState(): PiWorkspaceState {
     extensionToasts: [],
     extensionStatus: {},
     editorPrefillText: null,
+    editorPrefillAttachments: null,
     autoCompactionEnabled: true,
     autoRetryEnabled: true,
     steeringMode: "one-at-a-time",
@@ -512,7 +528,13 @@ export type PiAction =
   | { readonly type: "set_error"; readonly error: string | null; readonly nowMs?: number }
   | { readonly type: "event_stream_failed"; readonly error: string; readonly nowMs?: number }
   | { readonly type: "toggle_theme" }
-  | { readonly type: "session_switched" | "session_created"; readonly session: PiSessionSummary; readonly messages: readonly PiChatMessage[] }
+  | {
+      readonly type: "session_switched" | "session_created";
+      readonly session: PiSessionSummary;
+      readonly messages: readonly PiChatMessage[];
+      readonly restoredPrompt?: string | null;
+      readonly restoredAttachments?: readonly PendingAttachment[] | null;
+    }
   | { readonly type: "session_renamed"; readonly session: PiSessionSummary }
   | { readonly type: "set_draft"; readonly draft: string }
   | { readonly type: "clear_composer" }
@@ -527,7 +549,7 @@ export type PiAction =
   | { readonly type: "queued_prompt_failed"; readonly generation?: string; readonly composerEdit: number; readonly itemId: string; readonly draft: string; readonly attachments: readonly PendingAttachment[] }
   | { readonly type: "queue_cleared" }
   | { readonly type: "turn_aborted"; readonly generation?: string; readonly nowMs?: number }
-  | { readonly type: "model_selected"; readonly model: ModelOption }
+  | { readonly type: "model_selected"; readonly model: ModelOption | null }
   | { readonly type: "thinking_selected"; readonly level: ThinkingLevel }
   | { readonly type: "set_modal"; readonly modal: ActiveModal }
   | { readonly type: "providers_updated"; readonly providers: readonly PublicProviderProfile[]; readonly refreshedModels?: readonly ModelOption[]; readonly deletedProviderId?: string }
@@ -548,12 +570,14 @@ export type PiAction =
   | { readonly type: "bash_aborted" }
   | { readonly type: "open_settings_modal"; readonly tab?: SettingsModalTab }
   | { readonly type: "close_settings_modal" }
+  | { readonly type: "set_editor_prefill"; readonly text: string | null; readonly attachments?: readonly PendingAttachment[] | null }
   | { readonly type: "consume_editor_prefill" }
   | {
       readonly type: "turn_reverted";
       readonly session: PiSessionSummary;
       readonly messages: readonly PiChatMessage[];
       readonly restoredPrompt: string | null;
+      readonly restoredAttachments?: readonly PendingAttachment[] | null;
       readonly canRedo: boolean;
       readonly revertedFiles: readonly string[];
     }
@@ -842,6 +866,28 @@ function attachErrorToActiveTurn(
   ];
 }
 
+function clearTransientTurnErrors(messages: readonly PiChatMessage[]): readonly PiChatMessage[] {
+  const turnStartIdx = findCurrentTurnStartIndex(messages);
+  let changed = false;
+  const next: PiChatMessage[] = [];
+  for (let i = 0; i < messages.length; i += 1) {
+    const m = messages[i];
+    if (i < turnStartIdx || m.role !== "assistant" || (m.stopReason !== "error" && !m.errorMessage?.trim())) {
+      next.push(m);
+      continue;
+    }
+    changed = true;
+    const hasSubstance = Boolean(
+      m.content.trim() || m.thinking?.trim() || m.toolCalls?.length || m.steps?.length
+    );
+    if (!hasSubstance) {
+      continue;
+    }
+    next.push({ ...m, stopReason: null, errorMessage: null });
+  }
+  return changed ? next : messages;
+}
+
 function isNonEmptyAssistantMessage(m: PiChatMessage): boolean {
   if (m.role === "system" || m.role === "notice") return m.content.trim().length > 0 || Boolean(m.attachments?.length);
   if (m.role !== "assistant") return true;
@@ -1069,26 +1115,66 @@ function reconcilePendingQueue(
   existing: readonly PendingQueueItem[],
   steering: readonly string[] | null | undefined,
   followUp: readonly string[] | null | undefined,
-  nowMs: number
+  nowMs: number,
+  pendingCount?: number | null
 ): readonly PendingQueueItem[] {
   const pool = [...existing];
-  const takeMatch = (kind: "steer" | "followUp", text: string): PendingQueueItem => {
-    const trimmed = text.trim();
-    const idx = pool.findIndex((item) => item.kind === kind && item.text.trim() === trimmed);
-    if (idx >= 0) {
-      const [matched] = pool.splice(idx, 1);
-      return matched;
+  const reconcileKind = (
+    kind: "steer" | "followUp",
+    incoming: readonly string[] | null | undefined
+  ): PendingQueueItem[] => {
+    const texts = incoming ?? [];
+    if (texts.length === 0) return [];
+    const kindIndices: number[] = [];
+    for (let i = 0; i < pool.length; i += 1) {
+      if (pool[i].kind === kind) kindIndices.push(i);
     }
-    return {
-      id: nextClientId(kind),
-      kind,
-      text: trimmed,
-      createdAtMs: nowMs,
-    };
+    // When Pi delivers from the front (FIFO), remaining items align with the tail of our local queue.
+    if (kindIndices.length > texts.length) {
+      const tailIndices = kindIndices.slice(kindIndices.length - texts.length);
+      const tailAllMatch = texts.every(
+        (raw, offset) => pool[tailIndices[offset]].text.trim() === raw.trim()
+      );
+      if (tailAllMatch) {
+        const matched = tailIndices.map((idx) => pool[idx]);
+        for (let i = tailIndices.length - 1; i >= 0; i -= 1) {
+          pool.splice(tailIndices[i], 1);
+        }
+        return matched;
+      }
+    }
+    const result: PendingQueueItem[] = [];
+    for (const raw of texts) {
+      const trimmed = raw.trim();
+      const idx = pool.findIndex((item) => item.kind === kind && item.text.trim() === trimmed);
+      if (idx >= 0) {
+        const [matched] = pool.splice(idx, 1);
+        result.push(matched);
+      } else {
+        result.push({
+          id: nextClientId(kind),
+          kind,
+          text: trimmed,
+          createdAtMs: nowMs,
+        });
+      }
+    }
+    return result;
   };
-  const next: PendingQueueItem[] = [];
-  for (const text of steering ?? []) next.push(takeMatch("steer", text));
-  for (const text of followUp ?? []) next.push(takeMatch("followUp", text));
+  const next: PendingQueueItem[] = [
+    ...reconcileKind("steer", steering),
+    ...reconcileKind("followUp", followUp),
+  ];
+  // Preserve image-only queued items when string-only queue arrays omit empty-text entries.
+  const expectedCount = typeof pendingCount === "number" && Number.isFinite(pendingCount) ? pendingCount : 0;
+  if (expectedCount > next.length) {
+    const imageOnly = pool.filter((item) => item.text.trim().length === 0 && Boolean(item.attachments?.length));
+    const missing = expectedCount - next.length;
+    const kept = imageOnly.slice(Math.max(0, imageOnly.length - missing));
+    for (const item of kept) {
+      next.push(item);
+    }
+  }
   return next;
 }
 
@@ -1366,12 +1452,44 @@ export function applyPiEvent(state: PiWorkspaceState, event: PiUiEvent, nowMsArg
           return state;
         }
 
-        // First: promote matching item from pendingQueue into state.messages at true chronological position.
-        const queueIdx = state.pendingQueue.findIndex((item) => {
+        // First: correlate against an unconfirmed optimistic prompt_submitted user message at the head of this turn
+        // (covers exact echo, image-only prompt echo, and expanded slash/skill/template prompts).
+        const lastUserIdx = findLastUserIndex(state.messages);
+        const hasAssistantAfterLastUser =
+          lastUserIdx >= 0 && state.messages.slice(lastUserIdx + 1).some((m) => m.role === "assistant");
+        if (lastUserIdx >= 0 && !hasAssistantAfterLastUser) {
+          const lastUser = state.messages[lastUserIdx];
+          const lastUserText = lastUser.content.trim();
+          const isOptimistic = lastUser.id.startsWith("local-");
+          const isExactMatch = userText.length > 0 && lastUserText === userText;
+          const isImageOnlyMatch =
+            userText.length === 0 && lastUserText.length === 0 && Boolean(lastUser.attachments?.length);
+          const isExpandedTemplateMatch =
+            isOptimistic && userText.length > 0 && (lastUserText.startsWith("/") || lastUserText.startsWith("$"));
+          if (isOptimistic && (isExactMatch || isImageOnlyMatch || isExpandedTemplateMatch)) {
+            const confirmedId = incomingId ?? lastUser.id.replace(/^local-/, "confirmed-");
+            return {
+              ...state,
+              messages: state.messages.map((m, idx) =>
+                idx === lastUserIdx ? { ...m, id: confirmedId } : m
+              ),
+            };
+          }
+        }
+
+        // Second: promote matching item from pendingQueue into state.messages at true chronological position.
+        let queueIdx = state.pendingQueue.findIndex((item) => {
           const itemText = item.text.trim();
           if (userText.length > 0) return itemText === userText;
           return itemText.length === 0 && Boolean(item.attachments?.length);
         });
+        if (queueIdx < 0 && userText.length > 0) {
+          // Correlate expanded skill/template queued prompt (e.g. `/skill:foo` expanded by Pi).
+          queueIdx = state.pendingQueue.findIndex((item) => {
+            const itemText = item.text.trim();
+            return itemText.startsWith("/") || itemText.startsWith("$");
+          });
+        }
         if (queueIdx >= 0) {
           const promoted = state.pendingQueue[queueIdx];
           const nextQueue = state.pendingQueue.filter((_, idx) => idx !== queueIdx);
@@ -1380,6 +1498,7 @@ export function applyPiEvent(state: PiWorkspaceState, event: PiUiEvent, nowMsArg
           const priorMessages = startsNewTurn
             ? finalizeActiveTurnMessages(state.messages, nowMs, state.activeTurnStartedAtMs, { stampTurnEnd: true })
             : state.messages;
+          const promotedText = promoted.text.trim();
           return {
             ...state,
             pendingQueue: nextQueue,
@@ -1391,7 +1510,7 @@ export function applyPiEvent(state: PiWorkspaceState, event: PiUiEvent, nowMsArg
               {
                 id: incomingId ?? promoted.id,
                 role: "user",
-                content: userText || promoted.text,
+                content: promotedText || userText,
                 attachments: promoted.attachments,
                 timestamp: nowTimeLabel(),
               },
@@ -1401,14 +1520,9 @@ export function applyPiEvent(state: PiWorkspaceState, event: PiUiEvent, nowMsArg
 
         if (!userText) return state;
 
-        // Deduplicate against the most recent user message with identical text (optimistic prompt_submitted echo).
-        for (let i = state.messages.length - 1; i >= 0; i -= 1) {
-          const msg = state.messages[i];
-          if (msg.role !== "user") continue;
-          if (msg.content.trim() === userText) {
-            return state;
-          }
-          break;
+        // Deduplicate against an immediately preceding non-local user message only when no assistant turn intervened.
+        if (lastUserIdx >= 0 && !hasAssistantAfterLastUser && state.messages[lastUserIdx].content.trim() === userText) {
+          return state;
         }
 
         const priorMessages = state.isStreaming
@@ -1458,11 +1572,12 @@ export function applyPiEvent(state: PiWorkspaceState, event: PiUiEvent, nowMsArg
       const stopReason = event.stop_reason ?? null;
       const errorMessage = event.error_message ?? null;
       const isTerminalStop = stopReason !== null && TERMINAL_ASSISTANT_STOP_REASONS.has(stopReason);
+      const hasError = stopReason === "error" || Boolean(errorMessage?.trim());
       const target = resolveAssistantTarget(state.messages, event.message_id);
       if (target.kind === "user_message") return state;
 
       if (target.kind === "found") {
-        const messages = state.messages.map((m, idx) => {
+        const updatedMessages = state.messages.map((m, idx) => {
           if (idx !== target.index) {
             return isTerminalStop ? finalizeMessageThinking(m, nowMs, true) : m;
           }
@@ -1495,14 +1610,14 @@ export function applyPiEvent(state: PiWorkspaceState, event: PiUiEvent, nowMsArg
             ...hydrated,
             streaming: false,
             thinkingStreaming: false,
-            stopReason: stopReason ?? m.stopReason,
-            errorMessage: errorMessage ?? m.errorMessage,
+            stopReason: hasError ? (stopReason ?? m.stopReason) : (stopReason ?? null),
+            errorMessage: hasError ? (errorMessage ?? m.errorMessage) : null,
           };
         });
+        const messages = !hasError ? clearTransientTurnErrors(updatedMessages) : updatedMessages;
         return { ...state, messages, liveTools: [] };
       }
 
-      const hasError = stopReason === "error" || Boolean(errorMessage?.trim());
       if (!finalText && !finalThinking && !hasError) {
         return isTerminalStop
           ? { ...state, liveTools: [], messages: state.messages.map((m) => finalizeMessageThinking(m, nowMs, true)) }
@@ -1527,16 +1642,17 @@ export function applyPiEvent(state: PiWorkspaceState, event: PiUiEvent, nowMsArg
         });
       }
       const turnStart = state.activeTurnStartedAtMs ?? nowMs;
-      const baseMessages = isTerminalStop
+      const finalizedBase = isTerminalStop
         ? state.messages.map((m) => finalizeMessageThinking(m, nowMs, true))
         : state.messages;
+      const baseMessages = !hasError ? clearTransientTurnErrors(finalizedBase) : finalizedBase;
       return {
         ...state,
         liveTools: [],
         messages: [
           ...baseMessages,
           {
-            id: allocateUniqueMessageId(state.messages, event.message_id, "stream"),
+            id: allocateUniqueMessageId(baseMessages, event.message_id, "stream"),
             role: "assistant",
             content: finalText ?? "",
             thinking: finalThinking ?? undefined,
@@ -1627,8 +1743,11 @@ export function applyPiEvent(state: PiWorkspaceState, event: PiUiEvent, nowMsArg
           command: t.command ?? evCommand,
           argsSummary: t.argsSummary ?? evArgsSummary,
           exitCode: evExitCode ?? t.exitCode,
-          partialOutput: !t.partialOutput?.trim() && endResult !== null ? endResult : t.partialOutput,
-          detail: !t.detail?.trim() && endDetail !== undefined ? endDetail : t.detail,
+          partialOutput:
+            endResult !== null && endResult.trim().length > 0
+              ? endResult
+              : (t.partialOutput ?? (endResult ?? undefined)),
+          detail: t.command || t.argsSummary ? (t.detail ?? endDetail) : (endDetail ?? t.detail),
         }),
         nowMs
       );
@@ -1648,7 +1767,8 @@ export function applyPiEvent(state: PiWorkspaceState, event: PiUiEvent, nowMsArg
           state.pendingQueue,
           event.steering,
           event.follow_up,
-          nowMs
+          nowMs,
+          event.pending_count
         );
         const serverCount = Math.max(reconciled.length, Math.max(0, event.pending_count ?? 0));
         return {
@@ -1682,7 +1802,13 @@ export function applyPiEvent(state: PiWorkspaceState, event: PiUiEvent, nowMsArg
       };
 
     case "auto_retry_end": {
-      if (event.success !== false) return { ...state, retryBanner: null };
+      if (event.success !== false) {
+        return {
+          ...state,
+          retryBanner: null,
+          messages: clearTransientTurnErrors(state.messages),
+        };
+      }
       const finalError = event.final_error?.trim() || "Auto-retry failed.";
       return {
         ...state,
@@ -1942,6 +2068,8 @@ const EMPTY_SESSION_BUFFER: SessionBuffer = {
   extensionDialogs: [],
   canRedoRevert: false,
   lastRevertedFiles: [],
+  draft: "",
+  attachments: [],
 };
 
 function snapshotActiveSession(state: PiWorkspaceState): {
@@ -1970,6 +2098,8 @@ function snapshotActiveSession(state: PiWorkspaceState): {
         extensionDialogs: state.extensionDialogs,
         canRedoRevert: state.canRedoRevert,
         lastRevertedFiles: state.lastRevertedFiles,
+        draft: state.draft,
+        attachments: state.attachments,
       },
     },
     streamingSessionIds: syncStreamingSessionIds(
@@ -2018,6 +2148,8 @@ function applyBackgroundPiEvent(
     extensionDialogs: nextProjected.extensionDialogs,
     canRedoRevert: nextProjected.canRedoRevert,
     lastRevertedFiles: nextProjected.lastRevertedFiles,
+    draft: existing.draft,
+    attachments: existing.attachments,
   };
   return {
     ...state,
@@ -2133,10 +2265,13 @@ function piReducerCore(state: PiWorkspaceState, action: PiAction): PiWorkspaceSt
         targetBuffer?.isStreaming &&
         action.data.messages.length <= targetBuffer.messages.length
       );
-      const preserveSameSessionStream = Boolean(
+      const sameSessionLive = Boolean(
         !changed &&
         !listenerAlreadyFailed &&
-        state.isStreaming &&
+        state.isStreaming
+      );
+      const preserveSameSessionMessages = Boolean(
+        sameSessionLive &&
         action.data.messages.length <= state.messages.length
       );
       const activeSessionName = displaySessionName(
@@ -2158,24 +2293,31 @@ function piReducerCore(state: PiWorkspaceState, action: PiAction): PiWorkspaceSt
         changed || !state.activeTabId || !priorStillOpen
           ? fallbackActiveTabId
           : state.activeTabId;
-      const nextIsStreaming = restoreBufferedStream || preserveSameSessionStream;
+      const nextIsStreaming = restoreBufferedStream || sameSessionLive;
       const nextPendingQueue =
         restoreBufferedStream && targetBuffer
           ? targetBuffer.pendingQueue
-          : preserveSameSessionStream
+          : sameSessionLive
             ? state.pendingQueue
             : [];
       const nextServerCount =
         restoreBufferedStream && targetBuffer
           ? targetBuffer.serverPendingQueueCount
-          : preserveSameSessionStream
+          : sameSessionLive
             ? state.serverPendingQueueCount
             : 0;
+      const normalizedModels = normalizeModels(action.data.models, action.data.selectedModel ?? null, action.data.providers);
+      const resolvedSelectedModel = action.data.selectedModel ?? normalizedModels[0] ?? null;
       return {
         ...state,
         ...(changed ? resetWorkspaceEffects() : {}),
         ...(changed
-          ? { extensionDialogs: !listenerAlreadyFailed && targetBuffer ? targetBuffer.extensionDialogs : [] }
+          ? {
+              extensionDialogs: !listenerAlreadyFailed && targetBuffer ? targetBuffer.extensionDialogs : [],
+              draft: targetBuffer?.draft ?? "",
+              attachments: targetBuffer?.attachments ?? [],
+              recall: { ...state.recall, index: null },
+            }
           : {}),
         generation: changed ? String(BigInt(state.generation) + 1n) : state.generation,
         loading: false,
@@ -2188,7 +2330,7 @@ function piReducerCore(state: PiWorkspaceState, action: PiAction): PiWorkspaceSt
         retryBanner:
           restoreBufferedStream && targetBuffer
             ? targetBuffer.retryBanner
-            : preserveSameSessionStream
+            : sameSessionLive
               ? state.retryBanner
               : null,
         pendingQueue: nextPendingQueue,
@@ -2197,7 +2339,7 @@ function piReducerCore(state: PiWorkspaceState, action: PiAction): PiWorkspaceSt
         activeTurnStartedAtMs:
           restoreBufferedStream && targetBuffer
             ? targetBuffer.activeTurnStartedAtMs
-            : preserveSameSessionStream
+            : sameSessionLive
               ? state.activeTurnStartedAtMs
               : null,
         projects: action.data.projects,
@@ -2207,15 +2349,19 @@ function piReducerCore(state: PiWorkspaceState, action: PiAction): PiWorkspaceSt
         messages:
           restoreBufferedStream && targetBuffer
             ? targetBuffer.messages
-            : preserveSameSessionStream
+            : preserveSameSessionMessages
               ? state.messages
               : normalizeHydratedMessages(action.data.messages),
-        models: normalizeModels(action.data.models, action.data.selectedModel, action.data.providers),
-        selectedModel: action.data.selectedModel,
+        models: normalizedModels,
+        selectedModel: resolvedSelectedModel,
         thinkingLevels: normalizeThinkingLevels(action.data.thinkingLevels, action.data.thinkingLevel),
         thinkingLevel: action.data.thinkingLevel,
         commands: action.data.commands,
         providers: action.data.providers,
+        autoCompactionEnabled: action.data.autoCompactionEnabled ?? state.autoCompactionEnabled,
+        autoRetryEnabled: action.data.autoRetryEnabled ?? state.autoRetryEnabled,
+        steeringMode: action.data.steeringMode ?? state.steeringMode,
+        followUpMode: action.data.followUpMode ?? state.followUpMode,
         canRedoRevert: changed ? (targetBuffer?.canRedoRevert ?? false) : state.canRedoRevert,
         lastRevertedFiles: changed ? (targetBuffer?.lastRevertedFiles ?? []) : state.lastRevertedFiles,
         ...(changed ? { thinkingExpandedOverrides: {} } : {}),
@@ -2309,6 +2455,17 @@ function piReducerCore(state: PiWorkspaceState, action: PiAction): PiWorkspaceSt
         serverPendingQueueCount: nextServerCount,
         pendingQueueCount: derivePendingQueueCount(restoreBufferedStream, nextPendingQueue, nextServerCount),
         activeTurnStartedAtMs: restoreBufferedStream && targetBuffer ? targetBuffer.activeTurnStartedAtMs : null,
+        draft: targetBuffer?.draft ?? "",
+        attachments: targetBuffer?.attachments ?? [],
+        recall: { ...state.recall, index: null },
+        editorPrefillText:
+          action.restoredPrompt !== undefined && action.restoredPrompt !== null
+            ? action.restoredPrompt
+            : null,
+        editorPrefillAttachments:
+          action.restoredAttachments && action.restoredAttachments.length > 0
+            ? action.restoredAttachments
+            : null,
         canRedoRevert: targetBuffer?.canRedoRevert ?? false,
         lastRevertedFiles: targetBuffer?.lastRevertedFiles ?? [],
         thinkingExpandedOverrides: {},
@@ -2465,14 +2622,19 @@ function piReducerCore(state: PiWorkspaceState, action: PiAction): PiWorkspaceSt
 
     case "providers_updated": {
       const baseModels = action.refreshedModels ?? state.models;
-      const deletedId = action.deletedProviderId;
-      const providerWasDeleted = Boolean(deletedId && !action.providers.some((p) => p.id === deletedId));
-      const filteredBase = providerWasDeleted ? baseModels.filter((m) => m.provider !== deletedId) : baseModels;
+      const customProviderIds = new Set<string>([
+        ...state.providers.map((p) => p.id),
+        ...action.providers.map((p) => p.id),
+        ...(action.deletedProviderId ? [action.deletedProviderId] : []),
+      ]);
+      const filteredBase = baseModels.filter((m) => !customProviderIds.has(m.provider));
       const remainingModels = collectModels(filteredBase, action.providers);
-      const nextSelectedModel =
-        providerWasDeleted && state.selectedModel.provider === deletedId
-          ? (remainingModels[0] ?? FALLBACK_MODEL)
-          : state.selectedModel;
+      const selectedStillExists =
+        state.selectedModel !== null &&
+        remainingModels.some((m) => modelKey(m) === modelKey(state.selectedModel!));
+      const nextSelectedModel = selectedStillExists
+        ? state.selectedModel
+        : (remainingModels[0] ?? null);
       return {
         ...state,
         providers: action.providers,
@@ -2524,6 +2686,11 @@ function piReducerCore(state: PiWorkspaceState, action: PiAction): PiWorkspaceSt
       const exitLabel = action.result.exitCode !== null ? `exit ${action.result.exitCode}` : "finished";
       const statusSuffix = action.result.cancelled ? " (cancelled)" : "";
       const bodyText = action.result.output.trim().length > 0 ? action.result.output : "(no output)";
+      const truncationNote = action.result.truncated
+        ? action.result.fullOutputPath
+          ? `\n\n_Output truncated. Full output: \`${action.result.fullOutputPath}\`_`
+          : "\n\n_Output truncated._"
+        : "";
       return {
         ...state,
         bashRunning: false,
@@ -2533,7 +2700,7 @@ function piReducerCore(state: PiWorkspaceState, action: PiAction): PiWorkspaceSt
           {
             id: nextClientId("bash"),
             role: "system",
-            content: `\`$ ${action.command}\` — ${exitLabel}${statusSuffix}\n\n\`\`\`\n${bodyText}\n\`\`\``,
+            content: `\`$ ${action.command}\` — ${exitLabel}${statusSuffix}\n\n\`\`\`\n${bodyText}\n\`\`\`${truncationNote}`,
             timestamp: nowTimeLabel(),
           },
         ],
@@ -2549,8 +2716,16 @@ function piReducerCore(state: PiWorkspaceState, action: PiAction): PiWorkspaceSt
     case "close_settings_modal":
       return { ...state, settingsModalOpen: false };
 
+    case "set_editor_prefill":
+      return {
+        ...state,
+        editorPrefillText: action.text,
+        editorPrefillAttachments:
+          action.attachments && action.attachments.length > 0 ? action.attachments : null,
+      };
+
     case "consume_editor_prefill":
-      return { ...state, editorPrefillText: null };
+      return { ...state, editorPrefillText: null, editorPrefillAttachments: null };
 
     case "turn_reverted": {
       const hasSession = state.sessions.some((s) => s.id === action.session.id);
@@ -2574,6 +2749,10 @@ function piReducerCore(state: PiWorkspaceState, action: PiAction): PiWorkspaceSt
         canRedoRevert: action.canRedo,
         lastRevertedFiles: action.revertedFiles,
         editorPrefillText: action.restoredPrompt !== null ? action.restoredPrompt : state.editorPrefillText,
+        editorPrefillAttachments:
+          action.restoredAttachments && action.restoredAttachments.length > 0
+            ? action.restoredAttachments
+            : state.editorPrefillAttachments,
       };
     }
 

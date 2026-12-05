@@ -60,6 +60,8 @@ export interface ChatTranscriptProps {
   readonly activeTurnStartedAtMs?: number | null;
   readonly retryBanner: RetryBannerState | null;
   readonly isCompacting?: boolean;
+  readonly bashRunning?: boolean;
+  readonly bashOutput?: string;
   readonly canRedoRevert?: boolean;
   readonly lastRevertedFiles?: readonly string[];
   readonly onAbortRetry: () => void;
@@ -1518,6 +1520,8 @@ export function ChatTranscript({
   activeTurnStartedAtMs = null,
   retryBanner,
   isCompacting = false,
+  bashRunning = false,
+  bashOutput = "",
   canRedoRevert = false,
   lastRevertedFiles = [],
   onAbortRetry,
@@ -1638,6 +1642,8 @@ export function ChatTranscript({
     isStreaming,
     lastContentLength,
     lastThinkingLength,
+    bashRunning,
+    bashOutput.length,
   ]);
 
   return (
@@ -1887,9 +1893,29 @@ export function ChatTranscript({
 
                 const finalMsg = turnMsgs[turnMsgs.length - 1];
                 const finalContent = trailingFinalTextStep ? trailingFinalTextStep.text : "";
-                const errorMsg = [...turnMsgs]
-                  .reverse()
-                  .find((m) => m.stopReason === "error" || Boolean(m.errorMessage?.trim()));
+                const lastSuccessfulIdx = (() => {
+                  for (let i = turnMsgs.length - 1; i >= 0; i -= 1) {
+                    const m = turnMsgs[i];
+                    const isErr = m.stopReason === "error" || Boolean(m.errorMessage?.trim());
+                    if (
+                      !isErr &&
+                      (m.content.trim().length > 0 ||
+                        Boolean(m.thinking?.trim()) ||
+                        Boolean(m.toolCalls?.length) ||
+                        Boolean(m.steps?.length))
+                    ) {
+                      return i;
+                    }
+                  }
+                  return -1;
+                })();
+                const errorMsg = (() => {
+                  for (let i = turnMsgs.length - 1; i > lastSuccessfulIdx; i -= 1) {
+                    const m = turnMsgs[i];
+                    if (m.stopReason === "error" || Boolean(m.errorMessage?.trim())) return m;
+                  }
+                  return undefined;
+                })();
                 const finalErrorText = errorMsg?.errorMessage?.trim() ?? "";
                 const isErrorTurn = Boolean(errorMsg);
                 const isStoppedTurn =
@@ -2058,6 +2084,25 @@ export function ChatTranscript({
                 </article>
               )}
             </>
+          )}
+
+          {bashRunning && (
+            <article className="pi-message-row system" role="status" aria-live="polite">
+              <div className="pi-message-header">
+                <span className="pi-role-avatar system" aria-hidden="true">
+                  <TerminalIcon size={12} />
+                </span>
+                <span className="pi-message-role">Shell</span>
+                <span className="pi-message-time">Running...</span>
+              </div>
+              <div className="pi-message-bubble system">
+                <FoldedTerminalOutput
+                  text={bashOutput || "Running shell command..."}
+                  streaming
+                  onExternalLinkError={onExternalLinkError}
+                />
+              </div>
+            </article>
           )}
 
           {orphanSubagents.length > 0 && (

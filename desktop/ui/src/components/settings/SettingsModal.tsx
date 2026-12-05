@@ -394,10 +394,10 @@ export function SettingsModal({
                         <div className="sm-setting-row">
                           <div className="sm-setting-copy">
                             <label htmlFor="sm-auto-bg-secs" className="sm-setting-title">
-                              Auto-background after (seconds)
+                              Auto-background subagents after (seconds)
                             </label>
                             <span className="sm-setting-desc">
-                              Long-running commands and subagents move to the background after this
+                              Long-running subagent delegations move to the background after this
                               threshold and notify the main agent on completion. Set to 0 to disable.
                             </span>
                           </div>

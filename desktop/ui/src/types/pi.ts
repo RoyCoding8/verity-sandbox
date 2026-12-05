@@ -101,6 +101,12 @@ export type PiQueueMode = "all" | "one-at-a-time";
 
 export type SessionSettingsTab = "behavior" | "stats" | "commands";
 
+export interface PiContextUsage {
+  readonly tokens?: number | null;
+  readonly contextWindow?: number | null;
+  readonly percent?: number | null;
+}
+
 export interface PiSessionStats {
   readonly sessionFile?: string | null;
   readonly sessionId?: string | null;
@@ -117,9 +123,39 @@ export interface PiSessionStats {
     readonly total?: number;
   };
   readonly cost?: number;
+  readonly contextUsage?: PiContextUsage | null;
   readonly contextTokens?: number | null;
   readonly contextWindow?: number | null;
   readonly contextUsagePercent?: number | null;
+}
+
+export interface ResolvedContextUsage {
+  readonly tokens: number | null;
+  readonly contextWindow: number | null;
+  readonly percent: number | null;
+}
+
+/**
+ * Resolves current context-window occupancy from Pi's nested `contextUsage`
+ * (falling back to flat `contextTokens`/`contextWindow`/`contextUsagePercent`),
+ * without substituting cumulative session `tokens.total`.
+ */
+export function resolveContextUsage(stats: PiSessionStats | null | undefined): ResolvedContextUsage {
+  if (!stats) return { tokens: null, contextWindow: null, percent: null };
+  const nested = stats.contextUsage;
+  const rawTokens = nested?.tokens ?? stats.contextTokens;
+  const tokens = typeof rawTokens === "number" && Number.isFinite(rawTokens) && rawTokens >= 0 ? rawTokens : null;
+  const rawWindow = nested?.contextWindow ?? stats.contextWindow;
+  const contextWindow =
+    typeof rawWindow === "number" && Number.isFinite(rawWindow) && rawWindow > 0 ? rawWindow : null;
+  const rawPercent = nested?.percent ?? stats.contextUsagePercent;
+  const percent =
+    typeof rawPercent === "number" && Number.isFinite(rawPercent)
+      ? Math.max(0, Math.min(100, rawPercent))
+      : tokens !== null && contextWindow !== null
+        ? Math.max(0, Math.min(100, (tokens / contextWindow) * 100))
+        : null;
+  return { tokens, contextWindow, percent };
 }
 
 export interface PiBashResult {
@@ -243,11 +279,15 @@ export interface PiRetryBanner {
 export interface HistoryTreeNode {
   readonly id: string;
   readonly parentId: string | null;
-  readonly role: "user" | "assistant" | "system" | "notice";
+  readonly role: "user" | "assistant" | "system" | "notice" | string;
   readonly preview: string;
   readonly timestamp: string;
   readonly depth: number;
   readonly isActiveBranch: boolean;
+  readonly isActive?: boolean;
+  readonly canFork?: boolean;
+  readonly entryKind?: string | null;
+  readonly summary?: string | null;
 }
 
 export interface ForkCandidate {
@@ -304,6 +344,8 @@ export type PiUiEvent =
       readonly chunk: string | null;
       readonly done: boolean;
       readonly exit_code: number | null;
+      readonly truncated?: boolean;
+      readonly full_output_path?: string | null;
     }
   | { readonly type: "session_info_changed"; readonly session_id: string | null; readonly name: string | null }
   | { readonly type: "thinking_level_changed"; readonly level: ThinkingLevel }
@@ -341,11 +383,15 @@ export interface PiBootstrapData {
   readonly activeSessionId: string;
   readonly messages: readonly PiChatMessage[];
   readonly models: readonly ModelOption[];
-  readonly selectedModel: ModelOption;
+  readonly selectedModel?: ModelOption | null;
   readonly thinkingLevels: readonly ThinkingLevel[];
   readonly thinkingLevel: ThinkingLevel;
   readonly commands: readonly SlashOrSkillCommand[];
   readonly providers: readonly PublicProviderProfile[];
+  readonly autoCompactionEnabled?: boolean;
+  readonly autoRetryEnabled?: boolean;
+  readonly steeringMode?: PiQueueMode;
+  readonly followUpMode?: PiQueueMode;
 }
 
 export type PiWorkspaceEvent =
@@ -386,10 +432,13 @@ export interface PiCycleThinkingPayload {
 export interface SessionWithMessages {
   readonly session: PiSessionSummary;
   readonly messages: readonly PiChatMessage[];
+  readonly restoredPrompt?: string | null;
+  readonly restoredAttachments?: readonly PendingAttachment[] | null;
 }
 
 export interface RevertTurnResult extends SessionWithMessages {
   readonly restoredPrompt: string | null;
+  readonly restoredAttachments?: readonly PendingAttachment[] | null;
   readonly codeReverted: boolean;
   readonly revertedFiles: readonly string[];
   readonly canRedo: boolean;
