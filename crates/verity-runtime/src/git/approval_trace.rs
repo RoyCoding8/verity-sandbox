@@ -487,6 +487,12 @@ impl Fixture {
                     ("status", vec!["dirty"])
                 }
             }
+            ["status", "--porcelain=v1", "-z", "--ignored=matching"]
+            | ["diff", "--name-only", "-z", _, _]
+                if ok =>
+            {
+                return "";
+            }
             ["update-ref", "--no-deref", "--", TARGET, new_oid, old_oid] => {
                 match self.local_merge.get() {
                     LocalMergeState::AwaitingCas => {

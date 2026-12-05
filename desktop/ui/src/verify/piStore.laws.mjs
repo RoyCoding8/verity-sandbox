@@ -118,7 +118,7 @@ function assertStepInvariants(prevState, action, nextState, context, rawPayload 
 
   // Law 1: turn_aborted ALWAYS yields isStreaming === false, retryBanner === null,
   // pendingQueueCount === 0, and zero messages with streaming === true.
-  if (action.type === "turn_aborted") {
+  if (action.type === "turn_aborted" && (action.generation === undefined || action.generation === prevState.generation)) {
     assert.equal(nextState.isStreaming, false, `${context}: Law 1 violated (isStreaming !== false)`);
     assert.equal(nextState.retryBanner, null, `${context}: Law 1 violated (retryBanner !== null)`);
     assert.equal(
@@ -252,7 +252,7 @@ async function main() {
     const { parseSubagentTranscriptView } = await server.ssrLoadModule("/src/types/verity.ts");
 
     const { parsePiUiEventPayload, parsePiBashResult, tauriApi } = tauriMod;
-    const { createInitialPiState, piReducer, resolveCycledModel, resolveCycledThinkingLevel, formatChatTranscriptMarkdown, isThinkingExpanded, mainTabId, subagentTabId, workspaceTabId, displaySessionName } = storeMod;
+    const { createInitialPiState, piReducer, matchModelOption, resolveCycledModel, resolveCycledThinkingLevel, formatChatTranscriptMarkdown, isThinkingExpanded, mainTabId, subagentTabId, workspaceTabId, displaySessionName } = storeMod;
     const { parseStructuredSegments } = structuredMod;
     const {
       normalizeSlashName,
@@ -260,6 +260,7 @@ async function main() {
       BUILTIN_SLASH_COMMANDS,
       mergeSlashCommands,
       filterSlashCommands,
+      localCommandQueueRejection,
       parseBashPrefix,
       parseBuiltinSlashInvocation,
     } = slashMod;
@@ -1856,6 +1857,86 @@ async function main() {
       assert.equal(noticeMsg?.noticeDetails?.notices[0]?.taskId, "scope-audit");
       assert.equal(noticeMsg?.noticeDetails?.notices[0]?.phase, "finished");
       assert.equal(findMsg(ns, "a-live")?.streaming, true);
+
+      // (d) Wave 2A table-driven invariants: local queue guard, /model exact match, per-session compaction & redo,
+      //     failed-switch background isolation, follow-up timer reset, generation-fenced turn_aborted, markdown ref links.
+      for (const [input, blocked] of [
+        ["!ls", true], ["!!git status", true], ["/compact", true], ["/model opus", true],
+        ["/new", true], ["normal follow-up", false], ["/custom-skill arg", false],
+      ]) {
+        assert.equal(localCommandQueueRejection(input) !== null, blocked, `queue guard: ${input}`);
+      }
+      const modelList = [
+        { provider: "anthropic", modelId: "claude-sonnet-4-5", label: "Claude Sonnet 4.5" },
+        { provider: "anthropic", modelId: "claude-sonnet-4", label: "Claude Sonnet 4" },
+      ];
+      for (const [arg, expectedId] of [
+        ["claude-sonnet-4", "claude-sonnet-4"],
+        ["anthropic/claude-sonnet-4-5", "claude-sonnet-4-5"],
+        ["Claude Sonnet 4", "claude-sonnet-4"],
+        ["4-5", "claude-sonnet-4-5"],
+        ["missing", undefined],
+      ]) {
+        assert.equal(matchModelOption(modelList, arg)?.modelId, expectedId, `/model match: ${arg}`);
+      }
+      // Per-session compaction + undo revert + failed-switch background settlement
+      let iso = dispatchAction(createInitialPiState(), { type: "session_switched", session: sess1, messages: [userMsg("u1", "A")] }, "w2a.s1");
+      iso = dispatchEvent(iso, { type: "compaction_start", reason: "manual" }, "w2a.compactA");
+      iso = dispatchAction(iso, {
+        type: "turn_reverted", session: sess1, messages: [userMsg("u1", "A")],
+        restoredPrompt: null, canRedo: true, revertedFiles: ["src/a.ts"],
+      }, "w2a.revertA");
+      assert.equal(iso.isCompacting, true);
+      assert.equal(iso.canRedoRevert, true);
+      iso = dispatchAction(iso, { type: "session_switched", session: sess2, messages: [userMsg("u2", "B")] }, "w2a.s2");
+      assert.equal(iso.isCompacting, false);
+      assert.equal(iso.canRedoRevert, false);
+      // Background compaction_end & agent_settled for s-keep with older generation still settle s-keep's buffer
+      iso = dispatchAction(iso, {
+        type: "workspace_event",
+        event: { kind: "pi", generation: "1", sessionId: sess1.id, payload: { type: "compaction_end", aborted: false, will_retry: false, error_message: null, summary: null } },
+      }, "w2a.bgCompactEnd");
+      assert.equal(iso.sessionBuffers[sess1.id]?.isCompacting, false);
+      // Returning to s-keep via bootstrap_loaded restores redo receipt and cleared compaction
+      iso = dispatchAction(iso, {
+        type: "bootstrap_loaded",
+        data: {
+          projects: [{ id: "p1", name: "P1", path: "/tmp/p1" }],
+          sessions: [sess1, sess2],
+          activeProjectId: "p1",
+          activeSessionId: sess1.id,
+          messages: [userMsg("u1", "A")],
+          models: modelList,
+          selectedModel: modelList[0],
+          thinkingLevels: ["low", "medium"],
+          thinkingLevel: "medium",
+          commands: [],
+          providers: [],
+        },
+      }, "w2a.backToS1");
+      assert.equal(iso.isCompacting, false);
+      assert.equal(iso.canRedoRevert, true);
+      assert.deepEqual(iso.lastRevertedFiles, ["src/a.ts"]);
+      // Failed switch attempt (phase: "switching", streaming: false) preserves active live turn & stale turn_aborted is ignored
+      let live = dispatchAction(iso, { type: "prompt_submitted", message: userMsg("u-live", "Go"), nowMs: 10_000 }, "w2a.live");
+      live = dispatchAction(live, { type: "workspace_event", event: { kind: "workspace", generation: live.generation, payload: { phase: "switching", data: null, streaming: false } } }, "w2a.switching");
+      assert.equal(live.isStreaming, true);
+      live = dispatchAction(live, { type: "turn_aborted", generation: "0", nowMs: 11_000 }, "w2a.staleAbort");
+      assert.equal(live.isStreaming, true);
+      // Follow-up promotion resets activeTurnStartedAtMs instead of inheriting previous turn start
+      live = dispatchAction(live, { type: "queued_prompt_submitted", item: { id: "fu-1", kind: "followUp", text: "Next step", createdAtMs: 12_000 }, nowMs: 12_000 }, "w2a.fuSubmit");
+      live = dispatchAction(live, { type: "pi_event", event: { type: "message_end", message_id: "fu-u1", role: "user", text: "Next step", thinking: null, stop_reason: null, error_message: null, custom_type: null, details: null }, nowMs: 25_000 }, "w2a.fuPromote");
+      assert.equal(live.activeTurnStartedAtMs, 25_000);
+      // Markdown reference-style links across code fences (and ignoring definitions inside fences)
+      for (const [md, mustContain, mustNotContain] of [
+        ["See [docs][d].\n\n```ts\nconst x = 1;\n```\n\n[d]: https://example.com/docs", 'href="https://example.com/docs"', null],
+        ["[g]: https://example.com/guide\n\n```ts\nconst y = 2;\n```\n\nRead [guide][g].", 'href="https://example.com/guide"', null],
+        ["Try [fake][f].\n\n```md\n[f]: https://evil.example/x\n```", "[fake][f]", "evil.example"],
+      ]) {
+        const html = parseMarkdownSegments(md).filter((seg) => seg.kind === "html").map((seg) => seg.html).join("");
+        assert.ok(html.includes(mustContain), `markdown ref link missing ${mustContain} in: ${html}`);
+        if (mustNotContain) assert.equal(html.includes(mustNotContain), false, `markdown leaked ${mustNotContain}`);
+      }
 
       // raw_json fallback for details & delegations_changed wire parsing
       const parsedRawNotice = parsePiUiEventPayload({

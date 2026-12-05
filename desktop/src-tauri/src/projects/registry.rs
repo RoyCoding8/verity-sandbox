@@ -1,6 +1,6 @@
 use crate::fs_util::{
-    atomic_write_bytes, default_verity_home, read_json_or_default, read_json_or_default_typed,
-    JsonReadError,
+    acquire_store_lock, atomic_write_bytes, default_verity_home, read_json_or_default,
+    read_json_or_default_typed, JsonReadError,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -172,6 +172,7 @@ pub fn set_session_archived_at(
     let _guard = SESSION_META_WRITE_LOCK
         .lock()
         .expect("session meta write lock poisoned");
+    let _file_lock = acquire_store_lock(meta_path)?;
 
     let mut set = load_archived_session_ids_unlocked(meta_path)?;
     if archived {
@@ -193,11 +194,23 @@ pub fn set_session_archived_at(
     Ok(set)
 }
 
+fn path_segment_matches(name: Option<&str>, expected: &str) -> bool {
+    match name {
+        #[cfg(windows)]
+        Some(n) => n.eq_ignore_ascii_case(expected),
+        #[cfg(not(windows))]
+        Some(n) => n == expected,
+        None => false,
+    }
+}
+
 fn project_local_pi_sessions_owner(canon_parent: &Path) -> Option<&Path> {
     let dot_pi = canon_parent.parent()?;
     let project_dir = dot_pi.parent()?;
-    if canon_parent.file_name().and_then(|n| n.to_str()) == Some("sessions")
-        && dot_pi.file_name().and_then(|n| n.to_str()) == Some(".pi")
+    if path_segment_matches(
+        canon_parent.file_name().and_then(|n| n.to_str()),
+        "sessions",
+    ) && path_segment_matches(dot_pi.file_name().and_then(|n| n.to_str()), ".pi")
     {
         Some(project_dir)
     } else {
@@ -351,6 +364,7 @@ impl ProjectRegistry {
         let _guard = PROJECTS_WRITE_LOCK
             .lock()
             .expect("projects write lock poisoned");
+        let _file_lock = acquire_store_lock(store_path)?;
         if is_store_degraded(store_path) && fs::symlink_metadata(store_path).is_ok() {
             return Err(format!(
                 "refusing to overwrite projects store {} after a degraded startup read",

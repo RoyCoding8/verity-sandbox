@@ -1,6 +1,6 @@
 import * as path from "node:path";
-import { mkdir, mkdtemp, readFile, writeFile, unlink, rmdir } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { access, mkdir, mkdtemp, readFile, stat, writeFile, unlink, rmdir } from "node:fs/promises";
+import { homedir, tmpdir } from "node:os";
 import {
   truncateTail,
   type ExtensionAPI,
@@ -256,13 +256,72 @@ function parseCliJson(stdout: string): unknown {
   catch { throw new Error("Verity CLI returned malformed JSON; no verdict is available"); }
 }
 
-async function recordParentSessionLink(repo: string, taskId: string, ctx: unknown): Promise<void> {
+const DESKTOP_APP_IDENTIFIER = "dev.verity.desktop";
+const UI_SETTINGS_FILENAME = "ui-settings.json";
+
+function extractParentSessionId(ctx: unknown): string | undefined {
+  const rec = ctx as { sessionId?: unknown; sessionManager?: { getSessionId?: () => unknown } } | null | undefined;
+  const rawId = typeof rec?.sessionManager?.getSessionId === "function"
+    ? rec.sessionManager.getSessionId()
+    : rec?.sessionId;
+  return typeof rawId === "string" && rawId.trim() ? rawId.trim() : undefined;
+}
+
+async function resolveDelegationsDir(repo: string): Promise<string> {
+  const dotGit = path.join(repo, ".git");
   try {
-    const rec = ctx as { sessionId?: unknown; sessionManager?: { getSessionId?: () => unknown } } | null | undefined;
-    const rawId = typeof rec?.sessionManager?.getSessionId === "function"
-      ? rec.sessionManager.getSessionId()
-      : rec?.sessionId;
-    if (typeof rawId !== "string" || !rawId.trim()) return;
+    const info = await stat(dotGit);
+    if (info.isDirectory()) {
+      return path.join(dotGit, "verity-delegations");
+    }
+    if (info.isFile()) {
+      const raw = (await readFile(dotGit, "utf8")).trim();
+      if (raw.startsWith("gitdir:")) {
+        const gitDir = path.resolve(repo, raw.slice("gitdir:".length).trim());
+        try {
+          const commonRel = (await readFile(path.join(gitDir, "commondir"), "utf8")).trim();
+          if (commonRel) {
+            return path.resolve(gitDir, commonRel, "verity-delegations");
+          }
+        } catch {}
+        return path.join(gitDir, "verity-delegations");
+      }
+    }
+  } catch {}
+  return path.join(dotGit, "verity-delegations");
+}
+
+async function taskExistsInDelegations(repo: string, taskId: string): Promise<boolean> {
+  const trimmed = taskId.trim();
+  if (!trimmed || trimmed === "." || trimmed === ".." || trimmed.includes("/") || trimmed.includes("\\")) {
+    return false;
+  }
+  const delegationsDir = await resolveDelegationsDir(repo);
+  const taskDir = path.join(delegationsDir, trimmed);
+  for (const marker of ["active", "result.json"]) {
+    try {
+      await access(path.join(taskDir, marker));
+      return true;
+    } catch {}
+  }
+  return false;
+}
+
+function isDuplicateTaskRejection(
+  result: Awaited<ReturnType<ExtensionAPI["exec"]>>,
+): boolean {
+  if (result.code === 0) return false;
+  const output = `${result.stdout}\n${result.stderr}`.toLowerCase();
+  return (
+    output.includes("task_id already reserved or unavailable") ||
+    output.includes("task already active") ||
+    output.includes("already reserved")
+  );
+}
+
+async function recordParentSessionLink(repo: string, taskId: string, sessionId: string | undefined): Promise<boolean> {
+  if (!sessionId) return false;
+  try {
     const verityDir = path.join(repo, ".verity");
     const linksPath = path.join(verityDir, "session-links.json");
     let links: Record<string, string> = {};
@@ -275,17 +334,55 @@ async function recordParentSessionLink(repo: string, taskId: string, ctx: unknow
     } catch {
       // missing or unreadable; start fresh
     }
-    links[taskId] = rawId.trim();
+    const existingOwner = typeof links[taskId] === "string" ? links[taskId].trim() : "";
+    if (existingOwner) return false;
+    links[taskId] = sessionId;
     await mkdir(verityDir, { recursive: true });
     await writeFile(linksPath, JSON.stringify(links, null, 2), "utf8");
+    return true;
   } catch {
     // best-effort metadata; never block delegation
+    return false;
   }
 }
 
-export async function readAutoBackgroundAfterSecs(repo: string): Promise<number> {
+async function removeParentSessionLinkIfOwner(repo: string, taskId: string, sessionId: string): Promise<void> {
   try {
-    const raw = await readFile(path.join(repo, ".verity", "ui-settings.json"), "utf8");
+    const linksPath = path.join(repo, ".verity", "session-links.json");
+    const existing = await readFile(linksPath, "utf8");
+    const parsed = JSON.parse(existing);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
+    const links = parsed as Record<string, string>;
+    if (links[taskId] !== sessionId) return;
+    delete links[taskId];
+    await writeFile(linksPath, JSON.stringify(links, null, 2), "utf8");
+  } catch {
+    // best-effort cleanup
+  }
+}
+
+function resolveDesktopUiSettingsPath(): string | undefined {
+  try {
+    const home = homedir();
+    if (process.platform === "darwin") {
+      return home
+        ? path.join(home, "Library", "Application Support", DESKTOP_APP_IDENTIFIER, UI_SETTINGS_FILENAME)
+        : undefined;
+    }
+    if (process.platform === "win32") {
+      const base = process.env.APPDATA?.trim() || (home ? path.join(home, "AppData", "Roaming") : "");
+      return base ? path.join(base, DESKTOP_APP_IDENTIFIER, UI_SETTINGS_FILENAME) : undefined;
+    }
+    const base = process.env.XDG_CONFIG_HOME?.trim() || (home ? path.join(home, ".config") : "");
+    return base ? path.join(base, DESKTOP_APP_IDENTIFIER, UI_SETTINGS_FILENAME) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+async function readAutoBackgroundFromFile(filePath: string): Promise<number | undefined> {
+  try {
+    const raw = await readFile(filePath, "utf8");
     const parsed: unknown = JSON.parse(raw);
     if (
       isRecord(parsed) &&
@@ -296,6 +393,21 @@ export async function readAutoBackgroundAfterSecs(repo: string): Promise<number>
       return parsed.autoBackgroundAfterSecs;
     }
   } catch {}
+  return undefined;
+}
+
+export async function readAutoBackgroundAfterSecs(repo: string): Promise<number> {
+  const candidates: string[] = [];
+  const explicitPath = process.env.VERITY_UI_SETTINGS_PATH?.trim();
+  if (explicitPath) candidates.push(explicitPath);
+  const globalPath = resolveDesktopUiSettingsPath();
+  if (globalPath && !candidates.includes(globalPath)) candidates.push(globalPath);
+  candidates.push(path.join(repo, ".verity", UI_SETTINGS_FILENAME));
+
+  for (const candidate of candidates) {
+    const value = await readAutoBackgroundFromFile(candidate);
+    if (value !== undefined) return value;
+  }
   return DEFAULT_AUTO_BACKGROUND_AFTER_SECS;
 }
 
@@ -537,7 +649,13 @@ function registerVeritySubagentTools(pi: ExtensionAPI): void {
       const repo = path.resolve(ctx.cwd, params.repo_path?.trim() || ".");
       const startedAt = Date.now();
       const autoBackgroundAfterSecs = await readAutoBackgroundAfterSecs(repo);
-      await recordParentSessionLink(repo, params.task_id, ctx);
+      const existedBeforeSpawn = await taskExistsInDelegations(repo, params.task_id);
+      const parentSessionId = extractParentSessionId(ctx);
+      let ownedByThisCall = !existedBeforeSpawn;
+      let wroteParentLink = false;
+      if (ownedByThisCall && parentSessionId) {
+        wroteParentLink = await recordParentSessionLink(repo, params.task_id, parentSessionId);
+      }
       const thinking = ctx.thinkingLevel ?? pi.getThinkingLevel();
       const routeLabel = `${ctx.model.provider}/${ctx.model.id} (thinking=${thinking})`;
       const request = {
@@ -555,8 +673,9 @@ function registerVeritySubagentTools(pi: ExtensionAPI): void {
       let cancellation: Promise<void> | undefined;
       let cancellationError: string | undefined;
       const cancel = () => {
+        if (!ownedByThisCall || settled) return;
         cancellation ??= (async () => {
-          for (let attempt = 0; attempt < 50 && !settled; attempt++) {
+          for (let attempt = 0; attempt < 50 && !settled && ownedByThisCall; attempt++) {
             const response = await pi.exec(verityBin, ["cancel", repo, params.task_id], { cwd: repo, timeout: 5_000 });
             if (response.code === 0) return;
             if (!`${response.stdout}
@@ -565,7 +684,9 @@ ${response.stderr}`.includes("task is not active")) {
             }
             await new Promise(resolve => setTimeout(resolve, 100));
           }
-          if (!settled) throw new Error("Cancellation could not reach the controller after task reservation retries");
+          if (!settled && ownedByThisCall) {
+            throw new Error("Cancellation could not reach the controller after task reservation retries");
+          }
         })().catch(error => {
           cancellationError = String(error);
           onUpdate?.({ content: [{ type: "text", text: `Cancellation failed: ${cancellationError}. Waiting for the controller's result.` }],
@@ -606,6 +727,9 @@ ${response.stderr}`.includes("task is not active")) {
             clearTimeout(deadline);
             void Promise.resolve(cancellation).finally(() => cleanupTempFiles(true));
             const elapsedSecs = Math.round(((Date.now() - startedAt) / 1000) * 1000) / 1000;
+            if (ownedByThisCall && !wroteParentLink && parentSessionId && !isDuplicateTaskRejection(bgResult)) {
+              void recordParentSessionLink(repo, params.task_id, parentSessionId);
+            }
             try {
               const finalized = finalizeDelegationResult(bgResult, params, cancellationError);
               const delegated = isRecord(finalized.details?.result) ? finalized.details.result : undefined;
@@ -685,6 +809,18 @@ ${response.stderr}`.includes("task is not active")) {
       try {
         await writeFile(requestFile, JSON.stringify(request), { flag: "wx", mode: 0o600 });
         const running = pi.exec(verityBin, ["delegate", `@${requestFile}`], { cwd: repo });
+        void running.then(
+          (res) => {
+            if (isDuplicateTaskRejection(res)) {
+              ownedByThisCall = false;
+              settled = true;
+              if (wroteParentLink && parentSessionId) {
+                void removeParentSessionLinkIfOwner(repo, params.task_id, parentSessionId);
+              }
+            }
+          },
+          () => {},
+        );
         deadline = setTimeout(cancel, Math.min((params.timeout_secs + 120) * 1000, 2_147_483_647));
         if (params.background === true) {
           return transitionToBackground(running);
@@ -717,6 +853,9 @@ ${response.stderr}`.includes("task is not active")) {
         }
       } catch (error) {
         primaryFailed = true;
+        if (wroteParentLink && parentSessionId) {
+          await removeParentSessionLinkIfOwner(repo, params.task_id, parentSessionId);
+        }
         throw error;
       } finally {
         clearTimeout(handoffTimer);
@@ -729,6 +868,9 @@ ${response.stderr}`.includes("task is not active")) {
         }
       }
       const finalized = finalizeDelegationResult(result, params, cancellationError);
+      if (ownedByThisCall && !wroteParentLink && parentSessionId && isRecord(finalized.details?.result)) {
+        await recordParentSessionLink(repo, params.task_id, parentSessionId);
+      }
       if (isRecord(finalized.details?.result)) {
         onUpdate?.({ content: [{ type: "text", text: JSON.stringify(finalized.details.result) }], details: { result: finalized.details.result } });
       }

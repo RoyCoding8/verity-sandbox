@@ -4,6 +4,7 @@ mod store;
 pub use store::*;
 pub use verity_core::provider::provider_env_key_name;
 
+use crate::fs_util::acquire_store_lock;
 use crate::pi_ipc::run_blocking;
 use model_scan::scan_models_at;
 #[cfg(test)]
@@ -48,6 +49,7 @@ pub async fn upsert_provider(
                 .lock()
                 .expect("provider store lock poisoned");
             let path = default_store_path();
+            let _file_lock = acquire_store_lock(&path)?;
             let mut store = ProviderStore::load(&path)?;
             let public = store.upsert(input)?;
             store.save_atomic(&path)?;
@@ -71,6 +73,7 @@ pub async fn delete_provider(
                 .lock()
                 .expect("provider store lock poisoned");
             let path = default_store_path();
+            let _file_lock = acquire_store_lock(&path)?;
             let mut store = ProviderStore::load(&path)?;
             let removed = store.remove(&id)?;
             if removed {

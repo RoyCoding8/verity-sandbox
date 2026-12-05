@@ -1355,3 +1355,38 @@ fn protected_checks_allow_in_scope_root_module_edits_while_freezing_checks() {
         "{rejected:?}"
     );
 }
+
+#[test]
+fn missing_kani_records_formal_phase_and_omits_checked_commit() {
+    if std::env::var_os("VERITY_KANI").is_some() {
+        return;
+    }
+    let repo = Repository::new();
+    let source = "#[kani::proof] fn required() { assert!(true); }\n";
+    fs::write(repo.path().join("fixed.rs"), source).unwrap();
+    commit_worktree_changes(repo.path(), "add kani harness").unwrap();
+    let mut request = repo.request("missing-kani", "unchecked");
+    request.mode = DelegationMode::Formal {
+        base_ref: "HEAD".into(),
+        write_scope: vec!["src/value.mjs".into()],
+        forbidden: vec![],
+        contract: FormalContract {
+            identity: "missing-kani-contract".into(),
+            checks: vec![formal_check_fixture(
+                "kani-missing",
+                FormalAdapter::Kani,
+                "fixed.rs",
+                "required",
+                "assert!(true)",
+                Some(source),
+            )],
+        },
+    };
+    let result = delegate_with_options(request, options("pass")).unwrap();
+    assert_eq!(result.lifecycle, Lifecycle::Failed);
+    assert_eq!(result.checking, CheckingOutcome::Failed);
+    assert_eq!(result.phase.as_deref(), Some("version"));
+    assert!(result.checked_commit.is_none(), "{result:?}");
+    assert_eq!(result.checks.len(), 1);
+    assert!(result.checks[0].unavailable, "{result:?}");
+}

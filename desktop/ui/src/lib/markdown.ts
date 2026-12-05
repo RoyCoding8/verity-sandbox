@@ -202,22 +202,57 @@ function renderGfmChunk(markdown: string): string {
  * prose, tables, lists, task lists, blockquotes, and nested inline GFM via
  * micromark with omitHtml (`allowDangerousHtml: false`) and URI sanitization.
  */
+const REF_DEF_START_RE = /^ {0,3}\[(?:[^\]\\]|\\.)+\]:(?:[ \t]*$|[ \t]+\S)/;
+const REF_DEF_LABEL_ONLY_RE = /^ {0,3}\[(?:[^\]\\]|\\.)+\]:[ \t]*$/;
+const REF_DEF_TITLE_LINE_RE = /^ {0,3}(?:"[^"]*"|'[^']*'|\([^)]*\))[ \t]*$/;
+
+function extractReferenceDefinitions(lines: readonly string[]): string[] {
+  const defs: string[] = [];
+  let canStartDef = true;
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i];
+    if (line.trim().length === 0) {
+      canStartDef = true;
+      i += 1;
+      continue;
+    }
+    if (canStartDef && REF_DEF_START_RE.test(line)) {
+      const defLines = [line];
+      let nextIdx = i + 1;
+      if (REF_DEF_LABEL_ONLY_RE.test(line) && nextIdx < lines.length && lines[nextIdx].trim().length > 0) {
+        defLines.push(lines[nextIdx]);
+        nextIdx += 1;
+      }
+      if (nextIdx < lines.length && REF_DEF_TITLE_LINE_RE.test(lines[nextIdx])) {
+        defLines.push(lines[nextIdx]);
+        nextIdx += 1;
+      }
+      defs.push(defLines.join("\n"));
+      canStartDef = true;
+      i = nextIdx;
+      continue;
+    }
+    canStartDef = false;
+    i += 1;
+  }
+  return defs;
+}
+
 export function parseMarkdownSegments(source: string): readonly MarkdownSegment[] {
   if (!source) return [];
   const normalized = source.replace(/\r\n?/g, "\n");
   const lines = normalized.split("\n");
-  const segments: MarkdownSegment[] = [];
+  type RawPart =
+    | { readonly kind: "prose"; readonly lines: readonly string[] }
+    | { readonly kind: "code"; readonly lang: string; readonly code: string };
+  const parts: RawPart[] = [];
   let proseLines: string[] = [];
 
   const flushProse = () => {
     if (proseLines.length === 0) return;
-    const chunk = proseLines.join("\n");
+    parts.push({ kind: "prose", lines: proseLines });
     proseLines = [];
-    if (chunk.trim().length === 0) return;
-    const html = renderGfmChunk(chunk);
-    if (html.trim().length > 0) {
-      segments.push({ kind: "html", html });
-    }
   };
 
   let i = 0;
@@ -232,7 +267,7 @@ export function parseMarkdownSegments(source: string): readonly MarkdownSegment[
         i += 1;
       }
       if (i < lines.length) i += 1;
-      segments.push({
+      parts.push({
         kind: "code",
         lang: fence.lang,
         code: codeLines.join("\n"),
@@ -242,8 +277,29 @@ export function parseMarkdownSegments(source: string): readonly MarkdownSegment[
     proseLines.push(lines[i]);
     i += 1;
   }
-
   flushProse();
+
+  const proseCount = parts.reduce((acc, part) => acc + (part.kind === "prose" ? 1 : 0), 0);
+  const sharedRefDefs =
+    proseCount > 1
+      ? parts.flatMap((part) => (part.kind === "prose" ? extractReferenceDefinitions(part.lines) : []))
+      : [];
+  const refDefBlock = sharedRefDefs.length > 0 ? sharedRefDefs.join("\n") : "";
+
+  const segments: MarkdownSegment[] = [];
+  for (const part of parts) {
+    if (part.kind === "code") {
+      segments.push(part);
+      continue;
+    }
+    const chunk = part.lines.join("\n");
+    if (chunk.trim().length === 0) continue;
+    const withDefs = refDefBlock ? `${chunk}\n\n${refDefBlock}` : chunk;
+    const html = renderGfmChunk(withDefs);
+    if (html.trim().length > 0) {
+      segments.push({ kind: "html", html });
+    }
+  }
   return segments;
 }
 

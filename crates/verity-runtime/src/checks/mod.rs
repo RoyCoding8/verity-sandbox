@@ -998,4 +998,80 @@ theorem bad : False := by sorry
         );
         fs::remove_dir_all(directory).unwrap();
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn formal_proof_failure_reports_nonzero_executed_and_failed_counts() {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct RestoreEnv(Option<std::ffi::OsString>);
+        impl Drop for RestoreEnv {
+            fn drop(&mut self) {
+                match self.0.take() {
+                    Some(val) => std::env::set_var("VERITY_VERUS", val),
+                    None => std::env::remove_var("VERITY_VERUS"),
+                }
+            }
+        }
+
+        let directory = evidence_directory();
+        let repo = directory.join("repo");
+        let evidence = directory.join("evidence");
+        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(&evidence).unwrap();
+        let git_ok = |args: &[&str]| {
+            let out = crate::git::run_git(&repo, args).unwrap();
+            assert!(out.status.success(), "git {args:?} failed");
+        };
+        git_ok(&["init"]);
+        git_ok(&["config", "user.email", "test@example.invalid"]);
+        git_ok(&["config", "user.name", "Test"]);
+        let spec = "proof fn req() ensures true {}\n";
+        fs::write(repo.join("spec.rs"), spec).unwrap();
+        git_ok(&["add", "."]);
+        git_ok(&["commit", "-m", "init"]);
+
+        let fake_verus = directory.join("fake-verus.sh");
+        fs::write(
+            &fake_verus,
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'Verus 0.1'; exit 0; fi\necho 'verification results:: 0 verified, 1 errors'\nexit 1\n",
+        )
+        .unwrap();
+        fs::set_permissions(&fake_verus, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let _restore = RestoreEnv(std::env::var_os("VERITY_VERUS"));
+        std::env::set_var("VERITY_VERUS", &fake_verus);
+
+        let check = FormalCheck {
+            id: "verus-fail-count".into(),
+            adapter: FormalAdapter::Verus,
+            project_dir: ".".into(),
+            targets: vec!["spec.rs".into()],
+            obligations: vec![Obligation {
+                name: "req".into(),
+                statement: "proof fn req() ensures true".into(),
+            }],
+            artifacts: vec![ContractArtifact {
+                path: "spec.rs".into(),
+                content: spec.into(),
+            }],
+            scope: ClaimScope::Code,
+            assumptions: vec![],
+            bounds: vec![],
+            allowed_axioms: vec![],
+        };
+        let cancelled = AtomicBool::new(false);
+        let context = CheckContext {
+            repo: &repo,
+            checkout: &repo,
+            evidence: &evidence,
+            timeout: Duration::from_secs(5),
+            cancelled: &cancelled,
+        };
+        let result = run_formal(&context, &check, 0);
+        assert_eq!(result.outcome, CheckingOutcome::Failed, "{result:?}");
+        assert_eq!(result.executed, 1, "{result:?}");
+        assert_eq!(result.failed, 1, "{result:?}");
+        fs::remove_dir_all(directory).unwrap();
+    }
 }

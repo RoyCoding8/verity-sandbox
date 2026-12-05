@@ -321,6 +321,23 @@ export function parseBuiltinSlashInvocation(
   };
 }
 
+/**
+ * Returns a user-facing notice when `input` is a local shell (`!` / `!!`) or
+ * built-in slash command that must not be queued as model text while streaming.
+ */
+export function localCommandQueueRejection(input: string): string | null {
+  const trimmed = input.trim();
+  if (!trimmed) return null;
+  if (trimmed.startsWith("!!") || trimmed.startsWith("!")) {
+    return "Shell commands (! / !!) cannot be queued while a turn is running. Wait for the turn to finish or stop it first.";
+  }
+  const slash = parseBuiltinSlashInvocation(trimmed);
+  if (slash) {
+    return `/${slash.command} is a local command and cannot be queued while a turn is running. Wait for the turn to finish or stop it first.`;
+  }
+  return null;
+}
+
 export function normalizeCommandSource(source: string): string {
   const lowered = source.trim().toLowerCase();
   return lowered === "built-in" ? "builtin" : lowered;
