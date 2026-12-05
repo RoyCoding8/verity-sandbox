@@ -360,8 +360,8 @@ pub(crate) fn run_formal_with_phase(
         }
         match check.adapter {
             FormalAdapter::Kani => {
-                let program = checker_program("VERITY_KANI", &checkout_root, None)?;
                 on_phase("version");
+                let program = checker_program("VERITY_KANI", &checkout_root, None)?;
                 result.version = Some(version(
                     context,
                     &deadline,
@@ -401,10 +401,11 @@ pub(crate) fn run_formal_with_phase(
                         context.cancelled,
                     )
                     .map_err(|e| e.to_string())?;
+                    result.executed += 1;
                     if verdict.status != VerdictStatus::Pass {
+                        result.failed += 1;
                         return Err(format!("Kani {}: {}", obligation.name, verdict.reason));
                     }
-                    result.executed += 1;
                 }
             }
             FormalAdapter::Lean => {
@@ -589,19 +590,25 @@ pub(crate) fn run_formal_with_phase(
                         .arg(&trusted),
                     &format!("{stem}-check"),
                 )?;
+                result.executed = check.obligations.len();
                 if !output.status.success() {
+                    result.failed = check.obligations.len().max(1);
                     return Err(format!(
                         "Lean statement check failed: {}{}",
                         output.stdout, output.stderr
                     ));
                 }
-                validate_lean_axioms(&output.stdout, &check.obligations, &check.allowed_axioms)?;
-                result.executed = check.obligations.len();
+                if let Err(err) =
+                    validate_lean_axioms(&output.stdout, &check.obligations, &check.allowed_axioms)
+                {
+                    result.failed = check.obligations.len().max(1);
+                    return Err(err);
+                }
             }
             FormalAdapter::Verus => {
                 let obligations = verus_obligation_targets(check)?;
-                let program = checker_program("VERITY_VERUS", &checkout_root, Some("verus"))?;
                 on_phase("version");
+                let program = checker_program("VERITY_VERUS", &checkout_root, Some("verus"))?;
                 result.version = Some(version(
                     context,
                     &deadline,
@@ -620,21 +627,25 @@ pub(crate) fn run_formal_with_phase(
                             .args(["--verify-root", "--verify-function", &obligation.name]),
                         &format!("{stem}-{number}"),
                     )?;
+                    result.executed += 1;
                     let verified =
-                        validate_verus_typed(&output.stdout, output.status.success(), true)
-                            .map_err(|err| {
-                                format!(
+                        match validate_verus_typed(&output.stdout, output.status.success(), true) {
+                            Ok(verified) => verified,
+                            Err(err) => {
+                                result.failed += 1;
+                                return Err(format!(
                                     "Verus rejected the obligation {} in {target}: {err}",
                                     obligation.name
-                                )
-                            })?;
+                                ));
+                            }
+                        };
                     if verified != 1 {
+                        result.failed += 1;
                         return Err(format!(
                             "Verus did not uniquely verify obligation {}",
                             obligation.name
                         ));
                     }
-                    result.executed += 1;
                 }
             }
             FormalAdapter::Tlc => {
@@ -659,10 +670,10 @@ pub(crate) fn run_formal_with_phase(
                 let cfg = fs::read_to_string(inside(&project, config, false)?)
                     .map_err(|e| e.to_string())?;
                 validate_tlc_obligations(&cfg, &check.obligations)?;
+                on_phase("version");
                 let jar =
                     crate::verifiers::configured_checker_path("VERITY_TLC_JAR", &checkout_root)
                         .map_err(|e| e.to_string())?;
-                on_phase("version");
                 let help = run(
                     context,
                     &deadline,
@@ -688,18 +699,22 @@ pub(crate) fn run_formal_with_phase(
                     ),
                     &stem,
                 )?;
-                validate_tlc_capture(&output)?;
+                result.executed = check.obligations.len();
+                if let Err(err) = validate_tlc_capture(&output) {
+                    result.failed = check.obligations.len().max(1);
+                    return Err(err);
+                }
                 for bound in &check.bounds {
                     if let Some(raw_count) = bound.strip_prefix("reachable_states=") {
                         let expected = raw_count.parse::<u64>().ok();
                         if expected.is_none() || expected != tlc_distinct_states(&output.stdout) {
+                            result.failed = check.obligations.len().max(1);
                             return Err(format!(
                                 "TLC declared bound disagrees with observed reachable states: {bound}"
                             ));
                         }
                     }
                 }
-                result.executed = check.obligations.len();
             }
             FormalAdapter::Tlaps => unreachable!("TLAPS adapter rejected before dispatch"),
         }

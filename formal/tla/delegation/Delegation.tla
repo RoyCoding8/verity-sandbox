@@ -19,7 +19,7 @@ DirStates == {"None", "Partial", "Committed"}
 ResourceStates == {"None", "Present", "Removed"}
 ActiveLockStates == {"Free", "Held", "StaleCrash"}
 CleanupLockStates == {"Free", "Held"}
-ResultStates == {"None", "Completed", "Cancelled", "TimedOut"}
+ResultStates == {"None", "Completed", "Failed", "Cancelled", "TimedOut"}
 RunStates == {"Foreground", "Backgrounded", "CompletedPendingWake", "Notified"}
 
 Init ==
@@ -112,7 +112,7 @@ FinishController ==
     /\ result = "None"
     /\ dir' = "Committed"
     /\ activeLock' = "Free"
-    /\ result' \in IF cancelRequested THEN {"Cancelled"} ELSE {"Completed", "TimedOut"}
+    /\ result' \in IF cancelRequested THEN {"Cancelled"} ELSE {"Completed", "Failed", "TimedOut"}
     /\ runState' = IF runState = "Backgrounded" THEN "CompletedPendingWake" ELSE "Notified"
     /\ wakeQueued' = (runState = "Backgrounded")
     /\ wakeCount' = IF runState = "Backgrounded" THEN wakeCount ELSE wakeCount + 1
