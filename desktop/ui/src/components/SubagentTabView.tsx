@@ -41,6 +41,7 @@ export function SubagentTabView({
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
 
+  const effectiveRepoPath = task?.repoPath ?? repoPath;
   const taskStatus = task?.status ?? null;
   const taskSummary = task?.result?.summary ?? null;
 
@@ -48,13 +49,13 @@ export function SubagentTabView({
     let cancelled = false;
     setTranscript(null);
     setLoadError(null);
-    if (!repoPath) {
+    if (!effectiveRepoPath) {
       setLoading(false);
       return;
     }
     setLoading(true);
     void tauriApi
-      .readSubagentTranscript(repoPath, taskId)
+      .readSubagentTranscript(effectiveRepoPath, taskId)
       .then((view) => {
         if (!cancelled) {
           setTranscript(view);
@@ -71,7 +72,7 @@ export function SubagentTabView({
     return () => {
       cancelled = true;
     };
-  }, [repoPath, taskId, taskStatus, taskSummary]);
+  }, [effectiveRepoPath, taskId, taskStatus, taskSummary]);
 
   const effectivePrompt =
     transcript?.prompt?.trim() ||
@@ -197,7 +198,7 @@ export function SubagentTabView({
                               <div className="pi-intermediate-prose">
                                 <StructuredContent
                                   content={entry.content}
-                                  workspacePath={repoPath}
+                                  workspacePath={effectiveRepoPath}
                                   onExternalLinkError={onExternalLinkError}
                                 />
                               </div>
@@ -220,7 +221,7 @@ export function SubagentTabView({
                 <div className="stv-entry-body">
                   <StructuredContent
                     content={finalAnswer}
-                    workspacePath={repoPath}
+                    workspacePath={effectiveRepoPath}
                     onExternalLinkError={onExternalLinkError}
                   />
                 </div>

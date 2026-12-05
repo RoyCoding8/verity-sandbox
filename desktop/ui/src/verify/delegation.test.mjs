@@ -24,6 +24,7 @@ test("four-mode desktop boundaries and review preserve runtime evidence", async 
   t.after(() => server.close());
   const { parseDelegationResult, parseDelegationMode } = await server.ssrLoadModule("/src/types/delegation.ts");
   const { appendMissingDelegations, delegationTask } = await server.ssrLoadModule("/src/types/delegationTask.ts");
+  const { resolveDelegationRepoPath } = await server.ssrLoadModule("/src/hooks/useDelegationWorkspace.ts");
   const { DelegationReview } = await server.ssrLoadModule("/src/components/DelegationReview.tsx");
   const { SubagentRail } = await server.ssrLoadModule("/src/components/SubagentRail.tsx");
   const { tauriApi } = await server.ssrLoadModule("/src/api/tauri.ts");
@@ -117,4 +118,13 @@ test("four-mode desktop boundaries and review preserve runtime evidence", async 
   await assert.rejects(tauriApi.cancelDelegation("repo", "task"), /native runtime/);
   await assert.rejects(tauriApi.approveAndMergeHandoff({}), /native runtime/);
   assert.deepEqual(await tauriApi.listDelegationResults("repo"), []);
+  for (const [label, args, expected] of [
+    ["explicit repoPath wins", ["t1", [{ ...task, taskId: "t1", repoPath: "/repo/task" }], [{ task_id: "t1", repo_path: "/repo/tracked", launch_finished: true }], "/repo/active", "/repo/explicit"], "/repo/explicit"],
+    ["task.repoPath wins over activeProjectPath", ["t1", [{ ...task, taskId: "t1", repoPath: "/repo/task" }], [], "/repo/active", undefined], "/repo/task"],
+    ["tracked.repo_path wins over activeProjectPath", ["t1", [], [{ task_id: "t1", repo_path: "/repo/tracked", launch_finished: false }], "/repo/active", undefined], "/repo/tracked"],
+    ["falls back to activeProjectPath when absent", ["t1", [{ ...task, taskId: "t1" }], [], "/repo/active", undefined], "/repo/active"],
+    ["returns null when all absent", ["t1", [], [], null, undefined], null],
+  ]) {
+    assert.equal(resolveDelegationRepoPath(...args), expected, label);
+  }
 });
