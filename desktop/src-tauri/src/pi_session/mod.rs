@@ -11,7 +11,7 @@ use crate::extension_ui::{
 };
 #[cfg(test)]
 use protocol::serde_value_to_json_value;
-use protocol::{parse_idless_response_error, parse_rpc_response};
+use protocol::{parse_deep_rpc_response, parse_idless_response_error, parse_rpc_response};
 use serde::Serialize;
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
@@ -31,6 +31,7 @@ use verity_runtime::process::{cleanup_deadline, join_until, ProcessTree};
 const MAX_STDERR_LINES: usize = 32;
 const MAX_STDERR_LINE_BYTES: usize = 512;
 const ABORT_COMMAND_TIMEOUT: Duration = Duration::from_secs(3);
+pub const BASH_COMMAND_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
 /// Configuration for spawning a long-lived Pi JSONL RPC subprocess.
 #[derive(Debug, Clone)]
@@ -433,6 +434,15 @@ impl PiSessionSupervisor {
                             continue;
                         }
                         let Some(val) = parse_jsonl_line(trimmed) else {
+                            if let Some(resp) = parse_deep_rpc_response(trimmed) {
+                                let waiter = {
+                                    let mut map = r_pending.lock().expect("pending lock poisoned");
+                                    map.remove(&resp.id)
+                                };
+                                if let Some(tx) = waiter {
+                                    let _ = tx.send(Ok(resp));
+                                }
+                            }
                             continue;
                         };
 
@@ -883,9 +893,34 @@ impl PiSessionSupervisor {
         Ok(())
     }
 
+    /// Settles an optimistic `Streaming` transition back to `Idle` when Pi's `prompt` RPC
+    /// reports that an extension command handled the prompt synchronously without starting a turn.
+    pub(crate) fn settle_handled_prompt(&self) {
+        let trigger_reload = {
+            let mut act = self.activity.lock().expect("activity lock poisoned");
+            if let Ok(tr) = transition_session(*act, SessionCommand::AgentSettled) {
+                *act = tr.activity;
+                tr.run_provider_reload
+            } else {
+                false
+            }
+        };
+        if trigger_reload {
+            (self.reload_hook)();
+        }
+    }
+
     /// Sends any of the 24 typed Pi RPC commands, enforcing `verity_core::session::transition_session`
     /// and awaiting the correlated RPC response (except `extension_ui_response`, which is fire-and-forget).
     pub fn send_command(&self, cmd: PiRpcCommand) -> Result<Option<PiRpcResponse>, PiSessionError> {
+        self.send_command_with_timeout(cmd, None)
+    }
+
+    fn send_command_with_timeout(
+        &self,
+        cmd: PiRpcCommand,
+        timeout_override: Option<Duration>,
+    ) -> Result<Option<PiRpcResponse>, PiSessionError> {
         let state = self.shutdown_status();
         let cancels_dialog = matches!(
             &cmd,
@@ -916,7 +951,7 @@ impl PiSessionSupervisor {
             PiRpcCommand::Abort | PiRpcCommand::AbortRetry | PiRpcCommand::AbortBash => {
                 self.config.command_timeout.min(ABORT_COMMAND_TIMEOUT)
             }
-            _ => self.config.command_timeout,
+            _ => timeout_override.unwrap_or(self.config.command_timeout),
         };
         let deadline = Instant::now() + timeout;
 
@@ -1053,6 +1088,16 @@ impl PiSessionSupervisor {
     /// Sends a correlated Pi RPC command and returns its response.
     pub(crate) fn rpc(&self, cmd: PiRpcCommand) -> Result<PiRpcResponse, PiSessionError> {
         self.send_command(cmd)?
+            .ok_or_else(|| PiSessionError::Protocol("expected correlated rpc response".to_string()))
+    }
+
+    /// Sends a correlated Pi RPC command with an explicit timeout override and returns its response.
+    pub(crate) fn rpc_with_timeout(
+        &self,
+        cmd: PiRpcCommand,
+        timeout: Duration,
+    ) -> Result<PiRpcResponse, PiSessionError> {
+        self.send_command_with_timeout(cmd, Some(timeout))?
             .ok_or_else(|| PiSessionError::Protocol("expected correlated rpc response".to_string()))
     }
 
@@ -2909,7 +2954,7 @@ done
             }
         );
 
-        let end_raw = r#"{"type":"tool_execution_end","toolCallId":"tc-1","toolName":"read","isError":false,"result":{"content":[{"type":"text","text":"file body"}]}}"#;
+        let end_raw = r#"{"type":"tool_execution_end","toolCallId":"tc-1","toolName":"read","isError":false,"result":{"content":[{"type":"text","text":"file body"}],"details":{"exitCode":0}}}"#;
         let end_ev = parse_pi_ui_event(&parse_json(end_raw).unwrap(), end_raw).unwrap();
         assert_eq!(
             end_ev,
@@ -2917,9 +2962,16 @@ done
                 tool_call_id: Some("tc-1".to_string()),
                 tool_name: Some("read".to_string()),
                 is_error: false,
+                exit_code: Some(0),
                 result: Some("file body".to_string()),
                 raw_json: end_raw.to_string(),
             }
+        );
+
+        let literal_json = r#"{"content":[{"type":"text","text":"inner"}]}"#;
+        assert_eq!(
+            extract_tool_output_text(&JsonValue::String(literal_json.to_string())),
+            Some(literal_json.to_string())
         );
 
         assert_eq!(

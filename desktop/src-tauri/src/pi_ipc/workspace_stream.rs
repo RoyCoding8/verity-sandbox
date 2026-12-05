@@ -15,6 +15,7 @@ pub(super) struct WorkspaceStream {
     pub(super) next_dialog: u64,
     pub(super) phase: WorkspacePhase,
     pub(super) confirmed: Option<PiBootstrapData>,
+    pub(super) last_error: Option<String>,
     pub(super) active_source: Option<u64>,
     pub(super) children: HashMap<u64, Weak<PiSessionSupervisor>>,
     pub(super) source_sessions: HashMap<u64, String>,
@@ -39,6 +40,17 @@ pub(super) struct WorkspaceDialog {
     pub(super) source: u64,
     pub(super) id: String,
     pub(super) attempt: Option<u64>,
+}
+
+fn format_process_exit_error(exit_code: Option<i32>, stderr_tail: Option<&str>) -> String {
+    let base = match exit_code {
+        Some(code) => format!("Pi process exited with status {code}"),
+        None => "Pi process exited unexpectedly".to_string(),
+    };
+    match stderr_tail.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(tail) => format!("{base}: {tail}"),
+        None => base,
+    }
 }
 
 impl WorkspaceStream {
@@ -105,12 +117,14 @@ impl WorkspaceStream {
                 "attempt": attempt,
                 "data": self.confirmed,
                 "streaming": self.streaming,
+                "error": self.last_error,
             }),
         );
     }
 
     pub(super) fn begin(&mut self) {
         self.next_attempt += 1;
+        self.last_error = None;
         self.phase = WorkspacePhase::Switching {
             attempt: self.next_attempt,
             after_source: self.next_source,
@@ -184,7 +198,7 @@ impl WorkspaceStream {
                 .filter(|id| !id.is_empty())
         });
 
-        match event {
+        match &event {
             PiUiEvent::AgentStart { .. } | PiUiEvent::TurnStart { .. } => {
                 self.streaming_sources.insert(source);
                 if active {
@@ -197,7 +211,10 @@ impl WorkspaceStream {
                     self.streaming = false;
                 }
             }
-            PiUiEvent::ProcessExited { .. } => {
+            PiUiEvent::ProcessExited {
+                exit_code,
+                stderr_tail,
+            } => {
                 self.streaming_sources.remove(&source);
                 self.source_sessions.remove(&source);
                 self.children.remove(&source);
@@ -205,6 +222,10 @@ impl WorkspaceStream {
                     self.streaming = false;
                     self.active_source = None;
                     self.phase = WorkspacePhase::Disconnected;
+                    self.last_error = Some(format_process_exit_error(
+                        *exit_code,
+                        stderr_tail.as_deref(),
+                    ));
                     self.publish();
                 }
             }
