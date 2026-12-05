@@ -90,8 +90,8 @@ pub fn prove_provider_url_injection_and_scheme_laws() {
         i += 1;
     }
 
-    let is_https = slice.starts_with(b"https://");
-    let is_http = slice.starts_with(b"http://");
+    let is_https = slice.len() >= 8 && slice[..8].eq_ignore_ascii_case(b"https://");
+    let is_http = slice.len() >= 7 && slice[..7].eq_ignore_ascii_case(b"http://");
     let is_file = slice.starts_with(b"file:");
     let is_data = slice.starts_with(b"data:");
 
@@ -280,8 +280,8 @@ pub fn prove_provider_id_and_external_open_url_laws() {
         j += 1;
     }
 
-    let is_https = url_slice.starts_with(b"https://");
-    let is_http = url_slice.starts_with(b"http://");
+    let is_https = url_slice.len() >= 8 && url_slice[..8].eq_ignore_ascii_case(b"https://");
+    let is_http = url_slice.len() >= 7 && url_slice[..7].eq_ignore_ascii_case(b"http://");
     let is_file = url_slice.starts_with(b"file:");
     let is_data = url_slice.starts_with(b"data:");
 

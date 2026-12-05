@@ -6,8 +6,8 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
-use verity_core::delegation::{CheckingOutcome, DelegationResult, Lifecycle};
-use verity_core::{CommitOid, TaskId};
+use verity_core::delegation::{CheckingOutcome, DelegationResult, FailureKind, Lifecycle};
+use verity_core::{CommitOid, SpecDigest, TaskId};
 
 pub(super) fn repository(path: &Path) -> Result<PathBuf, String> {
     let path = checks::external_native_path(&path.canonicalize().map_err(io)?);
@@ -124,17 +124,58 @@ pub(super) fn reserve_task_directory(
     }
 }
 
+fn has_exact_task_dir(root: &Path, task_id: &str) -> Result<bool, String> {
+    let entries = match fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(io(error)),
+    };
+    for entry in entries {
+        let entry = entry.map_err(io)?;
+        if entry.file_name() == task_id {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn reconcile_interrupted(result: &mut DelegationResult) {
+    result.lifecycle = Lifecycle::Failed;
+    if result.checking == CheckingOutcome::Pending {
+        result.checking = CheckingOutcome::Failed;
+    }
+    if result.failure_kind.is_none() {
+        result.failure_kind = Some(FailureKind::ControllerRejected);
+    }
+    result.reason = "controller interrupted before completion".into();
+}
+
 pub fn try_load_result(repo: &Path, task_id: &str) -> Result<Option<DelegationResult>, String> {
     let repo = repository(repo)?;
-    let path = task_directory(&repo, task_id)?.join("result.json");
+    let directory = task_directory(&repo, task_id)?;
+    let path = directory.join("result.json");
     let raw = match fs::read_to_string(&path) {
         Ok(raw) => raw,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(io(error)),
     };
-    let result = DelegationResult::from_json(&raw)?;
+    let mut result = DelegationResult::from_json(&raw)?;
     if result.task_id != task_id {
         return Err("result task identity mismatch".into());
+    }
+    if result.lifecycle == Lifecycle::Running && !controller_active(&directory.join("active"))? {
+        // Re-read once so a controller that finished and dropped its active lock
+        // between our first read and controller_active() is never clobbered.
+        let fresh_raw = fs::read_to_string(&path).map_err(io)?;
+        let mut fresh = DelegationResult::from_json(&fresh_raw)?;
+        if fresh.task_id != task_id {
+            return Err("result task identity mismatch".into());
+        }
+        if fresh.lifecycle == Lifecycle::Running {
+            reconcile_interrupted(&mut fresh);
+            let _ = atomic_write(&path, &fresh.to_json());
+        }
+        result = fresh;
     }
     Ok(Some(result))
 }
@@ -146,9 +187,16 @@ pub fn load_result(repo: &Path, task_id: &str) -> Result<DelegationResult, Strin
 
 pub fn cancel(repo: &Path, task_id: &str) -> Result<(), String> {
     let repo = repository(repo)?;
+    let root = storage(&repo)?;
     let directory = task_directory(&repo, task_id)?;
-    if !controller_active(&directory.join("active"))? {
+    if !has_exact_task_dir(&root, task_id)? || !controller_active(&directory.join("active"))? {
         return Err("task is not active".into());
+    }
+    if let Ok(raw) = fs::read_to_string(directory.join("result.json")) {
+        let result = DelegationResult::from_json(&raw)?;
+        if result.task_id != task_id {
+            return Err("result task identity mismatch".into());
+        }
     }
     match OpenOptions::new()
         .write(true)
@@ -186,41 +234,105 @@ pub fn list_results(repo: &Path) -> Result<Vec<DelegationResult>, String> {
 }
 
 const CLEANUP_INTENT_FILE: &str = "cleanup_intent.json";
+const CLEANUP_TOKEN_FILE: &str = ".verity-cleanup-token";
+
+fn generate_cleanup_token(task_id: &str, expected_candidate: &str) -> String {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = NEXT.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    SpecDigest::of_spec(&format!(
+        "{task_id}\n{expected_candidate}\n{}\n{nanos}\n{seq}",
+        std::process::id()
+    ))
+    .to_hex()
+}
 
 fn write_cleanup_intent(
     path: &Path,
     expected_candidate: &str,
     expected_path: &Path,
+    token: &str,
 ) -> Result<(), String> {
     let payload = serde_json::to_string_pretty(&serde_json::json!({
         "expected_candidate": expected_candidate,
         "expected_path": expected_path.to_string_lossy(),
+        "token": token,
     }))
     .map_err(|e| e.to_string())?;
     atomic_write(path, &payload)
 }
 
-fn cleanup_intent_matches(
+fn cleanup_intent_token(
     path: &Path,
     expected_candidate: &str,
     expected_path: &Path,
-) -> Result<bool, String> {
+) -> Result<Option<String>, String> {
     let raw = match fs::read_to_string(path) {
         Ok(raw) => raw,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(io(error)),
     };
     let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&raw) else {
-        return Ok(false);
+        return Ok(None);
     };
-    Ok(parsed
+    let matches = parsed
         .get("expected_candidate")
         .and_then(serde_json::Value::as_str)
         == Some(expected_candidate)
         && parsed
             .get("expected_path")
             .and_then(serde_json::Value::as_str)
-            == Some(expected_path.to_string_lossy().as_ref()))
+            == Some(expected_path.to_string_lossy().as_ref());
+    if !matches {
+        return Ok(None);
+    }
+    Ok(parsed
+        .get("token")
+        .and_then(serde_json::Value::as_str)
+        .filter(|token| !token.is_empty())
+        .map(str::to_owned))
+}
+
+fn cleanup_token_matches(worktree: &Path, expected_token: &str) -> Result<bool, String> {
+    let token_path = worktree.join(CLEANUP_TOKEN_FILE);
+    match fs::symlink_metadata(&token_path) {
+        Ok(meta) if meta.file_type().is_file() => {}
+        Ok(_) => return Ok(false),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(io(error)),
+    }
+    let actual = fs::read_to_string(&token_path).map_err(io)?;
+    Ok(actual.trim() == expected_token)
+}
+
+fn worktree_is_registered(repo: &Path, canonical_worktree: &Path) -> Result<bool, String> {
+    let output = git::run_git(repo, &["worktree", "list", "--porcelain", "-z"]).map_err(ge)?;
+    if !output.status.success() {
+        return Err(format!(
+            "git worktree list failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    for entry in output.stdout.split(|&b| b == 0) {
+        let Some(raw_path) = entry.strip_prefix(b"worktree ") else {
+            continue;
+        };
+        let Ok(path_str) = std::str::from_utf8(raw_path) else {
+            continue;
+        };
+        let candidate = Path::new(path_str);
+        let normalized = candidate
+            .canonicalize()
+            .map(|p| checks::external_native_path(&p))
+            .unwrap_or_else(|_| checks::external_native_path(candidate));
+        if normalized == canonical_worktree {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 pub fn cleanup(
@@ -269,12 +381,20 @@ pub fn cleanup(
             if canonical_worktree != expected_path {
                 return Err("refusing unknown or redirected worker path".into());
             }
-            let worktree_git_missing = matches!(
-                fs::symlink_metadata(worktree.join(".git")),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound
-            );
-            if worktree_git_missing
-                && cleanup_intent_matches(&intent_path, expected_candidate, &canonical_worktree)?
+            let intent_token =
+                cleanup_intent_token(&intent_path, expected_candidate, &canonical_worktree)?;
+            let token_matches = match &intent_token {
+                Some(token) => cleanup_token_matches(&worktree, token)?,
+                None => false,
+            };
+            let git_missing_or_stale_file = match fs::symlink_metadata(worktree.join(".git")) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+                Ok(meta) => meta.file_type().is_file(),
+                Err(error) => return Err(io(error)),
+            };
+            if token_matches
+                && git_missing_or_stale_file
+                && !worktree_is_registered(&repo, &canonical_worktree)?
             {
                 let ref_present = match git::read_ref(&repo, &candidate_reference).map_err(ge)? {
                     Some(actual) if actual == expected => true,
@@ -315,10 +435,21 @@ pub fn cleanup(
                     ],
                 )
                 .map_err(ge)?;
-                if !status.status.success() || !status.stdout.is_empty() {
+                let only_cleanup_token = token_matches
+                    && status.stdout == format!("?? {CLEANUP_TOKEN_FILE}\n").as_bytes();
+                if !status.status.success() || (!status.stdout.is_empty() && !only_cleanup_token) {
                     return Err("refusing cleanup of dirty worker, including ignored files".into());
                 }
-                write_cleanup_intent(&intent_path, expected_candidate, &canonical_worktree)?;
+                let token = intent_token
+                    .filter(|_| token_matches)
+                    .unwrap_or_else(|| generate_cleanup_token(task.as_str(), expected_candidate));
+                atomic_write(&worktree.join(CLEANUP_TOKEN_FILE), &token)?;
+                write_cleanup_intent(
+                    &intent_path,
+                    expected_candidate,
+                    &canonical_worktree,
+                    &token,
+                )?;
                 git::remove_worktree(&repo, &worktree).map_err(ge)?;
                 true
             }
@@ -344,11 +475,7 @@ pub fn cleanup(
     }
     result.cleaned_up = true;
     if result.lifecycle == Lifecycle::Running {
-        result.lifecycle = Lifecycle::Failed;
-        if result.checking == CheckingOutcome::Pending {
-            result.checking = CheckingOutcome::Failed;
-        }
-        result.reason = "controller interrupted before completion".into();
+        reconcile_interrupted(&mut result);
     }
     atomic_write(&directory.join("result.json"), &result.to_json())?;
     match fs::remove_file(active) {
@@ -740,7 +867,15 @@ mod tests {
         if write_intent {
             let canonical_worktree =
                 checks::external_native_path(&worktree.canonicalize().unwrap());
-            write_cleanup_intent(&intent_path, candidate.as_str(), &canonical_worktree).unwrap();
+            let token = generate_cleanup_token(task.as_str(), candidate.as_str());
+            atomic_write(&worktree.join(CLEANUP_TOKEN_FILE), &token).unwrap();
+            write_cleanup_intent(
+                &intent_path,
+                candidate.as_str(),
+                &canonical_worktree,
+                &token,
+            )
+            .unwrap();
         }
 
         // Simulate a partial Windows worktree removal: `.git` file and git worktree
@@ -755,8 +890,7 @@ mod tests {
         }
         fs::write(
             worktree.join("remnant.txt"),
-            "locked-during-first-attempt
-",
+            "locked-during-first-attempt\n",
         )
         .unwrap();
 
@@ -765,18 +899,30 @@ mod tests {
 
     #[test]
     fn cleanup_retries_after_partial_worktree_removal_with_matching_intent() {
-        let (_temp, repo, worktree, intent_path, candidate, candidate_ref) =
-            setup_partial_removal_fixture("retry-ok", "partial-retry", true);
+        for (label, task_name, leave_stale_git_file) in [
+            ("retry-ok", "partial-retry", false),
+            ("retry-stale-git", "partial-stale-git", true),
+        ] {
+            let (_temp, repo, worktree, intent_path, candidate, candidate_ref) =
+                setup_partial_removal_fixture(label, task_name, true);
+            if leave_stale_git_file {
+                fs::write(worktree.join(".git"), "gitdir: /nonexistent/stale\n").unwrap();
+            }
 
-        let cleaned = cleanup(&repo, "partial-retry", candidate.as_str()).unwrap();
-        assert!(cleaned.cleaned_up);
-        assert!(!worktree.exists());
-        assert!(!intent_path.exists());
-        assert_eq!(git::read_ref(&repo, &candidate_ref).unwrap(), None);
+            let cleaned = cleanup(&repo, task_name, candidate.as_str()).unwrap();
+            assert!(cleaned.cleaned_up, "{label}");
+            assert!(!worktree.exists(), "{label}");
+            assert!(!intent_path.exists(), "{label}");
+            assert_eq!(
+                git::read_ref(&repo, &candidate_ref).unwrap(),
+                None,
+                "{label}"
+            );
+        }
     }
 
     #[test]
-    fn cleanup_partial_removal_retry_rejects_mismatched_candidate_ref() {
+    fn cleanup_partial_removal_retry_rejects_mismatched_candidate_ref_or_token() {
         let (_temp, repo, worktree, intent_path, candidate, candidate_ref) =
             setup_partial_removal_fixture("retry-mismatch", "partial-mismatch", true);
 
@@ -792,6 +938,13 @@ mod tests {
         );
         assert!(worktree.exists());
         assert!(intent_path.exists());
+
+        // Spoofed/replaced directory without matching cleanup token is rejected.
+        let (_temp2, repo2, worktree2, _intent2, candidate2, _ref2) =
+            setup_partial_removal_fixture("retry-bad-token", "partial-bad-token", true);
+        fs::write(worktree2.join(CLEANUP_TOKEN_FILE), "wrong-token").unwrap();
+        assert!(cleanup(&repo2, "partial-bad-token", candidate2.as_str()).is_err());
+        assert!(worktree2.exists());
     }
 
     #[test]
@@ -801,5 +954,40 @@ mod tests {
 
         assert!(cleanup(&repo, "partial-no-intent", candidate.as_str()).is_err());
         assert!(worktree.exists());
+    }
+
+    #[test]
+    fn cancel_enforces_exact_case_and_load_reconciles_dead_running_tasks() {
+        let (_temp, repo, _worktree, _intent_path, candidate, _candidate_ref) =
+            setup_partial_removal_fixture("cancel-reconcile", "TaskCase", false);
+        let dir = task_dir(&repo, &TaskId::parse("TaskCase").unwrap()).unwrap();
+
+        // Write a Running result with a live active lock.
+        let mut running = load_result(&repo, "TaskCase").unwrap();
+        running.lifecycle = Lifecycle::Running;
+        running.checking = CheckingOutcome::Pending;
+        atomic_write(&dir.join("result.json"), &running.to_json()).unwrap();
+        let active = ActiveTask::acquire_new(dir.join("active")).unwrap();
+
+        // Live task stays Running when loaded, and differently cased cancel is rejected.
+        assert_eq!(
+            load_result(&repo, "TaskCase").unwrap().lifecycle,
+            Lifecycle::Running
+        );
+        assert!(cancel(&repo, "taskcase").is_err());
+        assert!(!dir.join("cancel-requested").exists());
+        cancel(&repo, "TaskCase").unwrap();
+        assert!(dir.join("cancel-requested").is_file());
+
+        // Once the controller dies (active lock dropped), load/list reconcile to Failed.
+        drop(active);
+        let loaded = load_result(&repo, "TaskCase").unwrap();
+        assert_eq!(loaded.lifecycle, Lifecycle::Failed);
+        assert_eq!(loaded.checking, CheckingOutcome::Failed);
+        assert!(loaded.reason.contains("interrupted"), "{}", loaded.reason);
+        assert_eq!(loaded.candidate_commit.as_deref(), Some(candidate.as_str()));
+        let listed = list_results(&repo).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].lifecycle, Lifecycle::Failed);
     }
 }

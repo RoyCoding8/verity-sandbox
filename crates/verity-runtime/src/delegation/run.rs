@@ -674,7 +674,9 @@ fn execute(
         result.checks.push(checked);
         verified?;
         if let Err(err) = deadline.remaining(&options.cancelled) {
-            result.checked_commit = Some(head.as_str().into());
+            if !result.checks.iter().any(|check| check.unavailable) {
+                result.checked_commit = Some(head.as_str().into());
+            }
             if err.contains("wall-clock timeout") && check_reason.contains("wall-clock timeout") {
                 return Err(check_reason);
             }
@@ -702,6 +704,8 @@ fn execute(
             }
         }
         DelegationMode::Formal { contract, .. } => {
+            result.phase = Some("formal".into());
+            let _ = atomic_write(&directory.join("result.json"), &result.to_json());
             for (index, check) in contract.checks.iter().enumerate() {
                 let context =
                     check_context(repo, &checker.path, directory, deadline, &options.cancelled)?;
@@ -723,7 +727,9 @@ fn execute(
         return Err("candidate identity changed during checking".into());
     }
     clean_candidate(&cwd)?;
-    result.checked_commit = Some(head.as_str().into());
+    if !result.checks.iter().any(|check| check.unavailable) {
+        result.checked_commit = Some(head.as_str().into());
+    }
     deadline.remaining(&options.cancelled)?;
     if !result.checks.is_empty()
         && result
