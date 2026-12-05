@@ -389,10 +389,28 @@ export function parseSubagentTranscriptView(
           : typeof entry.thinking_duration_ms === "number"
             ? entry.thinking_duration_ms
             : undefined;
+      const content =
+        typeof entry.text === "string"
+          ? entry.text
+          : typeof entry.content === "string"
+            ? entry.content
+            : "";
+      const rawTimestampMs =
+        typeof entry.timestampMs === "number" && Number.isFinite(entry.timestampMs)
+          ? entry.timestampMs
+          : typeof entry.timestamp_ms === "number" && Number.isFinite(entry.timestamp_ms)
+            ? entry.timestamp_ms
+            : undefined;
+      const timestamp =
+        typeof entry.timestamp === "string" && entry.timestamp.trim().length > 0
+          ? entry.timestamp
+          : rawTimestampMs !== undefined && !Number.isNaN(new Date(rawTimestampMs).getTime())
+            ? new Date(rawTimestampMs).toISOString()
+            : undefined;
       return {
         id: typeof entry.id === "string" && entry.id.trim() ? entry.id : `entry-${idx}`,
         role,
-        content: typeof entry.content === "string" ? entry.content : "",
+        content,
         thinking: typeof entry.thinking === "string" ? entry.thinking : undefined,
         thinkingDurationMs: thinkingDuration,
         toolName:
@@ -402,7 +420,7 @@ export function parseSubagentTranscriptView(
               ? entry.tool_name
               : undefined,
         toolStatus,
-        timestamp: typeof entry.timestamp === "string" ? entry.timestamp : undefined,
+        timestamp,
       };
     });
   const evidence = Array.isArray(raw.evidence)
@@ -410,13 +428,18 @@ export function parseSubagentTranscriptView(
     : [];
   const statusRaw = raw.status;
   const status: SubagentStatus = isSubagentStatus(statusRaw) ? statusRaw : "completed";
+  const explicitDurationMs = num("durationMs", "duration_ms", "elapsed_ms");
+  const workedDurationSecs = num("workedDurationSecs", "worked_duration_secs");
+  const durationMs =
+    explicitDurationMs ??
+    (workedDurationSecs !== null ? Math.round(workedDurationSecs * 1000) : null);
   return {
     taskId: str("taskId", "task_id") ?? fallbackTaskId,
     title: str("title", "goal") ?? str("taskId", "task_id") ?? fallbackTaskId,
     parentSessionId: str("parentSessionId", "parent_session_id") ?? null,
     prompt: str("prompt", "goal") ?? "",
     status,
-    durationMs: num("durationMs", "duration_ms", "elapsed_ms"),
+    durationMs,
     entries,
     evidence,
     summary: str("summary") ?? null,
