@@ -5,7 +5,9 @@ pub use crate::projects::{PiProject, PiSessionSummary};
 pub use parsers::*;
 
 use crate::attachments::{validate_pending_attachments, PendingAttachment};
-use crate::extension_ui::{DialogId, ExtensionUiAnswer, ExtensionUiError};
+use crate::extension_ui::{
+    DialogId, ExtensionUiAnswer, ExtensionUiEffectPayload, ExtensionUiError,
+};
 use crate::fs_util::opt_str;
 use crate::pi_session::{
     EventSink, PiRpcCommand, PiRpcResponse, PiSessionConfig, PiSessionError, PiSessionSupervisor,
@@ -23,7 +25,7 @@ use crate::providers::{
 use crate::snapshots::{
     capture_snapshot, find_checkpoint_with_lineage, load_checkpoint_store,
     normalize_prompt_preview, record_turn_checkpoint, recover_project_restore, redo_last_revert,
-    redo_targeted_revert_checked, revert_to_snapshot, save_last_redo,
+    redo_targeted_revert_checked, revert_to_snapshot_for_session, save_last_redo,
 };
 use parsers::{
     fallback_model, fork_candidate_items, has_transcript, models_from_providers, opt_bool,
@@ -245,22 +247,31 @@ mod windows_browser {
     }
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+pub(crate) fn spawn_detached_reaped(mut cmd: Command, context: &str) -> Result<(), String> {
+    #[cfg(unix)]
+    let mut child = cmd.spawn().map_err(|e| format!("{context}: {e}"))?;
+    #[cfg(not(unix))]
+    let _ = cmd.spawn().map_err(|e| format!("{context}: {e}"))?;
+    #[cfg(unix)]
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
+}
+
 fn launch_os_browser(url: &str) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
-        Command::new("open")
-            .arg(url)
-            .spawn()
-            .map_err(|e| format!("failed to launch browser: {}", e))?;
-        Ok(())
+        let mut cmd = Command::new("open");
+        cmd.arg(url);
+        spawn_detached_reaped(cmd, "failed to launch browser")
     }
     #[cfg(target_os = "linux")]
     {
-        Command::new("xdg-open")
-            .arg(url)
-            .spawn()
-            .map_err(|e| format!("failed to launch browser: {}", e))?;
-        Ok(())
+        let mut cmd = Command::new("xdg-open");
+        cmd.arg(url);
+        spawn_detached_reaped(cmd, "failed to launch browser")
     }
     #[cfg(windows)]
     {
@@ -514,27 +525,21 @@ fn launch_local_open_action(action: &LocalOpenAction) -> Result<(), String> {
         LocalOpenAction::OpenDirectory(dir) => {
             #[cfg(windows)]
             {
-                Command::new("explorer.exe")
-                    .arg(dir)
-                    .spawn()
-                    .map_err(|e| format!("failed to open folder in Explorer: {e}"))?;
-                Ok(())
+                let mut cmd = Command::new("explorer.exe");
+                cmd.arg(dir);
+                spawn_detached_reaped(cmd, "failed to open folder in Explorer")
             }
             #[cfg(target_os = "macos")]
             {
-                Command::new("open")
-                    .arg(dir)
-                    .spawn()
-                    .map_err(|e| format!("failed to open folder in Finder: {e}"))?;
-                Ok(())
+                let mut cmd = Command::new("open");
+                cmd.arg(dir);
+                spawn_detached_reaped(cmd, "failed to open folder in Finder")
             }
             #[cfg(target_os = "linux")]
             {
-                Command::new("xdg-open")
-                    .arg(dir)
-                    .spawn()
-                    .map_err(|e| format!("failed to open folder: {e}"))?;
-                Ok(())
+                let mut cmd = Command::new("xdg-open");
+                cmd.arg(dir);
+                spawn_detached_reaped(cmd, "failed to open folder")
             }
             #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
             {
@@ -550,19 +555,15 @@ fn launch_local_open_action(action: &LocalOpenAction) -> Result<(), String> {
             }
             #[cfg(target_os = "macos")]
             {
-                Command::new("open")
-                    .arg(file)
-                    .spawn()
-                    .map_err(|e| format!("failed to open file: {e}"))?;
-                Ok(())
+                let mut cmd = Command::new("open");
+                cmd.arg(file);
+                spawn_detached_reaped(cmd, "failed to open file")
             }
             #[cfg(target_os = "linux")]
             {
-                Command::new("xdg-open")
-                    .arg(file)
-                    .spawn()
-                    .map_err(|e| format!("failed to open file: {e}"))?;
-                Ok(())
+                let mut cmd = Command::new("xdg-open");
+                cmd.arg(file);
+                spawn_detached_reaped(cmd, "failed to open file")
             }
             #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
             {
@@ -578,29 +579,22 @@ fn launch_local_open_action(action: &LocalOpenAction) -> Result<(), String> {
                 if target.contains('"') {
                     return Err("Cannot reveal path containing quotes".to_string());
                 }
-                Command::new("explorer.exe")
-                    .raw_arg(format!("/select,\"{target}\""))
-                    .spawn()
-                    .map_err(|e| format!("failed to reveal file in Explorer: {e}"))?;
-                Ok(())
+                let mut cmd = Command::new("explorer.exe");
+                cmd.raw_arg(format!("/select,\"{target}\""));
+                spawn_detached_reaped(cmd, "failed to reveal file in Explorer")
             }
             #[cfg(target_os = "macos")]
             {
-                Command::new("open")
-                    .arg("-R")
-                    .arg(file)
-                    .spawn()
-                    .map_err(|e| format!("failed to reveal file in Finder: {e}"))?;
-                Ok(())
+                let mut cmd = Command::new("open");
+                cmd.arg("-R").arg(file);
+                spawn_detached_reaped(cmd, "failed to reveal file in Finder")
             }
             #[cfg(target_os = "linux")]
             {
                 let parent = file.parent().unwrap_or(file.as_path());
-                Command::new("xdg-open")
-                    .arg(parent)
-                    .spawn()
-                    .map_err(|e| format!("failed to reveal file in file manager: {e}"))?;
-                Ok(())
+                let mut cmd = Command::new("xdg-open");
+                cmd.arg(parent);
+                spawn_detached_reaped(cmd, "failed to reveal file in file manager")
             }
             #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
             {
@@ -2862,7 +2856,7 @@ impl PiAppState {
         validate_pending_attachments(&images)?;
         let workspace = self.lock_workspace();
         let (_, current_project) = self.snapshot_projects();
-        let sup = self.ensure_supervisor_with_sink(event_sink)?;
+        let sup = self.ensure_supervisor_with_sink(Arc::clone(&event_sink))?;
         let response = sup.rpc(PiRpcCommand::GetState).map_err(|e| e.to_string())?;
         let current_session = parse_data_json(&response)
             .and_then(|data| opt_str(&data, &["sessionId", "id", "session_id"]));
@@ -2884,14 +2878,34 @@ impl PiAppState {
         if let (Some(tree_oid), Some(before)) = (tree_oid, history) {
             if !matches!(disposition.as_deref(), Some("queued" | "handled")) {
                 if let Some(turn) = submitted_turn(&sup, &before, &message) {
-                    let _ = record_turn_checkpoint(
+                    if let Err(err) = record_turn_checkpoint(
                         &project_dir,
                         session_id,
                         turn.entry_id,
                         None,
                         message,
                         tree_oid,
-                    );
+                    ) {
+                        let warning =
+                            format!("Could not record code undo checkpoint for this turn: {err}");
+                        eprintln!("[verity] {warning}");
+                        let raw_json = serde_json::json!({
+                            "type": "extension_ui_effect",
+                            "method": "notify",
+                            "notifyType": "warning",
+                            "message": &warning,
+                        })
+                        .to_string();
+                        event_sink(PiUiEvent::ExtensionUiEffect {
+                            effect: ExtensionUiEffectPayload {
+                                method: "notify".to_string(),
+                                message: Some(warning),
+                                notify_type: Some("warning".to_string()),
+                                ..Default::default()
+                            },
+                            raw_json,
+                        });
+                    }
                 }
             }
         }
@@ -2921,13 +2935,13 @@ impl PiAppState {
 
         let fork_candidates = checkpoint_candidates(&sup).unwrap_or_default();
 
-        // Step 2: Resolve target user turn in priority order:
-        // (1) exact entry_id match, (2) user_turn_index, (3) normalized prompt_text match.
+        // Step 2: Resolve target user turn without blindly indexing uncompacted fork history:
+        // (1) exact entry_id match, (2) unambiguous normalized prompt_text match.
+        let mut ambiguous_prompt = false;
         let resolved: Option<(usize, &ForkCandidate)> = fork_candidates
             .iter()
             .enumerate()
             .find(|(_, c)| c.entry_id == entry_id)
-            .or_else(|| user_turn_index.and_then(|idx| fork_candidates.get(idx).map(|c| (idx, c))))
             .or_else(|| {
                 prompt_text
                     .as_deref()
@@ -2939,7 +2953,11 @@ impl PiAppState {
                             .enumerate()
                             .filter(|(_, c)| normalize_prompt_preview(&c.preview) == norm);
                         let first = matches.next()?;
-                        matches.next().is_none().then_some(first)
+                        if matches.next().is_some() {
+                            ambiguous_prompt = true;
+                            return None;
+                        }
+                        Some(first)
                     })
             });
 
@@ -2966,6 +2984,11 @@ impl PiAppState {
             }
         } else if fork_candidates.is_empty() && user_turn_index.unwrap_or(0) == 0 {
             RevertTargetPlan::FallbackNewSession
+        } else if ambiguous_prompt {
+            return Err(format!(
+                "Unable to resolve entry ID '{}': multiple user turns match the prompt text.",
+                entry_id
+            ));
         } else {
             return Err(format!(
                 "Unable to resolve entry ID '{}' to a valid user turn for forking.",
@@ -2988,7 +3011,13 @@ impl PiAppState {
                 .or(prompt_text.as_deref())
                 .map(normalize_prompt_preview);
             find_checkpoint_with_lineage(&store, &lineage, target_entry_id, preview.as_deref())?
-                .map(|checkpoint| revert_to_snapshot(&project_dir, &checkpoint.tree_oid))
+                .map(|checkpoint| {
+                    revert_to_snapshot_for_session(
+                        &project_dir,
+                        &checkpoint.tree_oid,
+                        Some(&parent.id),
+                    )
+                })
                 .transpose()?
         } else {
             None
@@ -3135,10 +3164,22 @@ impl PiAppState {
         Ok(RedoRevertResult { restored_files })
     }
 
-    fn send_rpc_unit(&self, event_sink: EventSink, cmd: PiRpcCommand) -> Result<(), String> {
-        let sup = self.ensure_supervisor_with_sink(event_sink)?;
+    fn send_rpc_unit_on_supervisor(
+        &self,
+        sup: Option<Arc<PiSessionSupervisor>>,
+        event_sink: EventSink,
+        cmd: PiRpcCommand,
+    ) -> Result<(), String> {
+        let sup = match sup {
+            Some(sup) => sup,
+            None => self.ensure_supervisor_with_sink(event_sink)?,
+        };
         sup.rpc(cmd).map_err(|e| e.to_string())?;
         Ok(())
+    }
+
+    fn send_rpc_unit(&self, event_sink: EventSink, cmd: PiRpcCommand) -> Result<(), String> {
+        self.send_rpc_unit_on_supervisor(None, event_sink, cmd)
     }
 
     fn send_abort(&self, event_sink: EventSink, cmd: PiRpcCommand) -> Result<(), String> {
@@ -3164,17 +3205,27 @@ impl PiAppState {
         self.send_rpc_unit(event_sink, build(mode))
     }
 
-    pub fn compact_with_sink(
+    pub fn compact_on_supervisor(
         &self,
+        sup: Option<Arc<PiSessionSupervisor>>,
         event_sink: EventSink,
         custom_instructions: Option<String>,
     ) -> Result<(), String> {
-        self.send_rpc_unit(
+        self.send_rpc_unit_on_supervisor(
+            sup,
             event_sink,
             PiRpcCommand::Compact {
                 custom_instructions,
             },
         )
+    }
+
+    pub fn compact_with_sink(
+        &self,
+        event_sink: EventSink,
+        custom_instructions: Option<String>,
+    ) -> Result<(), String> {
+        self.compact_on_supervisor(None, event_sink, custom_instructions)
     }
 
     pub fn steer_with_sink(
@@ -3537,12 +3588,12 @@ impl PiAppState {
             .filter(|sup| sup.shutdown_status() == ShutdownState::Running && sup.is_alive())
     }
 
-    fn workspace_request<T>(
+    fn workspace_request_with_supervisor<T>(
         &self,
         expected: u64,
-        operation: impl FnOnce(EventSink) -> Result<T, String>,
+        operation: impl FnOnce(Option<Arc<PiSessionSupervisor>>, EventSink) -> Result<T, String>,
     ) -> Result<T, String> {
-        {
+        let (captured_source, captured_sup) = {
             let stream = self.stream();
             stream.check(expected)?;
             match stream.phase {
@@ -3554,14 +3605,32 @@ impl PiAppState {
                     return Err("Reconnect Pi before retrying.".into());
                 }
             }
-        }
+            let source = stream.active_source;
+            let sup = source
+                .and_then(|src| stream.children.get(&src))
+                .and_then(Weak::upgrade)
+                .filter(|sup| sup.shutdown_status() == ShutdownState::Running && sup.is_alive());
+            (source, sup)
+        };
         let state = self.clone();
-        operation(Arc::new(move |event| {
+        let sink: EventSink = Arc::new(move |event| {
             let mut stream = state.stream();
-            if let Some(source) = stream.active_source {
+            if stream.generation != expected {
+                return;
+            }
+            if let Some(source) = captured_source.or(stream.active_source) {
                 stream.forward(source, event);
             }
-        }))
+        });
+        operation(captured_sup, sink)
+    }
+
+    fn workspace_request<T>(
+        &self,
+        expected: u64,
+        operation: impl FnOnce(EventSink) -> Result<T, String>,
+    ) -> Result<T, String> {
+        self.workspace_request_with_supervisor(expected, |_sup, sink| operation(sink))
     }
 
     fn workspace_switch<T>(
@@ -3825,7 +3894,6 @@ pi_sink_commands! {
     pi_set_model(provider: String, model_id: String) -> ModelOption => set_model_with_sink;
     pi_set_thinking_level(level: ThinkingLevel) -> ThinkingLevel => set_thinking_level_with_sink;
     pi_prompt(message: String, images: Vec<PendingAttachment>, project_id: String, session_id: String) -> () => prompt_with_sink;
-    pi_compact(custom_instructions: Option<String>) -> () => compact_with_sink;
     pi_steer(message: String, images: Vec<PendingAttachment>) -> () => steer_with_sink;
     pi_follow_up(message: String, images: Vec<PendingAttachment>) -> () => follow_up_with_sink;
     pi_clear_queue() -> () => clear_queue_with_sink;
@@ -3840,6 +3908,22 @@ pi_sink_commands! {
     pi_set_follow_up_mode(mode: String) -> () => set_follow_up_mode_with_sink;
     pi_cycle_model() -> serde_json::Value => cycle_model_with_sink;
     pi_cycle_thinking_level() -> serde_json::Value => cycle_thinking_level_with_sink;
+}
+
+#[tauri::command]
+pub async fn pi_compact(
+    state: State<'_, PiAppState>,
+    expected_generation: String,
+    custom_instructions: Option<String>,
+) -> Result<(), String> {
+    let app_state = state.inner().clone();
+    let expected = parse_generation(&expected_generation)?;
+    run_blocking(move || {
+        app_state.workspace_request_with_supervisor(expected, |sup, sink| {
+            app_state.compact_on_supervisor(sup, sink, custom_instructions)
+        })
+    })
+    .await
 }
 
 impl PiAppState {

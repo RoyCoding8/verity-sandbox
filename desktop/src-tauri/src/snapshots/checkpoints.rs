@@ -4,9 +4,9 @@ use super::{
     checkpoints_path_for_project, shadow_git_dir_for_project, validate_tree_oid, CheckpointStore,
     LastRedoState, TurnCheckpoint, SNAPSHOT_GIT_LOCK,
 };
-use crate::fs_util::{atomic_write_bytes_with_tmp, read_json_or_default};
+use crate::fs_util::{atomic_write_bytes_with_tmp, read_json_or_default_typed, JsonReadError};
 use crate::projects::normalize_project_path;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 use verity_core::restore_policy::{
@@ -33,13 +33,68 @@ fn now_epoch_secs_string() -> String {
         .unwrap_or_else(|_| "0".into())
 }
 
+fn quarantine_corrupt_checkpoints_path(path: &Path) -> PathBuf {
+    let epoch = now_epoch_secs_string();
+    let candidate = path.with_file_name(format!("checkpoints.corrupt.{epoch}.json"));
+    if !candidate.exists() {
+        return candidate;
+    }
+    let seq = CHECKPOINT_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    path.with_file_name(format!("checkpoints.corrupt.{epoch}.{seq}.json"))
+}
+
+fn read_checkpoint_store_no_recover(project_dir: &Path) -> Result<CheckpointStore, String> {
+    let path = checkpoints_path_for_project(project_dir);
+    match read_json_or_default_typed(&path) {
+        Ok(store) => Ok(store),
+        Err(JsonReadError::Io(e)) => Err(JsonReadError::Io(e).format(&path, "checkpoints file")),
+        Err(JsonReadError::Parse(parse_err)) => {
+            let quarantine = quarantine_corrupt_checkpoints_path(&path);
+            if let Err(rename_err) = std::fs::rename(&path, &quarantine) {
+                return Err(format!(
+                    "failed to parse checkpoints file {} ({parse_err}) and failed to quarantine it to {}: {rename_err}",
+                    path.display(),
+                    quarantine.display()
+                ));
+            }
+            eprintln!(
+                "[verity] quarantined corrupt checkpoints file '{}' -> '{}' ({parse_err})",
+                path.display(),
+                quarantine.display()
+            );
+            Ok(CheckpointStore::default())
+        }
+    }
+}
+
 fn load_checkpoint_store_unlocked(project_dir: &Path) -> Result<CheckpointStore, String> {
     let project = normalize_project_path(project_dir);
     RestoreJournal::recover(&project, &shadow_git_dir_for_project(&project))?;
-    read_json_or_default(
-        &checkpoints_path_for_project(project_dir),
-        "checkpoints file",
-    )
+    read_checkpoint_store_no_recover(project_dir)
+}
+
+pub(super) fn persist_last_redo_no_recover_unlocked(
+    project_dir: &Path,
+    redo_tree_oid: String,
+    files: Vec<String>,
+    target_tree_oid: String,
+    session_id: &str,
+) -> Result<(), String> {
+    let redo_tree_oid = validate_tree_oid(&redo_tree_oid)?;
+    let target_tree_oid = Some(validate_tree_oid(&target_tree_oid)?);
+    let session_id = Some(
+        resolved_session_id(session_id)
+            .ok_or("revert session is unresolved")?
+            .to_string(),
+    );
+    let mut store = read_checkpoint_store_no_recover(project_dir)?;
+    store.last_redo = Some(LastRedoState {
+        redo_tree_oid,
+        files,
+        target_tree_oid,
+        session_id,
+    });
+    save_checkpoint_store_unlocked(project_dir, &store)
 }
 
 pub fn load_checkpoint_store(project_dir: &Path) -> Result<CheckpointStore, String> {

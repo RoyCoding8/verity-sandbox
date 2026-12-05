@@ -619,8 +619,11 @@ pub fn parse_chat_messages(val: &JsonValue) -> Vec<PiChatMessage> {
             continue;
         }
 
-        let id = opt_str(item, &["id", "messageId", "message_id"])
-            .unwrap_or_else(|| format!("msg-{}", idx + 1));
+        let id = opt_str(
+            item,
+            &["entryId", "entry_id", "id", "messageId", "message_id"],
+        )
+        .unwrap_or_else(|| format!("msg-{}", idx + 1));
         let custom_type = opt_str(item, &["customType", "custom_type"]);
         let details = item.get("details").and_then(json_value_to_serde);
         let raw_content = extract_message_content(item);

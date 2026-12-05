@@ -9,7 +9,7 @@ use super::{
 use crate::fs_util::atomic_write_bytes;
 use crate::projects::normalize_project_path;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -274,6 +274,8 @@ struct RestorePlan {
     restores: Vec<(String, PathBuf, bool)>,
     removals_lookup: HashSet<String>,
     restores_ancestors: HashSet<String>,
+    pre_revert_tree: Option<String>,
+    pre_revert_session_id: Option<String>,
 }
 
 fn apply_restore_plan(
@@ -342,6 +344,8 @@ fn apply_restore_plan(
             removals,
             restores,
             keep_dirs,
+            plan.pre_revert_tree,
+            plan.pre_revert_session_id,
         )?;
     }
     Ok(plan.ordered_files)
@@ -473,6 +477,7 @@ fn entry_matches_target(
     tree_oid: &str,
     rel: &str,
     actual: &EntryDigest,
+    staged_digests: &HashMap<String, String>,
 ) -> Result<bool, String> {
     if matches!(actual, EntryDigest::Missing | EntryDigest::Dir) {
         return Ok(false);
@@ -505,6 +510,13 @@ fn entry_matches_target(
     }
     #[cfg(not(unix))]
     let _ = project;
+    if let EntryDigest::File(digest) = actual {
+        if let Some(expected) = staged_digests.get(rel) {
+            if digest == expected {
+                return Ok(true);
+            }
+        }
+    }
     let spec = format!("{tree_oid}:{rel}");
     let bytes = run_git(Some(shadow), None, &["cat-file", "blob", &spec])?;
     Ok(match actual {
@@ -525,6 +537,12 @@ pub(super) struct RestoreJournal {
     restores: Vec<String>,
     keep_dirs: Vec<String>,
     before: BTreeMap<String, EntryDigest>,
+    #[serde(default)]
+    pre_revert_tree: Option<String>,
+    #[serde(default)]
+    pre_revert_session_id: Option<String>,
+    #[serde(default)]
+    staged_digests: HashMap<String, String>,
 }
 
 impl RestoreJournal {
@@ -532,6 +550,17 @@ impl RestoreJournal {
         shadow.with_file_name("restore.journal")
     }
 
+    fn persist(&self, shadow: &Path) -> Result<(), String> {
+        let payload =
+            serde_json::to_vec(self).map_err(|e| format!("serialize restore journal: {e}"))?;
+        let mut record = sha256_hex(&payload).into_bytes();
+        record.push(b'\n');
+        record.extend(payload);
+        atomic_write_bytes(&Self::path(shadow), &record, true)
+            .map_err(|e| format!("persist restore journal: {e}"))
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn start(
         project: &Path,
         shadow: &Path,
@@ -539,6 +568,8 @@ impl RestoreJournal {
         removals: Vec<String>,
         restores: Vec<String>,
         keep_dirs: Vec<String>,
+        pre_revert_tree: Option<String>,
+        pre_revert_session_id: Option<String>,
     ) -> Result<(), String> {
         let mut before = BTreeMap::new();
         for rel in removals.iter().chain(&restores) {
@@ -553,7 +584,7 @@ impl RestoreJournal {
                 }
             }
         }
-        let journal = Self {
+        let mut journal = Self {
             version: RESTORE_JOURNAL_VERSION,
             project: project.to_path_buf(),
             tree_oid,
@@ -561,14 +592,11 @@ impl RestoreJournal {
             restores,
             keep_dirs,
             before,
+            pre_revert_tree,
+            pre_revert_session_id,
+            staged_digests: HashMap::new(),
         };
-        let payload =
-            serde_json::to_vec(&journal).map_err(|e| format!("serialize restore journal: {e}"))?;
-        let mut record = sha256_hex(&payload).into_bytes();
-        record.push(b'\n');
-        record.extend(payload);
-        atomic_write_bytes(&Self::path(shadow), &record, true)
-            .map_err(|e| format!("persist restore journal: {e}"))?;
+        journal.persist(shadow)?;
         #[cfg(test)]
         super::tests::restore_boundary("prepared");
         journal.apply(project, shadow, false)
@@ -591,20 +619,23 @@ impl RestoreJournal {
         if digest != sha256_hex(payload).as_bytes() {
             return Err("invalid restore journal checksum".into());
         }
-        let journal: Self =
+        let mut journal: Self =
             serde_json::from_slice(payload).map_err(|e| format!("invalid restore journal: {e}"))?;
         if journal.version != RESTORE_JOURNAL_VERSION || journal.project != project {
             return Err("invalid restore journal version or project".into());
         }
         verify_tree_exists(shadow, &validate_tree_oid(&journal.tree_oid)?)?;
+        if let Some(ref pre_tree) = journal.pre_revert_tree {
+            validate_tree_oid(pre_tree)?;
+        }
         for rel in journal.removals.iter().chain(&journal.restores) {
             validate_rel_path(rel)?;
         }
         journal.apply(project, shadow, true)
     }
 
-    fn apply(&self, project: &Path, shadow: &Path, recovering: bool) -> Result<(), String> {
-        let keep_dirs: HashSet<&str> = self.keep_dirs.iter().map(String::as_str).collect();
+    fn apply(&mut self, project: &Path, shadow: &Path, recovering: bool) -> Result<(), String> {
+        let keep_dirs: HashSet<String> = self.keep_dirs.iter().cloned().collect();
         let known: HashSet<String> = self
             .removals
             .iter()
@@ -654,7 +685,7 @@ impl RestoreJournal {
                     )?;
                 }
             }
-            pending_removals.push(rel.as_str());
+            pending_removals.push(rel.clone());
         }
 
         let mut pending_restores = Vec::new();
@@ -678,7 +709,14 @@ impl RestoreJournal {
                         )?;
                     }
                     EntryDigest::File(_) | EntryDigest::Link(_) => {
-                        if entry_matches_target(project, shadow, &self.tree_oid, rel, &actual)? {
+                        if entry_matches_target(
+                            project,
+                            shadow,
+                            &self.tree_oid,
+                            rel,
+                            &actual,
+                            &self.staged_digests,
+                        )? {
                             continue;
                         }
                         if self.before.get(&key) != Some(&actual) {
@@ -689,7 +727,7 @@ impl RestoreJournal {
                     }
                 }
             }
-            pending_restores.push(rel.as_str());
+            pending_restores.push(rel.clone());
         }
 
         if recovering {
@@ -702,7 +740,67 @@ impl RestoreJournal {
             }
         }
 
-        for rel in pending_removals {
+        // Stage and validate all pending restores BEFORE deleting any working-tree files so a
+        // checkout-index failure aborts cleanly with zero files removed from the project.
+        let stage = if !pending_restores.is_empty() {
+            let stage_result = (|| -> Result<StageDirGuard, String> {
+                let stage = fresh_stage_dir(shadow)?;
+                run_git(Some(shadow), None, &["read-tree", &self.tree_oid])?;
+                #[cfg(test)]
+                super::tests::restore_boundary("staging");
+                let mut stdin_bytes = Vec::new();
+                for rel in &pending_restores {
+                    stdin_bytes.extend_from_slice(rel.as_bytes());
+                    stdin_bytes.push(0);
+                }
+                let prefix = format!("--prefix={}/", stage.0.to_string_lossy().replace('\\', "/"));
+                run_git_with_stdin(
+                    Some(shadow),
+                    Some(project),
+                    &["checkout-index", "--force", &prefix, "--stdin", "-z"],
+                    Some(stdin_bytes),
+                )?;
+                let mut digests_updated = false;
+                for rel in &pending_restores {
+                    let buf = validate_rel_path(rel)?;
+                    let staged = stage.0.join(&buf);
+                    let meta = fs::symlink_metadata(&staged)
+                        .map_err(|e| format!("inspect staged restore entry '{rel}': {e}"))?;
+                    if !meta.file_type().is_symlink() {
+                        if !meta.is_file() {
+                            return Err(format!(
+                                "staged restore entry '{rel}' is not a regular file"
+                            ));
+                        }
+                        let bytes = fs::read(&staged)
+                            .map_err(|e| format!("read staged restore entry '{rel}': {e}"))?;
+                        let digest = sha256_hex(&bytes);
+                        if self.staged_digests.get(rel).map(String::as_str) != Some(digest.as_str())
+                        {
+                            self.staged_digests.insert(rel.clone(), digest);
+                            digests_updated = true;
+                        }
+                    }
+                }
+                if digests_updated {
+                    self.persist(shadow)?;
+                }
+                Ok(stage)
+            })();
+            match stage_result {
+                Ok(stage) => Some(stage),
+                Err(err) => {
+                    if !recovering {
+                        let _ = fs::remove_file(Self::path(shadow));
+                    }
+                    return Err(err);
+                }
+            }
+        } else {
+            None
+        };
+
+        for rel in &pending_removals {
             let buf = validate_rel_path(rel)?;
             let full = project.join(&buf);
             check_ancestors_no_symlink(project, rel)?;
@@ -735,23 +833,7 @@ impl RestoreJournal {
             }
         }
 
-        if !pending_restores.is_empty() {
-            let stage = fresh_stage_dir(shadow)?;
-            run_git(Some(shadow), None, &["read-tree", &self.tree_oid])?;
-            #[cfg(test)]
-            super::tests::restore_boundary("staging");
-            let mut stdin_bytes = Vec::new();
-            for rel in &pending_restores {
-                stdin_bytes.extend_from_slice(rel.as_bytes());
-                stdin_bytes.push(0);
-            }
-            let prefix = format!("--prefix={}/", stage.0.to_string_lossy().replace('\\', "/"));
-            run_git_with_stdin(
-                Some(shadow),
-                Some(project),
-                &["checkout-index", "--force", &prefix, "--stdin", "-z"],
-                Some(stdin_bytes),
-            )?;
+        if let Some(stage) = stage {
             for rel in &pending_restores {
                 let buf = validate_rel_path(rel)?;
                 let staged = stage.0.join(&buf);
@@ -774,6 +856,33 @@ impl RestoreJournal {
             }
         }
 
+        if recovering {
+            if let (Some(pre_tree), Some(pre_session)) = (
+                self.pre_revert_tree.as_ref(),
+                self.pre_revert_session_id.as_deref(),
+            ) {
+                let mut files: Vec<String> = self
+                    .removals
+                    .iter()
+                    .chain(&self.restores)
+                    .cloned()
+                    .collect();
+                files.sort();
+                files.dedup();
+                if let Err(err) = super::checkpoints::persist_last_redo_no_recover_unlocked(
+                    project,
+                    pre_tree.clone(),
+                    files,
+                    self.tree_oid.clone(),
+                    pre_session,
+                ) {
+                    eprintln!(
+                        "[verity] recovered interrupted restore but failed to persist redo checkpoint: {err}"
+                    );
+                }
+            }
+        }
+
         match fs::remove_file(Self::path(shadow)) {
             Ok(()) => {}
             Err(e) if e.kind() == ErrorKind::NotFound => {}
@@ -789,6 +898,16 @@ impl RestoreJournal {
 pub fn revert_to_snapshot(
     project_dir: &Path,
     target_tree_oid: &str,
+) -> Result<TargetedRevertOutcome, String> {
+    revert_to_snapshot_for_session(project_dir, target_tree_oid, None)
+}
+
+/// Like [`revert_to_snapshot`], additionally recording `session_id` alongside the pre-revert
+/// snapshot in the restore journal so Undo Revert remains available after crash recovery.
+pub fn revert_to_snapshot_for_session(
+    project_dir: &Path,
+    target_tree_oid: &str,
+    session_id: Option<&str>,
 ) -> Result<TargetedRevertOutcome, String> {
     let target_tree_oid = validate_tree_oid(target_tree_oid)?;
     let _guard = SNAPSHOT_GIT_LOCK.lock().unwrap_or_else(|p| p.into_inner());
@@ -856,6 +975,10 @@ pub fn revert_to_snapshot(
         }
     }
 
+    let pre_revert_session_id = session_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
     let reverted_files = apply_restore_plan(
         &shadow,
         &project,
@@ -866,6 +989,8 @@ pub fn revert_to_snapshot(
             restores,
             removals_lookup,
             restores_ancestors,
+            pre_revert_tree: Some(redo_tree_oid.clone()),
+            pre_revert_session_id,
         },
     )?;
     Ok(TargetedRevertOutcome {
@@ -954,6 +1079,8 @@ pub(super) fn redo_targeted_revert_locked(
             restores,
             removals_lookup,
             restores_ancestors,
+            pre_revert_tree: None,
+            pre_revert_session_id: None,
         },
     )
 }

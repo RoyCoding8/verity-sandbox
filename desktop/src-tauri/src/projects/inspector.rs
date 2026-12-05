@@ -1,9 +1,12 @@
 use crate::pi_ipc::run_blocking;
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+use crate::pi_ipc::spawn_detached_reaped;
 use crate::projects::validate_project_dir;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 #[cfg(windows)]
 use std::path::PathBuf;
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 use std::process::Command;
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -35,27 +38,21 @@ fn launch_file_explorer(dir: &Path) -> Result<(), String> {
     #[cfg(windows)]
     {
         let target = explorer_target_path(dir);
-        Command::new("explorer")
-            .arg(&target)
-            .spawn()
-            .map_err(|e| format!("failed to open file explorer: {e}"))?;
-        Ok(())
+        let mut cmd = Command::new("explorer");
+        cmd.arg(&target);
+        spawn_detached_reaped(cmd, "failed to open file explorer")
     }
     #[cfg(target_os = "macos")]
     {
-        Command::new("open")
-            .arg(dir)
-            .spawn()
-            .map_err(|e| format!("failed to open Finder: {e}"))?;
-        Ok(())
+        let mut cmd = Command::new("open");
+        cmd.arg(dir);
+        spawn_detached_reaped(cmd, "failed to open Finder")
     }
     #[cfg(target_os = "linux")]
     {
-        Command::new("xdg-open")
-            .arg(dir)
-            .spawn()
-            .map_err(|e| format!("failed to open file manager: {e}"))?;
-        Ok(())
+        let mut cmd = Command::new("xdg-open");
+        cmd.arg(dir);
+        spawn_detached_reaped(cmd, "failed to open file manager")
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     {
