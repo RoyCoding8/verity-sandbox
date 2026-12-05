@@ -41,16 +41,18 @@ export function SubagentTabView({
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
 
+  const taskStatus = task?.status ?? null;
+  const taskSummary = task?.result?.summary ?? null;
+
   useEffect(() => {
     let cancelled = false;
+    setTranscript(null);
+    setLoadError(null);
     if (!repoPath) {
-      setTranscript(null);
       setLoading(false);
-      setLoadError(null);
       return;
     }
     setLoading(true);
-    setLoadError(null);
     void tauriApi
       .readSubagentTranscript(repoPath, taskId)
       .then((view) => {
@@ -61,6 +63,7 @@ export function SubagentTabView({
       })
       .catch((err: unknown) => {
         if (!cancelled) {
+          setTranscript(null);
           setLoadError(err instanceof Error ? err.message : String(err));
           setLoading(false);
         }
@@ -68,7 +71,7 @@ export function SubagentTabView({
     return () => {
       cancelled = true;
     };
-  }, [repoPath, taskId]);
+  }, [repoPath, taskId, taskStatus, taskSummary]);
 
   const effectivePrompt =
     transcript?.prompt?.trim() ||

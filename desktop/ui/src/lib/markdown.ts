@@ -53,7 +53,7 @@ export function classifyMarkdownHref(rawHref: string): MarkdownLinkTarget {
 
   if (ALLOWED_EXTERNAL_URL_RE.test(schemeProbe)) {
     if (/\s/.test(entityDecoded)) return { kind: "blocked" };
-    return { kind: "external", href: sanitizeUri(entityDecoded) };
+    return { kind: "external", href: decodeHtmlEntities(sanitizeUri(entityDecoded)) };
   }
 
   if (/^file:/i.test(schemeProbe)) {
@@ -142,6 +142,44 @@ function sanitizeRenderedLinks(html: string): string {
     .replace(/<span class="pi-md-blocked-link">([\s\S]*?)<\/a>/gi, '<span class="pi-md-blocked-link">$1</span>');
 }
 
+const IPV4_LOOPBACK_RE = /^127(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3}$/;
+
+function isAllowedImageSrc(rawSrc: string): string | null {
+  const entityDecoded = decodeHtmlEntities(rawSrc).trim();
+  if (!entityDecoded || CONTROL_CHAR_RE.test(entityDecoded) || /\s/.test(entityDecoded)) {
+    return null;
+  }
+  const normalized = decodeHtmlEntities(sanitizeUri(entityDecoded));
+  let parsed: URL;
+  try {
+    parsed = new URL(normalized);
+  } catch {
+    return null;
+  }
+  if (parsed.username || parsed.password) return null;
+  if (parsed.protocol === "https:") {
+    return normalized;
+  }
+  if (parsed.protocol === "http:") {
+    const host = parsed.hostname.toLowerCase();
+    if (host === "localhost" || host === "[::1]" || host === "::1" || IPV4_LOOPBACK_RE.test(host)) {
+      return normalized;
+    }
+  }
+  return null;
+}
+
+function sanitizeRenderedImages(html: string): string {
+  return html.replace(/<img\b([^>]*)>/gi, (_full, attrs: string) => {
+    const srcMatch = /\bsrc="([^"]*)"/i.exec(attrs);
+    if (!srcMatch) return "";
+    const allowedSrc = isAllowedImageSrc(srcMatch[1]);
+    if (!allowedSrc) return "";
+    const sanitizedAttrs = attrs.replace(/\bsrc="[^"]*"/i, `src="${escapeHtmlAttr(allowedSrc)}"`);
+    return `<img${sanitizedAttrs}>`;
+  });
+}
+
 function wrapRenderedTables(html: string): string {
   return html
     .replace(/<table>/g, '<div class="pi-md-table-wrap"><table class="pi-md-table">')
@@ -151,10 +189,11 @@ function wrapRenderedTables(html: string): string {
 function renderGfmChunk(markdown: string): string {
   const rawHtml = micromark(markdown, {
     allowDangerousHtml: false,
+    allowDangerousProtocol: true,
     extensions: [gfm()],
     htmlExtensions: [gfmHtml()],
   });
-  return wrapRenderedTables(sanitizeRenderedLinks(rawHtml));
+  return wrapRenderedTables(sanitizeRenderedImages(sanitizeRenderedLinks(rawHtml)));
 }
 
 /**

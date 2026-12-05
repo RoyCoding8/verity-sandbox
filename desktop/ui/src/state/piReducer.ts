@@ -47,6 +47,7 @@ export interface SessionBuffer {
   readonly serverPendingQueueCount: number;
   readonly pendingQueueCount: number;
   readonly activeTurnStartedAtMs: number | null;
+  readonly extensionDialogs: readonly QueuedExtensionDialog[];
 }
 
 export function displaySessionName(name?: string | null): string {
@@ -1901,6 +1902,7 @@ const EMPTY_SESSION_BUFFER: SessionBuffer = {
   serverPendingQueueCount: 0,
   pendingQueueCount: 0,
   activeTurnStartedAtMs: null,
+  extensionDialogs: [],
 };
 
 function snapshotActiveSession(state: PiWorkspaceState): {
@@ -1925,6 +1927,7 @@ function snapshotActiveSession(state: PiWorkspaceState): {
         serverPendingQueueCount: state.serverPendingQueueCount,
         pendingQueueCount: state.pendingQueueCount,
         activeTurnStartedAtMs: state.activeTurnStartedAtMs,
+        extensionDialogs: state.extensionDialogs,
       },
     },
     streamingSessionIds: syncStreamingSessionIds(
@@ -1954,6 +1957,7 @@ function applyBackgroundPiEvent(
     serverPendingQueueCount: existing.serverPendingQueueCount,
     pendingQueueCount: existing.pendingQueueCount,
     activeTurnStartedAtMs: existing.activeTurnStartedAtMs,
+    extensionDialogs: existing.extensionDialogs,
   };
   const nextProjected = applyPiEvent(projected, event, nowMs);
   const nextBuffer: SessionBuffer = {
@@ -1965,6 +1969,7 @@ function applyBackgroundPiEvent(
     serverPendingQueueCount: nextProjected.serverPendingQueueCount,
     pendingQueueCount: nextProjected.pendingQueueCount,
     activeTurnStartedAtMs: nextProjected.activeTurnStartedAtMs,
+    extensionDialogs: nextProjected.extensionDialogs,
   };
   return {
     ...state,
@@ -2012,7 +2017,9 @@ function piReducerCore(state: PiWorkspaceState, action: PiAction): PiWorkspaceSt
           pendingQueueCount: derivePendingQueueCount(nextIsStreaming, nextPendingQueue, nextServerCount),
           activeTurnStartedAtMs: nextActiveTurnStart,
           extensionDialogs:
-            changed || phase === "disconnected" || (state.connectionState === "connecting" && phase !== "switching")
+            phase === "disconnected" ||
+            (changed && !data) ||
+            (!changed && state.connectionState === "connecting" && phase !== "switching")
               ? []
               : confirmed.extensionDialogs,
         };
@@ -2090,6 +2097,9 @@ function piReducerCore(state: PiWorkspaceState, action: PiAction): PiWorkspaceSt
       return {
         ...state,
         ...(changed ? resetWorkspaceEffects() : {}),
+        ...(changed
+          ? { extensionDialogs: !listenerAlreadyFailed && targetBuffer ? targetBuffer.extensionDialogs : [] }
+          : {}),
         generation: changed ? String(BigInt(state.generation) + 1n) : state.generation,
         loading: false,
         error: listenerAlreadyFailed ? state.error : null,
@@ -2187,6 +2197,7 @@ function piReducerCore(state: PiWorkspaceState, action: PiAction): PiWorkspaceSt
       return {
         ...state,
         ...resetWorkspaceEffects(),
+        extensionDialogs: targetBuffer?.extensionDialogs ?? [],
         generation: String(BigInt(state.generation) + 1n),
         sessions,
         activeProjectId: session.projectId,
