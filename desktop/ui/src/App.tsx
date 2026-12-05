@@ -216,7 +216,11 @@ function ProjectShell({ workspace }: { workspace: ReturnType<typeof usePiWorkspa
   );
 
   function handleToggleRunLog() {
-    setRunLogOpen((open) => !open);
+    setRunLogOpen((open) => {
+      const next = !open;
+      if (next) void delegation.refreshRunLog();
+      return next;
+    });
   }
 
   const visibleError =
@@ -274,6 +278,7 @@ function ProjectShell({ workspace }: { workspace: ReturnType<typeof usePiWorkspa
       bashOutput={state.bashOutput}
       editorPrefillText={effectiveEditorPrefill}
       editorPrefillAttachments={effectiveEditorPrefillAttachments}
+      extensionDialogActive={state.extensionDialogs.length > 0}
       variant={variant}
       onDraftChange={actions.setDraft}
       onConsumeEditorPrefill={handleConsumeEditorPrefill}
@@ -371,7 +376,7 @@ function ProjectShell({ workspace }: { workspace: ReturnType<typeof usePiWorkspa
                     tab.kind === "subagent"
                       ? tab.status === "running"
                         ? "running"
-                        : tab.status === "failed" || tab.status === "rejected"
+                        : tab.status === "failed" || tab.status === "timed_out" || tab.status === "rejected"
                           ? "danger"
                           : tab.status === "awaiting_spec_review"
                             ? "warning"
@@ -727,6 +732,11 @@ function ProjectShell({ workspace }: { workspace: ReturnType<typeof usePiWorkspa
               {!delegation.selectedTask?.result && (
                 <SpecReviewDrawer
                   handoff={delegation.selectedTask?.handoff ?? null}
+                  diffText={
+                    delegation.selectedTask?.handoff?.diff_text ??
+                    delegation.selectedTask?.diffText ??
+                    undefined
+                  }
                   approved={
                     delegation.selectedTask
                       ? Boolean(delegation.approvedIds[delegation.selectedTask.taskId])

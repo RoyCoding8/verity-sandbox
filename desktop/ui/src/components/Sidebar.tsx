@@ -334,7 +334,7 @@ export function Sidebar({
               const tone =
                 task.status === "running"
                   ? "running"
-                  : task.status === "failed" || task.status === "rejected"
+                  : task.status === "failed" || task.status === "timed_out" || task.status === "rejected"
                     ? "danger"
                     : task.status === "awaiting_spec_review"
                       ? "warning"

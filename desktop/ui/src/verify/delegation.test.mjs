@@ -24,7 +24,7 @@ test("four-mode desktop boundaries and review preserve runtime evidence", async 
   t.after(() => server.close());
   const { parseDelegationResult, parseDelegationMode } = await server.ssrLoadModule("/src/types/delegation.ts");
   const { appendMissingDelegations, delegationTask } = await server.ssrLoadModule("/src/types/delegationTask.ts");
-  const { resolveDelegationRepoPath } = await server.ssrLoadModule("/src/hooks/useDelegationWorkspace.ts");
+  const { resolveDelegationRepoPath, revokeSpecApproval } = await server.ssrLoadModule("/src/hooks/useDelegationWorkspace.ts");
   const { DelegationReview } = await server.ssrLoadModule("/src/components/DelegationReview.tsx");
   const { SubagentRail } = await server.ssrLoadModule("/src/components/SubagentRail.tsx");
   const { tauriApi } = await server.ssrLoadModule("/src/api/tauri.ts");
@@ -127,4 +127,38 @@ test("four-mode desktop boundaries and review preserve runtime evidence", async 
   ]) {
     assert.equal(resolveDelegationRepoPath(...args), expected, label);
   }
+
+  // V076: rejecting an approved handoff deletes approvedIds[taskId] and removes unmerged queue entry
+  const revoked = revokeSpecApproval(
+    { "t-rej": true, "t-keep": true },
+    [
+      { taskId: "t-rej", mergeState: "ready" },
+      { taskId: "t-keep", mergeState: "ready" },
+    ],
+    "t-rej"
+  );
+  assert.equal("t-rej" in revoked.approvedIds, false);
+  assert.equal(revoked.approvedIds["t-keep"], true);
+  assert.deepEqual(revoked.mergeEntries.map((e) => e.taskId), ["t-keep"]);
+
+  // V081: failure_kind parsing and distinct Timed out vs Failed labels
+  for (const [lifecycle, failureKind, expectedStatus, expectedLabel] of [
+    ["timed_out", "wall_clock_timeout", "timed_out", "Timed out"],
+    ["failed", "checker_failed", "failed", "Failed"],
+  ]) {
+    const failedRes = parseDelegationResult({
+      ...result, lifecycle, checking: "failed", failure_kind: failureKind,
+      checks: [{ ...result.checks[0], outcome: "failed", failed: 1 }],
+    });
+    assert.equal(failedRes.failure_kind, failureKind);
+    const failedTask = delegationTask(failedRes);
+    assert.equal(failedTask.status, expectedStatus);
+    const revHtml = render(DelegationReview, { result: failedRes, onCleanup: noopAsync });
+    assert.ok(revHtml.includes(expectedLabel), `DelegationReview missing ${expectedLabel}`);
+    assert.ok(revHtml.includes(failureKind), `DelegationReview missing ${failureKind}`);
+    const railHtml = render(SubagentRail, { tasks: [failedTask], selectedTaskId: failedTask.taskId, onSelectTask() {} });
+    assert.ok(railHtml.includes(expectedLabel), `SubagentRail missing ${expectedLabel}`);
+    assert.ok(railHtml.includes(failureKind), `SubagentRail missing ${failureKind}`);
+  }
+  assert.throws(() => parseDelegationResult({ ...result, failure_kind: 123 }));
 });
