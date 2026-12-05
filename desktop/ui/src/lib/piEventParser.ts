@@ -496,14 +496,29 @@ export function parsePiUiEventPayload(raw: unknown): PiUiEvent | null {
       const id = readFirstString(raw, "id");
       const kind = readFirstString(raw, "kind");
       if (!id || !isDialogKind(kind)) return null;
+      const description = readFirstString(raw, "description");
+      const message = readFirstString(raw, "message");
+      const placeholder = readFirstString(raw, "placeholder");
+      const prefill = readFirstString(raw, "prefill");
+      const deadlineMs = readFirstNumber(raw, "deadline_ms", "deadlineMs");
       return {
         type,
         id,
         kind,
         title: readFirstString(raw, "title"),
+        ...(description !== null ? { description } : {}),
+        ...(message !== null ? { message } : {}),
+        ...(placeholder !== null ? { placeholder } : {}),
+        ...(prefill !== null ? { prefill } : {}),
         options: readStringArray(raw, "options") ?? [],
-        timeout_ms: readFirstNumber(raw, "timeout_ms"),
+        timeout_ms: readFirstNumber(raw, "timeout_ms", "timeoutMs"),
+        ...(deadlineMs !== null ? { deadline_ms: deadlineMs } : {}),
       };
+    }
+    case "extension_ui_closed": {
+      const id = readFirstString(raw, "id", "requestId", "request_id", "dialogId", "dialog_id");
+      if (!id) return null;
+      return { type, id };
     }
     case "extension_snackbar": {
       const id = readFirstString(raw, "id");
@@ -557,9 +572,11 @@ export function parsePiUiEventPayload(raw: unknown): PiUiEvent | null {
     case "extension_ui_effect": {
       const method = readFirstString(raw, "method");
       if (!method) return null;
+      const requestId = readFirstString(raw, "requestId", "request_id", "dialogId", "dialog_id", "id");
       return {
         type,
         method,
+        ...(requestId !== null ? { requestId } : {}),
         message: readFirstString(raw, "message"),
         notifyType: readFirstString(raw, "notifyType", "notify_type"),
         statusKey: readFirstString(raw, "statusKey", "status_key"),

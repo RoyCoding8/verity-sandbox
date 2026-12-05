@@ -21,6 +21,12 @@ export function DelegationReview({ result, onCleanup, onCancel }: {
     try { await onCleanup(expected); setCleanup("removed"); }
     catch (error) { setError(String(error)); setCleanup("idle"); }
   }
+  const lifecycleLabel =
+    result.lifecycle === "timed_out"
+      ? "Timed out"
+      : result.lifecycle === "failed"
+        ? "Failed"
+        : result.lifecycle;
   const checkingLabel =
     result.checking === "not_checked"
       ? "Not checked"
@@ -30,10 +36,11 @@ export function DelegationReview({ result, onCleanup, onCancel }: {
   return <section className="vr-panel" aria-label="Delegation result review">
     <div className="vr-header"><h2>{result.mode} result</h2></div>
     <div className="vr-spawn-form">
-      <p>{result.lifecycle} · {checkingLabel}{result.phase ? ` · ${result.phase}` : ""}</p>
+      <p>{lifecycleLabel} · {checkingLabel}{result.phase ? ` · ${result.phase}` : ""}{result.failure_kind ? ` · ${result.failure_kind}` : ""}</p>
       <p>{result.reason}</p><p>{result.summary}</p>
       <dl>
         <dt>Task ID</dt><dd>{result.task_id}</dd>
+        {result.failure_kind && <><dt>Failure kind</dt><dd>{result.failure_kind}</dd></>}
         <dt>Provider / model / thinking</dt><dd>{result.provider} / {result.model} / {result.thinking ?? "off"}</dd>
         <dt>Worker path</dt><dd>{result.worktree_path ?? (result.mode === "audit" ? "No worktree (audit)" : "Not provisioned")}{result.cleaned_up ? " (cleaned up)" : ""}</dd>
         <dt>Candidate SHA</dt><dd>{result.candidate_commit ?? "No committed candidate"}</dd>

@@ -945,6 +945,8 @@ function subagentStatusMeta(status: SubagentStatus): { label: string; tone: "run
       return { label: "Rejected", tone: "danger" };
     case "failed":
       return { label: "Failed", tone: "danger" };
+    case "timed_out":
+      return { label: "Timed out", tone: "danger" };
     default: {
       const _exhaustive: never = status;
       return _exhaustive;

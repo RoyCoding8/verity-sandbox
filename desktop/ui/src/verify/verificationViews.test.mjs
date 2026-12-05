@@ -351,4 +351,41 @@ test("InspectorPanel, SubagentTabView, and unified SettingsModal render cleanly"
   assert.match(historyHtml, /compaction/);
   assert.match(historyHtml, /Summarized 12 turns/);
   assert.equal((historyHtml.match(/>Fork</g) ?? []).length, 1);
+
+  // V067: ExtensionUiLayer renders description, placeholder, and prefill
+  const { ExtensionUiLayer } = await server.ssrLoadModule("/src/components/ExtensionUiLayer.tsx");
+  const extConfirmHtml = render(ExtensionUiLayer, {
+    dialogs: [{ id: "d1", kind: "confirm", title: "Proceed?", description: "Runs migration", options: [], timeoutMs: null }],
+    snackbars: [], widgets: [], onRespond: noop, onDismissSnackbar: noop, onDismissWidget: noop,
+  });
+  assert.match(extConfirmHtml, /Runs migration/);
+  const extInputHtml = render(ExtensionUiLayer, {
+    dialogs: [{ id: "d2", kind: "input", title: "Branch", description: "Target branch", placeholder: "main", prefill: "feat/x", options: [], timeoutMs: null }],
+    snackbars: [], widgets: [], onRespond: noop, onDismissSnackbar: noop, onDismissWidget: noop,
+  });
+  assert.match(extInputHtml, /Target branch/);
+  assert.match(extInputHtml, /placeholder="main"/);
+  assert.match(extInputHtml, /value="feat\/x"/);
+
+  // V077: SpecReviewDrawer accepts optional diff_text from HandoffView
+  const { SpecReviewDrawer } = await server.ssrLoadModule("/src/components/SpecReviewDrawer.tsx");
+  const handoffWithDiff = { ...cleanHandoff, diff_text: "@@ -1,1 +1,1 @@\n+verified" };
+  const diffHtml = render(SpecReviewDrawer, { handoff: handoffWithDiff, diffText: handoffWithDiff.diff_text ?? undefined, onApprove: noop, onReject: noop });
+  assert.match(diffHtml, /Changed Paths &amp; Implementation Diff/);
+
+  // V079: parseSubagentTranscriptView decodes toolResult as tool, preserves args/isError/exitCode
+  const { parseSubagentTranscriptView } = await server.ssrLoadModule("/src/types/verity.ts");
+  const parsedTr = parseSubagentTranscriptView({
+    task_id: "sub-err",
+    entries: [
+      { id: "e1", role: "assistant", text: "Final verified answer" },
+      { id: "e2", role: "toolResult", tool_name: "bash", args: { command: "cargo test" }, is_error: true, exit_code: 101, text: "test failed" },
+    ],
+  }, "sub-err");
+  assert.equal(parsedTr.entries[0].role, "assistant");
+  assert.equal(parsedTr.entries[1].role, "tool");
+  assert.equal(parsedTr.entries[1].toolStatus, "error");
+  assert.equal(parsedTr.entries[1].command, "cargo test");
+  assert.equal(parsedTr.entries[1].exitCode, 101);
+  assert.equal(parsedTr.entries[1].isError, true);
 });

@@ -58,6 +58,7 @@ export interface ComposerProps {
   readonly bashOutput?: string;
   readonly editorPrefillText?: string | null;
   readonly editorPrefillAttachments?: readonly PendingAttachment[] | null;
+  readonly extensionDialogActive?: boolean;
   readonly variant?: "hero" | "docked";
   readonly onDraftChange: (value: string) => void;
   readonly onConsumeEditorPrefill?: () =>
@@ -209,6 +210,7 @@ export function Composer({
   bashOutput = "",
   editorPrefillText = null,
   editorPrefillAttachments = null,
+  extensionDialogActive = false,
   variant = "docked",
   onDraftChange,
   onConsumeEditorPrefill,
@@ -414,8 +416,16 @@ export function Composer({
     };
   }, [completion]);
 
+  const hasActiveExtensionDialog = useCallback(
+    () =>
+      extensionDialogActive ||
+      (typeof document !== "undefined" &&
+        Boolean(document.querySelector(".vo-ext-scrim, [data-extension-dialog='true']"))),
+    [extensionDialogActive]
+  );
+
   useEffect(() => {
-    if (!isStreaming) {
+    if (!isStreaming || extensionDialogActive) {
       return;
     }
     const handleWindowKeyDown = (event: globalThis.KeyboardEvent) => {
@@ -425,7 +435,7 @@ export function Composer({
       if (event.isComposing || event.keyCode === 229) {
         return;
       }
-      if (completion) {
+      if (completion || hasActiveExtensionDialog()) {
         return;
       }
       if (
@@ -442,7 +452,7 @@ export function Composer({
     return () => {
       window.removeEventListener("keydown", handleWindowKeyDown);
     };
-  }, [completion, isStreaming, onAbort]);
+  }, [completion, extensionDialogActive, hasActiveExtensionDialog, isStreaming, onAbort]);
 
   const processImageFiles = useCallback(
     (files: readonly File[]) => {
@@ -533,6 +543,9 @@ export function Composer({
 
   function handleKeyDown(e: KeyboardEvent<HTMLTextAreaElement>) {
     if (e.nativeEvent.isComposing || e.keyCode === 229) {
+      return;
+    }
+    if ((e.key === "Escape" || e.key === "Enter") && hasActiveExtensionDialog()) {
       return;
     }
 

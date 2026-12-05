@@ -81,6 +81,8 @@ function lineageStatusLabel(status: SubagentStatus): string {
       return "Rejected";
     case "failed":
       return "Failed";
+    case "timed_out":
+      return "Timed out";
     default: {
       const _exhaustive: never = status;
       return _exhaustive;
@@ -395,7 +397,7 @@ export function InspectorPanel({
                 >
                   <span
                     className={`ip-lineage-dot ip-lineage-dot--${
-                      task.status === "failed" || task.status === "rejected"
+                      task.status === "failed" || task.status === "timed_out" || task.status === "rejected"
                         ? "danger"
                         : task.status === "awaiting_spec_review"
                           ? "warning"

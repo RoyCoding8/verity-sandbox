@@ -428,9 +428,22 @@ pub enum PiUiEvent {
         id: String,
         kind: DialogKind,
         title: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        placeholder: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prefill: Option<String>,
         options: Vec<String>,
         timeout_ms: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        deadline_ms: Option<u64>,
         raw_json: String,
+    },
+    ExtensionUiClosed {
+        id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
     },
     #[serde(rename = "extension_ui_effect")]
     ExtensionUiEffect {
@@ -687,8 +700,12 @@ pub fn parse_pi_ui_event(val: &JsonValue, raw_json: &str) -> Option<PiUiEvent> {
                     id: parsed.id.as_str().to_string(),
                     kind: parsed.kind,
                     title: parsed.title,
+                    message: parsed.message,
+                    placeholder: parsed.placeholder,
+                    prefill: parsed.prefill,
                     options: parsed.options,
                     timeout_ms: parsed.timeout_ms,
+                    deadline_ms: parsed.deadline_ms,
                     raw_json,
                 });
             }

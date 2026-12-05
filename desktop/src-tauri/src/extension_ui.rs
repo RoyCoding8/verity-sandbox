@@ -2,7 +2,7 @@ use crate::fs_util::opt_str;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use verity_core::extension_ui_core::{
     compute_deadline_ms, is_expired, parse_timeout_ms_f64, validate_dialog_answer_kind,
     DialogAnswerKind, DialogKindCore,
@@ -75,8 +75,20 @@ pub struct PendingDialog {
     pub id: DialogId,
     pub kind: DialogKind,
     pub title: Option<String>,
+    pub message: Option<String>,
+    pub placeholder: Option<String>,
+    pub prefill: Option<String>,
     pub options: Vec<String>,
     pub timeout_ms: Option<u64>,
+    pub deadline_ms: Option<u64>,
+}
+
+fn system_now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+        .min(u64::MAX as u128) as u64
 }
 
 /// User or timeout answer for an Extension UI dialog.
@@ -189,6 +201,18 @@ pub fn parse_extension_ui_request(val: &JsonValue) -> Result<PendingDialog, Exte
         .get("title")
         .and_then(JsonValue::as_str)
         .map(ToString::to_string);
+    let message = opt_str(val, &["message", "description"]);
+    let placeholder = opt_str(val, &["placeholder"]);
+    let prefill = opt_str(
+        val,
+        &[
+            "prefill",
+            "defaultValue",
+            "default_value",
+            "initialValue",
+            "initial_value",
+        ],
+    );
 
     let options = val
         .get("options")
@@ -223,12 +247,18 @@ pub fn parse_extension_ui_request(val: &JsonValue) -> Result<PendingDialog, Exte
             _ => None,
         });
 
+    let deadline_ms = timeout_ms.and_then(|ms| compute_deadline_ms(system_now_epoch_ms(), ms));
+
     Ok(PendingDialog {
         id,
         kind,
         title,
+        message,
+        placeholder,
+        prefill,
         options,
         timeout_ms,
+        deadline_ms,
     })
 }
 
@@ -497,8 +527,12 @@ mod tests {
                     id: confirm_id.clone(),
                     kind: DialogKind::Confirm,
                     title: Some("Proceed?".to_string()),
+                    message: None,
+                    placeholder: None,
+                    prefill: None,
                     options: Vec::new(),
                     timeout_ms: None,
+                    deadline_ms: None,
                 },
                 now,
             )
@@ -544,8 +578,12 @@ mod tests {
                     id: select_id.clone(),
                     kind: DialogKind::Select,
                     title: Some("Pick one".to_string()),
+                    message: None,
+                    placeholder: None,
+                    prefill: None,
                     options: vec!["alpha".to_string(), "beta".to_string()],
                     timeout_ms: None,
+                    deadline_ms: None,
                 },
                 now,
             )
@@ -580,8 +618,12 @@ mod tests {
                     id: input_id.clone(),
                     kind: DialogKind::Input,
                     title: None,
+                    message: None,
+                    placeholder: None,
+                    prefill: None,
                     options: Vec::new(),
                     timeout_ms: None,
+                    deadline_ms: None,
                 },
                 now,
             )
@@ -592,8 +634,12 @@ mod tests {
                     id: editor_id.clone(),
                     kind: DialogKind::Editor,
                     title: None,
+                    message: None,
+                    placeholder: None,
+                    prefill: None,
                     options: Vec::new(),
                     timeout_ms: None,
+                    deadline_ms: None,
                 },
                 now,
             )
@@ -635,8 +681,12 @@ mod tests {
                     id: id.clone(),
                     kind: DialogKind::Input,
                     title: Some("Timed".to_string()),
+                    message: None,
+                    placeholder: None,
+                    prefill: None,
                     options: Vec::new(),
                     timeout_ms: Some(5_000),
+                    deadline_ms: None,
                 },
                 t0,
             )
@@ -672,8 +722,12 @@ mod tests {
                     id: id2.clone(),
                     kind: DialogKind::Confirm,
                     title: None,
+                    message: None,
+                    placeholder: None,
+                    prefill: None,
                     options: Vec::new(),
                     timeout_ms: Some(1_000),
+                    deadline_ms: None,
                 },
                 t0 + Duration::from_secs(6),
             )
@@ -685,8 +739,12 @@ mod tests {
                     id: id3,
                     kind: DialogKind::Confirm,
                     title: None,
+                    message: None,
+                    placeholder: None,
+                    prefill: None,
                     options: Vec::new(),
                     timeout_ms: None,
+                    deadline_ms: None,
                 },
                 t0 + Duration::from_secs(8),
             )
@@ -699,15 +757,20 @@ mod tests {
     #[test]
     fn parses_extension_ui_request_json() {
         let raw = parse_json(
-            r#"{"type":"extension_ui_request","id":"req-ui-1","method":"select","title":"Choose","options":["a","b"],"timeoutMs":1500}"#,
+            r#"{"type":"extension_ui_request","id":"req-ui-1","method":"select","title":"Choose","description":"Pick target","placeholder":"Search...","prefill":"a","options":["a","b"],"timeoutMs":1500}"#,
         )
         .unwrap();
+        let before_ms = system_now_epoch_ms();
         let dialog = parse_extension_ui_request(&raw).unwrap();
         assert_eq!(dialog.id.as_str(), "req-ui-1");
         assert_eq!(dialog.kind, DialogKind::Select);
         assert_eq!(dialog.title.as_deref(), Some("Choose"));
+        assert_eq!(dialog.message.as_deref(), Some("Pick target"));
+        assert_eq!(dialog.placeholder.as_deref(), Some("Search..."));
+        assert_eq!(dialog.prefill.as_deref(), Some("a"));
         assert_eq!(dialog.options, vec!["a".to_string(), "b".to_string()]);
         assert_eq!(dialog.timeout_ms, Some(1500));
+        assert!(dialog.deadline_ms.is_some_and(|d| d >= before_ms + 1500));
 
         // Huge timeout delegates to verity_core::extension_ui_core::parse_timeout_ms_f64 and clears deadline.
         let huge = parse_json(
@@ -717,6 +780,7 @@ mod tests {
         let huge_dialog = parse_extension_ui_request(&huge).unwrap();
         assert_eq!(huge_dialog.id.as_str(), "req-huge");
         assert_eq!(huge_dialog.timeout_ms, None);
+        assert_eq!(huge_dialog.deadline_ms, None);
     }
 
     #[test]

@@ -53,6 +53,8 @@ function statusPresentation(status: SubagentStatus): StatusPresentation {
       return { label: "Rejected", tone: "danger" };
     case "failed":
       return { label: "Failed", tone: "danger" };
+    case "timed_out":
+      return { label: "Timed out", tone: "danger" };
     default: {
       const _exhaustive: never = status;
       return _exhaustive;
@@ -247,6 +249,14 @@ export function SubagentRail({
           >
             {task.budget ? `${task.budget.toolCallsUsed} tools · ${formatDurationSecs(task.budget.wallClockSecsUsed)}` : "Usage not recorded"}
           </span>
+          {task.result?.failure_kind && (
+            <>
+              <span className="vr-meta-sep" aria-hidden="true">·</span>
+              <span className="vr-failure-kind" title={task.result.failure_kind}>
+                {task.result.failure_kind}
+              </span>
+            </>
+          )}
         </div>
 
         {showMeters && (

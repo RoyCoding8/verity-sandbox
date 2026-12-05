@@ -17,7 +17,7 @@ use crate::pi_session::{
 use crate::projects::{
     default_pi_sessions_root, default_projects_store_path, default_session_meta_path,
     delete_session_file_with_root, load_archived_session_ids_from, load_or_init_projects,
-    merge_live_and_disk_sessions, normalize_project_path, project_from_path,
+    merge_live_sessions_and_disk, normalize_project_path, project_from_path,
     scan_project_sessions_with_archived, set_session_archived_at,
     try_load_archived_session_ids_from, ProjectRegistry,
 };
@@ -683,6 +683,7 @@ struct SessionRuntimeEntry {
     supervisor: Arc<PiSessionSupervisor>,
     project_id: String,
     last_used_seq: u64,
+    summary: Option<PiSessionSummary>,
 }
 
 #[derive(Default)]
@@ -705,6 +706,10 @@ impl SessionRuntimePool {
             entry.supervisor.shutdown_status() != ShutdownState::Stopped
                 || entry.supervisor.is_alive()
         });
+        let existing_summary = self
+            .entries
+            .get(&session_id)
+            .and_then(|entry| entry.summary.clone());
         self.entries
             .retain(|k, entry| k == &session_id || !Arc::ptr_eq(&entry.supervisor, &supervisor));
 
@@ -716,6 +721,7 @@ impl SessionRuntimePool {
                 supervisor,
                 project_id,
                 last_used_seq: seq,
+                summary: existing_summary,
             },
         );
 
@@ -794,6 +800,33 @@ impl SessionRuntimePool {
         self.entries
             .values()
             .any(|entry| entry.supervisor.shutdown_status() == ShutdownState::Draining)
+    }
+
+    fn update_summary(&mut self, summary: PiSessionSummary) {
+        if let Some(entry) = self.entries.get_mut(&summary.id) {
+            entry.summary = Some(summary);
+        }
+    }
+
+    fn live_summaries(&self, archived_ids: &HashSet<String>) -> Vec<PiSessionSummary> {
+        let mut items: Vec<(u64, PiSessionSummary)> = self
+            .entries
+            .values()
+            .filter(|entry| {
+                entry.supervisor.shutdown_status() == ShutdownState::Running
+                    && entry.supervisor.is_alive()
+            })
+            .filter_map(|entry| {
+                let mut summary = entry.summary.clone()?;
+                if summary.id.trim().is_empty() || summary.id.starts_with("__streaming-") {
+                    return None;
+                }
+                summary.archived = archived_ids.contains(&summary.id);
+                Some((entry.last_used_seq, summary))
+            })
+            .collect();
+        items.sort_by(|a, b| b.0.cmp(&a.0));
+        items.into_iter().map(|(_, s)| s).collect()
     }
 }
 
@@ -1610,6 +1643,157 @@ impl PiAppState {
         }
     }
 
+    fn record_pooled_session_summary(&self, summary: &PiSessionSummary) {
+        if summary.id.trim().is_empty() {
+            return;
+        }
+        self.inner
+            .session_pool
+            .lock()
+            .expect("session_pool lock poisoned")
+            .update_summary(summary.clone());
+    }
+
+    fn live_pooled_session_summaries(
+        &self,
+        archived_ids: &HashSet<String>,
+    ) -> Vec<PiSessionSummary> {
+        self.inner
+            .session_pool
+            .lock()
+            .expect("session_pool lock poisoned")
+            .live_summaries(archived_ids)
+    }
+
+    fn record_project_last_session(&self, project_id: &str, session_id: Option<&str>) {
+        let mut next = self
+            .inner
+            .registry
+            .lock()
+            .expect("registry lock poisoned")
+            .clone();
+        if !next.set_last_session_id(project_id, session_id) {
+            return;
+        }
+        if let Err(err) = next.save_atomic(&self.inner.projects_store_path) {
+            eprintln!("Warning: failed to persist project last_session_id: {err}");
+        }
+        *self.inner.registry.lock().expect("registry lock poisoned") = next;
+    }
+
+    fn resume_project_last_session(&self, sup: &PiSessionSupervisor, project: &PiProject) {
+        let Some(last_id) = project
+            .last_session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return;
+        };
+        let current_id = sup
+            .rpc(PiRpcCommand::GetState)
+            .ok()
+            .and_then(|r| parse_data_json(&r))
+            .and_then(|v| opt_str(&v, &["sessionId", "id", "session_id"]));
+        if current_id.as_deref() == Some(last_id) {
+            return;
+        }
+        let saved = self
+            .saved_session(project, last_id)
+            .ok()
+            .filter(|s| !s.path.trim().is_empty() && Path::new(&s.path).is_file());
+        let Some(saved) = saved else {
+            self.record_project_last_session(&project.id, None);
+            return;
+        };
+        let _ = sup.rpc(PiRpcCommand::SwitchSession {
+            session_path: saved.path,
+        });
+    }
+
+    fn reconcile_hydrated_messages(
+        &self,
+        sup: &PiSessionSupervisor,
+        session_path: &str,
+        messages: &mut [PiChatMessage],
+    ) {
+        let needs_reconcile = messages.iter().any(|m| {
+            m.role == "user" && (m.id.trim().is_empty() || is_synthetic_local_entry_id(&m.id))
+        });
+        if !needs_reconcile {
+            return;
+        }
+        let mut canonical = if !session_path.trim().is_empty() {
+            extract_jsonl_active_user_entries(Path::new(session_path))
+        } else {
+            Vec::new()
+        };
+        if canonical.is_empty() {
+            if let Some(tree_data) = sup
+                .rpc(PiRpcCommand::GetTree)
+                .ok()
+                .and_then(|r| parse_data_json(&r))
+            {
+                canonical = parse_history_tree(&tree_data)
+                    .into_iter()
+                    .filter(|n| n.is_active_branch && n.role == "user")
+                    .map(|n| (n.id, n.preview))
+                    .collect();
+            }
+        }
+        if canonical.is_empty() {
+            if let Some(candidates) = checkpoint_candidates(sup) {
+                canonical = candidates
+                    .into_iter()
+                    .filter(|c| c.role == "user")
+                    .map(|c| (c.entry_id, c.preview))
+                    .collect();
+            }
+        }
+        if !canonical.is_empty() {
+            reconcile_user_entry_ids(messages, &canonical);
+        }
+    }
+
+    fn disconnected_bootstrap_snapshot(&self, connection_error: Option<String>) -> PiBootstrapData {
+        let (projects, project) = self.snapshot_projects();
+        let archived_ids = load_archived_session_ids_from(&self.inner.session_meta_path);
+        let disk_sessions = self.scan_all_project_sessions(&projects, &archived_ids);
+        let sessions = merge_live_sessions_and_disk(
+            disk_sessions,
+            self.live_pooled_session_summaries(&archived_ids),
+        );
+        let store = ProviderStore::load(&self.inner.provider_store_path).unwrap_or_default();
+        let providers = store.public_profiles();
+        let provider_models = models_from_providers(&providers);
+        let agent_models = load_pi_agent_models();
+        let models = merge_models_with_fallback(Vec::new(), provider_models, agent_models);
+        let (stored_model, thinking_level) = {
+            let prefs = self.prefs();
+            (prefs.selected_model.clone(), prefs.thinking_level)
+        };
+        let selected_model = stored_model.unwrap_or_else(|| fallback_model(&models));
+        PiBootstrapData {
+            active_project_id: project.id.clone(),
+            active_project_path: project.path.clone(),
+            projects,
+            sessions,
+            active_session_id: String::new(),
+            messages: Vec::new(),
+            models,
+            selected_model,
+            thinking_levels: ThinkingLevel::all(),
+            thinking_level,
+            commands: Vec::new(),
+            providers,
+            auto_compaction_enabled: None,
+            auto_retry_enabled: None,
+            steering_mode: None,
+            follow_up_mode: None,
+            connection_error,
+        }
+    }
+
     /// Stops any active, pending, or pooled Pi supervisors owned by a removed project (V024).
     fn stop_project_supervisors(&self, project_id: &str, project_path: &Path) {
         let canonical = normalize_project_path(project_path);
@@ -1923,27 +2107,32 @@ impl PiAppState {
         let provider_models = models_from_providers(&providers);
         let agent_models = load_pi_agent_models();
 
+        let was_cold_start = self.live_supervisor().is_none();
         let sup = match self.ensure_recovered_supervisor(project_path, event_sink) {
             Ok(sup) => sup,
             Err(startup_error) => {
+                let sessions = merge_live_sessions_and_disk(
+                    disk_sessions,
+                    self.live_pooled_session_summaries(&archived_ids),
+                );
                 let models = merge_models_with_fallback(Vec::new(), provider_models, agent_models);
                 let (stored_model, thinking_level) = {
                     let prefs = self.prefs();
                     (prefs.selected_model.clone(), prefs.thinking_level)
                 };
                 let selected_model = stored_model.unwrap_or_else(|| fallback_model(&models));
-                let active_session_id = disk_sessions
+                let active_session_id = sessions
                     .iter()
                     .find(|s| s.project_id == project.id && !s.archived)
-                    .or_else(|| disk_sessions.iter().find(|s| s.project_id == project.id))
-                    .or_else(|| disk_sessions.first())
+                    .or_else(|| sessions.iter().find(|s| s.project_id == project.id))
+                    .or_else(|| sessions.first())
                     .map(|s| s.id.clone())
                     .unwrap_or_default();
                 return Ok(PiBootstrapData {
                     active_project_id: project.id.clone(),
                     active_project_path: project.path.clone(),
                     projects,
-                    sessions: disk_sessions,
+                    sessions,
                     active_session_id,
                     messages: Vec::new(),
                     models,
@@ -1961,6 +2150,9 @@ impl PiAppState {
             }
         };
 
+        if was_cold_start {
+            self.resume_project_last_session(&sup, &project);
+        }
         self.replay_pending_preferences(&sup);
 
         let state_res = sup.rpc(PiRpcCommand::GetState);
@@ -1969,7 +2161,7 @@ impl PiAppState {
         let transcript_res = sup.rpc(PiRpcCommand::GetMessages);
         let transcript_err = transcript_res.as_ref().err().map(|e| e.to_string());
         let transcript = transcript_res.ok().and_then(|r| parse_data_json(&r));
-        let messages = transcript
+        let mut messages = transcript
             .as_ref()
             .filter(|value| has_transcript(value))
             .map(parse_chat_messages)
@@ -2041,6 +2233,7 @@ impl PiAppState {
             );
         }
         session.archived = archived_ids.contains(&session.id);
+        self.reconcile_hydrated_messages(&sup, &session.path, &mut messages);
 
         let protocol = self.stream().emit.is_some();
         let confirmed = !protocol
@@ -2061,6 +2254,8 @@ impl PiAppState {
                 .lock()
                 .expect("active_session_id lock poisoned") = Some(active_session_id.clone());
             self.register_session_supervisor(&active_session_id, &project.id, &sup);
+            self.record_pooled_session_summary(&session);
+            self.record_project_last_session(&project.id, Some(&active_session_id));
         }
         let auto_compaction_enabled = state_val
             .as_ref()
@@ -2085,7 +2280,10 @@ impl PiAppState {
                 })
                 .or_else(|| Some("Pi did not confirm an active session.".to_string()))
         };
-        let sessions = merge_live_and_disk_sessions(disk_sessions, Some(session));
+        let mut live_sessions = vec![session];
+        live_sessions.extend(self.live_pooled_session_summaries(&archived_ids));
+        let sessions = merge_live_sessions_and_disk(disk_sessions, live_sessions);
+        let (projects, _) = self.snapshot_projects();
         Ok(PiBootstrapData {
             active_project_id: project.id.clone(),
             active_project_path: project.path.clone(),
@@ -2131,13 +2329,19 @@ impl PiAppState {
             if self.stream().emit.is_some() {
                 let stage_res = self.staged_supervisor(&project, Arc::new(|_| {})).and_then(
                     |(candidate, committed)| {
+                        self.resume_project_last_session(&candidate, &project);
                         let result =
                             self.confirmed_session(&candidate, &project.id)
                                 .and_then(|confirmed| {
+                                    let mut registry_with_session = next.clone();
+                                    registry_with_session.set_last_session_id(
+                                        &project.id,
+                                        Some(&confirmed.session.id),
+                                    );
                                     self.promote_staged(
                                         &candidate,
                                         &committed,
-                                        Some(next.clone()),
+                                        Some(registry_with_session),
                                         &old_project_id,
                                     )?;
                                     self.register_session_supervisor(
@@ -2145,6 +2349,7 @@ impl PiAppState {
                                         &project.id,
                                         &candidate,
                                     );
+                                    self.record_pooled_session_summary(&confirmed.session);
                                     Ok(())
                                 });
                         self.finish_staged(&candidate, result)
@@ -2255,6 +2460,15 @@ impl PiAppState {
         let _workspace = self.lock_workspace();
         let session_id = require_non_empty("sessionId", &session_id)?;
         set_session_archived_at(&self.inner.session_meta_path, &session_id, archived)?;
+        let disconnected_err = {
+            let stream = self.stream();
+            stream.emit.is_some().then(|| stream.last_error.clone())
+        };
+        if self.live_supervisor().is_none() {
+            if let Some(err) = disconnected_err {
+                return Ok(self.disconnected_bootstrap_snapshot(err));
+            }
+        }
         self.bootstrap_with_sink(event_sink)
     }
 
@@ -2283,9 +2497,10 @@ impl PiAppState {
             .expect("active_session_id lock poisoned")
             .clone();
 
+        let workspace_stream_mode = self.stream().emit.is_some();
         let need_live_probe = tracked_active_id.as_deref() == Some(session_id.as_str())
             || tracked_active_id.is_none();
-        let live_sup = if need_live_probe {
+        let live_sup = if need_live_probe && !workspace_stream_mode {
             self.live_supervisor().or_else(|| {
                 self.ensure_supervisor_with_sink(Arc::clone(&event_sink))
                     .ok()
@@ -2312,10 +2527,11 @@ impl PiAppState {
             }
         }
 
-        let is_active = tracked_active_id.as_deref() == Some(session_id.as_str())
-            || live_session
-                .as_ref()
-                .is_some_and(|live| live.id == session_id);
+        let is_active = live_sup.is_some()
+            && (tracked_active_id.as_deref() == Some(session_id.as_str())
+                || live_session
+                    .as_ref()
+                    .is_some_and(|live| live.id == session_id));
 
         let registry = ProjectRegistry {
             projects,
@@ -2358,7 +2574,34 @@ impl PiAppState {
                 ));
             }
             crate::verity_bridge::purge_session_subagents(&target_project_path, &session_id);
+            if tracked_active_id.as_deref() == Some(session_id.as_str()) {
+                *self
+                    .inner
+                    .active_session_id
+                    .lock()
+                    .expect("active_session_id lock poisoned") = None;
+            }
+            if let Some(owner_project_id) = target_disk.map(|s| s.project_id.clone()) {
+                let is_last = self
+                    .inner
+                    .registry
+                    .lock()
+                    .expect("registry lock poisoned")
+                    .projects
+                    .iter()
+                    .any(|p| {
+                        p.id == owner_project_id
+                            && p.last_session_id.as_deref() == Some(session_id.as_str())
+                    });
+                if is_last {
+                    self.record_project_last_session(&owner_project_id, None);
+                }
+            }
             set_session_archived_at(&self.inner.session_meta_path, &session_id, false)?;
+            if self.live_supervisor().is_none() && workspace_stream_mode {
+                let err = self.stream().last_error.clone();
+                return Ok(self.disconnected_bootstrap_snapshot(err));
+            }
             return self.bootstrap_with_sink(event_sink);
         }
 
@@ -2643,10 +2886,11 @@ impl PiAppState {
         let response = sup
             .rpc(PiRpcCommand::GetMessages)
             .map_err(|e| e.to_string())?;
-        let messages = parse_data_json(&response)
+        let mut messages = parse_data_json(&response)
             .filter(has_transcript)
             .map(|data| parse_chat_messages(&data))
             .ok_or("Pi did not return its active transcript.")?;
+        self.reconcile_hydrated_messages(sup, &session.path, &mut messages);
         session.message_count = messages.len();
         Ok(SessionWithMessages { session, messages })
     }
@@ -2876,6 +3120,8 @@ impl PiAppState {
                         .expect("active_session_id lock poisoned") =
                         Some(confirmed.session.id.clone());
                     self.register_session_supervisor(&confirmed.session.id, &target.id, &reused);
+                    self.record_pooled_session_summary(&confirmed.session);
+                    self.record_project_last_session(&target.id, Some(&confirmed.session.id));
                     self.replay_pending_preferences(&reused);
                     return Ok(Some(confirmed));
                 }
@@ -2925,6 +3171,8 @@ impl PiAppState {
                 .lock()
                 .expect("active_session_id lock poisoned") = Some(confirmed.session.id.clone());
             self.register_session_supervisor(&confirmed.session.id, &target.id, &candidate);
+            self.record_pooled_session_summary(&confirmed.session);
+            self.record_project_last_session(&target.id, Some(&confirmed.session.id));
             Ok(Some(confirmed))
         })();
         if staged.is_some() {
@@ -3014,7 +3262,9 @@ impl PiAppState {
         if let Some(sup) = pooled_sup {
             sup.rpc(PiRpcCommand::SetSessionName { name: name.clone() })
                 .map_err(|e| e.to_string())?;
-            return self.active_session_summary(&sup, &project_id);
+            let summary = self.active_session_summary(&sup, &project_id)?;
+            self.record_pooled_session_summary(&summary);
+            return Ok(summary);
         }
 
         if active_project.id == project_id {
@@ -3022,7 +3272,9 @@ impl PiAppState {
             if self.active_session_summary(&sup, &project_id)?.id == session_id {
                 sup.rpc(PiRpcCommand::SetSessionName { name: name.clone() })
                     .map_err(|e| e.to_string())?;
-                return self.active_session_summary(&sup, &project_id);
+                let summary = self.active_session_summary(&sup, &project_id)?;
+                self.record_pooled_session_summary(&summary);
+                return Ok(summary);
             }
         }
 
@@ -3126,6 +3378,11 @@ impl PiAppState {
             .active_session_id
             .lock()
             .expect("active_session_id lock poisoned") = Some(result.session.id.clone());
+        if let Some(active_sup) = self.live_supervisor() {
+            self.register_session_supervisor(&result.session.id, &project.id, &active_sup);
+            self.record_pooled_session_summary(&result.session);
+        }
+        self.record_project_last_session(&project.id, Some(&result.session.id));
         let parent_id = result
             .session
             .parent_session_id
@@ -3405,6 +3662,18 @@ impl PiAppState {
             FallbackNewSession,
         }
 
+        let jsonl_target = if resolved.is_none()
+            && !is_synthetic_local_entry_id(&entry_id)
+            && !parent.path.trim().is_empty()
+        {
+            extract_jsonl_active_user_entries(Path::new(&parent.path))
+                .into_iter()
+                .enumerate()
+                .find(|(_, (cid, _))| cid == &entry_id)
+        } else {
+            None
+        };
+
         let plan = if let Some((target_idx, target)) = resolved {
             if is_synthetic_local_entry_id(&target.entry_id) {
                 return Err(format!(
@@ -3416,6 +3685,12 @@ impl PiAppState {
                 target_idx,
                 target_entry_id: target.entry_id.clone(),
                 target_preview: (!target.preview.trim().is_empty()).then(|| target.preview.clone()),
+            }
+        } else if let Some((target_idx, (target_entry_id, target_text))) = jsonl_target {
+            RevertTargetPlan::Fork {
+                target_idx,
+                target_entry_id,
+                target_preview: (!target_text.trim().is_empty()).then_some(target_text),
             }
         } else if fork_candidates.is_empty() && user_turn_index.unwrap_or(0) == 0 {
             RevertTargetPlan::FallbackNewSession
@@ -4108,7 +4383,8 @@ impl PiAppState {
             if session.id.is_empty() {
                 self.confirmed_session(sup, &parent.project_id)?
             } else {
-                let messages = parse_chat_messages(data);
+                let mut messages = parse_chat_messages(data);
+                self.reconcile_hydrated_messages(sup, &session.path, &mut messages);
                 session.message_count = messages.len();
                 SessionWithMessages { session, messages }
             }
@@ -4239,22 +4515,40 @@ impl PiAppState {
         publish: impl FnOnce(&WorkspaceStream, &T),
     ) -> Result<T, String> {
         let _switch = self.inner.switch_lock.lock().expect("switch_lock poisoned");
-        {
+        let prior_error = {
             let mut stream = self.stream();
             stream.check(expected)?;
+            let prev_err = stream.last_error.clone();
             stream.begin();
-        }
+            prev_err
+        };
         let sink: EventSink = Arc::new(|_| {});
         let mut result = operation(Arc::clone(&sink));
+        let mut expected_verified_snapshot = false;
         let next = match result.as_ref().ok().and_then(snapshot) {
             Some(Some(data)) => Some(data),
-            Some(None) => match self.bootstrap_with_sink(sink) {
-                Ok(data) => Some(data),
-                Err(error) => {
-                    result = Err(error);
-                    None
+            Some(None) => {
+                expected_verified_snapshot = true;
+                match self.bootstrap_with_sink(sink) {
+                    Ok(data)
+                        if !data.active_session_id.is_empty()
+                            && data.connection_error.is_none() =>
+                    {
+                        Some(data)
+                    }
+                    Ok(data) => {
+                        let err = data.connection_error.clone().unwrap_or_else(|| {
+                            "Pi did not confirm the replacement session.".to_string()
+                        });
+                        result = Err(err);
+                        Some(data)
+                    }
+                    Err(error) => {
+                        result = Err(error);
+                        None
+                    }
                 }
-            },
+            }
             None => None,
         };
         let active = self.live_supervisor();
@@ -4268,20 +4562,34 @@ impl PiAppState {
                         .map(|_| *source)
                 })
             });
-            let mut dialogs = std::mem::take(&mut stream.dialogs);
-            let cancellations = dialogs
-                .drain()
-                .filter_map(|(_, dialog)| {
-                    debug_assert!(
-                        dialog.attempt.is_none() || dialog.attempt == Some(stream.next_attempt)
-                    );
-                    stream
-                        .children
-                        .get(&dialog.source)?
-                        .upgrade()
-                        .map(|sup| (sup, dialog.id))
-                })
-                .collect::<Vec<_>>();
+            // V066: Keep live pooled extension dialog routes across session activation instead of
+            // draining all dialogs on switch. Still cancel attempt-scoped dialogs and dead routes.
+            let mut prev_dialogs = std::mem::take(&mut stream.dialogs);
+            let mut cancellations = Vec::new();
+            let mut closed_notifications: Vec<(String, Option<String>)> = Vec::new();
+            for (route, dialog) in prev_dialogs.drain() {
+                debug_assert!(
+                    dialog.attempt.is_none() || dialog.attempt == Some(stream.next_attempt)
+                );
+                let live_child = stream
+                    .children
+                    .get(&dialog.source)
+                    .and_then(Weak::upgrade)
+                    .filter(|sup| {
+                        sup.shutdown_status() == ShutdownState::Running && sup.is_alive()
+                    });
+                let is_pooled_or_active = source == Some(dialog.source)
+                    || stream.source_sessions.contains_key(&dialog.source);
+                if dialog.attempt.is_none() && live_child.is_some() && is_pooled_or_active {
+                    stream.dialogs.insert(route, dialog);
+                } else {
+                    let sid = stream.source_sessions.get(&dialog.source).cloned();
+                    closed_notifications.push((route, sid));
+                    if let Some(sup) = stream.children.get(&dialog.source).and_then(Weak::upgrade) {
+                        cancellations.push((sup, dialog.id));
+                    }
+                }
+            }
             let effects = std::mem::take(&mut stream.staged_effects);
             if let Some(data) = next
                 .as_ref()
@@ -4319,9 +4627,16 @@ impl PiAppState {
                         let disconnect_error = next
                             .as_ref()
                             .and_then(|data| data.connection_error.clone())
-                            .or_else(|| result.as_ref().err().cloned());
+                            .or_else(|| result.as_ref().err().cloned())
+                            .or(prior_error);
                         if let Some(err) = disconnect_error {
                             stream.last_error = Some(err);
+                        }
+                        if expected_verified_snapshot && result.is_ok() {
+                            result = Err(stream.last_error.clone().unwrap_or_else(|| {
+                                "Failed to publish verified replacement session snapshot."
+                                    .to_string()
+                            }));
                         }
                         stream.active_source = None;
                         if let Some(mut data) = next {
@@ -4332,6 +4647,15 @@ impl PiAppState {
                         WorkspacePhase::Disconnected
                     };
                 stream.publish();
+            }
+            for (route, sid) in closed_notifications {
+                stream.send_pi(
+                    PiUiEvent::ExtensionUiClosed {
+                        id: route,
+                        reason: Some("cancelled".to_string()),
+                    },
+                    sid.as_deref(),
+                );
             }
             stream.prune_dead_children();
             cancellations
@@ -4358,6 +4682,14 @@ impl PiAppState {
             let raw_id = dialog.id.clone();
             let Some(supervisor) = stream.children.get(&source).and_then(Weak::upgrade) else {
                 stream.dialogs.remove(&dialog_id);
+                let sid = stream.source_sessions.get(&source).cloned();
+                stream.send_pi(
+                    PiUiEvent::ExtensionUiClosed {
+                        id: dialog_id,
+                        reason: Some("process_exited".to_string()),
+                    },
+                    sid.as_deref(),
+                );
                 return Err("The Pi child that opened this dialog has exited.".to_string());
             };
             (
@@ -4393,6 +4725,19 @@ impl PiAppState {
                         .is_some_and(|d| d.source == source)
                     {
                         stream.dialogs.remove(&dialog_id);
+                        let sid = stream.source_sessions.get(&source).cloned();
+                        let reason = match &error {
+                            PiSessionError::ExtensionUi(ExtensionUiError::Expired(_)) => "expired",
+                            PiSessionError::ProcessExited { .. } => "process_exited",
+                            _ => "closed",
+                        };
+                        stream.send_pi(
+                            PiUiEvent::ExtensionUiClosed {
+                                id: dialog_id,
+                                reason: Some(reason.to_string()),
+                            },
+                            sid.as_deref(),
+                        );
                     }
                 }
                 Err(error.to_string())

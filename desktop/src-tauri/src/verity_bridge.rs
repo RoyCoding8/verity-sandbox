@@ -75,7 +75,9 @@ impl Drop for ActiveDelegation {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+const MAX_HANDOFF_DIFF_BYTES: usize = 256 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HygieneViolationView {
     pub rule: String,
     pub path: String,
@@ -83,7 +85,7 @@ pub struct HygieneViolationView {
     pub detail: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VerdictView {
     pub status: String,
     pub reason: String,
@@ -91,7 +93,7 @@ pub struct VerdictView {
     pub probes_satisfied: usize,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HandoffView {
     pub task_id: String,
     pub base_commit: String,
@@ -104,6 +106,46 @@ pub struct HandoffView {
     pub hygiene_violations: Vec<HygieneViolationView>,
     pub verdict: VerdictView,
     pub spec_digest: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff_text: Option<String>,
+}
+
+fn truncate_diff_text(raw: &str, max_bytes: usize) -> String {
+    if raw.len() <= max_bytes {
+        return raw.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !raw.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!(
+        "{}\n\n... [diff truncated at {} bytes; total {} bytes]",
+        &raw[..end],
+        end,
+        raw.len()
+    )
+}
+
+fn compute_handoff_diff(
+    repo_dir: &Path,
+    base_commit: &str,
+    candidate_commit: &str,
+) -> Option<String> {
+    let base = base_commit.trim();
+    let candidate = candidate_commit.trim();
+    if base.is_empty() || candidate.is_empty() {
+        return None;
+    }
+    let range = format!("{base}..{candidate}");
+    let output = verity_runtime::git::run_git(repo_dir, &["diff", "--no-color", &range]).ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let raw = String::from_utf8_lossy(&output.stdout);
+    if raw.is_empty() {
+        return None;
+    }
+    Some(truncate_diff_text(&raw, MAX_HANDOFF_DIFF_BYTES))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -158,6 +200,7 @@ impl From<PersistedHandoff> for HandoffView {
                 probes_satisfied: h.verdict.probes_satisfied,
             },
             spec_digest: h.spec_digest.to_hex(),
+            diff_text: None,
         }
     }
 }
@@ -193,7 +236,9 @@ pub fn list_persisted_handoffs(repo_dir: &Path) -> Result<Vec<HandoffView>, Stri
         let Ok(record) = load_handoff(repo_dir, &task_id) else {
             continue;
         };
-        handoffs.push(HandoffView::from(record));
+        let mut view = HandoffView::from(record);
+        view.diff_text = compute_handoff_diff(repo_dir, &view.base_commit, &view.candidate_commit);
+        handoffs.push(view);
     }
 
     handoffs.sort_by(|a, b| a.task_id.cmp(&b.task_id));
@@ -503,6 +548,16 @@ pub struct SubagentTranscriptEntry {
     pub text: String,
     pub thinking: Option<String>,
     pub tool_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_args: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_result: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_error: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
     pub timestamp_ms: Option<u64>,
 }
 
@@ -521,6 +576,20 @@ fn json_u64_field(value: &serde_json::Value, keys: &[&str]) -> Option<u64> {
         .find_map(|key| value.get(*key).and_then(serde_json::Value::as_u64))
 }
 
+fn json_i32_field(value: &serde_json::Value, keys: &[&str]) -> Option<i32> {
+    keys.iter().find_map(|key| {
+        value
+            .get(*key)
+            .and_then(serde_json::Value::as_i64)
+            .and_then(|v| i32::try_from(v).ok())
+    })
+}
+
+fn json_bool_field(value: &serde_json::Value, keys: &[&str]) -> Option<bool> {
+    keys.iter()
+        .find_map(|key| value.get(*key).and_then(serde_json::Value::as_bool))
+}
+
 fn json_non_empty_str(value: &serde_json::Value, keys: &[&str]) -> Option<String> {
     keys.iter()
         .find_map(|key| value.get(*key).and_then(serde_json::Value::as_str))
@@ -529,13 +598,86 @@ fn json_non_empty_str(value: &serde_json::Value, keys: &[&str]) -> Option<String
         .map(ToString::to_string)
 }
 
-fn extract_content_parts(content: &serde_json::Value) -> (String, Option<String>, Option<String>) {
+fn normalize_transcript_role(raw: &str) -> String {
+    match raw.trim() {
+        "toolResult" | "tool_result" | "tool_call" | "toolCall" | "tool" => "tool".to_string(),
+        "user" | "prompt" => "user".to_string(),
+        "assistant" => "assistant".to_string(),
+        _ => "system".to_string(),
+    }
+}
+
+fn format_tool_value(val: &serde_json::Value) -> Option<String> {
+    match val {
+        serde_json::Value::Null => None,
+        serde_json::Value::String(s) => (!s.is_empty()).then(|| s.clone()),
+        serde_json::Value::Array(blocks) => {
+            let texts: Vec<&str> = blocks
+                .iter()
+                .filter_map(|b| {
+                    b.as_str()
+                        .or_else(|| b.get("text").and_then(serde_json::Value::as_str))
+                })
+                .filter(|t| !t.is_empty())
+                .collect();
+            if !texts.is_empty() {
+                Some(texts.join("\n"))
+            } else {
+                serde_json::to_string(val).ok()
+            }
+        }
+        serde_json::Value::Object(map) => {
+            if let Some(content) = map.get("content") {
+                if let Some(formatted) = format_tool_value(content) {
+                    return Some(formatted);
+                }
+            }
+            if let Some(text) = map
+                .get("text")
+                .or_else(|| map.get("output"))
+                .and_then(serde_json::Value::as_str)
+            {
+                if !text.is_empty() {
+                    return Some(text.to_string());
+                }
+            }
+            serde_json::to_string(val).ok()
+        }
+        other => Some(other.to_string()),
+    }
+}
+
+fn extract_tool_exit_code_json(value: &serde_json::Value) -> Option<i32> {
+    json_i32_field(value, &["exitCode", "exit_code"])
+        .or_else(|| {
+            value
+                .get("details")
+                .and_then(|d| json_i32_field(d, &["exitCode", "exit_code"]))
+        })
+        .or_else(|| {
+            value
+                .get("result")
+                .and_then(|r| extract_tool_exit_code_json(r))
+        })
+}
+
+fn extract_content_parts(
+    content: &serde_json::Value,
+) -> (
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+) {
     match content {
-        serde_json::Value::String(s) => (s.clone(), None, None),
+        serde_json::Value::String(s) => (s.clone(), None, None, None, None),
         serde_json::Value::Array(blocks) => {
             let mut texts = Vec::new();
             let mut thinkings = Vec::new();
             let mut tool_name = None;
+            let mut tool_call_id = None;
+            let mut tool_args = None;
             for block in blocks {
                 let kind = block
                     .get("type")
@@ -562,6 +704,13 @@ fn extract_content_parts(content: &serde_json::Value) -> (String, Option<String>
                     }
                     "toolCall" | "tool_use" if tool_name.is_none() => {
                         tool_name = json_non_empty_str(block, &["name", "toolName", "tool_name"]);
+                        tool_call_id =
+                            json_non_empty_str(block, &["id", "toolCallId", "tool_call_id"]);
+                        tool_args = block
+                            .get("arguments")
+                            .or_else(|| block.get("args"))
+                            .or_else(|| block.get("input"))
+                            .and_then(format_tool_value);
                     }
                     _ => {}
                 }
@@ -572,9 +721,9 @@ fn extract_content_parts(content: &serde_json::Value) -> (String, Option<String>
             } else {
                 Some(thinkings.join("\n"))
             };
-            (text, thinking, tool_name)
+            (text, thinking, tool_name, tool_call_id, tool_args)
         }
-        _ => (String::new(), None, None),
+        _ => (String::new(), None, None, None, None),
     }
 }
 
@@ -589,13 +738,22 @@ pub fn parse_subagent_transcript_jsonl(raw: &str, task_id: &str) -> Vec<Subagent
             continue;
         };
 
-        if let Ok(direct) = serde_json::from_value::<SubagentTranscriptEntry>(val.clone()) {
+        if let Ok(mut direct) = serde_json::from_value::<SubagentTranscriptEntry>(val.clone()) {
+            direct.role = normalize_transcript_role(&direct.role);
+            if direct.role == "tool"
+                && direct.tool_result.is_none()
+                && !direct.text.trim().is_empty()
+            {
+                direct.tool_result = Some(direct.text.clone());
+            }
             if !direct.text.trim().is_empty()
                 || direct
                     .thinking
                     .as_deref()
                     .is_some_and(|t| !t.trim().is_empty())
                 || direct.tool_name.is_some()
+                || direct.tool_args.is_some()
+                || direct.tool_result.is_some()
             {
                 entries.push(direct);
             }
@@ -606,37 +764,127 @@ pub fn parse_subagent_transcript_jsonl(raw: &str, task_id: &str) -> Vec<Subagent
             .get("type")
             .and_then(serde_json::Value::as_str)
             .unwrap_or_default();
-        if matches!(event_type, "message_end" | "message") {
-            let Some(msg) = val.get("message") else {
-                continue;
-            };
-            let Some(role) = json_non_empty_str(msg, &["role"]) else {
-                continue;
-            };
-            let (text, thinking, block_tool) = msg
-                .get("content")
-                .map(extract_content_parts)
-                .unwrap_or_else(|| (String::new(), None, None));
-            let tool_name = json_non_empty_str(msg, &["toolName", "tool_name"]).or(block_tool);
-            if text.trim().is_empty()
-                && thinking.as_deref().is_none_or(|t| t.trim().is_empty())
-                && tool_name.is_none()
-            {
-                continue;
+        match event_type {
+            "tool_execution_start" | "tool_call" => {
+                let tool_name = json_non_empty_str(&val, &["toolName", "tool_name", "name"]);
+                let tool_call_id = json_non_empty_str(&val, &["toolCallId", "tool_call_id", "id"]);
+                let tool_args = val
+                    .get("args")
+                    .or_else(|| val.get("arguments"))
+                    .or_else(|| val.get("input"))
+                    .and_then(format_tool_value);
+                if tool_name.is_none() && tool_args.is_none() {
+                    continue;
+                }
+                let id = tool_call_id
+                    .as_ref()
+                    .map(|cid| format!("{task_id}-call-{cid}"))
+                    .unwrap_or_else(|| format!("{task_id}-tool-start-{idx}"));
+                let timestamp_ms =
+                    json_u64_field(&val, &["timestampMs", "timestamp_ms", "timestamp"]);
+                entries.push(SubagentTranscriptEntry {
+                    id,
+                    role: "tool".to_string(),
+                    text: String::new(),
+                    thinking: None,
+                    tool_name,
+                    tool_call_id,
+                    tool_args,
+                    tool_result: None,
+                    is_error: None,
+                    exit_code: None,
+                    timestamp_ms,
+                });
             }
-            let id = json_non_empty_str(&val, &["id"])
-                .or_else(|| json_non_empty_str(msg, &["id"]))
-                .unwrap_or_else(|| format!("{task_id}-entry-{idx}"));
-            let timestamp_ms = json_u64_field(msg, &["timestampMs", "timestamp_ms", "timestamp"])
-                .or_else(|| json_u64_field(&val, &["timestampMs", "timestamp_ms", "timestamp"]));
-            entries.push(SubagentTranscriptEntry {
-                id,
-                role,
-                text,
-                thinking,
-                tool_name,
-                timestamp_ms,
-            });
+            "tool_execution_end" => {
+                let tool_name = json_non_empty_str(&val, &["toolName", "tool_name", "name"]);
+                let tool_call_id = json_non_empty_str(&val, &["toolCallId", "tool_call_id", "id"]);
+                let tool_result = val
+                    .get("result")
+                    .or_else(|| val.get("output"))
+                    .or_else(|| val.get("content"))
+                    .and_then(format_tool_value);
+                let is_error = json_bool_field(&val, &["isError", "is_error"]);
+                let exit_code = extract_tool_exit_code_json(&val);
+                let text = tool_result.clone().unwrap_or_default();
+                if tool_name.is_none() && tool_result.is_none() && exit_code.is_none() {
+                    continue;
+                }
+                let id = tool_call_id
+                    .as_ref()
+                    .map(|cid| format!("{task_id}-result-{cid}"))
+                    .unwrap_or_else(|| format!("{task_id}-tool-end-{idx}"));
+                let timestamp_ms =
+                    json_u64_field(&val, &["timestampMs", "timestamp_ms", "timestamp"]);
+                entries.push(SubagentTranscriptEntry {
+                    id,
+                    role: "tool".to_string(),
+                    text,
+                    thinking: None,
+                    tool_name,
+                    tool_call_id,
+                    tool_args: None,
+                    tool_result,
+                    is_error,
+                    exit_code,
+                    timestamp_ms,
+                });
+            }
+            "message_end" | "message" => {
+                let Some(msg) = val.get("message") else {
+                    continue;
+                };
+                let Some(raw_role) = json_non_empty_str(msg, &["role"]) else {
+                    continue;
+                };
+                let role = normalize_transcript_role(&raw_role);
+                let (text, thinking, block_tool, block_call_id, block_args) = msg
+                    .get("content")
+                    .map(extract_content_parts)
+                    .unwrap_or_else(|| (String::new(), None, None, None, None));
+                let tool_name = json_non_empty_str(msg, &["toolName", "tool_name"]).or(block_tool);
+                let tool_call_id =
+                    json_non_empty_str(msg, &["toolCallId", "tool_call_id"]).or(block_call_id);
+                let (tool_args, tool_result, is_error, exit_code) = if role == "tool" {
+                    (
+                        None,
+                        (!text.trim().is_empty()).then(|| text.clone()),
+                        json_bool_field(msg, &["isError", "is_error"]),
+                        extract_tool_exit_code_json(msg),
+                    )
+                } else {
+                    (block_args, None, None, None)
+                };
+                if text.trim().is_empty()
+                    && thinking.as_deref().is_none_or(|t| t.trim().is_empty())
+                    && tool_name.is_none()
+                    && tool_args.is_none()
+                    && tool_result.is_none()
+                {
+                    continue;
+                }
+                let id = json_non_empty_str(&val, &["id"])
+                    .or_else(|| json_non_empty_str(msg, &["id"]))
+                    .unwrap_or_else(|| format!("{task_id}-entry-{idx}"));
+                let timestamp_ms =
+                    json_u64_field(msg, &["timestampMs", "timestamp_ms", "timestamp"]).or_else(
+                        || json_u64_field(&val, &["timestampMs", "timestamp_ms", "timestamp"]),
+                    );
+                entries.push(SubagentTranscriptEntry {
+                    id,
+                    role,
+                    text,
+                    thinking,
+                    tool_name,
+                    tool_call_id,
+                    tool_args,
+                    tool_result,
+                    is_error,
+                    exit_code,
+                    timestamp_ms,
+                });
+            }
+            _ => {}
         }
     }
     entries
@@ -658,13 +906,20 @@ pub fn read_subagent_transcript(
     let mut entries: Vec<SubagentTranscriptEntry> = Vec::new();
     let mut found_any = delegation_result.is_some();
 
+    let git_deleg_dir = resolve_git_common_dir_for_purge(&dir)
+        .map(|common| common.join("verity-delegations").join(tid));
     let verity_dir = dir.join(".verity");
-    let result_candidates = [
+
+    let mut result_candidates: Vec<PathBuf> = Vec::new();
+    if let Some(ref gdir) = git_deleg_dir {
+        result_candidates.push(gdir.join("result.json"));
+    }
+    result_candidates.extend([
         verity_dir.join("delegations").join(tid).join("result.json"),
         verity_dir.join("subagents").join(tid).join("result.json"),
         verity_dir.join("delegations").join(format!("{tid}.json")),
         verity_dir.join("subagents").join(format!("{tid}.json")),
-    ];
+    ]);
 
     if delegation_result.is_none() {
         for candidate in &result_candidates {
@@ -696,9 +951,12 @@ pub fn read_subagent_transcript(
                     worked_duration_secs = Some(ms as f64 / 1000.0);
                 }
                 if let Some(raw_entries) = val.get("entries") {
-                    if let Ok(parsed_entries) =
+                    if let Ok(mut parsed_entries) =
                         serde_json::from_value::<Vec<SubagentTranscriptEntry>>(raw_entries.clone())
                     {
+                        for entry in &mut parsed_entries {
+                            entry.role = normalize_transcript_role(&entry.role);
+                        }
                         entries = parsed_entries;
                     }
                 }
@@ -709,6 +967,14 @@ pub fn read_subagent_transcript(
 
     let mut request_candidates: Vec<PathBuf> = Vec::new();
     let mut transcript_candidates: Vec<PathBuf> = Vec::new();
+    let mut transcript_json_candidates: Vec<PathBuf> = Vec::new();
+
+    if let Some(ref gdir) = git_deleg_dir {
+        request_candidates.push(gdir.join("request.json"));
+        transcript_candidates.push(gdir.join("worker.jsonl"));
+        transcript_candidates.push(gdir.join("transcript.jsonl"));
+        transcript_json_candidates.push(gdir.join("transcript.json"));
+    }
 
     if let Some(result) = &delegation_result {
         if summary.is_empty() {
@@ -724,6 +990,8 @@ pub fn read_subagent_transcript(
             let path = PathBuf::from(evidence);
             if path.file_name().and_then(|n| n.to_str()) == Some("request.json") {
                 request_candidates.push(path);
+            } else if path.file_name().and_then(|n| n.to_str()) == Some("transcript.json") {
+                transcript_json_candidates.push(path);
             } else if path.extension().and_then(|ext| ext.to_str()) == Some("jsonl") {
                 transcript_candidates.push(path);
             }
@@ -753,70 +1021,6 @@ pub fn read_subagent_transcript(
         }
     }
 
-    let runtime_transcript_json = verity_dir
-        .join("delegations")
-        .join(tid)
-        .join("transcript.json");
-    if entries.is_empty() {
-        if let Ok(raw) = fs::read_to_string(&runtime_transcript_json) {
-            if let Ok(doc) = serde_json::from_str::<serde_json::Value>(&raw) {
-                found_any = true;
-                if prompt.is_empty() {
-                    if let Some(p) = json_non_empty_str(&doc, &["prompt", "goal"]) {
-                        prompt = p;
-                    }
-                }
-                if worked_duration_secs.is_none() {
-                    worked_duration_secs = doc
-                        .get("worked_duration_secs")
-                        .or_else(|| doc.get("workedDurationSecs"))
-                        .and_then(|v| v.as_f64());
-                }
-                if let Some(arr) = doc.get("entries").and_then(|v| v.as_array()) {
-                    for (idx, item) in arr.iter().enumerate() {
-                        let kind = item
-                            .get("kind")
-                            .or_else(|| item.get("role"))
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("assistant");
-                        let text = item
-                            .get("text")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("")
-                            .to_string();
-                        let tool_name = item
-                            .get("tool")
-                            .or_else(|| item.get("toolName"))
-                            .and_then(|v| v.as_str())
-                            .map(|s| s.to_string());
-                        let (role, thinking) = match kind {
-                            "thinking" => ("assistant".to_string(), Some(text.clone())),
-                            "tool_call" | "tool_result" | "tool" => ("tool".to_string(), None),
-                            "prompt" => ("prompt".to_string(), None),
-                            "system" => ("system".to_string(), None),
-                            _ => ("assistant".to_string(), None),
-                        };
-                        let body = if kind == "thinking" {
-                            String::new()
-                        } else {
-                            text
-                        };
-                        if !body.is_empty() || thinking.is_some() || tool_name.is_some() {
-                            entries.push(SubagentTranscriptEntry {
-                                id: format!("{tid}-json-{idx}"),
-                                role,
-                                text: body,
-                                thinking,
-                                tool_name,
-                                timestamp_ms: item.get("timestampMs").and_then(|v| v.as_u64()),
-                            });
-                        }
-                    }
-                }
-            }
-        }
-    }
-
     transcript_candidates.extend([
         verity_dir
             .join("delegations")
@@ -835,6 +1039,8 @@ pub fn read_subagent_transcript(
         verity_dir.join("subagents").join(format!("{tid}.jsonl")),
     ]);
 
+    // Prefer raw JSONL (live or settled) so tool call args, results, is_error, and exit_code
+    // are preserved directly from Pi events.
     if entries.is_empty() {
         for candidate in &transcript_candidates {
             let Ok(raw) = fs::read_to_string(candidate) else {
@@ -844,6 +1050,101 @@ pub fn read_subagent_transcript(
             let parsed = parse_subagent_transcript_jsonl(&raw, tid);
             if !parsed.is_empty() {
                 entries = parsed;
+                break;
+            }
+        }
+    }
+
+    transcript_json_candidates.push(
+        verity_dir
+            .join("delegations")
+            .join(tid)
+            .join("transcript.json"),
+    );
+
+    if entries.is_empty() {
+        for runtime_transcript_json in &transcript_json_candidates {
+            let Ok(raw) = fs::read_to_string(runtime_transcript_json) else {
+                continue;
+            };
+            let Ok(doc) = serde_json::from_str::<serde_json::Value>(&raw) else {
+                continue;
+            };
+            found_any = true;
+            if prompt.is_empty() {
+                if let Some(p) = json_non_empty_str(&doc, &["prompt", "goal"]) {
+                    prompt = p;
+                }
+            }
+            if worked_duration_secs.is_none() {
+                worked_duration_secs = doc
+                    .get("worked_duration_secs")
+                    .or_else(|| doc.get("workedDurationSecs"))
+                    .and_then(|v| v.as_f64());
+            }
+            if let Some(arr) = doc.get("entries").and_then(|v| v.as_array()) {
+                for (idx, item) in arr.iter().enumerate() {
+                    let kind = item
+                        .get("kind")
+                        .or_else(|| item.get("role"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("system");
+                    let text = item
+                        .get("text")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let tool_name = json_non_empty_str(item, &["tool", "toolName", "tool_name"]);
+                    let tool_call_id = json_non_empty_str(item, &["toolCallId", "tool_call_id"]);
+                    let tool_args = item
+                        .get("toolArgs")
+                        .or_else(|| item.get("tool_args"))
+                        .or_else(|| item.get("args"))
+                        .or_else(|| item.get("arguments"))
+                        .and_then(format_tool_value);
+                    let tool_result = item
+                        .get("toolResult")
+                        .or_else(|| item.get("tool_result"))
+                        .or_else(|| item.get("result"))
+                        .and_then(format_tool_value);
+                    let is_error = json_bool_field(item, &["isError", "is_error"]);
+                    let exit_code = extract_tool_exit_code_json(item);
+                    let (role, thinking) = if kind == "thinking" {
+                        ("assistant".to_string(), Some(text.clone()))
+                    } else {
+                        (normalize_transcript_role(kind), None)
+                    };
+                    let body = if kind == "thinking" {
+                        String::new()
+                    } else {
+                        text
+                    };
+                    if !body.is_empty()
+                        || thinking.is_some()
+                        || tool_name.is_some()
+                        || tool_args.is_some()
+                        || tool_result.is_some()
+                    {
+                        entries.push(SubagentTranscriptEntry {
+                            id: format!("{tid}-json-{idx}"),
+                            role,
+                            text: body,
+                            thinking,
+                            tool_name,
+                            tool_call_id,
+                            tool_args,
+                            tool_result,
+                            is_error,
+                            exit_code,
+                            timestamp_ms: json_u64_field(
+                                item,
+                                &["timestampMs", "timestamp_ms", "timestamp"],
+                            ),
+                        });
+                    }
+                }
+            }
+            if !entries.is_empty() {
                 break;
             }
         }
@@ -870,6 +1171,11 @@ pub fn read_subagent_transcript(
                 text: fallback_text,
                 thinking: None,
                 tool_name: None,
+                tool_call_id: None,
+                tool_args: None,
+                tool_result: None,
+                is_error: None,
+                exit_code: None,
                 timestamp_ms: None,
             });
         }
@@ -1219,8 +1525,9 @@ mod tests {
         );
         assert_eq!(detailed.entries[0].tool_name.as_deref(), Some("read"));
         assert_eq!(detailed.entries[0].timestamp_ms, Some(1700000001000));
-        assert_eq!(detailed.entries[1].role, "toolResult");
+        assert_eq!(detailed.entries[1].role, "tool");
         assert_eq!(detailed.entries[1].tool_name.as_deref(), Some("read"));
+        assert_eq!(detailed.entries[1].tool_result.as_deref(), Some("ok"));
 
         // Missing task returns an error.
         assert!(read_subagent_transcript(&repo, "missing-task").is_err());

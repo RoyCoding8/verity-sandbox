@@ -25,6 +25,22 @@ export interface UseDelegationWorkspaceParams {
   readonly onSpecApproved?: () => void;
 }
 
+export function revokeSpecApproval(
+  approvedIds: Readonly<Record<string, boolean>>,
+  mergeEntries: readonly MergeQueueEntry[],
+  taskId: string
+): {
+  readonly approvedIds: Record<string, boolean>;
+  readonly mergeEntries: MergeQueueEntry[];
+} {
+  const nextApproved = { ...approvedIds };
+  delete nextApproved[taskId];
+  const nextEntries = mergeEntries.filter(
+    (entry) => entry.taskId !== taskId || entry.mergeState === "merged"
+  );
+  return { approvedIds: nextApproved, mergeEntries: nextEntries };
+}
+
 export function resolveDelegationRepoPath(
   taskId: string,
   subagents: readonly SubagentTaskItem[],
@@ -115,6 +131,16 @@ export function useDelegationWorkspace({
   const [manualTask, setManualTask] = useState<{ taskId: string; repoPath: string } | null>(null);
   const [cancellingManual, setCancellingManual] = useState(false);
   const [shellError, setShellError] = useState<string | null>(null);
+
+  const refreshRunLog = useCallback(async () => {
+    if (!desktopRuntime || !activeProjectPath) return;
+    try {
+      const logs = await tauriApi.listRunLog(activeProjectPath);
+      setRawLogLines((previous) => [...new Set([...previous, ...logs])]);
+    } catch {
+      // Non-fatal: keep existing lines when run log cannot be read.
+    }
+  }, [desktopRuntime, activeProjectPath]);
 
   // Hydrate initial tracked delegations on mount / project switch.
   useEffect(() => {
@@ -244,6 +270,11 @@ export function useDelegationWorkspace({
         }
         const results = Array.from(resultsById.values());
         const liveTracked = trackedDelegationsRef.current;
+        const newlyCompleted = results.some((result) => {
+          if (result.lifecycle === "running") return false;
+          const prev = subagentsRef.current.find((task) => task.taskId === result.task_id);
+          return !prev || prev.status === "running" || prev.result?.lifecycle === "running";
+        });
 
         setSubagents((previous) => {
           const current = results.map((result) => {
@@ -278,6 +309,9 @@ export function useDelegationWorkspace({
           ];
         });
         setSelectedTaskId((previous) => previous ?? results[0]?.task_id ?? liveTracked[0]?.task_id ?? null);
+        if (newlyCompleted) {
+          void refreshRunLog();
+        }
       } catch (error) {
         if (!cancelled) setShellError(`Cannot refresh delegation results: ${String(error)}`);
       } finally {
@@ -306,11 +340,15 @@ export function useDelegationWorkspace({
         void refresh();
         return;
       }
+      if (event.type === "message_end" && event.custom_type === "verity-subagent-complete") {
+        void refresh();
+        void refreshRunLog();
+        return;
+      }
       if (
         event.type === "agent_settled" ||
         event.type === "tool_execution_end" ||
-        (event.type === "tool_execution_start" && event.tool_name === "verity_delegate") ||
-        (event.type === "message_end" && event.custom_type === "verity-subagent-complete")
+        (event.type === "tool_execution_start" && event.tool_name === "verity_delegate")
       ) {
         void refresh();
       }
@@ -323,7 +361,7 @@ export function useDelegationWorkspace({
       window.clearInterval(timer);
       void listening.then((unlisten) => unlisten()).catch(() => {});
     };
-  }, [desktopRuntime, activeProjectPath, watchingDelegations]);
+  }, [desktopRuntime, activeProjectPath, watchingDelegations, refreshRunLog]);
 
   const selectedTask = useMemo(
     () => subagents.find((t) => t.taskId === selectedTaskId) ?? null,
@@ -370,6 +408,7 @@ export function useDelegationWorkspace({
           JSON.stringify({ task_id: result.task_id, kind: result.lifecycle, detail: result.reason }),
           ...prev,
         ]);
+        void refreshRunLog();
       } catch (err: unknown) {
         const message = err instanceof Error ? err.message : String(err);
         setShellError(`Failed to spawn subagent: ${message}`);
@@ -378,7 +417,7 @@ export function useDelegationWorkspace({
         setManualTask(null);
       }
     },
-    [activeProjectPath, desktopRuntime, selectedModel, thinkingLevel]
+    [activeProjectPath, desktopRuntime, selectedModel, thinkingLevel, refreshRunLog]
   );
 
   const handleCancelManualTask = useCallback(async () => {
@@ -459,6 +498,15 @@ export function useDelegationWorkspace({
   );
 
   const handleRejectSpec = useCallback((handoff: HandoffView, reason?: string) => {
+    setApprovedIds((prev) => {
+      if (!(handoff.task_id in prev)) return prev;
+      const next = { ...prev };
+      delete next[handoff.task_id];
+      return next;
+    });
+    setMergeEntries((prev) =>
+      prev.filter((entry) => entry.taskId !== handoff.task_id || entry.mergeState === "merged")
+    );
     setSubagents((prev) =>
       prev.map((t) => (t.taskId === handoff.task_id ? { ...t, status: "rejected" } : t))
     );
@@ -564,6 +612,7 @@ export function useDelegationWorkspace({
     handleCancelTask,
     handleCleanupTask,
     handleSessionDeleted,
+    refreshRunLog,
     handleApproveSpec,
     handleRejectSpec,
     handleTriggerMerge,

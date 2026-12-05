@@ -3,6 +3,7 @@ use serde_json::{json, Value};
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
+use verity_core::delegation::Lifecycle;
 use verity_core::json::{to_json_string, JsonValue};
 use verity_core::mcp::McpEnvelope;
 use verity_core::TaskId;
@@ -42,14 +43,17 @@ fn arg_str<'a>(args: &'a JsonValue, key: &str) -> Result<&'a str, String> {
         .ok_or_else(|| format!("missing required string argument '{}'", key))
 }
 
-fn exec_delegate(args: &JsonValue, cancelled: Option<Arc<AtomicBool>>) -> Result<String, String> {
+fn exec_delegate(
+    args: &JsonValue,
+    cancelled: Option<Arc<AtomicBool>>,
+) -> Result<(String, bool), String> {
     let request = verity_core::delegation::DelegationRequest::from_json(&to_json_string(args))?;
     let mut options = verity_runtime::delegation::DelegateOptions::from_environment();
     if let Some(token) = cancelled {
         options.cancelled = token;
     }
     verity_runtime::delegation::delegate_with_options(request, options)
-        .map(|result| result.to_json())
+        .map(|result| (result.to_json(), result.lifecycle != Lifecycle::Completed))
 }
 
 fn tool_catalog() -> Value {
@@ -116,7 +120,7 @@ pub(super) fn handle_mcp_envelope(
             }
 
             let outcome = match tool_name {
-                "verity_delegate" => exec_delegate(tool_args, cancelled).map(|p| (p, false)),
+                "verity_delegate" => exec_delegate(tool_args, cancelled),
                 "verity_results" => arg_str(tool_args, "repo_path")
                     .and_then(|repo| cmd_results(Path::new(repo)))
                     .map(|p| (p, false)),

@@ -2078,6 +2078,65 @@ async function main() {
       assert.equal(retry.messages[retry.messages.length - 1].content, "Recovered answer");
     }]);
 
+    // Scenario 41: Wave 2C fixes (V029 disconnected catalog, V066-V068 dialog close/metadata/deadline, V070 background effects)
+    scenarios.push(["Wave 2C fixes (disconnected catalog, extension dialog close/meta/deadline, background effects)", async () => {
+      const { state: base, data: fixture } = await bootstrappedState("10");
+      const sessA = base.sessions[0];
+      const sessB = { id: "sess-b", projectId: base.activeProjectId, name: "Chat B", path: "/tmp/b.jsonl", updatedAt: "Just now", messageCount: 0 };
+
+      // V029: workspace catalog update applies even when disconnected on the same generation
+      let disc = workspace(base, "10", "disconnected", { ...fixture, sessions: [sessA, sessB] });
+      assert.equal(disc.connectionState, "disconnected");
+      assert.equal(disc.sessions.length, 2);
+      disc = workspace(disc, "10", "disconnected", { ...fixture, sessions: [sessA] });
+      assert.deepEqual(disc.sessions.map((s) => s.id), [sessA.id]);
+
+      // V067 + V068: dialog metadata (description/message, placeholder, prefill) + deadlineMs (explicit & receipt-time fallback)
+      const parsedConfirm = parsePiUiEventPayload({
+        type: "extension_ui_request", id: "dlg-c", kind: "confirm", title: "Deploy?",
+        message: "Push to prod", timeoutMs: 5000, deadlineMs: 99999,
+      });
+      const parsedInput = parsePiUiEventPayload({
+        type: "extension_ui_request", id: "dlg-i", kind: "input", title: "Tag",
+        description: "Release tag", placeholder: "v1.0.0", prefill: "v0.9.0", timeout_ms: 4000,
+      });
+      let dlgState = dispatchAction(base, { type: "pi_event", event: parsedConfirm, nowMs: 1000 }, "w2c.v067.confirm");
+      dlgState = dispatchAction(dlgState, { type: "pi_event", event: parsedInput, nowMs: 1000 }, "w2c.v067.input");
+      assert.equal(dlgState.extensionDialogs[0].description, "Push to prod");
+      assert.equal(dlgState.extensionDialogs[0].deadlineMs, 99999);
+      assert.equal(dlgState.extensionDialogs[1].description, "Release tag");
+      assert.equal(dlgState.extensionDialogs[1].placeholder, "v1.0.0");
+      assert.equal(dlgState.extensionDialogs[1].prefill, "v0.9.0");
+      assert.equal(dlgState.extensionDialogs[1].deadlineMs, 5000);
+
+      // V066: extension_ui_closed & close_dialog remove active and buffered dialogs
+      let multi = dispatchAction(dlgState, { type: "session_switched", session: sessB, messages: [] }, "w2c.v066.switchB");
+      multi = dispatchEvent(multi, { type: "extension_ui_request", id: "dlg-b", kind: "confirm", title: "B?", options: [], timeout_ms: null }, "w2c.v066.reqB");
+      const closeActive = parsePiUiEventPayload({ type: "extension_ui_closed", id: "dlg-b" });
+      const closeBuffered = parsePiUiEventPayload({ type: "extension_ui_effect", method: "close_dialog", requestId: "dlg-c" });
+      multi = dispatchAction(multi, { type: "pi_event", event: closeActive }, "w2c.v066.closeActive");
+      multi = dispatchAction(multi, { type: "pi_event", event: closeBuffered }, "w2c.v066.closeBuffered");
+      assert.equal(multi.extensionDialogs.length, 0);
+      assert.deepEqual(multi.sessionBuffers[sessA.id].extensionDialogs.map((d) => d.id), ["dlg-i"]);
+
+      // V070: background notify routes to global toasts tagged with session name; setStatus & setWidget persist in SessionBuffer
+      let bg = dispatchAction(multi, { type: "session_switched", session: sessA, messages: base.messages }, "w2c.v070.toA");
+      const gen = bg.generation;
+      for (const payload of [
+        parsePiUiEventPayload({ type: "extension_ui_effect", method: "notify", message: "Build ready", notifyType: "info" }),
+        parsePiUiEventPayload({ type: "extension_ui_effect", method: "setStatus", statusKey: "ci", statusText: "passing" }),
+        parsePiUiEventPayload({ type: "extension_ui_effect", method: "setWidget", widgetKey: "lint", widgetLines: ["0 errors"] }),
+      ]) {
+        bg = dispatchAction(bg, { type: "workspace_event", event: { kind: "pi", generation: gen, sessionId: sessB.id, payload } }, "w2c.v070.bg");
+      }
+      assert.ok(bg.extensionToasts.some((t) => t.message.includes("[Chat B]") && t.message.includes("Build ready")));
+      assert.equal(bg.sessionBuffers[sessB.id].extensionStatus.ci, "passing");
+      assert.deepEqual(bg.sessionBuffers[sessB.id].extensionWidgets[0].lines, ["0 errors"]);
+      const backB = dispatchAction(bg, { type: "session_switched", session: sessB, messages: [] }, "w2c.v070.restoreB");
+      assert.equal(backB.extensionStatus.ci, "passing");
+      assert.deepEqual(backB.extensionWidgets[0].lines, ["0 errors"]);
+    }]);
+
     let scenariosPassed = 0;
     for (const [name, fn] of scenarios) {
       await fn();

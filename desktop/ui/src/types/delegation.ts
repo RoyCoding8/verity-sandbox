@@ -50,6 +50,7 @@ type ResultIdentity = {
   request_digest: string; checks: CheckResult[]; evidence: string[]; summary: string;
   elapsed_ms: number; tool_calls: number; cleaned_up: boolean; claim_limits: string[];
   phase?: string | null;
+  failure_kind?: string | null;
 };
 export type DelegationResult = ResultIdentity & (
   | { mode: "audit"; lifecycle: "running"; checking: "not_checked" | "pending"; worktree_path: null }
@@ -174,13 +175,15 @@ export function parseDelegationResult(value: unknown): DelegationResult {
   const digest = text(v.request_digest);
   if (!/^[0-9a-f]{64}$/.test(digest)) throw new Error("Invalid request digest");
   const parsedPhase = v.phase === undefined ? undefined : nullableText(v.phase);
+  const parsedFailureKind = v.failure_kind === undefined ? undefined : nullableText(v.failure_kind);
   const common = { schema_version: 1, task_id: text(v.task_id), lifecycle,
     checking: outcome(v.checking), reason: text(v.reason), provider: text(v.provider), model: text(v.model),
     thinking: nullableText(v.thinking), worktree_path: nullableText(v.worktree_path), base_commit: commit(v.base_commit),
     candidate_commit: commit(v.candidate_commit), checked_commit: commit(v.checked_commit), request_digest: digest,
     checks: v.checks.map(parseCheckResult), evidence: strings(v.evidence), summary: text(v.summary),
     elapsed_ms: count(v.elapsed_ms), tool_calls: count(v.tool_calls), cleaned_up: v.cleaned_up === true, claim_limits: strings(v.claim_limits),
-    ...(parsedPhase !== undefined ? { phase: parsedPhase } : {}) } satisfies ResultIdentity;
+    ...(parsedPhase !== undefined ? { phase: parsedPhase } : {}),
+    ...(parsedFailureKind !== undefined ? { failure_kind: parsedFailureKind } : {}) } satisfies ResultIdentity;
   if (mode === "audit") {
     if (common.worktree_path !== null || common.checked_commit !== null || common.checks.length !== 0) {
       throw new Error("Audit cannot have a worktree or checked pass");

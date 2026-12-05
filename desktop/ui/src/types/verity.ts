@@ -40,6 +40,7 @@ export interface HandoffView {
   hygiene_violations: HygieneViolationView[];
   verdict: VerdictView;
   spec_digest: string;
+  diff_text?: string | null;
 }
 
 export interface MergeResponse {
@@ -59,7 +60,8 @@ export type SubagentStatus =
   | "rejected"
   | "completed_readonly"
   | "completed"
-  | "failed";
+  | "failed"
+  | "timed_out";
 
 export interface SubagentBudget {
   toolCallsUsed: number;
@@ -313,6 +315,10 @@ export interface SubagentTranscriptEntry {
   readonly thinkingDurationMs?: number;
   readonly toolName?: string;
   readonly toolStatus?: "running" | "done" | "error";
+  readonly command?: string;
+  readonly argsSummary?: string;
+  readonly isError?: boolean;
+  readonly exitCode?: number;
   readonly timestamp?: string;
 }
 
@@ -337,7 +343,8 @@ export function isSubagentStatus(raw: unknown): raw is SubagentStatus {
     raw === "rejected" ||
     raw === "completed_readonly" ||
     raw === "completed" ||
-    raw === "failed"
+    raw === "failed" ||
+    raw === "timed_out"
   );
 }
 
@@ -369,38 +376,84 @@ export function parseSubagentTranscriptView(
     }
     return null;
   };
+  const readEntryStr = (obj: Record<string, unknown>, ...keys: string[]): string | undefined => {
+    for (const k of keys) {
+      const v = obj[k];
+      if (typeof v === "string" && v.trim().length > 0) return v.trim();
+    }
+    return undefined;
+  };
+  const readEntryNum = (obj: Record<string, unknown>, ...keys: string[]): number | undefined => {
+    for (const k of keys) {
+      const v = obj[k];
+      if (typeof v === "number" && Number.isFinite(v)) return v;
+    }
+    return undefined;
+  };
   const rawEntries = Array.isArray(raw.entries) ? raw.entries : [];
   const entries: SubagentTranscriptEntry[] = rawEntries
     .filter(isRecord)
     .map((entry, idx) => {
-      const roleRaw = entry.role;
+      const toolName = readEntryStr(entry, "toolName", "tool_name");
+      const roleRaw = typeof entry.role === "string" ? entry.role.trim() : "";
+      const roleLower = roleRaw.toLowerCase();
       const role: SubagentTranscriptEntry["role"] =
-        roleRaw === "user" || roleRaw === "assistant" || roleRaw === "tool" || roleRaw === "system"
-          ? roleRaw
-          : "assistant";
+        roleLower === "user"
+          ? "user"
+          : roleLower === "assistant"
+            ? "assistant"
+            : roleLower === "tool" ||
+                roleLower === "toolresult" ||
+                roleLower === "tool_result" ||
+                roleLower === "toolcall" ||
+                roleLower === "tool_call"
+              ? "tool"
+              : roleLower === "system" ||
+                  roleLower === "developer" ||
+                  roleLower === "notice" ||
+                  roleLower === "custom"
+                ? "system"
+                : toolName !== undefined
+                  ? "tool"
+                  : "system";
+      const details = isRecord(entry.details) ? entry.details : null;
+      const isError =
+        entry.isError === true ||
+        entry.is_error === true ||
+        (details !== null && (details.isError === true || details.is_error === true));
+      const exitCode =
+        readEntryNum(entry, "exitCode", "exit_code") ??
+        (details ? readEntryNum(details, "exitCode", "exit_code") : undefined);
+      const hasToolFailure = isError || (exitCode !== undefined && exitCode !== 0);
       const toolStatusRaw = entry.toolStatus ?? entry.tool_status;
-      const toolStatus: SubagentTranscriptEntry["toolStatus"] =
+      const parsedToolStatus: SubagentTranscriptEntry["toolStatus"] =
         toolStatusRaw === "running" || toolStatusRaw === "done" || toolStatusRaw === "error"
           ? toolStatusRaw
           : undefined;
-      const thinkingDuration =
-        typeof entry.thinkingDurationMs === "number"
-          ? entry.thinkingDurationMs
-          : typeof entry.thinking_duration_ms === "number"
-            ? entry.thinking_duration_ms
-            : undefined;
+      const toolStatus: SubagentTranscriptEntry["toolStatus"] =
+        hasToolFailure ? "error" : parsedToolStatus ?? (role === "tool" ? "done" : undefined);
+      const rawArgs = entry.args ?? entry.arguments ?? entry.toolArgs ?? entry.tool_args ?? entry.input;
+      const argsObj = isRecord(rawArgs) ? rawArgs : null;
+      const command =
+        readEntryStr(entry, "command", "cmd") ??
+        (argsObj ? readEntryStr(argsObj, "command", "cmd") : undefined);
+      let argsSummary =
+        readEntryStr(entry, "argsSummary", "args_summary") ??
+        (typeof rawArgs === "string" && rawArgs.trim().length > 0 ? rawArgs.trim() : undefined) ??
+        (argsObj
+          ? readEntryStr(argsObj, "path", "file_path", "filePath", "pattern", "query", "mode", "task_id", "taskId")
+          : undefined);
+      if (!argsSummary && !command && argsObj && Object.keys(argsObj).length > 0) {
+        argsSummary = JSON.stringify(argsObj);
+      }
+      const thinkingDuration = readEntryNum(entry, "thinkingDurationMs", "thinking_duration_ms");
       const content =
         typeof entry.text === "string"
           ? entry.text
           : typeof entry.content === "string"
             ? entry.content
             : "";
-      const rawTimestampMs =
-        typeof entry.timestampMs === "number" && Number.isFinite(entry.timestampMs)
-          ? entry.timestampMs
-          : typeof entry.timestamp_ms === "number" && Number.isFinite(entry.timestamp_ms)
-            ? entry.timestamp_ms
-            : undefined;
+      const rawTimestampMs = readEntryNum(entry, "timestampMs", "timestamp_ms");
       const timestamp =
         typeof entry.timestamp === "string" && entry.timestamp.trim().length > 0
           ? entry.timestamp
@@ -413,13 +466,12 @@ export function parseSubagentTranscriptView(
         content,
         thinking: typeof entry.thinking === "string" ? entry.thinking : undefined,
         thinkingDurationMs: thinkingDuration,
-        toolName:
-          typeof entry.toolName === "string"
-            ? entry.toolName
-            : typeof entry.tool_name === "string"
-              ? entry.tool_name
-              : undefined,
+        toolName,
         toolStatus,
+        ...(command !== undefined ? { command } : {}),
+        ...(argsSummary !== undefined ? { argsSummary } : {}),
+        ...(isError ? { isError: true } : {}),
+        ...(exitCode !== undefined ? { exitCode } : {}),
         timestamp,
       };
     });

@@ -379,31 +379,54 @@ pub fn parse_jsonl_session_file(
     })
 }
 
+/// Merges disk-scanned sessions with live in-memory session summaries (active + live pooled
+/// draft sessions with no `.jsonl` on disk yet) without creating duplicates.
+pub fn merge_live_sessions_and_disk(
+    disk_sessions: Vec<PiSessionSummary>,
+    live_sessions: Vec<PiSessionSummary>,
+) -> Vec<PiSessionSummary> {
+    if live_sessions.is_empty() {
+        return disk_sessions;
+    }
+    let mut merged = Vec::with_capacity(live_sessions.len() + disk_sessions.len());
+    let mut seen_ids: HashSet<String> = HashSet::new();
+    let mut seen_paths: HashSet<PathBuf> = HashSet::new();
+
+    for live in live_sessions {
+        let live_path_norm =
+            (!live.path.trim().is_empty()).then(|| normalize_project_path(Path::new(&live.path)));
+        let dup_id = !live.id.is_empty() && seen_ids.contains(&live.id);
+        let dup_path = live_path_norm
+            .as_ref()
+            .is_some_and(|lp| seen_paths.contains(lp));
+        if dup_id || dup_path {
+            continue;
+        }
+        if !live.id.is_empty() {
+            seen_ids.insert(live.id.clone());
+        }
+        if let Some(lp) = live_path_norm {
+            seen_paths.insert(lp);
+        }
+        merged.push(live);
+    }
+
+    for s in disk_sessions {
+        let same_id = !s.id.is_empty() && seen_ids.contains(&s.id);
+        let same_path = !s.path.trim().is_empty()
+            && seen_paths.contains(&normalize_project_path(Path::new(&s.path)));
+        if !same_id && !same_path {
+            merged.push(s);
+        }
+    }
+    merged
+}
+
 /// Merges disk-scanned sessions with an active in-memory/live session summary so the live Pi
 /// session always appears without creating duplicates.
 pub fn merge_live_and_disk_sessions(
     disk_sessions: Vec<PiSessionSummary>,
     live_session: Option<PiSessionSummary>,
 ) -> Vec<PiSessionSummary> {
-    let mut merged = Vec::new();
-    if let Some(live) = live_session {
-        let live_path_norm = if live.path.trim().is_empty() {
-            None
-        } else {
-            Some(normalize_project_path(Path::new(&live.path)))
-        };
-        merged.push(live.clone());
-        for s in disk_sessions {
-            let same_id = !live.id.is_empty() && s.id == live.id;
-            let same_path = live_path_norm.as_ref().is_some_and(|lp| {
-                !s.path.trim().is_empty() && normalize_project_path(Path::new(&s.path)) == *lp
-            });
-            if !same_id && !same_path {
-                merged.push(s);
-            }
-        }
-    } else {
-        merged = disk_sessions;
-    }
-    merged
+    merge_live_sessions_and_disk(disk_sessions, live_session.into_iter().collect())
 }

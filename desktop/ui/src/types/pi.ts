@@ -171,6 +171,7 @@ export interface ExtensionToastItem {
   readonly message: string;
   readonly notifyType: "info" | "warning" | "error";
   readonly timestamp: string;
+  readonly sessionId?: string;
 }
 
 export interface PiProject {
@@ -359,12 +360,26 @@ export type PiUiEvent =
   | { readonly type: "auto_retry_end"; readonly attempt: number | null; readonly success: boolean | null; readonly final_error?: string | null }
   | { readonly type: "error"; readonly message: string }
   | { readonly type: "process_exited"; readonly exit_code: number | null; readonly stderr_tail: string | null }
-  | { readonly type: "extension_ui_request"; readonly id: string; readonly kind: DialogKind; readonly title: string | null; readonly options: readonly string[]; readonly timeout_ms: number | null }
+  | {
+      readonly type: "extension_ui_request";
+      readonly id: string;
+      readonly kind: DialogKind;
+      readonly title: string | null;
+      readonly description?: string | null;
+      readonly message?: string | null;
+      readonly placeholder?: string | null;
+      readonly prefill?: string | null;
+      readonly options: readonly string[];
+      readonly timeout_ms: number | null;
+      readonly deadline_ms?: number | null;
+    }
+  | { readonly type: "extension_ui_closed"; readonly id: string }
   | { readonly type: "extension_snackbar"; readonly id: string; readonly message: string; readonly tone: "info" | "error" }
   | { readonly type: "extension_widget"; readonly id: string; readonly title: string; readonly body: string; readonly dismissed?: boolean }
   | {
       readonly type: "extension_ui_effect";
       readonly method: string;
+      readonly requestId?: string | null;
       readonly message?: string | null;
       readonly notifyType?: string | null;
       readonly statusKey?: string | null;
