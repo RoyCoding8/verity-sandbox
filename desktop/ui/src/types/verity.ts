@@ -79,7 +79,7 @@ interface SubagentTaskDetails {
   diffText?: string;
 }
 
-export type SubagentTaskItem = SubagentTaskDetails & { readonly parentSessionId?: string | null } & (
+export type SubagentTaskItem = SubagentTaskDetails & { readonly parentSessionId?: string | null; readonly repoPath?: string | null } & (
   | { mode: "formal"; handoff: HandoffView; result?: never }
   | { mode: SubagentMode; result: DelegationResult; handoff?: never }
 );

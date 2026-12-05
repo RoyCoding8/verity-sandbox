@@ -25,6 +25,21 @@ export interface UseDelegationWorkspaceParams {
   readonly onSpecApproved?: () => void;
 }
 
+export function resolveDelegationRepoPath(
+  taskId: string,
+  subagents: readonly SubagentTaskItem[],
+  tracked: readonly TrackedDelegationSummary[],
+  activeProjectPath: string | null,
+  explicitRepoPath?: string | null
+): string | null {
+  const candidate =
+    explicitRepoPath ??
+    subagents.find((task) => task.taskId === taskId)?.repoPath ??
+    tracked.find((item) => item.task_id === taskId)?.repo_path ??
+    activeProjectPath;
+  return candidate && candidate.trim().length > 0 ? candidate : null;
+}
+
 function launchingPlaceholderTask(tracked: TrackedDelegationSummary): SubagentTaskItem {
   const placeholderResult: DelegationResult = {
     schema_version: 1,
@@ -52,7 +67,7 @@ function launchingPlaceholderTask(tracked: TrackedDelegationSummary): SubagentTa
     cleaned_up: false,
     claim_limits: [],
   };
-  return delegationTask(placeholderResult);
+  return { ...delegationTask(placeholderResult), repoPath: tracked.repo_path || null };
 }
 
 function mergeTrackedIntoSubagents(
@@ -79,6 +94,8 @@ export function useDelegationWorkspace({
   onSpecApproved,
 }: UseDelegationWorkspaceParams) {
   const [subagents, setSubagents] = useState<SubagentTaskItem[]>([]);
+  const subagentsRef = useRef<readonly SubagentTaskItem[]>([]);
+  subagentsRef.current = subagents;
   const [trackedDelegations, setTrackedDelegations] = useState<readonly TrackedDelegationSummary[]>([]);
   const trackedDelegationsRef = useRef<readonly TrackedDelegationSummary[]>([]);
   trackedDelegationsRef.current = trackedDelegations;
@@ -132,6 +149,7 @@ export function useDelegationWorkspace({
         const mapped: SubagentTaskItem[] = handoffs.map((h) => ({
           taskId: h.task_id,
           goal: `Write task ${h.task_id}`,
+          repoPath: activeProjectPath,
           mode: "formal",
           status: "awaiting_spec_review",
           verifier: h.verifier === "lean" ? "lean" : "kani",
@@ -194,7 +212,7 @@ export function useDelegationWorkspace({
                 tauriApi.listDelegationResults(repoPath),
                 tauriApi.listSessionLinks(repoPath).catch(() => ({} as Record<string, string>)),
               ]);
-              return { ok: true as const, results: repoResults, links: repoLinks };
+              return { ok: true as const, repoPath, results: repoResults, links: repoLinks };
             } catch (error) {
               return { ok: false as const, error };
             }
@@ -212,6 +230,7 @@ export function useDelegationWorkspace({
         }
 
         const resultsById = new Map<string, DelegationResult>();
+        const repoPathById = new Map<string, string>();
         const links: Record<string, string> = {};
         for (const entry of succeeded) {
           Object.assign(links, entry.links);
@@ -219,6 +238,7 @@ export function useDelegationWorkspace({
             const existing = resultsById.get(res.task_id);
             if (!existing || (existing.lifecycle === "running" && res.lifecycle !== "running")) {
               resultsById.set(res.task_id, res);
+              repoPathById.set(res.task_id, entry.repoPath);
             }
           }
         }
@@ -229,17 +249,22 @@ export function useDelegationWorkspace({
           const current = results.map((result) => {
             const old = previous.find((task) => task.taskId === result.task_id);
             const parentSessionId = links[result.task_id] ?? old?.parentSessionId ?? null;
-            if (old && confirmedCleanups.has(result.task_id)) return { ...old, parentSessionId };
+            const repoPath = repoPathById.get(result.task_id) ?? old?.repoPath ?? activeProjectPath ?? null;
+            if (old && confirmedCleanups.has(result.task_id)) return { ...old, parentSessionId, repoPath };
             if (old?.result && old.result.lifecycle !== "running" && result.lifecycle === "running") {
-              return { ...old, parentSessionId };
+              return { ...old, parentSessionId, repoPath };
             }
-            return { ...delegationTask(result), goal: old?.goal ?? result.task_id, parentSessionId };
+            return { ...delegationTask(result), goal: old?.goal ?? result.task_id, parentSessionId, repoPath };
           });
           const launching: SubagentTaskItem[] = [];
           for (const tracked of liveTracked) {
             if (resultsById.has(tracked.task_id)) continue;
             const existing = previous.find((task) => task.taskId === tracked.task_id);
-            launching.push(existing ?? launchingPlaceholderTask(tracked));
+            launching.push(
+              existing
+                ? { ...existing, repoPath: existing.repoPath ?? (tracked.repo_path || null) }
+                : launchingPlaceholderTask(tracked)
+            );
           }
           return [
             ...launching,
@@ -335,7 +360,7 @@ export function useDelegationWorkspace({
             max_tool_calls: req.maxToolCalls,
           },
         });
-        const item = delegationTask(result, req);
+        const item: SubagentTaskItem = { ...delegationTask(result, req), repoPath: activeProjectPath };
         setSubagents((prev) => [item, ...prev.filter((t) => t.taskId !== item.taskId)]);
         setSelectedTaskId(item.taskId);
         setRawLogLines((prev) => [
@@ -365,17 +390,31 @@ export function useDelegationWorkspace({
   }, [manualTask]);
 
   const handleCancelTask = useCallback(
-    async (taskId: string) => {
-      if (!activeProjectPath) throw new Error("Select a project before cancellation");
-      await tauriApi.cancelDelegation(activeProjectPath, taskId);
+    async (taskId: string, repoPath?: string | null) => {
+      const targetRepoPath = resolveDelegationRepoPath(
+        taskId,
+        subagentsRef.current,
+        trackedDelegationsRef.current,
+        activeProjectPath,
+        repoPath
+      );
+      if (!targetRepoPath) throw new Error("Select a project before cancellation");
+      await tauriApi.cancelDelegation(targetRepoPath, taskId);
     },
     [activeProjectPath]
   );
 
   const handleCleanupTask = useCallback(
-    async (taskId: string, expectedCandidate: string) => {
-      if (!activeProjectPath) throw new Error("Select a project before cleanup");
-      const cleaned = await tauriApi.cleanupDelegation(activeProjectPath, taskId, expectedCandidate);
+    async (taskId: string, expectedCandidate: string, repoPath?: string | null) => {
+      const targetRepoPath = resolveDelegationRepoPath(
+        taskId,
+        subagentsRef.current,
+        trackedDelegationsRef.current,
+        activeProjectPath,
+        repoPath
+      );
+      if (!targetRepoPath) throw new Error("Select a project before cleanup");
+      const cleaned = await tauriApi.cleanupDelegation(targetRepoPath, taskId, expectedCandidate);
       cleanupsDuringPollRef.current.add(cleaned.task_id);
       setSubagents((prev) =>
         prev.map((task) =>

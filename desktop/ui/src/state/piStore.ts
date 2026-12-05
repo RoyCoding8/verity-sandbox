@@ -17,7 +17,7 @@ import {
   type UiSettings,
 } from "../api/tauri";
 import type { SubagentStatus } from "../types/verity";
-import { parseBashPrefix, parseBuiltinSlashInvocation } from "../lib/slashCommands";
+import { localCommandQueueRejection, parseBashPrefix, parseBuiltinSlashInvocation } from "../lib/slashCommands";
 import { applyMd3Theme } from "../theme/md3";
 import {
   computeCloseTabState,
@@ -25,6 +25,7 @@ import {
   formatChatTranscriptMarkdown,
   formatErrorMessage,
   mainTabId,
+  matchModelOption,
   nextClientId,
   nowTimeLabel,
   persistTheme,
@@ -150,15 +151,17 @@ export function usePiWorkspace() {
     }
   }, [notify]);
 
-  const runWorkspaceOp = useCallback(async (errorPrefix: string, op: (gen: string) => Promise<void>) => {
+  const runWorkspaceOp = useCallback(async (errorPrefix: string, op: (gen: string) => Promise<void>): Promise<boolean> => {
     if (changingWorkspaceRef.current || (submittingRef.current && !slashExecutingRef.current)) {
-      return;
+      return false;
     }
     changingWorkspaceRef.current = true;
     try {
       await op(stateRef.current.generation);
+      return true;
     } catch (err: unknown) {
       notify(`${errorPrefix}: ${formatErrorMessage(err)}`, "error");
+      return false;
     } finally {
       changingWorkspaceRef.current = false;
     }
@@ -218,10 +221,10 @@ export function usePiWorkspace() {
   }, [hydrateBootstrap]);
 
   const switchSession = useCallback(
-    (session: PiSessionSummary) => {
+    (session: PiSessionSummary): Promise<boolean> => {
       if (session.id === stateRef.current.activeSessionId) {
         dispatch({ type: "select_tab", tabId: mainTabId(session.id) });
-        return Promise.resolve();
+        return Promise.resolve(true);
       }
       return runWorkspaceOp("Failed to switch session", async (gen) => {
         const result = await tauriApi.switchSession(session, gen);
@@ -304,11 +307,13 @@ export function usePiWorkspace() {
   const closeModal = useCallback(() => dispatch({ type: "set_modal", modal: { kind: "none" } }), []);
 
   const forkAtEntry = useCallback(
-    (entryId: string) => runWorkspaceOp("Failed to fork session", async (gen) => {
-      const result = await tauriApi.forkSession(entryId, gen);
-      if (result) dispatch({ type: "session_created", ...result });
-      notify(result ? `Forked session "${result.session.name}"` : "Forked session.");
-    }),
+    async (entryId: string): Promise<void> => {
+      await runWorkspaceOp("Failed to fork session", async (gen) => {
+        const result = await tauriApi.forkSession(entryId, gen);
+        if (result) dispatch({ type: "session_created", ...result });
+        notify(result ? `Forked session "${result.session.name}"` : "Forked session.");
+      });
+    },
     [notify, runWorkspaceOp]
   );
 
@@ -609,6 +614,11 @@ export function usePiWorkspace() {
       const { draft: prevDraft, attachments: prevAttachments, composerEdit, generation: gen } = stateRef.current;
       const text = prevDraft.trim();
       if (!text && prevAttachments.length === 0) return;
+      const localRejection = localCommandQueueRejection(text);
+      if (localRejection) {
+        pushToast(localRejection, "warning");
+        return;
+      }
       submittingRef.current = true;
       const nowMs = Date.now();
       const item: PendingQueueItem = {
@@ -637,7 +647,7 @@ export function usePiWorkspace() {
         submittingRef.current = false;
       }
     },
-    [notify]
+    [notify, pushToast]
   );
 
   const steerPrompt = useCallback(() => submitQueuedPrompt("steer", tauriApi.steer, "Failed to send steering instruction"), [submitQueuedPrompt]);
@@ -655,39 +665,45 @@ export function usePiWorkspace() {
     const gen = stateRef.current.generation;
     try {
       if (stateRef.current.retryBanner) {
-        const results = await Promise.allSettled([tauriApi.abort(gen), tauriApi.abortRetry(gen)]);
-        const rejected = results.find((r): r is PromiseRejectedResult => r.status === "rejected");
-        if (rejected && stateRef.current.generation === gen) {
-          notify(`Failed to abort turn: ${formatErrorMessage(rejected.reason)}`, "error");
+        const [abortResult, retryResult] = await Promise.allSettled([
+          tauriApi.abort(gen),
+          tauriApi.abortRetry(gen),
+        ]);
+        const rejected = [abortResult, retryResult].find(
+          (r): r is PromiseRejectedResult => r.status === "rejected"
+        );
+        if (rejected) {
+          if (stateRef.current.generation === gen) {
+            pushToast(`Failed to abort turn: ${formatErrorMessage(rejected.reason)}`, "error");
+          }
+          if (abortResult.status === "rejected") return;
         }
       } else {
         await tauriApi.abort(gen);
       }
+      if (stateRef.current.generation === gen) {
+        dispatch({ type: "turn_aborted", generation: gen, nowMs: Date.now() });
+      }
     } catch (err: unknown) {
       if (stateRef.current.generation === gen) {
-        notify(`Failed to abort turn: ${formatErrorMessage(err)}`, "error");
-      }
-    } finally {
-      if (stateRef.current.generation === gen) {
-        dispatch({ type: "turn_aborted", nowMs: Date.now() });
+        pushToast(`Failed to abort turn: ${formatErrorMessage(err)}`, "error");
       }
     }
-  }, [notify]);
+  }, [pushToast]);
 
   const abortRetry = useCallback(async () => {
     const gen = stateRef.current.generation;
     try {
       await tauriApi.abortRetry(gen);
+      if (stateRef.current.generation === gen) {
+        dispatch({ type: "turn_aborted", generation: gen, nowMs: Date.now() });
+      }
     } catch (err: unknown) {
       if (stateRef.current.generation === gen) {
-        notify(`Failed to cancel retry: ${formatErrorMessage(err)}`, "error");
-      }
-    } finally {
-      if (stateRef.current.generation === gen) {
-        dispatch({ type: "turn_aborted", nowMs: Date.now() });
+        pushToast(`Failed to cancel retry: ${formatErrorMessage(err)}`, "error");
       }
     }
-  }, [notify]);
+  }, [pushToast]);
 
   const sendPrompt = useCallback(async () => {
     if (submittingRef.current || stateRef.current.isStreaming) return;
@@ -732,18 +748,11 @@ export function usePiWorkspace() {
           case "session": openSettingsModal("stats"); return;
           case "copy": await copyLastAssistantText(); return;
           case "model": {
-            const arg = slashInvocation.args.trim().toLowerCase();
+            const arg = slashInvocation.args.trim();
             if (!arg) { await cycleModel(); return; }
-            const matched = stateRef.current.models.find(
-              (m) =>
-                m.modelId.toLowerCase() === arg ||
-                m.label.toLowerCase() === arg ||
-                `${m.provider}/${m.modelId}`.toLowerCase() === arg ||
-                m.modelId.toLowerCase().includes(arg) ||
-                m.label.toLowerCase().includes(arg)
-            );
+            const matched = matchModelOption(stateRef.current.models, arg);
             if (matched) await selectModel(matched.provider, matched.modelId);
-            else pushToast(`No model matching "${slashInvocation.args.trim()}".`, "warning");
+            else pushToast(`No model matching "${arg}".`, "warning");
             return;
           }
           case "thinking": {
@@ -895,6 +904,7 @@ export function usePiWorkspace() {
       readonly parentSessionId?: string;
       readonly title: string;
       readonly status: SubagentStatus;
+      readonly repoPath?: string | null;
     }) => {
       dispatch({
         type: "open_subagent_tab",
@@ -902,6 +912,7 @@ export function usePiWorkspace() {
         parentSessionId: args.parentSessionId ?? stateRef.current.activeSessionId,
         title: args.title,
         status: args.status,
+        repoPath: args.repoPath,
       });
     },
     []
@@ -921,16 +932,20 @@ export function usePiWorkspace() {
     dispatch({ type: "select_tab", tabId });
   }, [switchSession]);
 
-  const closeTab = useCallback((tabId: string) => {
+  const closeTab = useCallback(async (tabId: string) => {
     const current = stateRef.current;
     const next = computeCloseTabState(current.openTabs, current.activeTabId, tabId);
-    dispatch({ type: "close_tab", tabId });
-    if (!next || current.activeTabId !== tabId) return;
-    const nextActiveTab = next.openTabs.find((tab) => workspaceTabId(tab) === next.activeTabId);
-    if (nextActiveTab?.kind === "main" && nextActiveTab.sessionId !== current.activeSessionId) {
-      const targetSession = current.sessions.find((s) => s.id === nextActiveTab.sessionId);
-      if (targetSession) void switchSession(targetSession);
+    if (!next) return;
+    if (current.activeTabId === tabId) {
+      const nextActiveTab = next.openTabs.find((tab) => workspaceTabId(tab) === next.activeTabId);
+      if (nextActiveTab?.kind === "main" && nextActiveTab.sessionId !== current.activeSessionId) {
+        const targetSession = current.sessions.find((s) => s.id === nextActiveTab.sessionId);
+        if (!targetSession) return;
+        const switched = await switchSession(targetSession);
+        if (!switched) return;
+      }
     }
+    dispatch({ type: "close_tab", tabId });
   }, [switchSession]);
 
   const actions = useMemo(

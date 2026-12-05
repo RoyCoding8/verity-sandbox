@@ -41,6 +41,7 @@ import { parseSubagentNoticeDetails } from "../lib/piEventParser";
 export interface SessionBuffer {
   readonly messages: readonly PiChatMessage[];
   readonly isStreaming: boolean;
+  readonly isCompacting: boolean;
   readonly liveTools: readonly PiToolCallState[];
   readonly retryBanner: RetryBannerState | null;
   readonly pendingQueue: readonly PendingQueueItem[];
@@ -48,6 +49,8 @@ export interface SessionBuffer {
   readonly pendingQueueCount: number;
   readonly activeTurnStartedAtMs: number | null;
   readonly extensionDialogs: readonly QueuedExtensionDialog[];
+  readonly canRedoRevert: boolean;
+  readonly lastRevertedFiles: readonly string[];
 }
 
 export function displaySessionName(name?: string | null): string {
@@ -104,6 +107,7 @@ export type WorkspaceTab =
       readonly parentSessionId: string;
       readonly title: string;
       readonly status: SubagentStatus;
+      readonly repoPath?: string | null;
     };
 
 export function mainTabId(sessionId: string): string {
@@ -278,6 +282,27 @@ export function normalizeModels(
   const selectedKey = modelKey(selectedModel);
   if (!collected.some((m) => modelKey(m) === selectedKey)) collected.push(selectedModel);
   return collected.length > 0 ? collected : [selectedModel];
+}
+
+export function matchModelOption(
+  models: readonly ModelOption[],
+  rawArg: string
+): ModelOption | undefined {
+  const arg = rawArg.trim().toLowerCase();
+  if (!arg) return undefined;
+  return (
+    models.find(
+      (m) =>
+        m.modelId.toLowerCase() === arg ||
+        m.label.toLowerCase() === arg ||
+        `${m.provider}/${m.modelId}`.toLowerCase() === arg
+    ) ??
+    models.find(
+      (m) =>
+        m.modelId.toLowerCase().includes(arg) ||
+        m.label.toLowerCase().includes(arg)
+    )
+  );
 }
 
 export function normalizeThinkingLevels(
@@ -501,7 +526,7 @@ export type PiAction =
   | { readonly type: "queued_prompt_submitted"; readonly item: PendingQueueItem; readonly nowMs?: number }
   | { readonly type: "queued_prompt_failed"; readonly generation?: string; readonly composerEdit: number; readonly itemId: string; readonly draft: string; readonly attachments: readonly PendingAttachment[] }
   | { readonly type: "queue_cleared" }
-  | { readonly type: "turn_aborted"; readonly nowMs?: number }
+  | { readonly type: "turn_aborted"; readonly generation?: string; readonly nowMs?: number }
   | { readonly type: "model_selected"; readonly model: ModelOption }
   | { readonly type: "thinking_selected"; readonly level: ThinkingLevel }
   | { readonly type: "set_modal"; readonly modal: ActiveModal }
@@ -541,6 +566,7 @@ export type PiAction =
       readonly parentSessionId: string;
       readonly title: string;
       readonly status: SubagentStatus;
+      readonly repoPath?: string | null;
     }
   | { readonly type: "select_tab"; readonly tabId: string }
   | { readonly type: "close_tab"; readonly tabId: string }
@@ -1350,13 +1376,18 @@ export function applyPiEvent(state: PiWorkspaceState, event: PiUiEvent, nowMsArg
           const promoted = state.pendingQueue[queueIdx];
           const nextQueue = state.pendingQueue.filter((_, idx) => idx !== queueIdx);
           const nextServerCount = Math.max(0, state.serverPendingQueueCount - 1);
+          const startsNewTurn = promoted.kind === "followUp" || state.isStreaming;
+          const priorMessages = startsNewTurn
+            ? finalizeActiveTurnMessages(state.messages, nowMs, state.activeTurnStartedAtMs, { stampTurnEnd: true })
+            : state.messages;
           return {
             ...state,
             pendingQueue: nextQueue,
             serverPendingQueueCount: nextServerCount,
             pendingQueueCount: derivePendingQueueCount(state.isStreaming, nextQueue, nextServerCount),
+            activeTurnStartedAtMs: startsNewTurn ? nowMs : state.activeTurnStartedAtMs,
             messages: [
-              ...state.messages,
+              ...priorMessages,
               {
                 id: incomingId ?? promoted.id,
                 role: "user",
@@ -1380,10 +1411,14 @@ export function applyPiEvent(state: PiWorkspaceState, event: PiUiEvent, nowMsArg
           break;
         }
 
+        const priorMessages = state.isStreaming
+          ? finalizeActiveTurnMessages(state.messages, nowMs, state.activeTurnStartedAtMs, { stampTurnEnd: true })
+          : state.messages;
         return {
           ...state,
+          activeTurnStartedAtMs: state.isStreaming ? nowMs : state.activeTurnStartedAtMs,
           messages: [
-            ...state.messages,
+            ...priorMessages,
             {
               id: incomingId ?? nextClientId("user"),
               role: "user",
@@ -1696,6 +1731,7 @@ export function applyPiEvent(state: PiWorkspaceState, event: PiUiEvent, nowMsArg
         ...state,
         connectionState: "disconnected",
         isStreaming: false,
+        isCompacting: false,
         retryBanner: null,
         pendingQueue: [],
         serverPendingQueueCount: 0,
@@ -1896,6 +1932,7 @@ function syncStreamingSessionIds(
 const EMPTY_SESSION_BUFFER: SessionBuffer = {
   messages: [],
   isStreaming: false,
+  isCompacting: false,
   liveTools: [],
   retryBanner: null,
   pendingQueue: [],
@@ -1903,6 +1940,8 @@ const EMPTY_SESSION_BUFFER: SessionBuffer = {
   pendingQueueCount: 0,
   activeTurnStartedAtMs: null,
   extensionDialogs: [],
+  canRedoRevert: false,
+  lastRevertedFiles: [],
 };
 
 function snapshotActiveSession(state: PiWorkspaceState): {
@@ -1921,6 +1960,7 @@ function snapshotActiveSession(state: PiWorkspaceState): {
       [state.activeSessionId]: {
         messages: state.messages,
         isStreaming: state.isStreaming,
+        isCompacting: state.isCompacting,
         liveTools: state.liveTools,
         retryBanner: state.retryBanner,
         pendingQueue: state.pendingQueue,
@@ -1928,6 +1968,8 @@ function snapshotActiveSession(state: PiWorkspaceState): {
         pendingQueueCount: state.pendingQueueCount,
         activeTurnStartedAtMs: state.activeTurnStartedAtMs,
         extensionDialogs: state.extensionDialogs,
+        canRedoRevert: state.canRedoRevert,
+        lastRevertedFiles: state.lastRevertedFiles,
       },
     },
     streamingSessionIds: syncStreamingSessionIds(
@@ -1951,6 +1993,7 @@ function applyBackgroundPiEvent(
     ignoreStaleTurnEvents: false,
     messages: existing.messages,
     isStreaming: existing.isStreaming,
+    isCompacting: existing.isCompacting,
     liveTools: existing.liveTools,
     retryBanner: existing.retryBanner,
     pendingQueue: existing.pendingQueue,
@@ -1958,11 +2001,14 @@ function applyBackgroundPiEvent(
     pendingQueueCount: existing.pendingQueueCount,
     activeTurnStartedAtMs: existing.activeTurnStartedAtMs,
     extensionDialogs: existing.extensionDialogs,
+    canRedoRevert: existing.canRedoRevert,
+    lastRevertedFiles: existing.lastRevertedFiles,
   };
   const nextProjected = applyPiEvent(projected, event, nowMs);
   const nextBuffer: SessionBuffer = {
     messages: nextProjected.messages,
     isStreaming: nextProjected.isStreaming,
+    isCompacting: nextProjected.isCompacting,
     liveTools: nextProjected.liveTools,
     retryBanner: nextProjected.retryBanner,
     pendingQueue: nextProjected.pendingQueue,
@@ -1970,6 +2016,8 @@ function applyBackgroundPiEvent(
     pendingQueueCount: nextProjected.pendingQueueCount,
     activeTurnStartedAtMs: nextProjected.activeTurnStartedAtMs,
     extensionDialogs: nextProjected.extensionDialogs,
+    canRedoRevert: nextProjected.canRedoRevert,
+    lastRevertedFiles: nextProjected.lastRevertedFiles,
   };
   return {
     ...state,
@@ -1998,8 +2046,11 @@ function piReducerCore(state: PiWorkspaceState, action: PiAction): PiWorkspaceSt
         const confirmed = data && (changed || state.projects.length === 0)
           ? piReducer(state, { type: "bootstrap_loaded", data })
           : state;
-        // Same-generation connected updates must not clobber optimistic isStreaming: true before agent_start arrives.
-        const nextIsStreaming = !changed && phase === "connected" ? (streaming || confirmed.isStreaming) : streaming;
+        // Preserve live turns during same-generation updates or in-flight switch attempts (before a new session commits).
+        const preserveLiveTurn =
+          (!changed && (phase === "connected" || phase === "switching")) ||
+          (changed && !data && phase === "switching");
+        const nextIsStreaming = preserveLiveTurn ? (streaming || confirmed.isStreaming) : streaming;
         const nextPendingQueue = nextIsStreaming ? confirmed.pendingQueue : [];
         const nextServerCount = nextIsStreaming ? confirmed.serverPendingQueueCount : 0;
         const nextActiveTurnStart = nextIsStreaming
@@ -2012,6 +2063,7 @@ function piReducerCore(state: PiWorkspaceState, action: PiAction): PiWorkspaceSt
           loading: false,
           connectionState: phase === "switching" ? "connecting" : phase,
           isStreaming: nextIsStreaming,
+          isCompacting: phase === "disconnected" ? false : confirmed.isCompacting,
           pendingQueue: nextPendingQueue,
           serverPendingQueueCount: nextServerCount,
           pendingQueueCount: derivePendingQueueCount(nextIsStreaming, nextPendingQueue, nextServerCount),
@@ -2024,12 +2076,19 @@ function piReducerCore(state: PiWorkspaceState, action: PiAction): PiWorkspaceSt
               : confirmed.extensionDialogs,
         };
       }
+      if (
+        event.kind === "pi" &&
+        event.sessionId &&
+        state.activeSessionId &&
+        event.sessionId !== state.activeSessionId
+      ) {
+        return BigInt(event.generation) <= BigInt(state.generation)
+          ? applyBackgroundPiEvent(state, event.sessionId, event.payload, action.nowMs)
+          : state;
+      }
       if (event.generation !== state.generation) return state;
       switch (event.kind) {
         case "pi":
-          if (event.sessionId && state.activeSessionId && event.sessionId !== state.activeSessionId) {
-            return applyBackgroundPiEvent(state, event.sessionId, event.payload, action.nowMs);
-          }
           return applyPiEvent(state, event.payload, action.nowMs);
         case "bash_started":
           return piReducer(state, { type: "bash_started", command: event.payload });
@@ -2062,15 +2121,23 @@ function piReducerCore(state: PiWorkspaceState, action: PiAction): PiWorkspaceSt
       const validIds = new Set(action.data.sessions.map((s) => s.id));
       const nextBuffers: Record<string, SessionBuffer> = {};
       for (const [id, buf] of Object.entries(snapshot.sessionBuffers)) {
-        if (validIds.size === 0 || validIds.has(id)) nextBuffers[id] = buf;
+        if (validIds.size === 0 || validIds.has(id) || buf.isStreaming) nextBuffers[id] = buf;
       }
-      const nextStreamingIds = snapshot.streamingSessionIds.filter((id) => validIds.size === 0 || validIds.has(id));
+      const nextStreamingIds = snapshot.streamingSessionIds.filter(
+        (id) => validIds.size === 0 || validIds.has(id) || Boolean(nextBuffers[id]?.isStreaming)
+      );
       const targetBuffer = action.data.activeSessionId ? nextBuffers[action.data.activeSessionId] : undefined;
       const restoreBufferedStream = Boolean(
         changed &&
         !listenerAlreadyFailed &&
         targetBuffer?.isStreaming &&
         action.data.messages.length <= targetBuffer.messages.length
+      );
+      const preserveSameSessionStream = Boolean(
+        !changed &&
+        !listenerAlreadyFailed &&
+        state.isStreaming &&
+        action.data.messages.length <= state.messages.length
       );
       const activeSessionName = displaySessionName(
         action.data.sessions.find((s) => s.id === action.data.activeSessionId)?.name
@@ -2091,9 +2158,19 @@ function piReducerCore(state: PiWorkspaceState, action: PiAction): PiWorkspaceSt
         changed || !state.activeTabId || !priorStillOpen
           ? fallbackActiveTabId
           : state.activeTabId;
-      const nextIsStreaming = restoreBufferedStream ? true : false;
-      const nextPendingQueue = restoreBufferedStream && targetBuffer ? targetBuffer.pendingQueue : [];
-      const nextServerCount = restoreBufferedStream && targetBuffer ? targetBuffer.serverPendingQueueCount : 0;
+      const nextIsStreaming = restoreBufferedStream || preserveSameSessionStream;
+      const nextPendingQueue =
+        restoreBufferedStream && targetBuffer
+          ? targetBuffer.pendingQueue
+          : preserveSameSessionStream
+            ? state.pendingQueue
+            : [];
+      const nextServerCount =
+        restoreBufferedStream && targetBuffer
+          ? targetBuffer.serverPendingQueueCount
+          : preserveSameSessionStream
+            ? state.serverPendingQueueCount
+            : 0;
       return {
         ...state,
         ...(changed ? resetWorkspaceEffects() : {}),
@@ -2105,26 +2182,42 @@ function piReducerCore(state: PiWorkspaceState, action: PiAction): PiWorkspaceSt
         error: listenerAlreadyFailed ? state.error : null,
         connectionState: listenerAlreadyFailed ? "disconnected" : "connected",
         isStreaming: nextIsStreaming,
+        isCompacting: listenerAlreadyFailed ? false : changed ? (targetBuffer?.isCompacting ?? false) : state.isCompacting,
         ignoreStaleTurnEvents: false,
         liveTools: [],
-        retryBanner: restoreBufferedStream && targetBuffer ? targetBuffer.retryBanner : null,
+        retryBanner:
+          restoreBufferedStream && targetBuffer
+            ? targetBuffer.retryBanner
+            : preserveSameSessionStream
+              ? state.retryBanner
+              : null,
         pendingQueue: nextPendingQueue,
         serverPendingQueueCount: nextServerCount,
         pendingQueueCount: derivePendingQueueCount(nextIsStreaming, nextPendingQueue, nextServerCount),
-        activeTurnStartedAtMs: restoreBufferedStream && targetBuffer ? targetBuffer.activeTurnStartedAtMs : null,
+        activeTurnStartedAtMs:
+          restoreBufferedStream && targetBuffer
+            ? targetBuffer.activeTurnStartedAtMs
+            : preserveSameSessionStream
+              ? state.activeTurnStartedAtMs
+              : null,
         projects: action.data.projects,
         sessions: action.data.sessions,
         activeProjectId: action.data.activeProjectId,
         activeSessionId: action.data.activeSessionId,
-        messages: restoreBufferedStream && targetBuffer ? targetBuffer.messages : normalizeHydratedMessages(action.data.messages),
+        messages:
+          restoreBufferedStream && targetBuffer
+            ? targetBuffer.messages
+            : preserveSameSessionStream
+              ? state.messages
+              : normalizeHydratedMessages(action.data.messages),
         models: normalizeModels(action.data.models, action.data.selectedModel, action.data.providers),
         selectedModel: action.data.selectedModel,
         thinkingLevels: normalizeThinkingLevels(action.data.thinkingLevels, action.data.thinkingLevel),
         thinkingLevel: action.data.thinkingLevel,
         commands: action.data.commands,
         providers: action.data.providers,
-        canRedoRevert: false,
-        lastRevertedFiles: [],
+        canRedoRevert: changed ? (targetBuffer?.canRedoRevert ?? false) : state.canRedoRevert,
+        lastRevertedFiles: changed ? (targetBuffer?.lastRevertedFiles ?? []) : state.lastRevertedFiles,
         ...(changed ? { thinkingExpandedOverrides: {} } : {}),
         openTabs: nextOpenTabs,
         activeTabId: nextActiveTabId,
@@ -2142,6 +2235,7 @@ function piReducerCore(state: PiWorkspaceState, action: PiAction): PiWorkspaceSt
         loading: false,
         connectionState: "disconnected",
         isStreaming: false,
+        isCompacting: false,
         liveTools: [],
         retryBanner: null,
         pendingQueue: [],
@@ -2164,6 +2258,7 @@ function piReducerCore(state: PiWorkspaceState, action: PiAction): PiWorkspaceSt
         loading: false,
         connectionState: "disconnected",
         isStreaming: false,
+        isCompacting: false,
         liveTools: [],
         retryBanner: null,
         pendingQueue: [],
@@ -2206,6 +2301,7 @@ function piReducerCore(state: PiWorkspaceState, action: PiAction): PiWorkspaceSt
           ? (action.messages.length > targetBuffer.messages.length ? normalizeHydratedMessages(action.messages) : targetBuffer.messages)
           : normalizeHydratedMessages(action.messages),
         isStreaming: restoreBufferedStream,
+        isCompacting: targetBuffer?.isCompacting ?? false,
         ignoreStaleTurnEvents: !restoreBufferedStream,
         liveTools: [],
         retryBanner: restoreBufferedStream && targetBuffer ? targetBuffer.retryBanner : null,
@@ -2213,8 +2309,8 @@ function piReducerCore(state: PiWorkspaceState, action: PiAction): PiWorkspaceSt
         serverPendingQueueCount: nextServerCount,
         pendingQueueCount: derivePendingQueueCount(restoreBufferedStream, nextPendingQueue, nextServerCount),
         activeTurnStartedAtMs: restoreBufferedStream && targetBuffer ? targetBuffer.activeTurnStartedAtMs : null,
-        canRedoRevert: false,
-        lastRevertedFiles: [],
+        canRedoRevert: targetBuffer?.canRedoRevert ?? false,
+        lastRevertedFiles: targetBuffer?.lastRevertedFiles ?? [],
         thinkingExpandedOverrides: {},
         openTabs: upsertMainTab(state.openTabs, session.id, displaySessionName(session.name)),
         activeTabId: mainTabId(session.id),
@@ -2340,6 +2436,7 @@ function piReducerCore(state: PiWorkspaceState, action: PiAction): PiWorkspaceSt
       };
 
     case "turn_aborted": {
+      if (action.generation !== undefined && action.generation !== state.generation) return state;
       const nowMs = resolveNowMs(action.nowMs);
       return {
         ...state,
@@ -2527,6 +2624,7 @@ function piReducerCore(state: PiWorkspaceState, action: PiAction): PiWorkspaceSt
         parentSessionId: action.parentSessionId,
         title: action.title.trim() || action.taskId,
         status: action.status,
+        ...(action.repoPath !== undefined ? { repoPath: action.repoPath } : {}),
       };
       const existingIdx = tabsWithParent.findIndex(
         (tab) => tab.kind === "subagent" && tab.taskId === action.taskId

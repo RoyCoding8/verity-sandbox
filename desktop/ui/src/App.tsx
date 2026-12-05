@@ -134,9 +134,10 @@ function ProjectShell({ workspace }: { workspace: ReturnType<typeof usePiWorkspa
         parentSessionId: task.parentSessionId ?? state.activeSessionId,
         title: task.goal.trim() || task.taskId,
         status: task.status,
+        repoPath: task.repoPath ?? activeProjectPath,
       });
     },
-    [delegation.setSelectedTaskId, actions.openSubagentTab, state.activeSessionId]
+    [delegation.setSelectedTaskId, actions.openSubagentTab, state.activeSessionId, activeProjectPath]
   );
 
   const handleJumpToParent = useCallback(() => {
@@ -309,9 +310,14 @@ function ProjectShell({ workspace }: { workspace: ReturnType<typeof usePiWorkspa
         onOpenProviders={() => void actions.openProvidersModal()}
         onToggleTheme={actions.toggleTheme}
         streamingSessionIds={state.streamingSessionIds}
-        onSelectMainTab={() => {
-          const mainTab = state.openTabs.find((t) => t.kind === "main");
-          if (mainTab) actions.selectTab(workspaceTabId(mainTab));
+        onSelectMainTab={(sessionId) => {
+          const targetId = mainTabId(sessionId);
+          if (state.openTabs.some((t) => workspaceTabId(t) === targetId)) {
+            actions.selectTab(targetId);
+          } else {
+            const session = state.sessions.find((s) => s.id === sessionId);
+            if (session) void actions.switchSession(session);
+          }
         }}
       />
 
@@ -367,7 +373,7 @@ function ProjectShell({ workspace }: { workspace: ReturnType<typeof usePiWorkspa
                         disabled={state.openTabs.length <= 1}
                         onClick={(e) => {
                           e.stopPropagation();
-                          actions.closeTab(id);
+                          void actions.closeTab(id);
                         }}
                       >
                         <CloseIcon size={11} />
@@ -468,7 +474,7 @@ function ProjectShell({ workspace }: { workspace: ReturnType<typeof usePiWorkspa
               taskId={activeTab.taskId}
               title={activeTab.title}
               parentTitle={activeParentTitle ?? "Main chat"}
-              repoPath={activeProjectPath}
+              repoPath={activeSubagentTask?.repoPath ?? activeTab.repoPath ?? activeProjectPath}
               task={activeSubagentTask}
               thinkingDisplayMode={state.thinkingDisplayMode}
               thinkingExpandedOverrides={state.thinkingExpandedOverrides}
@@ -631,9 +637,18 @@ function ProjectShell({ workspace }: { workspace: ReturnType<typeof usePiWorkspa
                 <DelegationReview
                   key={delegation.selectedTask.taskId}
                   result={delegation.selectedTask.result}
-                  onCancel={() => delegation.handleCancelTask(delegation.selectedTask!.taskId)}
+                  onCancel={() =>
+                    delegation.handleCancelTask(
+                      delegation.selectedTask!.taskId,
+                      delegation.selectedTask!.repoPath
+                    )
+                  }
                   onCleanup={(expectedCandidate) =>
-                    delegation.handleCleanupTask(delegation.selectedTask!.taskId, expectedCandidate)
+                    delegation.handleCleanupTask(
+                      delegation.selectedTask!.taskId,
+                      expectedCandidate,
+                      delegation.selectedTask!.repoPath
+                    )
                   }
                 />
               )}
