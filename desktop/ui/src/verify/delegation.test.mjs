@@ -24,7 +24,7 @@ test("four-mode desktop boundaries and review preserve runtime evidence", async 
   t.after(() => server.close());
   const { parseDelegationResult, parseDelegationMode } = await server.ssrLoadModule("/src/types/delegation.ts");
   const { appendMissingDelegations, delegationTask } = await server.ssrLoadModule("/src/types/delegationTask.ts");
-  const { delegationIdentityKey, mergePolledDelegations, resolveDelegationRepoPath, revokeSpecApproval } = await server.ssrLoadModule("/src/hooks/useDelegationWorkspace.ts");
+  const { delegationIdentityKey, findDelegationBySelection, mergePolledDelegations, resolveDelegationRepoPath, revokeSpecApproval } = await server.ssrLoadModule("/src/hooks/useDelegationWorkspace.ts");
   const { DelegationReview } = await server.ssrLoadModule("/src/components/DelegationReview.tsx");
   const { SubagentRail, statusPresentation } = await server.ssrLoadModule("/src/components/SubagentRail.tsx");
   const { containsExactTaskId, anchorSubagentsToTurns } = await server.ssrLoadModule("/src/components/ChatTranscript.tsx");
@@ -216,4 +216,6 @@ test("four-mode desktop boundaries and review preserve runtime evidence", async 
   }));
   assert.equal(resolveDelegationRepoPath("dup-1", dupTasks, [], "/repo-b"), "/repo-b");
   assert.equal(resolveDelegationRepoPath("dup-1", dupTasks, [], "/repo-a", "/repo-b"), "/repo-b");
+  assert.equal(findDelegationBySelection(dupTasks, delegationIdentityKey("/repo-b", "dup-1"))?.repoPath, "/repo-b");
+  assert.equal(findDelegationBySelection(dupTasks, delegationIdentityKey("/repo-a", "dup-1"))?.repoPath, "/repo-a");
 });

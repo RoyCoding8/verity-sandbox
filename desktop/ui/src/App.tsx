@@ -30,7 +30,7 @@ import { Sidebar } from "./components/Sidebar";
 import { SpecReviewDrawer } from "./components/SpecReviewDrawer";
 import { SubagentRail } from "./components/SubagentRail";
 import { SubagentTabView } from "./components/SubagentTabView";
-import { useDelegationWorkspace } from "./hooks/useDelegationWorkspace";
+import { delegationIdentityKey, findDelegationBySelection, useDelegationWorkspace } from "./hooks/useDelegationWorkspace";
 import {
   mainTabId,
   persistProjectTabIds,
@@ -141,7 +141,7 @@ function ProjectShell({ workspace }: { workspace: ReturnType<typeof usePiWorkspa
   const activeSubagentTask = useMemo(
     () =>
       activeTab?.kind === "subagent"
-        ? delegation.subagents.find((t) => t.taskId === activeTab.taskId) ?? null
+        ? findDelegationBySelection(delegation.subagents, delegationIdentityKey(activeTab.repoPath, activeTab.taskId))
         : null,
     [activeTab, delegation.subagents]
   );
@@ -158,7 +158,7 @@ function ProjectShell({ workspace }: { workspace: ReturnType<typeof usePiWorkspa
 
   const handleOpenSubagentTab = useCallback(
     (task: SubagentTaskItem) => {
-      delegation.setSelectedTaskId(task.taskId);
+      delegation.setSelectedTaskId(delegationIdentityKey(task.repoPath, task.taskId));
       actions.openSubagentTab({
         taskId: task.taskId,
         parentSessionId: task.parentSessionId ?? state.activeSessionId,
@@ -740,7 +740,7 @@ function ProjectShell({ workspace }: { workspace: ReturnType<typeof usePiWorkspa
               )}
               {delegation.selectedTask?.result && (
                 <DelegationReview
-                  key={delegation.selectedTask.taskId}
+                  key={delegationIdentityKey(delegation.selectedTask.repoPath, delegation.selectedTask.taskId)}
                   result={delegation.selectedTask.result}
                   onCancel={() =>
                     delegation.handleCancelTask(

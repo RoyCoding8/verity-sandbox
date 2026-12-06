@@ -812,10 +812,17 @@ export function usePiWorkspace() {
   const abortRetry = useCallback(async () => {
     const gen = stateRef.current.generation;
     try {
-      await tauriApi.abortRetry(gen);
-      if (stateRef.current.generation === gen) {
-        dispatch({ type: "turn_aborted", generation: gen, nowMs: Date.now() });
+      const [abortResult, retryResult] = await Promise.allSettled([
+        tauriApi.abort(gen),
+        tauriApi.abortRetry(gen),
+      ]);
+      const rejected = [abortResult, retryResult].find(
+        (r): r is PromiseRejectedResult => r.status === "rejected"
+      );
+      if (rejected && stateRef.current.generation === gen) {
+        pushToast(`Failed to cancel retry: ${formatErrorMessage(rejected.reason)}`, "error");
       }
+      // Keep streaming UI active until Pi emits agent_settled so an in-flight retry HTTP request is never masked.
     } catch (err: unknown) {
       if (stateRef.current.generation === gen) {
         pushToast(`Failed to cancel retry: ${formatErrorMessage(err)}`, "error");
