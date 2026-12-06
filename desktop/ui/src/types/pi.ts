@@ -328,6 +328,7 @@ export type PiUiEvent =
       readonly details?: SubagentNoticeDetails | null;
       readonly text?: string | null;
       readonly thinking?: string | null;
+      readonly attachments?: readonly PendingAttachment[] | null;
       readonly error_message?: string | null;
     }
   | { readonly type: "delegations_changed"; readonly delegations: readonly TrackedDelegationSummary[] }

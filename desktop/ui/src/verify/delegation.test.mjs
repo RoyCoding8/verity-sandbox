@@ -24,7 +24,7 @@ test("four-mode desktop boundaries and review preserve runtime evidence", async 
   t.after(() => server.close());
   const { parseDelegationResult, parseDelegationMode } = await server.ssrLoadModule("/src/types/delegation.ts");
   const { appendMissingDelegations, delegationTask } = await server.ssrLoadModule("/src/types/delegationTask.ts");
-  const { resolveDelegationRepoPath, revokeSpecApproval } = await server.ssrLoadModule("/src/hooks/useDelegationWorkspace.ts");
+  const { delegationIdentityKey, mergePolledDelegations, resolveDelegationRepoPath, revokeSpecApproval } = await server.ssrLoadModule("/src/hooks/useDelegationWorkspace.ts");
   const { DelegationReview } = await server.ssrLoadModule("/src/components/DelegationReview.tsx");
   const { SubagentRail, statusPresentation } = await server.ssrLoadModule("/src/components/SubagentRail.tsx");
   const { containsExactTaskId, anchorSubagentsToTurns } = await server.ssrLoadModule("/src/components/ChatTranscript.tsx");
@@ -200,4 +200,20 @@ test("four-mode desktop boundaries and review preserve runtime evidence", async 
   );
   assert.deepEqual(anchored.byTurnId.get("t1")?.map((s) => s.taskId), ["job-10"]);
   assert.deepEqual(anchored.orphans.map((s) => s.taskId), ["job-1"]);
+
+  // V005: identical task_id across two repos stays distinct and resolves to the right repo
+  const mergedDup = mergePolledDelegations([
+    { repoPath: "/repo-a", results: [{ ...result, task_id: "dup-1", lifecycle: "running" }], links: { "dup-1": "sess-a" } },
+    { repoPath: "/repo-b", results: [{ ...result, task_id: "dup-1", lifecycle: "running" }], links: { "dup-1": "sess-b" } },
+  ]);
+  assert.equal(mergedDup.entries.length, 2);
+  assert.equal(mergedDup.linksByKey.get(delegationIdentityKey("/repo-a", "dup-1")), "sess-a");
+  assert.equal(mergedDup.linksByKey.get(delegationIdentityKey("/repo-b", "dup-1")), "sess-b");
+  const dupTasks = mergedDup.entries.map((entry) => ({
+    ...delegationTask(entry.result),
+    repoPath: entry.repoPath,
+    parentSessionId: mergedDup.linksByKey.get(entry.key) ?? null,
+  }));
+  assert.equal(resolveDelegationRepoPath("dup-1", dupTasks, [], "/repo-b"), "/repo-b");
+  assert.equal(resolveDelegationRepoPath("dup-1", dupTasks, [], "/repo-a", "/repo-b"), "/repo-b");
 });

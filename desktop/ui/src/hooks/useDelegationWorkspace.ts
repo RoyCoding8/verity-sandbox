@@ -43,6 +43,46 @@ export function revokeSpecApproval(
   return { approvedIds: nextApproved, mergeEntries: nextEntries };
 }
 
+export function delegationIdentityKey(
+  repoPath: string | null | undefined,
+  taskId: string
+): string {
+  const normalizedRepo = (repoPath ?? "").trim();
+  return normalizedRepo ? `${normalizedRepo}::${taskId}` : taskId;
+}
+
+export interface PolledRepoDelegationBatch {
+  readonly repoPath: string;
+  readonly results: readonly DelegationResult[];
+  readonly links: Readonly<Record<string, string>>;
+}
+
+export function mergePolledDelegations(
+  batches: readonly PolledRepoDelegationBatch[]
+): {
+  readonly entries: readonly { readonly key: string; readonly repoPath: string; readonly result: DelegationResult }[];
+  readonly resultsByKey: ReadonlyMap<string, DelegationResult>;
+  readonly linksByKey: ReadonlyMap<string, string>;
+} {
+  const entryMap = new Map<string, { readonly key: string; readonly repoPath: string; readonly result: DelegationResult }>();
+  const resultsByKey = new Map<string, DelegationResult>();
+  const linksByKey = new Map<string, string>();
+  for (const batch of batches) {
+    for (const [taskId, parentSessionId] of Object.entries(batch.links)) {
+      linksByKey.set(delegationIdentityKey(batch.repoPath, taskId), parentSessionId);
+    }
+    for (const res of batch.results) {
+      const key = delegationIdentityKey(batch.repoPath, res.task_id);
+      const existing = resultsByKey.get(key);
+      if (!existing || (existing.lifecycle === "running" && res.lifecycle !== "running")) {
+        resultsByKey.set(key, res);
+        entryMap.set(key, { key, repoPath: batch.repoPath, result: res });
+      }
+    }
+  }
+  return { entries: Array.from(entryMap.values()), resultsByKey, linksByKey };
+}
+
 export function resolveDelegationRepoPath(
   taskId: string,
   subagents: readonly SubagentTaskItem[],
@@ -50,10 +90,20 @@ export function resolveDelegationRepoPath(
   activeProjectPath: string | null,
   explicitRepoPath?: string | null
 ): string | null {
+  const matchingSubagents = subagents.filter((task) => task.taskId === taskId);
+  const activeSubagent = activeProjectPath
+    ? matchingSubagents.find((task) => task.repoPath === activeProjectPath)
+    : undefined;
+  const matchingTracked = tracked.filter((item) => item.task_id === taskId);
+  const activeTracked = activeProjectPath
+    ? matchingTracked.find((item) => item.repo_path === activeProjectPath)
+    : undefined;
   const candidate =
     explicitRepoPath ??
-    subagents.find((task) => task.taskId === taskId)?.repoPath ??
-    tracked.find((item) => item.task_id === taskId)?.repo_path ??
+    activeSubagent?.repoPath ??
+    matchingSubagents[0]?.repoPath ??
+    activeTracked?.repo_path ??
+    matchingTracked[0]?.repo_path ??
     activeProjectPath;
   return candidate && candidate.trim().length > 0 ? candidate : null;
 }
@@ -95,7 +145,8 @@ function mergeTrackedIntoSubagents(
   if (tracked.length === 0) return [...previous];
   const next = [...previous];
   for (const item of tracked) {
-    if (!next.some((existing) => existing.taskId === item.task_id)) {
+    const key = delegationIdentityKey(item.repo_path, item.task_id);
+    if (!next.some((existing) => delegationIdentityKey(existing.repoPath, existing.taskId) === key)) {
       next.unshift(launchingPlaceholderTask(item));
     }
   }
@@ -260,51 +311,46 @@ export function useDelegationWorkspace({
           return;
         }
 
-        const resultsById = new Map<string, DelegationResult>();
-        const repoPathById = new Map<string, string>();
-        const links: Record<string, string> = {};
-        for (const entry of succeeded) {
-          Object.assign(links, entry.links);
-          for (const res of entry.results) {
-            const existing = resultsById.get(res.task_id);
-            if (!existing || (existing.lifecycle === "running" && res.lifecycle !== "running")) {
-              resultsById.set(res.task_id, res);
-              repoPathById.set(res.task_id, entry.repoPath);
-            }
-          }
-        }
-        const results = Array.from(resultsById.values());
+        const { entries, resultsByKey, linksByKey } = mergePolledDelegations(succeeded);
         const liveTracked = trackedDelegationsRef.current;
-        const newlyCompleted = results.some((result) => {
+        const newlyCompleted = entries.some(({ key, result }) => {
           if (result.lifecycle === "running") return false;
-          const prev = subagentsRef.current.find((task) => task.taskId === result.task_id);
+          const prev = subagentsRef.current.find(
+            (task) => delegationIdentityKey(task.repoPath ?? activeProjectPath, task.taskId) === key
+          );
           return !prev || prev.status === "running" || prev.result?.lifecycle === "running";
         });
 
         setSubagents((previous) => {
-          const current = results.map((result) => {
-            const old = previous.find((task) => task.taskId === result.task_id);
+          const current = entries.map(({ key, repoPath, result }) => {
+            const old = previous.find(
+              (task) =>
+                delegationIdentityKey(task.repoPath ?? activeProjectPath, task.taskId) === key ||
+                (!task.repoPath && task.taskId === result.task_id && repoPath === activeProjectPath)
+            );
             const parentSessionId =
-              links[result.task_id] ??
+              linksByKey.get(key) ??
               old?.parentSessionId ??
-              manualParentsRef.current.get(result.task_id) ??
+              manualParentsRef.current.get(key) ??
               null;
-            const repoPath = repoPathById.get(result.task_id) ?? old?.repoPath ?? activeProjectPath ?? null;
-            const knownBudget = old?.budget ?? localLimitsRef.current.get(result.task_id) ?? null;
-            if (old && confirmedCleanups.has(result.task_id)) return { ...old, parentSessionId, repoPath };
+            const knownBudget = old?.budget ?? localLimitsRef.current.get(key) ?? null;
+            if (old && confirmedCleanups.has(key)) return { ...old, parentSessionId, repoPath };
             if (old?.result && old.result.lifecycle !== "running" && result.lifecycle === "running") {
               return { ...old, parentSessionId, repoPath };
             }
             const projected = delegationTask(result, undefined, knownBudget);
             if (projected.budget && (projected.budget.toolCallsLimit > 0 || projected.budget.wallClockSecsLimit > 0)) {
-              localLimitsRef.current.set(result.task_id, projected.budget);
+              localLimitsRef.current.set(key, projected.budget);
             }
             return { ...projected, goal: old?.goal ?? result.task_id, parentSessionId, repoPath };
           });
           const launching: SubagentTaskItem[] = [];
           for (const tracked of liveTracked) {
-            if (resultsById.has(tracked.task_id)) continue;
-            const existing = previous.find((task) => task.taskId === tracked.task_id);
+            const trackedKey = delegationIdentityKey(tracked.repo_path || activeProjectPath, tracked.task_id);
+            if (resultsByKey.has(trackedKey)) continue;
+            const existing = previous.find(
+              (task) => delegationIdentityKey(task.repoPath ?? activeProjectPath, task.taskId) === trackedKey
+            );
             launching.push(
               existing
                 ? { ...existing, repoPath: existing.repoPath ?? (tracked.repo_path || null) }
@@ -314,15 +360,19 @@ export function useDelegationWorkspace({
           return [
             ...launching,
             ...current,
-            ...previous.filter(
-              (task) =>
+            ...previous.filter((task) => {
+              const key = delegationIdentityKey(task.repoPath ?? activeProjectPath, task.taskId);
+              return (
                 Boolean(task.handoff) &&
-                !resultsById.has(task.taskId) &&
-                !liveTracked.some((tracked) => tracked.task_id === task.taskId)
-            ),
+                !resultsByKey.has(key) &&
+                !liveTracked.some(
+                  (tracked) => delegationIdentityKey(tracked.repo_path || activeProjectPath, tracked.task_id) === key
+                )
+              );
+            }),
           ];
         });
-        setSelectedTaskId((previous) => previous ?? results[0]?.task_id ?? liveTracked[0]?.task_id ?? null);
+        setSelectedTaskId((previous) => previous ?? entries[0]?.result.task_id ?? liveTracked[0]?.task_id ?? null);
         if (newlyCompleted) {
           void refreshRunLog();
         }
@@ -401,9 +451,9 @@ export function useDelegationWorkspace({
         }
         const ownerSessionId = activeSessionId && activeSessionId.trim().length > 0 ? activeSessionId : null;
         if (ownerSessionId) {
-          manualParentsRef.current.set(req.taskId, ownerSessionId);
+          manualParentsRef.current.set(delegationIdentityKey(activeProjectPath, req.taskId), ownerSessionId);
         }
-        localLimitsRef.current.set(req.taskId, {
+        localLimitsRef.current.set(delegationIdentityKey(activeProjectPath, req.taskId), {
           toolCallsUsed: 0,
           toolCallsLimit: req.maxToolCalls,
           wallClockSecsUsed: 0,
@@ -426,11 +476,11 @@ export function useDelegationWorkspace({
           },
         });
         const item: SubagentTaskItem = {
-          ...delegationTask(result, req, localLimitsRef.current.get(req.taskId) ?? null),
+          ...delegationTask(result, req, localLimitsRef.current.get(delegationIdentityKey(activeProjectPath, req.taskId)) ?? null),
           parentSessionId: ownerSessionId,
           repoPath: activeProjectPath,
         };
-        setSubagents((prev) => [item, ...prev.filter((t) => t.taskId !== item.taskId)]);
+        setSubagents((prev) => [item, ...prev.filter((t) => delegationIdentityKey(t.repoPath, t.taskId) !== delegationIdentityKey(item.repoPath, item.taskId))]);
         setSelectedTaskId(item.taskId);
         setRawLogLines((prev) => [
           JSON.stringify({ task_id: result.task_id, kind: result.lifecycle, detail: result.reason }),
@@ -485,10 +535,13 @@ export function useDelegationWorkspace({
       );
       if (!targetRepoPath) throw new Error("Select a project before cleanup");
       const cleaned = await tauriApi.cleanupDelegation(targetRepoPath, taskId, expectedCandidate);
-      cleanupsDuringPollRef.current.add(cleaned.task_id);
+      const cleanedKey = delegationIdentityKey(targetRepoPath, cleaned.task_id);
+      cleanupsDuringPollRef.current.add(cleanedKey);
       setSubagents((prev) =>
         prev.map((task) =>
-          task.taskId === cleaned.task_id && task.result ? { ...task, result: cleaned } : task
+          delegationIdentityKey(task.repoPath ?? activeProjectPath, task.taskId) === cleanedKey && task.result
+            ? { ...task, result: cleaned }
+            : task
         )
       );
     },

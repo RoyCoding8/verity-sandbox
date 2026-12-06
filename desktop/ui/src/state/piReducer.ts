@@ -45,6 +45,7 @@ export interface SessionBuffer {
   readonly liveTools: readonly PiToolCallState[];
   readonly retryBanner: RetryBannerState | null;
   readonly pendingQueue: readonly PendingQueueItem[];
+  readonly deliveredImageQueue?: readonly PendingQueueItem[];
   readonly serverPendingQueueCount: number;
   readonly pendingQueueCount: number;
   readonly activeTurnStartedAtMs: number | null;
@@ -160,6 +161,7 @@ export interface PiWorkspaceState {
   readonly liveTools: readonly PiToolCallState[];
   readonly retryBanner: RetryBannerState | null;
   readonly pendingQueue: readonly PendingQueueItem[];
+  readonly deliveredImageQueue?: readonly PendingQueueItem[];
   readonly serverPendingQueueCount: number;
   readonly pendingQueueCount: number;
   readonly activeTurnStartedAtMs: number | null;
@@ -1280,6 +1282,16 @@ function reconcilePendingQueue(
   return next;
 }
 
+function extractRemovedImageOnlyItems(
+  before: readonly PendingQueueItem[],
+  after: readonly PendingQueueItem[]
+): readonly PendingQueueItem[] {
+  const keptIds = new Set(after.map((item) => item.id));
+  return before.filter(
+    (item) => !keptIds.has(item.id) && item.text.trim().length === 0 && Boolean(item.attachments?.length)
+  );
+}
+
 function pushSnackbarState(state: PiWorkspaceState, snackbar: ExtensionSnackbar): readonly ExtensionSnackbar[] {
   return [...state.extensionSnackbars.slice(-3), snackbar];
 }
@@ -1641,11 +1653,51 @@ export function applyPiEvent(state: PiWorkspaceState, event: PiUiEvent, nowMsArg
           };
         }
 
-        if (!userText) return state;
+        const eventAttachments =
+          event.attachments && event.attachments.length > 0 ? event.attachments : undefined;
+
+        // Third: correlate an image-only queued follow-up whose empty queue_update arrived before message_end(user).
+        const deliveredImages = state.deliveredImageQueue ?? [];
+        if (userText.length === 0 && deliveredImages.length > 0) {
+          const [promoted, ...restDelivered] = deliveredImages;
+          const startsNewTurn = promoted.kind === "followUp" || state.isStreaming;
+          const priorMessages = startsNewTurn
+            ? finalizeActiveTurnMessages(state.messages, nowMs, state.activeTurnStartedAtMs, { stampTurnEnd: true })
+            : state.messages;
+          return {
+            ...state,
+            deliveredImageQueue: restDelivered,
+            activeTurnStartedAtMs: startsNewTurn ? nowMs : state.activeTurnStartedAtMs,
+            messages: [
+              ...priorMessages,
+              {
+                id: incomingId ?? promoted.id,
+                role: "user",
+                content: "",
+                attachments: eventAttachments ?? promoted.attachments,
+                timestamp: nowTimeLabel(),
+              },
+            ],
+          };
+        }
+
+        if (!userText && !eventAttachments) return state;
 
         // Deduplicate against an immediately preceding non-local user message only when no assistant turn intervened.
-        if (lastUserIdx >= 0 && !hasAssistantAfterLastUser && state.messages[lastUserIdx].content.trim() === userText) {
-          return state;
+        if (lastUserIdx >= 0 && !hasAssistantAfterLastUser) {
+          const prevUser = state.messages[lastUserIdx];
+          if (userText.length > 0 && prevUser.content.trim() === userText) {
+            return state;
+          }
+          if (
+            userText.length === 0 &&
+            eventAttachments &&
+            prevUser.content.trim().length === 0 &&
+            prevUser.attachments?.length === eventAttachments.length &&
+            prevUser.attachments[0]?.base64_data === eventAttachments[0]?.base64_data
+          ) {
+            return state;
+          }
         }
 
         const priorMessages = state.isStreaming
@@ -1660,6 +1712,7 @@ export function applyPiEvent(state: PiWorkspaceState, event: PiUiEvent, nowMsArg
               id: incomingId ?? nextClientId("user"),
               role: "user",
               content: userText,
+              ...(eventAttachments ? { attachments: eventAttachments } : {}),
               timestamp: nowTimeLabel(),
             },
           ],
@@ -1893,19 +1946,31 @@ export function applyPiEvent(state: PiWorkspaceState, event: PiUiEvent, nowMsArg
           nowMs,
           event.pending_count
         );
+        const removedImageOnly = extractRemovedImageOnlyItems(state.pendingQueue, reconciled);
+        const nextDeliveredImages =
+          removedImageOnly.length > 0
+            ? [...(state.deliveredImageQueue ?? []), ...removedImageOnly].slice(-4)
+            : state.deliveredImageQueue;
         const serverCount = Math.max(reconciled.length, Math.max(0, event.pending_count ?? 0));
         return {
           ...state,
           pendingQueue: reconciled,
+          deliveredImageQueue: nextDeliveredImages,
           serverPendingQueueCount: serverCount,
           pendingQueueCount: derivePendingQueueCount(true, reconciled, serverCount),
         };
       }
       const serverCount = Math.max(0, event.pending_count ?? 0);
       const nextQueue = serverCount === 0 ? [] : state.pendingQueue;
+      const removedImageOnly = extractRemovedImageOnlyItems(state.pendingQueue, nextQueue);
+      const nextDeliveredImages =
+        removedImageOnly.length > 0
+          ? [...(state.deliveredImageQueue ?? []), ...removedImageOnly].slice(-4)
+          : state.deliveredImageQueue;
       return {
         ...state,
         pendingQueue: nextQueue,
+        deliveredImageQueue: nextDeliveredImages,
         serverPendingQueueCount: serverCount,
         pendingQueueCount: derivePendingQueueCount(true, nextQueue, serverCount),
       };
@@ -2010,6 +2075,7 @@ export function applyPiEvent(state: PiWorkspaceState, event: PiUiEvent, nowMsArg
         liveTools: [],
         retryBanner: null,
         pendingQueue: [],
+        deliveredImageQueue: [],
         serverPendingQueueCount: 0,
         pendingQueueCount: 0,
         activeTurnStartedAtMs: null,
