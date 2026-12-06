@@ -2,7 +2,8 @@
   "name": "verity",
   "version": "0.3.0",
   "private": true,
-  "description": "Verity: Rust formal-verification controller, Pi agent harness, and Tauri v2 Material Design 3 desktop app",
+  "license": "Apache-2.0",
+  "description": "Verity: local-first desktop app and CLI for verified Pi coding-agent delegation",
   "scripts": {
     "setup": "npm --prefix desktop install && npm --prefix desktop/ui install",
     "dev": "npm --prefix desktop/ui run dev",
