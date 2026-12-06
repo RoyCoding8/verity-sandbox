@@ -1208,11 +1208,11 @@ async function main() {
       assert.match(tableSegs[0].html, /<div class="pi-md-table-wrap"><table class="pi-md-table">[\s\S]*<\/table><\/div>/);
 
       for (const [href, expectedKind] of [
-        ["https://github.com/RoyCoding8/verity-sandbox", "external"],
+        ["https://github.com/example/verity-demo", "external"],
         ["http://127.0.0.1:8080/docs", "external"],
-        ["file:///C:/Users/Roy/repo/mod.rs", "local"],
+        ["file:///C:/Users/tester/repo/mod.rs", "local"],
         ["file://localhost/tmp/report.md", "local"],
-        ["C:\\Users\\Roy\\repo", "local"],
+        ["C:\\Users\\tester\\repo", "local"],
         ["D:/work/verity/README.md#L12", "local"],
         ["crates/verity-core/src/url.rs:355", "local"],
         ["README.md:10", "local"],
@@ -1229,7 +1229,7 @@ async function main() {
       assert.deepEqual(classifyMarkdownHref("https://example.com/report?view=full&page=2"), { kind: "external", href: "https://example.com/report?view=full&page=2" });
 
       const html = parseMarkdownSegments([
-        "[repo](https://github.com/RoyCoding8/verity-sandbox)",
+        "[repo](https://github.com/example/verity-demo)",
         "[query](https://example.com/report?view=full&page=2)",
         "[`url.rs`](crates/verity-core/src/url.rs:355)",
         "[win](C:/Temp/report.md)",

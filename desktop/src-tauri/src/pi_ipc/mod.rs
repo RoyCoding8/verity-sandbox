@@ -8969,11 +8969,14 @@ printf '{"type":"response","id":"%s","command":"switch_session","success":true,"
         let home = Path::new("/Users/tester");
         let valid_cases = [
             (
-                "file:///C:/Users/Roy/My%20Repo/mod.rs#L42",
-                "C:/Users/Roy/My Repo/mod.rs",
+                "file:///C:/Users/tester/My%20Repo/mod.rs#L42",
+                "C:/Users/tester/My Repo/mod.rs",
             ),
             ("file://localhost/tmp/report.md", "/tmp/report.md"),
-            ("C:%5CUsers%5CRoy%5Cfoo.rs:12:4", "C:\\Users\\Roy\\foo.rs"),
+            (
+                "C:%5CUsers%5Ctester%5Cfoo.rs:12:4",
+                "C:\\Users\\tester\\foo.rs",
+            ),
             (
                 "crates/verity-core/src/url.rs:355",
                 "crates/verity-core/src/url.rs",
