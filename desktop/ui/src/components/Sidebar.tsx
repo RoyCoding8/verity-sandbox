@@ -1,4 +1,4 @@
-import { useMemo, useState, type FormEvent, type KeyboardEvent } from "react";
+import { useEffect, useMemo, useState, type FormEvent, type KeyboardEvent } from "react";
 import "./Sidebar.css";
 import type { PiProject, PiSessionSummary } from "../api/tauri";
 import { displaySessionName, subagentTabId } from "../state/piStore";
@@ -53,6 +53,46 @@ export interface SidebarProps {
   readonly streamingSessionIds?: readonly string[];
 }
 
+const SIDEBAR_UI_STORAGE_PREFIX = "verity.desktop.sidebar.";
+
+interface StoredSidebarUiState {
+  readonly archivedExpanded: boolean;
+  readonly collapsedProjects: Readonly<Record<string, boolean>>;
+}
+
+function readStoredSidebarUi(projectId: string): StoredSidebarUiState {
+  if (!projectId) return { archivedExpanded: false, collapsedProjects: {} };
+  try {
+    if (typeof localStorage === "undefined") return { archivedExpanded: false, collapsedProjects: {} };
+    const raw = localStorage.getItem(`${SIDEBAR_UI_STORAGE_PREFIX}${projectId}`);
+    if (!raw) return { archivedExpanded: false, collapsedProjects: {} };
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object") return { archivedExpanded: false, collapsedProjects: {} };
+    const rec = parsed as Record<string, unknown>;
+    const archivedExpanded = rec.archivedExpanded === true;
+    const collapsedRaw = rec.collapsedProjects;
+    const collapsedProjects: Record<string, boolean> = {};
+    if (collapsedRaw && typeof collapsedRaw === "object" && !Array.isArray(collapsedRaw)) {
+      for (const [k, v] of Object.entries(collapsedRaw as Record<string, unknown>)) {
+        if (typeof v === "boolean") collapsedProjects[k] = v;
+      }
+    }
+    return { archivedExpanded, collapsedProjects };
+  } catch {
+    return { archivedExpanded: false, collapsedProjects: {} };
+  }
+}
+
+function persistSidebarUi(projectId: string, state: StoredSidebarUiState): void {
+  if (!projectId) return;
+  try {
+    if (typeof localStorage === "undefined") return;
+    localStorage.setItem(`${SIDEBAR_UI_STORAGE_PREFIX}${projectId}`, JSON.stringify(state));
+  } catch {
+    // Ignore storage errors in restricted contexts.
+  }
+}
+
 export function Sidebar({
   projects,
   activeProjectId,
@@ -83,8 +123,22 @@ export function Sidebar({
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editValue, setEditValue] = useState("");
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
-  const [collapsedProjects, setCollapsedProjects] = useState<Readonly<Record<string, boolean>>>({});
-  const [archivedExpanded, setArchivedExpanded] = useState(false);
+  const [collapsedProjects, setCollapsedProjects] = useState<Readonly<Record<string, boolean>>>(
+    () => readStoredSidebarUi(activeProjectId).collapsedProjects
+  );
+  const [archivedExpanded, setArchivedExpanded] = useState(
+    () => readStoredSidebarUi(activeProjectId).archivedExpanded
+  );
+
+  useEffect(() => {
+    const stored = readStoredSidebarUi(activeProjectId);
+    setCollapsedProjects(stored.collapsedProjects);
+    setArchivedExpanded(stored.archivedExpanded);
+  }, [activeProjectId]);
+
+  useEffect(() => {
+    persistSidebarUi(activeProjectId, { archivedExpanded, collapsedProjects });
+  }, [activeProjectId, archivedExpanded, collapsedProjects]);
   const [manualPathOpen, setManualPathOpen] = useState(false);
   const [manualPathValue, setManualPathValue] = useState("");
 
@@ -320,9 +374,7 @@ export function Sidebar({
   }
 
   function renderSessionWithChildren(session: PiSessionSummary) {
-    const childSubagents = subagents.filter((task) =>
-      task.parentSessionId ? task.parentSessionId === session.id : session.id === activeSessionId
-    );
+    const childSubagents = subagents.filter((task) => task.parentSessionId === session.id);
     const showChildren = childSubagents.length > 0 && Boolean(onOpenSubagentTab);
     return (
       <div key={session.id} className="verity-session-branch">

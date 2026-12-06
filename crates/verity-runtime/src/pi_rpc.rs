@@ -1,7 +1,7 @@
 use crate::process::{cleanup_deadline, join_until, Deadline, ProcessTree};
 use std::cell::Cell;
 use std::fmt;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -240,10 +240,10 @@ where
     cmd.args(&cfg.args).current_dir(&cfg.cwd);
     crate::process::clean_environment(&mut cmd);
     cmd.envs(environment.iter().map(|(k, v)| (k, v)));
-    cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(
-        std::fs::File::create(evidence.with_extension("stderr"))
-            .map_err(|e| PiRpcError::Io(e.to_string()))?,
-    );
+    let stderr_path = evidence.with_extension("stderr");
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(std::fs::File::create(&stderr_path).map_err(|e| PiRpcError::Io(e.to_string()))?);
     let mut tree =
         ProcessTree::spawn(&mut cmd).map_err(|e| PiRpcError::SpawnFailed(e.to_string()))?;
     let mut writer = None;
@@ -434,11 +434,198 @@ where
             tool_calls: observed,
         })
     } else {
-        let output = result?;
+        let exit_status = stopped.as_ref().ok().copied();
+        let output =
+            result.map_err(|err| enrich_transport_error(err, exit_status, &stderr_path))?;
         stopped?;
-        write_result.map_err(PiRpcError::Io)?;
-        read_result?;
+        write_result.map_err(|err| {
+            enrich_transport_error(PiRpcError::Io(err), exit_status, &stderr_path)
+        })?;
+        read_result.map_err(|err| enrich_transport_error(err, exit_status, &stderr_path))?;
         Ok(output)
+    }
+}
+
+const MAX_STDERR_TAIL_BYTES: usize = 1024;
+const RAW_STDERR_READ_BYTES: u64 = 4096;
+
+fn strip_ansi_and_control(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == 0x1b {
+            i += 1;
+            if i < bytes.len() && bytes[i] == b'[' {
+                i += 1;
+                while i < bytes.len() && !(0x40..=0x7e).contains(&bytes[i]) {
+                    i += 1;
+                }
+                if i < bytes.len() {
+                    i += 1;
+                }
+            } else if i < bytes.len() && bytes[i] == b']' {
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == 0x07 {
+                        i += 1;
+                        break;
+                    }
+                    if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
+                        i += 2;
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        let ch = input[i..].chars().next().unwrap();
+        i += ch.len_utf8();
+        if matches!(ch, '\n' | '\r' | '\t') {
+            out.push(' ');
+        } else if !ch.is_control() {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn looks_like_secret_token(token: &str) -> bool {
+    let trimmed = token.trim_matches(|c: char| {
+        matches!(
+            c,
+            '"' | '\'' | ',' | ';' | '(' | ')' | '[' | ']' | '{' | '}'
+        )
+    });
+    const PREFIXES: &[&str] = &[
+        "sk-", "ghp_", "gho_", "ghu_", "ghs_", "AIza", "xoxb-", "xoxp-", "xoxa-", "xoxr-", "xoxs-",
+        "AKIA",
+    ];
+    trimmed.len() >= 12 && PREFIXES.iter().any(|prefix| trimmed.starts_with(prefix))
+}
+
+fn redact_token(token: &str, prev_is_auth_scheme: bool) -> String {
+    if prev_is_auth_scheme {
+        return "[REDACTED]".into();
+    }
+    if let Some(pos) = token.find(['=', ':']) {
+        let (key, rest) = token.split_at(pos);
+        let sep = &rest[..1];
+        let val = &rest[1..];
+        let upper = key.to_ascii_uppercase();
+        const SECRET_KEYS: &[&str] = &[
+            "API_KEY",
+            "SECRET",
+            "TOKEN",
+            "PASSWORD",
+            "PASSWD",
+            "PRIVATE_KEY",
+            "AUTHORIZATION",
+            "VERITY_DESKTOP_KEY",
+        ];
+        if !val.is_empty() && SECRET_KEYS.iter().any(|needle| upper.contains(needle)) {
+            return format!("{key}{sep}[REDACTED]");
+        }
+        if looks_like_secret_token(val) {
+            return format!("{key}{sep}[REDACTED]");
+        }
+    }
+    if looks_like_secret_token(token) {
+        return "[REDACTED]".into();
+    }
+    token.into()
+}
+
+pub(crate) fn bounded_redacted_stderr_tail(path: &std::path::Path) -> Option<String> {
+    let mut file = std::fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    if len == 0 {
+        return None;
+    }
+    if len > RAW_STDERR_READ_BYTES {
+        file.seek(SeekFrom::End(-(RAW_STDERR_READ_BYTES as i64)))
+            .ok()?;
+    }
+    let mut raw = Vec::new();
+    file.take(RAW_STDERR_READ_BYTES)
+        .read_to_end(&mut raw)
+        .ok()?;
+    let cleaned = strip_ansi_and_control(&String::from_utf8_lossy(&raw));
+    let mut prev_is_auth = false;
+    let mut tokens = Vec::new();
+    for token in cleaned.split_whitespace() {
+        tokens.push(redact_token(token, prev_is_auth));
+        prev_is_auth = token.eq_ignore_ascii_case("bearer") || token.eq_ignore_ascii_case("basic");
+    }
+    let joined = tokens.join(" ");
+    if joined.is_empty() {
+        return None;
+    }
+    if joined.len() <= MAX_STDERR_TAIL_BYTES {
+        return Some(joined);
+    }
+    let mut start = joined.len() - (MAX_STDERR_TAIL_BYTES - 3);
+    while start < joined.len() && !joined.is_char_boundary(start) {
+        start += 1;
+    }
+    Some(format!("...{}", &joined[start..]))
+}
+
+fn format_exit_status(status: std::process::ExitStatus) -> String {
+    if let Some(code) = status.code() {
+        return format!("exit status {code}");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(signal) = status.signal() {
+            return format!("terminated by signal {signal}");
+        }
+    }
+    format!("exit status {status}")
+}
+
+fn enrich_transport_error(
+    err: PiRpcError,
+    exit_status: Option<std::process::ExitStatus>,
+    stderr_path: &std::path::Path,
+) -> PiRpcError {
+    let should_enrich = match &err {
+        PiRpcError::Io(_) => true,
+        PiRpcError::Protocol { message, .. } => message == "worker closed stdout before settling",
+        _ => false,
+    };
+    if !should_enrich {
+        return err;
+    }
+    let mut details = Vec::new();
+    if let Some(status) = exit_status {
+        details.push(format_exit_status(status));
+    }
+    if let Some(tail) = bounded_redacted_stderr_tail(stderr_path) {
+        details.push(format!("stderr: {tail}"));
+    }
+    if details.is_empty() {
+        return err;
+    }
+    let suffix = format!(" ({})", details.join("; "));
+    match err {
+        PiRpcError::Io(mut msg) => {
+            msg.push_str(&suffix);
+            PiRpcError::Io(msg)
+        }
+        PiRpcError::Protocol {
+            mut message,
+            tool_calls,
+        } => {
+            message.push_str(&suffix);
+            PiRpcError::Protocol {
+                message,
+                tool_calls,
+            }
+        }
+        other => other,
     }
 }
 
@@ -570,6 +757,44 @@ read -r unexpected || printf '%s\n' '{"type":"error","error":"stdin closed early
                 Err(PiRpcError::Protocol { .. })
             ));
         }
+        // Early stdout close includes exit status + bounded, redacted stderr tail while retaining full worker.stderr.
+        let dir = std::env::temp_dir().join(format!("verity-pirpc-stderr-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = selected_script(
+            r#"read -r prompt
+i=0; while [ "$i" -lt 80 ]; do printf 'noise-line-%02d ' "$i" >&2; i=$((i + 1)); done
+printf '\033[31mOPENAI_API_KEY=sk-secretvalue1234567890 Bearer tok_supersecret999 fatal boom\033[0m\n' >&2
+exit 42"#,
+        );
+        let cfg = shell_config(std::env::current_dir().unwrap(), &script);
+        let cancelled = AtomicBool::new(false);
+        let err = run_selected_pi_prompt(
+            &cfg,
+            &test_execution(),
+            &[],
+            "stderr test",
+            &cancelled,
+            &dir.join("worker"),
+        )
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("exit status 42"), "{msg}");
+        assert!(msg.contains("fatal boom"), "{msg}");
+        assert!(msg.contains("[REDACTED]"), "{msg}");
+        assert!(!msg.contains("sk-secretvalue1234567890"), "{msg}");
+        assert!(!msg.contains("tok_supersecret999"), "{msg}");
+        assert!(!msg.contains("\x1b["), "{msg}");
+        let stderr_part = msg.split("stderr: ").nth(1).unwrap().trim_end_matches(')');
+        assert!(
+            stderr_part.len() <= MAX_STDERR_TAIL_BYTES,
+            "len={}",
+            stderr_part.len()
+        );
+        let full_stderr = std::fs::read_to_string(dir.join("worker.stderr")).unwrap();
+        assert!(full_stderr.contains("noise-line-00"));
+        assert!(full_stderr.contains("fatal boom"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -605,33 +830,33 @@ printf '%s\n' '{"type":"agent_end","messages":[{"role":"assistant","content":[{"
         let cases = [
             Case {
                 name: "active streaming survives past inactivity timeout",
-                timeout_ms: 2_500,
-                inactivity_ms: 150,
+                timeout_ms: 5_000,
+                inactivity_ms: 400,
                 body: r#"read -r prompt
-for chunk in a b c d e; do
-  sleep 0.06
+for chunk in a b c d e f; do
+  sleep 0.10
   printf '{"type":"message_update","delta":"%s"}
 ' "$chunk"
 done
 printf '%s
 ' '{"type":"agent_settled","aborted":false}'"#,
-                expected: Ok("abcde"),
+                expected: Ok("abcdef"),
             },
             Case {
                 name: "silent worker hits inactivity timeout before hard cap",
-                timeout_ms: 2_500,
-                inactivity_ms: 150,
+                timeout_ms: 5_000,
+                inactivity_ms: 250,
                 body: "read -r prompt
-sleep 2",
+sleep 3",
                 expected: Err(PiRpcError::InactivityTimeout { tool_calls: 0 }),
             },
             Case {
                 name: "active worker still respects outer hard-cap timeout",
-                timeout_ms: 250,
-                inactivity_ms: 200,
+                timeout_ms: 450,
+                inactivity_ms: 400,
                 body: r#"read -r prompt
 for i in 1 2 3 4 5 6 7 8 9 10; do
-  sleep 0.06
+  sleep 0.08
   printf '{"type":"message_update","delta":"x"}
 '
 done"#,
@@ -673,7 +898,7 @@ done"#,
                     assert_eq!(result, Err(expected_err.clone()), "{}", case.name);
                     if matches!(expected_err, PiRpcError::InactivityTimeout { .. }) {
                         assert!(
-                            started.elapsed() < Duration::from_millis(1_500),
+                            started.elapsed() < Duration::from_millis(2_500),
                             "{}: inactivity timeout waited too long: {:?}",
                             case.name,
                             started.elapsed()

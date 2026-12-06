@@ -7,7 +7,9 @@ use super::{candidate_ref_for, ge, io, DelegateOptions};
 use crate::checks::{self, CheckContext};
 use crate::git;
 use crate::handoff::RunLog;
-use crate::pi_rpc::{run_selected_pi_prompt_with_listener, PiRpcConfig, PiRpcError};
+use crate::pi_rpc::{
+    bounded_redacted_stderr_tail, run_selected_pi_prompt_with_listener, PiRpcConfig, PiRpcError,
+};
 use crate::process::Deadline;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -634,7 +636,12 @@ fn execute(
     result.summary = worker.final_text.clone();
     deadline.remaining(&options.cancelled)?;
     if !worker.settled {
-        return Err("worker did not settle".into());
+        return Err(
+            match bounded_redacted_stderr_tail(&directory.join("worker.stderr")) {
+                Some(tail) => format!("worker did not settle (stderr: {tail})"),
+                None => "worker did not settle".into(),
+            },
+        );
     }
     if matches!(request.mode, DelegationMode::Audit) {
         result.reason = "audit completed without a worker worktree or checking operation".into();
@@ -696,6 +703,8 @@ fn execute(
             "unchecked candidate retained; no tests or formal obligations were run".into();
         return Ok(());
     }
+    result.phase = Some("checking".into());
+    let _ = atomic_write(&directory.join("result.json"), &result.to_json());
     let checker_path = repo.join(".verity/checker-worktrees").join(task.as_str());
     create_delegation_worktree(repo, &checker_path, task, &head)?;
     let checker = CheckerTree {

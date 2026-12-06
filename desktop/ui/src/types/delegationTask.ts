@@ -1,5 +1,5 @@
 import type { DelegationResult } from "./delegation";
-import type { SpawnSubagentRequest, SubagentTaskItem } from "./verity";
+import type { SpawnSubagentRequest, SubagentBudget, SubagentTaskItem } from "./verity";
 
 export function appendMissingDelegations(
   current: readonly SubagentTaskItem[],
@@ -9,7 +9,18 @@ export function appendMissingDelegations(
   return [...current, ...loaded.filter(task => !ids.has(task.taskId))];
 }
 
-export function delegationTask(result: DelegationResult, request?: SpawnSubagentRequest): SubagentTaskItem {
+function firstPositive(...values: ReadonlyArray<number | null | undefined>): number {
+  for (const v of values) {
+    if (typeof v === "number" && Number.isFinite(v) && v > 0) return v;
+  }
+  return 0;
+}
+
+export function delegationTask(
+  result: DelegationResult,
+  request?: SpawnSubagentRequest,
+  previousBudget?: SubagentBudget | null,
+): SubagentTaskItem {
   return {
     taskId: result.task_id, goal: request?.goal ?? result.task_id, mode: result.mode,
     status: result.lifecycle === "running"
@@ -22,8 +33,12 @@ export function delegationTask(result: DelegationResult, request?: SpawnSubagent
           : "failed",
     verifier: null, worktreePath: result.worktree_path,
     writeScope: request && request.mode.kind !== "audit" ? request.mode.write_scope : [],
-    budget: { toolCallsUsed: result.tool_calls, toolCallsLimit: request?.maxToolCalls ?? 0,
-      wallClockSecsUsed: result.elapsed_ms / 1000, wallClockSecsLimit: request?.timeoutSecs ?? 0 },
+    budget: {
+      toolCallsUsed: result.tool_calls,
+      toolCallsLimit: firstPositive(result.limits?.max_tool_calls, request?.maxToolCalls, previousBudget?.toolCallsLimit),
+      wallClockSecsUsed: result.elapsed_ms / 1000,
+      wallClockSecsLimit: firstPositive(result.limits?.timeout_secs, request?.timeoutSecs, previousBudget?.wallClockSecsLimit),
+    },
     result,
   };
 }

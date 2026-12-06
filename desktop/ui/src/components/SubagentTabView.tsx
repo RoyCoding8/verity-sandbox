@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { tauriApi, type PiToolCallState, type ThinkingDisplayMode } from "../api/tauri";
 import type { SubagentTaskItem, SubagentTranscriptView } from "../types/verity";
 import {
@@ -40,6 +40,15 @@ export function SubagentTabView({
   const [transcript, setTranscript] = useState<SubagentTranscriptView | null>(null);
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [linkError, setLinkError] = useState<string | null>(null);
+
+  const handleLinkError = useCallback(
+    (message: string, tone: "error") => {
+      setLinkError(message);
+      onExternalLinkError?.(message, tone);
+    },
+    [onExternalLinkError]
+  );
 
   const effectiveRepoPath = task?.repoPath ?? repoPath;
   const taskStatus = task?.status ?? null;
@@ -49,6 +58,7 @@ export function SubagentTabView({
     let cancelled = false;
     setTranscript(null);
     setLoadError(null);
+    setLinkError(null);
     if (!effectiveRepoPath) {
       setLoading(false);
       return;
@@ -151,6 +161,19 @@ export function SubagentTabView({
             <div className="stv-prompt-bubble">{effectivePrompt}</div>
           </div>
 
+          {linkError && (
+            <div className="md3-error-banner" role="alert">
+              <span>{linkError}</span>
+              <button
+                type="button"
+                className="md3-btn-text"
+                onClick={() => setLinkError(null)}
+              >
+                Dismiss
+              </button>
+            </div>
+          )}
+
           {loading ? (
             <div className="stv-loading" role="status">
               Loading subagent transcript...
@@ -201,6 +224,8 @@ export function SubagentTabView({
                               <ThinkingRow
                                 thinking={entry.thinking ?? ""}
                                 defaultExpanded={thinkingDisplayMode === "verbose"}
+                                workspacePath={effectiveRepoPath}
+                                onExternalLinkError={handleLinkError}
                               />
                             )}
                             {toolState && <ToolCallRow tool={toolState} />}
@@ -209,7 +234,7 @@ export function SubagentTabView({
                                 <StructuredContent
                                   content={entry.content}
                                   workspacePath={effectiveRepoPath}
-                                  onExternalLinkError={onExternalLinkError}
+                                  onExternalLinkError={handleLinkError}
                                 />
                               </div>
                             )}
@@ -232,7 +257,7 @@ export function SubagentTabView({
                   <StructuredContent
                     content={finalAnswer}
                     workspacePath={effectiveRepoPath}
-                    onExternalLinkError={onExternalLinkError}
+                    onExternalLinkError={handleLinkError}
                   />
                 </div>
               )}

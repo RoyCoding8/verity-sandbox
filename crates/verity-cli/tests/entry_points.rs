@@ -73,6 +73,19 @@ fn cli_rejects_legacy_execution_and_exposes_shared_schema() {
     );
     let schema = stdout_json(verity(&["schema"]));
     assert!(schema.get("properties").unwrap().get("mode").is_some());
+
+    // BrokenPipe on closed stdout exits cleanly without panicking (V120).
+    let mut pipe_child = Command::new(env!("CARGO_BIN_EXE_verity"))
+        .arg("schema")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(pipe_child.stdout.take());
+    let pipe_out = pipe_child.wait_with_output().unwrap();
+    let pipe_stderr = String::from_utf8_lossy(&pipe_out.stderr);
+    assert!(pipe_out.status.success(), "{pipe_stderr}");
+    assert!(!pipe_stderr.contains("panicked"), "{pipe_stderr}");
     expect_failure(verity(&["delegate", "{}"]), 1, "missing field");
 
     let temp = TempDir::new("delegate-size-cap");
@@ -108,6 +121,21 @@ fn cli_log_on_clean_repo_does_not_create_verity_dir() {
     assert!(log.status.success());
     assert!(log.stdout.is_empty());
     assert!(!temp.0.join(".verity").exists());
+
+    // Missing path and regular file must fail with non-zero exit (V119).
+    let missing = temp.0.join("does-not-exist");
+    expect_failure(
+        verity(&["log", missing.to_str().unwrap()]),
+        1,
+        "does not exist",
+    );
+    let file = temp.0.join("not-a-dir");
+    fs::write(&file, "x").unwrap();
+    expect_failure(
+        verity(&["log", file.to_str().unwrap()]),
+        1,
+        "not a directory",
+    );
 }
 
 #[test]
@@ -198,7 +226,11 @@ fn cli_routes_review_approval_and_checkout_errors() {
     assert_eq!(read_ref(&repo, "HEAD").unwrap(), Some(base));
     git(&repo, &["restore", "math.rs"]);
 
-    let merged = stdout_json(merge("main", &digest));
+    git(&repo, &["checkout", "--detach", "HEAD"]);
+    expect_failure(merge("HEAD", &digest), 1, "detached");
+    git(&repo, &["checkout", "main"]);
+
+    let merged = stdout_json(merge("HEAD", &digest));
     let commit = read_ref(&repo, "HEAD").unwrap().unwrap();
     assert_eq!(
         merged.get("commit").and_then(JsonValue::as_str),
@@ -236,6 +268,41 @@ fn cli_routes_review_approval_and_checkout_errors() {
     assert_eq!(
         event.get("kind").and_then(JsonValue::as_str),
         Some("merged")
+    );
+
+    // Corrupt delegation result is reported by both CLI `results` and MCP `verity_results` (V116).
+    let corrupt_dir = repo.join(".git/verity-delegations/corrupt-entry");
+    fs::create_dir_all(&corrupt_dir).unwrap();
+    fs::write(corrupt_dir.join("result.json"), "{bad json").unwrap();
+    let cli_results = verity(&["results", repo_arg]);
+    assert!(cli_results.status.success());
+    assert_eq!(
+        parse_json(std::str::from_utf8(&cli_results.stdout).unwrap()).unwrap(),
+        JsonValue::Array(vec![])
+    );
+    let cli_stderr = String::from_utf8_lossy(&cli_results.stderr);
+    assert!(cli_stderr.contains("corrupt-entry"), "{cli_stderr}");
+    let mcp_results = mcp_exchange(&[call(
+        2,
+        "verity_results",
+        &format!(r#"{{"repo_path":{}}}"#, escape_json_string(repo_arg)),
+    )]);
+    let mcp_payload = parse_json(tool_text(&mcp_results[0], false)).unwrap();
+    assert_eq!(
+        mcp_payload
+            .get("results")
+            .and_then(JsonValue::as_array)
+            .map(|a| a.len()),
+        Some(0)
+    );
+    let unreadable = mcp_payload
+        .get("unreadable")
+        .and_then(JsonValue::as_array)
+        .unwrap();
+    assert_eq!(unreadable.len(), 1);
+    assert_eq!(
+        unreadable[0].get("task_id").and_then(JsonValue::as_str),
+        Some("corrupt-entry")
     );
 }
 

@@ -237,6 +237,7 @@ async function main() {
   try {
     const tauriMod = await server.ssrLoadModule("/src/api/tauri.ts");
     const storeMod = await server.ssrLoadModule("/src/state/piStore.ts");
+    const reducerMod = await server.ssrLoadModule("/src/state/piReducer.ts");
     const slashMod = await server.ssrLoadModule("/src/lib/slashCommands.ts");
     const structuredMod = await server.ssrLoadModule("/src/lib/formatStructured.ts");
     const { classifyMarkdownHref, parseMarkdownSegments, stripMarkdownToPlainText, extractThinkingPreview } = await server.ssrLoadModule("/src/lib/markdown.ts");
@@ -2013,7 +2014,9 @@ async function main() {
       assert.deepEqual(d.attachments, []);
       d = dispatchAction(d, { type: "session_switched", session: sessA, messages: d.messages }, "w2b.v031.backA");
       assert.equal(d.draft, "Draft in A");
-      assert.deepEqual(d.attachments, [imgA]);
+      assert.equal(d.attachments.length, 1);
+      assert.ok(typeof d.attachments[0].id === "string" && d.attachments[0].id.length > 0);
+      assert.deepEqual(d.attachments.map(({ id: _id, ...rest }) => rest), [imgA]);
 
       // V037: resolveContextUsage prefers nested contextUsage and never substitutes cumulative tokens.total
       for (const [stats, expected] of [
@@ -2135,6 +2138,92 @@ async function main() {
       const backB = dispatchAction(bg, { type: "session_switched", session: sessB, messages: [] }, "w2c.v070.restoreB");
       assert.equal(backB.extensionStatus.ci, "passing");
       assert.deepEqual(backB.extensionWidgets[0].lines, ["0 errors"]);
+    }]);
+
+    // Scenario 42: Wave 2D fixes (V085 /clone, V087 modal fencing, V100 stats invalidation, V101 attachment IDs, V104 tab persistence, V106/V107 optimistic tracker)
+    scenarios.push(["Wave 2D fixes (slash /clone, modal fencing, stats invalidation, unique attachment IDs, project tab persistence, optimistic setting tracker)", async () => {
+      const { createOptimisticSettingTracker, persistProjectTabIds } = reducerMod;
+      const { state: base, data: fixture } = await bootstrappedState("10");
+      const sessA = base.sessions[0];
+      const sessB = { id: "sess-b", projectId: base.activeProjectId, name: "Chat B", path: "/tmp/b.jsonl", updatedAt: "Just now", messageCount: 0 };
+
+      // V085: /clone registered as builtin slash command
+      const cloneParsed = slashMod.parseBuiltinSlashInvocation("/clone");
+      assert.equal(cloneParsed?.command, "clone");
+      assert.ok(mergeSlashCommands([]).some((c) => c.normalizedName === "clone"));
+
+      // V087: monotonic modal request fencing drops stale responses after close or newer open
+      const forkModal = { kind: "fork", candidates: [{ entryId: "e1", preview: "Hi", timestamp: "10:00", canFork: true }] };
+      const histModal = { kind: "history", nodes: [{ id: "n1", parentId: null, role: "user", preview: "x", timestamp: "10:00", depth: 0, isActiveBranch: true }] };
+      let mState = dispatchAction(base, { type: "begin_workspace_modal", requestId: 1 }, "w2d.v087.open1");
+      mState = dispatchAction(mState, { type: "set_modal", modal: null }, "w2d.v087.close");
+      mState = dispatchAction(mState, { type: "workspace_modal", generation: mState.generation, requestId: 1, modal: forkModal }, "w2d.v087.lateAfterClose");
+      assert.equal(mState.modal, null);
+      mState = dispatchAction(mState, { type: "begin_workspace_modal", requestId: 2 }, "w2d.v087.open2");
+      mState = dispatchAction(mState, { type: "begin_workspace_modal", requestId: 3 }, "w2d.v087.open3");
+      mState = dispatchAction(mState, { type: "workspace_modal", generation: mState.generation, requestId: 2, modal: histModal }, "w2d.v087.stale2");
+      assert.equal(mState.modal, null);
+      mState = dispatchAction(mState, { type: "workspace_modal", generation: mState.generation, requestId: 3, modal: forkModal }, "w2d.v087.fresh3");
+      assert.equal(mState.modal?.kind, "fork");
+
+      // V100: active agent_settled invalidates sessionStats; background agent_settled does not
+      let sState = dispatchAction(base, { type: "set_session_stats", stats: { contextTokens: 1000, contextWindow: 100000 } }, "w2d.v100.set");
+      const bgSettled = parsePiUiEventPayload({ type: "agent_settled", summary: null });
+      sState = dispatchAction(sState, { type: "workspace_event", event: { kind: "pi", generation: sState.generation, sessionId: sessB.id, payload: bgSettled } }, "w2d.v100.bgSettle");
+      assert.notEqual(sState.sessionStats, null);
+      sState = dispatchAction(sState, { type: "pi_event", event: bgSettled }, "w2d.v100.activeSettle");
+      assert.equal(sState.sessionStats, null);
+
+      // V101: two attachments with identical filename keep distinct IDs and remove individually
+      let aState = dispatchAction(base, { type: "add_attachment", attachment: { filename: "screenshot.png", mime_type: "image/png", base64_data: "MQ==", size_bytes: 1 } }, "w2d.v101.add1");
+      aState = dispatchAction(aState, { type: "add_attachment", attachment: { filename: "screenshot.png", mime_type: "image/png", base64_data: "Mg==", size_bytes: 2 } }, "w2d.v101.add2");
+      assert.equal(aState.attachments.length, 2);
+      assert.notEqual(aState.attachments[0].id, aState.attachments[1].id);
+      const keepId = aState.attachments[1].id;
+      aState = dispatchAction(aState, { type: "remove_attachment", id: aState.attachments[0].id, filename: "screenshot.png" }, "w2d.v101.rm1");
+      assert.deepEqual(aState.attachments.map((a) => [a.id, a.base64_data]), [[keepId, "Mg=="]]);
+
+      // V104: project-scoped openTabs restored on bootstrap_loaded (filtering stale IDs)
+      const memStorage = new Map();
+      const prevStorage = globalThis.localStorage;
+      try {
+        globalThis.localStorage = {
+          getItem: (k) => (memStorage.has(k) ? memStorage.get(k) : null),
+          setItem: (k, v) => { memStorage.set(k, String(v)); },
+        };
+        persistProjectTabIds(base.activeProjectId, [
+          { kind: "main", sessionId: sessA.id, title: sessA.name },
+          { kind: "main", sessionId: sessB.id, title: sessB.name },
+          { kind: "main", sessionId: "deleted-sess", title: "Gone" },
+        ]);
+        const restored = dispatchAction(createInitialPiState(), {
+          type: "bootstrap_loaded",
+          data: { ...fixture, sessions: [sessA, sessB] },
+        }, "w2d.v104.restore");
+        assert.deepEqual(
+          restored.openTabs.map((t) => (t.kind === "main" ? t.sessionId : t.taskId)),
+          [sessA.id, sessB.id]
+        );
+      } finally {
+        if (prevStorage === undefined) delete globalThis.localStorage;
+        else globalThis.localStorage = prevStorage;
+      }
+
+      // V106/V107: optimistic setting tracker tracks confirmed value independently of latest in-flight request
+      const tracker = createOptimisticSettingTracker();
+      tracker.confirmExternal("mode", "one-at-a-time");
+      const r1 = tracker.begin("mode", "one-at-a-time");
+      const r2 = tracker.begin("mode", "all");
+      // r1 confirms first while r2 is still in flight -> confirmed updates to "all", isLatest is false
+      assert.deepEqual(tracker.confirm("mode", r1, "all"), { isLatest: false });
+      assert.equal(tracker.getConfirmed("mode"), "all");
+      // r2 fails -> rolls back to last confirmed ("all"), not initial ("one-at-a-time")
+      assert.deepEqual(tracker.reject("mode", r2), { isLatest: true, rollbackValue: "all" });
+      // Stale failure from an older request after a newer request was confirmed is ignored
+      const r3 = tracker.begin("mode", "all");
+      const r4 = tracker.begin("mode", "one-at-a-time");
+      assert.deepEqual(tracker.confirm("mode", r4, "one-at-a-time"), { isLatest: true });
+      assert.equal(tracker.reject("mode", r3).isLatest, false);
     }]);
 
     let scenariosPassed = 0;

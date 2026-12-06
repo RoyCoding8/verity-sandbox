@@ -1171,4 +1171,28 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", (l
         let missing_oid = "a".repeat(40);
         assert!(redo_targeted_revert_checked(&env.project, &missing_oid, &[], None).is_err());
     }
+
+    #[test]
+    fn session_lineage_persists_across_reloads_and_filters_invalid_edges() {
+        let env = TestEnv::new("session-lineage", false);
+        assert!(load_session_lineage(&env.project).unwrap().is_empty());
+
+        record_session_lineage_edges(
+            &env.project,
+            &[
+                ("sess-b".into(), "sess-a".into()),
+                ("sess-c".into(), "sess-b".into()),
+                ("sess-x".into(), "sess-x".into()),
+                ("default-session".into(), "sess-a".into()),
+                ("".into(), "sess-a".into()),
+            ],
+        )
+        .unwrap();
+
+        let persisted = load_session_lineage(&env.project).unwrap();
+        assert_eq!(persisted.len(), 2);
+        assert_eq!(persisted.get("sess-b").map(String::as_str), Some("sess-a"));
+        assert_eq!(persisted.get("sess-c").map(String::as_str), Some("sess-b"));
+        assert!(session_lineage_path_for_project(&env.project).is_file());
+    }
 }

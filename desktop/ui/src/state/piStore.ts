@@ -22,6 +22,7 @@ import { applyMd3Theme } from "../theme/md3";
 import {
   computeCloseTabState,
   createInitialPiState,
+  createOptimisticSettingTracker,
   formatChatTranscriptMarkdown,
   formatErrorMessage,
   mainTabId,
@@ -34,6 +35,7 @@ import {
   resolveCycledThinkingLevel,
   workspaceTabId,
   type ActiveModal,
+  type ExtensionSnackbarAction,
   type SettingsModalTab,
 } from "./piReducer";
 
@@ -51,8 +53,10 @@ export function usePiWorkspace() {
   stateRef.current = state;
 
   const providerRequestIdRef = useRef(0);
-  const settingRequestIdsRef = useRef<Record<string, number>>({});
-  const lastConfirmedSettingsRef = useRef<Record<string, unknown>>({});
+  const modalRequestIdRef = useRef(0);
+  const sessionStatsInFlightRef = useRef<string | null>(null);
+  const settingTrackerRef = useRef(createOptimisticSettingTracker());
+  const uiSettingsTrackerRef = useRef(createOptimisticSettingTracker());
   const submittingRef = useRef(false);
   const slashExecutingRef = useRef(false);
   const changingWorkspaceRef = useRef(false);
@@ -64,7 +68,10 @@ export function usePiWorkspace() {
     void tauriApi
       .getUiSettings()
       .then((settings) => {
-        if (active) dispatch({ type: "set_ui_settings", settings });
+        if (active) {
+          uiSettingsTrackerRef.current.confirmExternal("uiSettings", settings);
+          dispatch({ type: "set_ui_settings", settings });
+        }
       })
       .catch(() => {});
     return () => {
@@ -80,7 +87,7 @@ export function usePiWorkspace() {
 
   // Clear optimistic setting rollback cache on every workspace/session generation change
   useEffect(() => {
-    lastConfirmedSettingsRef.current = {};
+    settingTrackerRef.current.reset();
   }, [state.generation]);
 
   // Bootstrap workspace data + subscribe to Pi JSONL stdout events
@@ -95,7 +102,7 @@ export function usePiWorkspace() {
           ? await tauriApi.listenWorkspaceEvents((event) => {
               if (!active) return;
               if (event.kind === "workspace" && event.generation !== stateRef.current.generation) {
-                lastConfirmedSettingsRef.current = {};
+                settingTrackerRef.current.reset();
               }
               dispatch({ type: "workspace_event", event, nowMs: Date.now() });
             })
@@ -112,7 +119,7 @@ export function usePiWorkspace() {
       try {
         const data = await tauriApi.bootstrapPiWorkspace("0");
         if (!active || !data) return;
-        lastConfirmedSettingsRef.current = {};
+        settingTrackerRef.current.reset();
         dispatch({ type: "bootstrap_loaded", data });
       } catch (err: unknown) {
         if (active) dispatch({ type: "set_error", error: formatErrorMessage(err), nowMs: Date.now() });
@@ -125,9 +132,15 @@ export function usePiWorkspace() {
     };
   }, [bootstrapNonce]);
 
-  const notify = useCallback((message: string, tone: "info" | "error" = "info") => {
-    dispatch({ type: "push_snackbar", snackbar: { id: nextClientId("sb"), message, tone } });
-  }, []);
+  const notify = useCallback(
+    (message: string, tone: "info" | "error" = "info", action?: ExtensionSnackbarAction) => {
+      dispatch({
+        type: "push_snackbar",
+        snackbar: { id: nextClientId("sb"), message, tone, ...(action ? { action } : {}) },
+      });
+    },
+    []
+  );
 
   const pushToast = useCallback((message: string, notifyType: ExtensionToastItem["notifyType"] = "info") => {
     dispatch({
@@ -158,7 +171,7 @@ export function usePiWorkspace() {
   );
 
   const hydrateBootstrap = useCallback((data: PiBootstrapData) => {
-    lastConfirmedSettingsRef.current = {};
+    settingTrackerRef.current.reset();
     dispatch({ type: "bootstrap_loaded", data });
   }, []);
 
@@ -229,7 +242,7 @@ export function usePiWorkspace() {
     type: "session_switched" | "session_created",
     result: SessionWithMessages
   ) => {
-    lastConfirmedSettingsRef.current = {};
+    settingTrackerRef.current.reset();
     if (result.session.projectId !== stateRef.current.activeProjectId) {
       const data = await tauriApi.bootstrapPiWorkspace().catch(() => null);
       if (data?.activeProjectId === result.session.projectId && data.activeSessionId === result.session.id) {
@@ -301,12 +314,19 @@ export function usePiWorkspace() {
   const loadWorkspaceModal = useCallback(
     async (name: string, load: (generation: string) => Promise<ActiveModal>) => {
       const generation = stateRef.current.generation;
+      const requestId = Math.max(modalRequestIdRef.current, stateRef.current.modalRequestId) + 1;
+      modalRequestIdRef.current = requestId;
+      dispatch({ type: "begin_workspace_modal", requestId });
       try {
-        dispatch({ type: "workspace_modal", generation, modal: await load(generation) });
+        const modal = await load(generation);
+        if (requestId !== modalRequestIdRef.current) return;
+        dispatch({ type: "workspace_modal", generation, requestId, modal });
       } catch (err: unknown) {
+        if (requestId !== modalRequestIdRef.current) return;
         dispatch({
           type: "workspace_modal",
           generation,
+          requestId,
           snackbar: { id: nextClientId("sb"), message: `Failed to load ${name}: ${formatErrorMessage(err)}`, tone: "error" },
         });
       }
@@ -322,8 +342,14 @@ export function usePiWorkspace() {
     kind: "fork", candidates: await tauriApi.getForkCandidates(gen),
   })), [loadWorkspaceModal]);
 
-  const openProvidersModal = useCallback(() => dispatch({ type: "set_modal", modal: { kind: "providers" } }), []);
-  const closeModal = useCallback(() => dispatch({ type: "set_modal", modal: { kind: "none" } }), []);
+  const openProvidersModal = useCallback(() => {
+    modalRequestIdRef.current = Math.max(modalRequestIdRef.current, stateRef.current.modalRequestId) + 1;
+    dispatch({ type: "set_modal", modal: { kind: "providers" } });
+  }, []);
+  const closeModal = useCallback(() => {
+    modalRequestIdRef.current = Math.max(modalRequestIdRef.current, stateRef.current.modalRequestId) + 1;
+    dispatch({ type: "set_modal", modal: { kind: "none" } });
+  }, []);
 
   const forkAtEntry = useCallback(
     async (entryId: string): Promise<void> => {
@@ -371,7 +397,14 @@ export function usePiWorkspace() {
         link.click();
         URL.revokeObjectURL(url);
       }
-      notify(`Exported HTML to ${exported.path}`);
+      const resolvedPath = exported.path.trim();
+      notify(
+        `Exported HTML to ${resolvedPath}`,
+        "info",
+        tauriApi.isDesktop() && resolvedPath.length > 0
+          ? { label: "Open", path: resolvedPath }
+          : undefined
+      );
     }),
     [notify, runGuardedOp]
   );
@@ -415,6 +448,8 @@ export function usePiWorkspace() {
 
   const refreshSessionStats = useCallback(async () => {
     const gen = stateRef.current.generation;
+    if (sessionStatsInFlightRef.current === gen) return;
+    sessionStatsInFlightRef.current = gen;
     try {
       const stats = await tauriApi.piGetSessionStats(gen);
       if (stateRef.current.generation !== gen) return;
@@ -422,6 +457,10 @@ export function usePiWorkspace() {
     } catch (err: unknown) {
       if (stateRef.current.generation !== gen) return;
       notify(`Failed to load session stats: ${formatErrorMessage(err)}`, "error");
+    } finally {
+      if (sessionStatsInFlightRef.current === gen) {
+        sessionStatsInFlightRef.current = null;
+      }
     }
   }, [notify]);
 
@@ -435,22 +474,21 @@ export function usePiWorkspace() {
       label: string
     ): Promise<boolean> => {
       const gen = stateRef.current.generation;
-      if (!(key in lastConfirmedSettingsRef.current)) {
-        lastConfirmedSettingsRef.current[key] = readCurrent();
-      }
-      const reqId = (settingRequestIdsRef.current[key] ?? 0) + 1;
-      settingRequestIdsRef.current[key] = reqId;
+      const reqId = settingTrackerRef.current.begin(key, readCurrent());
       apply(value);
       try {
         const confirmed = await persist(value, gen);
-        if (stateRef.current.generation !== gen || reqId !== settingRequestIdsRef.current[key]) return false;
+        if (stateRef.current.generation !== gen) return false;
         const resolved = confirmed !== undefined ? confirmed : value;
-        lastConfirmedSettingsRef.current[key] = resolved;
+        const { isLatest } = settingTrackerRef.current.confirm(key, reqId, resolved);
+        if (!isLatest) return false;
         if (confirmed !== undefined) apply(confirmed);
         return true;
       } catch (err: unknown) {
-        if (stateRef.current.generation !== gen || reqId !== settingRequestIdsRef.current[key]) return false;
-        apply(lastConfirmedSettingsRef.current[key] as T);
+        if (stateRef.current.generation !== gen) return false;
+        const { isLatest, rollbackValue } = settingTrackerRef.current.reject<T>(key, reqId);
+        if (!isLatest) return false;
+        if (rollbackValue !== undefined) apply(rollbackValue);
         notify(`Failed to update ${label}: ${formatErrorMessage(err)}`, "error");
         return false;
       }
@@ -498,27 +536,27 @@ export function usePiWorkspace() {
     async (level: ThinkingLevel): Promise<boolean> => {
       const gen = stateRef.current.generation;
       const key = "thinkingLevel";
-      if (!(key in lastConfirmedSettingsRef.current)) {
-        lastConfirmedSettingsRef.current[key] = stateRef.current.thinkingLevel;
-      }
-      const reqId = (settingRequestIdsRef.current[key] ?? 0) + 1;
-      settingRequestIdsRef.current[key] = reqId;
+      const reqId = settingTrackerRef.current.begin(key, stateRef.current.thinkingLevel);
       dispatch({ type: "thinking_selected", level });
       try {
         const confirmed = await tauriApi.setThinkingLevel(level, gen);
-        if (stateRef.current.generation !== gen || reqId !== settingRequestIdsRef.current[key]) return false;
+        if (stateRef.current.generation !== gen) return false;
         if (confirmed === null) {
-          const rollback = lastConfirmedSettingsRef.current[key] as ThinkingLevel;
-          dispatch({ type: "thinking_selected", level: rollback });
+          const { isLatest, rollbackValue } = settingTrackerRef.current.reject<ThinkingLevel>(key, reqId);
+          if (!isLatest) return false;
+          if (rollbackValue !== undefined) dispatch({ type: "thinking_selected", level: rollbackValue });
           pushToast(`Thinking level "${level}" is not supported by the current model.`, "warning");
           return false;
         }
-        lastConfirmedSettingsRef.current[key] = confirmed;
+        const { isLatest } = settingTrackerRef.current.confirm(key, reqId, confirmed);
+        if (!isLatest) return false;
         dispatch({ type: "thinking_selected", level: confirmed });
         return true;
       } catch (err: unknown) {
-        if (stateRef.current.generation !== gen || reqId !== settingRequestIdsRef.current[key]) return false;
-        dispatch({ type: "thinking_selected", level: lastConfirmedSettingsRef.current[key] as ThinkingLevel });
+        if (stateRef.current.generation !== gen) return false;
+        const { isLatest, rollbackValue } = settingTrackerRef.current.reject<ThinkingLevel>(key, reqId);
+        if (!isLatest) return false;
+        if (rollbackValue !== undefined) dispatch({ type: "thinking_selected", level: rollbackValue });
         notify(`Failed to update thinking level: ${formatErrorMessage(err)}`, "error");
         return false;
       }
@@ -528,35 +566,35 @@ export function usePiWorkspace() {
 
   const cycleModel = useCallback(async () => {
     const gen = stateRef.current.generation;
-    const reqId = (settingRequestIdsRef.current["model"] ?? 0) + 1;
-    settingRequestIdsRef.current["model"] = reqId;
+    const reqId = settingTrackerRef.current.begin("model", stateRef.current.selectedModel);
     try {
       const cycled = await tauriApi.piCycleModel(gen);
-      if (stateRef.current.generation !== gen || reqId !== settingRequestIdsRef.current["model"]) return;
+      if (stateRef.current.generation !== gen) return;
       const current = stateRef.current;
       const resolution = resolveCycledModel(current.models, current.selectedModel, cycled);
       if (resolution.kind === "cycled") {
-        lastConfirmedSettingsRef.current["model"] = resolution.model;
+        const { isLatest } = settingTrackerRef.current.confirm("model", reqId, resolution.model);
+        if (!isLatest) return;
         dispatch({ type: "model_selected", model: resolution.model });
         if (resolution.thinkingLevel) {
-          settingRequestIdsRef.current["thinkingLevel"] = (settingRequestIdsRef.current["thinkingLevel"] ?? 0) + 1;
-          lastConfirmedSettingsRef.current["thinkingLevel"] = resolution.thinkingLevel;
+          settingTrackerRef.current.confirmExternal("thinkingLevel", resolution.thinkingLevel);
           dispatch({ type: "thinking_selected", level: resolution.thinkingLevel });
         }
         pushToast(`Switched model to ${resolution.model.label}`);
       } else if (resolution.kind === "unchanged") {
-        lastConfirmedSettingsRef.current["model"] = resolution.model;
+        const { isLatest } = settingTrackerRef.current.confirm("model", reqId, resolution.model);
+        if (!isLatest) return;
         if (resolution.thinkingLevel) {
-          settingRequestIdsRef.current["thinkingLevel"] = (settingRequestIdsRef.current["thinkingLevel"] ?? 0) + 1;
-          lastConfirmedSettingsRef.current["thinkingLevel"] = resolution.thinkingLevel;
+          settingTrackerRef.current.confirmExternal("thinkingLevel", resolution.thinkingLevel);
           dispatch({ type: "thinking_selected", level: resolution.thinkingLevel });
         }
         pushToast(`Model unchanged (${resolution.model.label}).`, "info");
       } else {
-        pushToast("No other models available to cycle.", "warning");
+        const { isLatest } = settingTrackerRef.current.reject("model", reqId);
+        if (isLatest) pushToast("No other models available to cycle.", "warning");
       }
     } catch (err: unknown) {
-      if (stateRef.current.generation === gen && reqId === settingRequestIdsRef.current["model"]) {
+      if (stateRef.current.generation === gen && settingTrackerRef.current.reject("model", reqId).isLatest) {
         notify(`Failed to cycle model: ${formatErrorMessage(err)}`, "error");
       }
     }
@@ -564,24 +602,25 @@ export function usePiWorkspace() {
 
   const cycleThinkingLevel = useCallback(async () => {
     const gen = stateRef.current.generation;
-    const reqId = (settingRequestIdsRef.current["thinkingLevel"] ?? 0) + 1;
-    settingRequestIdsRef.current["thinkingLevel"] = reqId;
+    const reqId = settingTrackerRef.current.begin("thinkingLevel", stateRef.current.thinkingLevel);
     try {
       const cycled = await tauriApi.piCycleThinkingLevel(gen);
-      if (stateRef.current.generation !== gen || reqId !== settingRequestIdsRef.current["thinkingLevel"]) return;
+      if (stateRef.current.generation !== gen) return;
       const current = stateRef.current;
       const resolution = resolveCycledThinkingLevel(current.thinkingLevels, current.thinkingLevel, cycled);
       if (resolution.kind === "cycled") {
-        lastConfirmedSettingsRef.current["thinkingLevel"] = resolution.level;
+        const { isLatest } = settingTrackerRef.current.confirm("thinkingLevel", reqId, resolution.level);
+        if (!isLatest) return;
         dispatch({ type: "thinking_selected", level: resolution.level });
         pushToast(`Thinking level set to ${resolution.level}`);
       } else if (resolution.kind === "unchanged") {
-        lastConfirmedSettingsRef.current["thinkingLevel"] = resolution.level;
+        settingTrackerRef.current.confirm("thinkingLevel", reqId, resolution.level);
       } else {
-        pushToast("Current model does not support cycling thinking levels.", "warning");
+        const { isLatest } = settingTrackerRef.current.reject("thinkingLevel", reqId);
+        if (isLatest) pushToast("Current model does not support cycling thinking levels.", "warning");
       }
     } catch (err: unknown) {
-      if (stateRef.current.generation === gen && reqId === settingRequestIdsRef.current["thinkingLevel"]) {
+      if (stateRef.current.generation === gen && settingTrackerRef.current.reject("thinkingLevel", reqId).isLatest) {
         notify(`Failed to cycle thinking level: ${formatErrorMessage(err)}`, "error");
       }
     }
@@ -822,6 +861,7 @@ export function usePiWorkspace() {
           }
           case "compact": await compactSession(slashInvocation.args || undefined); return;
           case "fork": await openForkModal(); return;
+          case "clone": await cloneCurrentSession(); return;
           case "tree": await openHistoryTree(); return;
           case "export": await exportSessionHtml(parseOptionalPathArg(slashInvocation.args)); return;
           case "session": openSettingsModal("stats"); return;
@@ -883,9 +923,9 @@ export function usePiWorkspace() {
       submittingRef.current = false;
     }
   }, [
-    runBash, createSession, renameSession, compactSession, openForkModal, openHistoryTree,
-    exportSessionHtml, openSettingsModal, copyLastAssistantText, cycleModel, selectModel,
-    cycleThinkingLevel, selectThinkingLevel, pushToast, notify,
+    runBash, createSession, renameSession, compactSession, openForkModal, cloneCurrentSession,
+    openHistoryTree, exportSessionHtml, openSettingsModal, copyLastAssistantText, cycleModel,
+    selectModel, cycleThinkingLevel, selectThinkingLevel, pushToast, notify,
   ]);
 
   const mutateProvider = useCallback(
@@ -899,8 +939,8 @@ export function usePiWorkspace() {
         ]);
         if (reqId === providerRequestIdRef.current) {
           if (deletedProviderId && !list.some((p) => p.id === deletedProviderId)) {
-            const cached = lastConfirmedSettingsRef.current["model"] as ModelOption | undefined;
-            if (cached?.provider === deletedProviderId) delete lastConfirmedSettingsRef.current["model"];
+            const cached = settingTrackerRef.current.getConfirmed<ModelOption>("model");
+            if (cached?.provider === deletedProviderId) settingTrackerRef.current.deleteKey("model");
           }
           dispatch({ type: "providers_updated", providers: list, refreshedModels: refreshed?.models, deletedProviderId });
           notify(successMsg);
@@ -952,26 +992,36 @@ export function usePiWorkspace() {
   const recallUpAction = useCallback(() => dispatch({ type: "recall_up" }), []);
   const recallDownAction = useCallback(() => dispatch({ type: "recall_down" }), []);
   const addAttachment = useCallback((attachment: PendingAttachment) => dispatch({ type: "add_attachment", attachment }), []);
-  const removeAttachment = useCallback((filename: string) => dispatch({ type: "remove_attachment", filename }), []);
+  const removeAttachment = useCallback((idOrFilename: string) => dispatch({ type: "remove_attachment", id: idOrFilename, filename: idOrFilename }), []);
   const dismissSnackbar = useCallback((id: string) => dispatch({ type: "dismiss_snackbar", id }), []);
   const dismissWidget = useCallback((id: string) => dispatch({ type: "dismiss_widget", id }), []);
 
 
   const setUiSettings = useCallback(
     async (patch: Partial<UiSettings>) => {
+      const current: UiSettings = {
+        autoBackgroundAfterSecs: stateRef.current.autoBackgroundAfterSecs,
+        thinkingDisplayMode: stateRef.current.thinkingDisplayMode,
+      };
       const next: UiSettings = {
         autoBackgroundAfterSecs:
-          patch.autoBackgroundAfterSecs ?? stateRef.current.autoBackgroundAfterSecs,
+          patch.autoBackgroundAfterSecs ?? current.autoBackgroundAfterSecs,
         thinkingDisplayMode:
-          patch.thinkingDisplayMode ?? stateRef.current.thinkingDisplayMode,
+          patch.thinkingDisplayMode ?? current.thinkingDisplayMode,
       };
+      const reqId = uiSettingsTrackerRef.current.begin("uiSettings", current);
       dispatch({ type: "set_ui_settings", settings: next });
       try {
         const activeProject = stateRef.current.projects.find((item) => item.id === stateRef.current.activeProjectId);
         const saved = await tauriApi.setUiSettings(next, activeProject?.path ?? null);
-        dispatch({ type: "set_ui_settings", settings: saved });
+        const { isLatest } = uiSettingsTrackerRef.current.confirm("uiSettings", reqId, saved);
+        if (isLatest) dispatch({ type: "set_ui_settings", settings: saved });
       } catch (err: unknown) {
-        notify(`Failed to save UI settings: ${formatErrorMessage(err)}`, "error");
+        const { isLatest, rollbackValue } = uiSettingsTrackerRef.current.reject<UiSettings>("uiSettings", reqId);
+        if (isLatest) {
+          if (rollbackValue) dispatch({ type: "set_ui_settings", settings: rollbackValue });
+          notify(`Failed to save UI settings: ${formatErrorMessage(err)}`, "error");
+        }
       }
     },
     [notify]

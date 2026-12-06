@@ -105,6 +105,29 @@ pub fn load_handoff(
     Ok(record)
 }
 
+fn resolve_target_ref(repo_dir: &Path, target_ref: &str) -> Result<String, OrchestratorError> {
+    if target_ref != "HEAD" {
+        return Ok(normalize_branch_ref(target_ref));
+    }
+    let output = run_git(repo_dir, &["symbolic-ref", "--quiet", "HEAD"])?;
+    if !output.status.success() {
+        return Err(OrchestratorError::RefNotFound(
+            "HEAD (detached or unavailable; merge target requires a checked-out local branch)"
+                .into(),
+        ));
+    }
+    let branch = String::from_utf8(output.stdout).map_err(|_| {
+        OrchestratorError::RefNotFound("HEAD (branch name is not valid UTF-8)".into())
+    })?;
+    let branch = branch.trim_end_matches(['\r', '\n']);
+    if !branch.starts_with("refs/heads/") {
+        return Err(OrchestratorError::RefNotFound(format!(
+            "HEAD ({branch} is not a local branch)"
+        )));
+    }
+    Ok(branch.to_string())
+}
+
 /// Merges the approved candidate if the target still points to the verified base.
 /// A repeat approval succeeds when the target already includes the candidate.
 pub fn approve_and_merge(
@@ -125,7 +148,7 @@ pub fn approve_and_merge(
         HandoffApprovalError::Gate(err) => OrchestratorError::GateFailed(err),
     })?;
 
-    let target_ref = normalize_branch_ref(target_ref);
+    let target_ref = resolve_target_ref(repo_dir, target_ref)?;
     if !run_git(repo_dir, &["check-ref-format", &target_ref])?
         .status
         .success()

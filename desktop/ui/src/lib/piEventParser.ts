@@ -284,6 +284,7 @@ export function parseSubagentNoticeDetails(raw: unknown): SubagentNoticeDetails 
     if (!taskId || !taskId.trim()) continue;
     const mode = readFirstString(item, "mode") ?? "audit";
     const elapsedSecs = readFirstNumber(item, "elapsedSecs", "elapsed_secs") ?? 0;
+    const lifecycle = readFirstString(item, "lifecycle") ?? undefined;
     const status = readFirstString(item, "status", "lifecycle") ?? "completed";
     const checking = readFirstString(item, "checking") ?? undefined;
     const reason = readFirstString(item, "reason") ?? undefined;
@@ -299,6 +300,7 @@ export function parseSubagentNoticeDetails(raw: unknown): SubagentNoticeDetails 
       mode,
       elapsedSecs,
       status,
+      ...(lifecycle ? { lifecycle } : {}),
       ...(checking ? { checking } : {}),
       ...(reason ? { reason } : {}),
       ...(failureKind ? { failureKind } : {}),

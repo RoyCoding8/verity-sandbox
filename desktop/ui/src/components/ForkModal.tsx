@@ -35,7 +35,8 @@ export function ForkModal({
     }
   }, [open]);
 
-  useEscapeKey(open, onClose);
+  const isForking = forkingId !== null;
+  useEscapeKey(open && !isForking, onClose);
 
   const trimmedQuery = query.trim();
 
@@ -66,7 +67,7 @@ export function ForkModal({
   }
 
   return (
-    <div className="md3-scrim" onClick={onClose}>
+    <div className="md3-scrim" onClick={() => { if (!isForking) onClose(); }}>
       <div
         className="md3-dialog"
         role="dialog"
@@ -93,6 +94,7 @@ export function ForkModal({
             type="button"
             className="md3-icon-btn"
             aria-label="Close fork dialog"
+            disabled={isForking}
             onClick={onClose}
           >
             <CloseIcon size={16} />
@@ -204,7 +206,12 @@ export function ForkModal({
         </div>
 
         <footer className="md3-dialog-footer">
-          <button type="button" className="md3-btn-text" onClick={onClose}>
+          <button
+            type="button"
+            className="md3-btn-text"
+            disabled={isForking}
+            onClick={onClose}
+          >
             Cancel
           </button>
         </footer>

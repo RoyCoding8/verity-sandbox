@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { resolveContextUsage, type PiQueueMode, type PiSessionStats, type SlashOrSkillCommand } from "../../types/pi";
 import {
   displaySlashName,
@@ -111,6 +111,16 @@ export function SessionSkillsPane({
 }: SessionSkillsPaneProps) {
   const [commandQuery, setCommandQuery] = useState("");
   const [sourceFilter, setSourceFilter] = useState<CommandSourceFilter>("all");
+  const lastRequestedStatsRef = useRef<PiSessionStats | null | undefined>(undefined);
+
+  useEffect(() => {
+    if (stats === null && lastRequestedStatsRef.current !== null && !statsLoading) {
+      lastRequestedStatsRef.current = null;
+      onRefreshStats();
+    } else if (stats !== null) {
+      lastRequestedStatsRef.current = stats;
+    }
+  }, [stats, statsLoading, onRefreshStats]);
 
   const directoryCommands = useMemo(
     () =>

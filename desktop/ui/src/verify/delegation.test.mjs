@@ -26,7 +26,8 @@ test("four-mode desktop boundaries and review preserve runtime evidence", async 
   const { appendMissingDelegations, delegationTask } = await server.ssrLoadModule("/src/types/delegationTask.ts");
   const { resolveDelegationRepoPath, revokeSpecApproval } = await server.ssrLoadModule("/src/hooks/useDelegationWorkspace.ts");
   const { DelegationReview } = await server.ssrLoadModule("/src/components/DelegationReview.tsx");
-  const { SubagentRail } = await server.ssrLoadModule("/src/components/SubagentRail.tsx");
+  const { SubagentRail, statusPresentation } = await server.ssrLoadModule("/src/components/SubagentRail.tsx");
+  const { containsExactTaskId, anchorSubagentsToTurns } = await server.ssrLoadModule("/src/components/ChatTranscript.tsx");
   const { tauriApi } = await server.ssrLoadModule("/src/api/tauri.ts");
   const workspace = { base_ref: "HEAD", write_scope: ["src"], forbidden: ["secrets"] };
   const check = { id: "node-check", language: "javascript", adapter: "node", project_dir: ".", targets: ["test/required.test.js"], protected_paths: ["package.json"] };
@@ -161,4 +162,42 @@ test("four-mode desktop boundaries and review preserve runtime evidence", async 
     assert.ok(railHtml.includes(failureKind), `SubagentRail missing ${failureKind}`);
   }
   assert.throws(() => parseDelegationResult({ ...result, failure_kind: 123 }));
+
+  // V091: configured limits preserved across polls + Checking phase label in tested/formal modes
+  const withLimits = parseDelegationResult({ ...result, limits: { timeout_secs: 180, max_tool_calls: 25 } });
+  const fromPersisted = delegationTask(withLimits, null, { toolCallsUsed: 0, toolCallsLimit: 10, wallClockSecsUsed: 0, wallClockSecsLimit: 60 });
+  assert.equal(fromPersisted.budget.toolCallsLimit, 25);
+  assert.equal(fromPersisted.budget.wallClockSecsLimit, 180);
+  const fromPrevious = delegationTask(parseDelegationResult(result), null, fromPersisted.budget);
+  assert.equal(fromPrevious.budget.toolCallsLimit, 25);
+  assert.equal(fromPrevious.budget.wallClockSecsLimit, 180);
+  for (const [status, mode, phase, expectedLabel] of [
+    ["running", "tested", "checking", "Checking"],
+    ["running", "formal", "checking", "Checking"],
+    ["running", "audit", "checking", "Running"],
+    ["running", "tested", "worker", "Running"],
+  ]) {
+    assert.equal(statusPresentation(status, mode, phase).label, expectedLabel);
+  }
+
+  // V090: exact task_id boundary matching (job-1 never matches job-10) and parentSessionId scoping
+  for (const [haystack, id, expected] of [
+    ["Spawned job-10 now", "job-1", false],
+    ["Spawned job-1 now", "job-1", true],
+    ["task_id=job-1, status=ok", "job-1", true],
+    ["my_job-1_extra", "job-1", false],
+  ]) {
+    assert.equal(containsExactTaskId(haystack, id), expected, `${haystack} vs ${id}`);
+  }
+  const anchored = anchorSubagentsToTurns(
+    [{ kind: "assistant_turn", id: "t1", messages: [{ id: "m1", role: "assistant", content: "Launched job-10", timestamp: "10:00" }] }],
+    [
+      { ...task, taskId: "job-1", parentSessionId: "sess-a" },
+      { ...task, taskId: "job-10", parentSessionId: "sess-a" },
+      { ...task, taskId: "job-other", parentSessionId: "sess-b" },
+    ],
+    "sess-a"
+  );
+  assert.deepEqual(anchored.byTurnId.get("t1")?.map((s) => s.taskId), ["job-10"]);
+  assert.deepEqual(anchored.orphans.map((s) => s.taskId), ["job-1"]);
 });

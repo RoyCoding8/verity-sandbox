@@ -212,25 +212,43 @@ pub fn cancel(repo: &Path, task_id: &str) -> Result<(), String> {
     }
 }
 
-pub fn list_results(repo: &Path) -> Result<Vec<DelegationResult>, String> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnreadableTaskResult {
+    pub task_id: String,
+    pub error: String,
+}
+
+pub fn list_results_with_errors(
+    repo: &Path,
+) -> Result<(Vec<DelegationResult>, Vec<UnreadableTaskResult>), String> {
     let repo = repository(repo)?;
     let root = storage(&repo)?;
     if !root.exists() {
-        return Ok(vec![]);
+        return Ok((vec![], vec![]));
     }
     let mut results = vec![];
+    let mut unreadable = vec![];
     for entry in fs::read_dir(root).map_err(io)? {
         let entry = entry.map_err(io)?;
         let task = entry.file_name().to_string_lossy().into_owned();
         if TaskId::parse(&task).is_err() || !entry.path().join("result.json").is_file() {
             continue;
         }
-        if let Ok(result) = load_result(&repo, &task) {
-            results.push(result);
+        match load_result(&repo, &task) {
+            Ok(result) => results.push(result),
+            Err(error) => unreadable.push(UnreadableTaskResult {
+                task_id: task,
+                error,
+            }),
         }
     }
     results.sort_by(|a, b| a.task_id.cmp(&b.task_id));
-    Ok(results)
+    unreadable.sort_by(|a, b| a.task_id.cmp(&b.task_id));
+    Ok((results, unreadable))
+}
+
+pub fn list_results(repo: &Path) -> Result<Vec<DelegationResult>, String> {
+    list_results_with_errors(repo).map(|(results, _)| results)
 }
 
 const CLEANUP_INTENT_FILE: &str = "cleanup_intent.json";

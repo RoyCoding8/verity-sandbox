@@ -5,6 +5,7 @@ export type BuiltinSlashCommandName =
   | "name"
   | "compact"
   | "fork"
+  | "clone"
   | "tree"
   | "export"
   | "session"
@@ -85,6 +86,15 @@ export const BUILTIN_SLASH_COMMANDS: readonly MergedSlashCommand[] = [
     description: "Fork conversation from an earlier message",
     usage: "/fork",
     insertText: "/fork",
+    source: "builtin",
+  },
+  {
+    trigger: "/",
+    name: "/clone",
+    normalizedName: "clone",
+    description: "Clone the current session into a new chat",
+    usage: "/clone",
+    insertText: "/clone",
     source: "builtin",
   },
   {

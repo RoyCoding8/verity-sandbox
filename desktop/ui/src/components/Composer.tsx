@@ -10,7 +10,7 @@ import {
   type DragEvent,
   type KeyboardEvent,
 } from "react";
-import { normalizeModels, normalizeThinkingLevels } from "../state/piStore";
+import { nextClientId, normalizeModels, normalizeThinkingLevels } from "../state/piStore";
 import {
   isAllowedRasterMime,
   isThinkingLevel,
@@ -106,7 +106,7 @@ function formatThinkingLevel(level: ThinkingLevel): string {
   }
 }
 
-interface CompletionItem {
+export interface CompletionItem {
   readonly key: string;
   readonly displayName: string;
   readonly description: string;
@@ -114,14 +114,14 @@ interface CompletionItem {
   readonly source: PiCommandSource;
 }
 
-interface CompletionMatch {
+export interface CompletionMatch {
   readonly trigger: "/" | "$";
   readonly triggerStart: number;
   readonly triggerEnd: number;
   readonly items: readonly CompletionItem[];
 }
 
-function resolveCompletions(
+export function resolveCompletions(
   draft: string,
   caretPos: number,
   mergedSlashCommands: readonly MergedSlashCommand[],
@@ -136,6 +136,10 @@ function resolveCompletions(
   if (trigger !== "/" && trigger !== "$") return null;
 
   const triggerStart = beforeCaret.length - rawToken.length;
+  let triggerEnd = clampedCaret;
+  while (triggerEnd < draft.length && !/\s/.test(draft[triggerEnd])) {
+    triggerEnd += 1;
+  }
 
   if (trigger === "/") {
     const filtered = filterSlashCommands(mergedSlashCommands, rawToken);
@@ -143,7 +147,8 @@ function resolveCompletions(
     if (
       filtered.length === 1 &&
       displaySlashName(filtered[0].name).toLowerCase() === rawToken.toLowerCase() &&
-      filtered[0].insertText === displaySlashName(filtered[0].name)
+      filtered[0].insertText === displaySlashName(filtered[0].name) &&
+      triggerEnd === clampedCaret
     ) {
       return null;
     }
@@ -154,7 +159,7 @@ function resolveCompletions(
       insertText: cmd.insertText,
       source: cmd.source,
     }));
-    return { trigger: "/", triggerStart, triggerEnd: clampedCaret, items };
+    return { trigger: "/", triggerStart, triggerEnd, items };
   }
 
   const query = rawToken.toLowerCase();
@@ -167,7 +172,8 @@ function resolveCompletions(
   if (
     matchedDollar.length === 1 &&
     matchedDollar[0].name.toLowerCase() === query &&
-    matchedDollar[0].insertText === matchedDollar[0].name
+    matchedDollar[0].insertText === matchedDollar[0].name &&
+    triggerEnd === clampedCaret
   ) {
     return null;
   }
@@ -178,7 +184,20 @@ function resolveCompletions(
     insertText: cmd.insertText,
     source: cmd.source ?? "skill",
   }));
-  return { trigger: "$", triggerStart, triggerEnd: clampedCaret, items };
+  return { trigger: "$", triggerStart, triggerEnd, items };
+}
+
+export function applyCompletionText(
+  draft: string,
+  completion: Pick<CompletionMatch, "triggerStart" | "triggerEnd">,
+  insertText: string
+): { readonly nextDraft: string; readonly nextCaret: number } {
+  const suffix = draft.slice(completion.triggerEnd);
+  const collapseSpace = insertText.endsWith(" ") && suffix.startsWith(" ");
+  const insertion = collapseSpace ? insertText.slice(0, -1) : insertText;
+  const nextDraft = draft.slice(0, completion.triggerStart) + insertion + suffix;
+  const nextCaret = completion.triggerStart + insertion.length + (collapseSpace ? 1 : 0);
+  return { nextDraft, nextCaret };
 }
 
 function resolveAttachmentFilename(
@@ -425,7 +444,8 @@ export function Composer({
   );
 
   useEffect(() => {
-    if (!isStreaming || extensionDialogActive) {
+    const canAbortBash = bashRunning && Boolean(onAbortBash);
+    if ((!isStreaming && !canAbortBash) || extensionDialogActive) {
       return;
     }
     const handleWindowKeyDown = (event: globalThis.KeyboardEvent) => {
@@ -446,13 +466,17 @@ export function Composer({
         return;
       }
       event.preventDefault();
-      onAbort();
+      if (canAbortBash) {
+        onAbortBash!();
+      } else if (isStreaming) {
+        onAbort();
+      }
     };
     window.addEventListener("keydown", handleWindowKeyDown);
     return () => {
       window.removeEventListener("keydown", handleWindowKeyDown);
     };
-  }, [completion, extensionDialogActive, hasActiveExtensionDialog, isStreaming, onAbort]);
+  }, [bashRunning, completion, extensionDialogActive, hasActiveExtensionDialog, isStreaming, onAbort, onAbortBash]);
 
   const processImageFiles = useCallback(
     (files: readonly File[]) => {
@@ -503,6 +527,7 @@ export function Composer({
             return;
           }
           onAddAttachment({
+            id: nextClientId("att"),
             filename,
             mime_type: mimeType,
             base64_data: base64,
@@ -528,16 +553,12 @@ export function Composer({
 
   function applyCompletion(cmd: CompletionItem) {
     if (!completion) return;
-    const next =
-      draft.slice(0, completion.triggerStart) +
-      cmd.insertText +
-      draft.slice(completion.triggerEnd);
-    const nextCaret = completion.triggerStart + cmd.insertText.length;
+    const { nextDraft, nextCaret } = applyCompletionText(draft, completion, cmd.insertText);
     pendingCaretRef.current = nextCaret;
     setCaretPos(nextCaret);
     setCompletionDismissed(true);
     setSelectedCompletionIdx(0);
-    onDraftChange(next);
+    onDraftChange(nextDraft);
     textareaRef.current?.focus();
   }
 
@@ -562,7 +583,7 @@ export function Composer({
         );
         return;
       }
-      if (e.key === "Tab" || (e.key === "Enter" && !e.shiftKey)) {
+      if ((e.key === "Tab" && !e.shiftKey) || (e.key === "Enter" && !e.shiftKey)) {
         e.preventDefault();
         if (!e.repeat) {
           applyCompletion(completion.items[activeCompletionIdx]);
@@ -575,10 +596,20 @@ export function Composer({
         setCompletionDismissed(true);
         return;
       }
-    } else if (e.key === "Escape" && isStreaming) {
+    } else if (e.key === "Escape" && (isStreaming || (bashRunning && onAbortBash))) {
+      if (
+        typeof document !== "undefined" &&
+        document.querySelector(".md3-scrim, .md3-select-menu, .pi-completion-popover")
+      ) {
+        return;
+      }
       e.preventDefault();
       e.stopPropagation();
-      onAbort();
+      if (bashRunning && onAbortBash) {
+        onAbortBash();
+      } else if (isStreaming) {
+        onAbort();
+      }
       return;
     }
 
@@ -813,23 +844,27 @@ export function Composer({
 
         {attachments.length > 0 && (
           <div className="pi-composer-attachments">
-            {attachments.map((att) => (
-              <span key={att.filename} className="pi-attachment-chip">
-                <img
-                  src={`data:${att.mime_type};base64,${att.base64_data}`}
-                  alt={att.filename}
-                />
-                <span className="pi-attachment-name">{att.filename}</span>
-                <button
-                  type="button"
-                  className="pi-attachment-remove"
-                  aria-label={`Remove ${att.filename}`}
-                  onClick={() => onRemoveAttachment(att.filename)}
-                >
-                  <CloseIcon size={12} />
-                </button>
-              </span>
-            ))}
+            {attachments.map((att, idx) => {
+              const attKey = att.id ?? `${att.filename}-${idx}`;
+              const removeTarget = att.id ?? att.filename;
+              return (
+                <span key={attKey} className="pi-attachment-chip">
+                  <img
+                    src={`data:${att.mime_type};base64,${att.base64_data}`}
+                    alt={att.filename}
+                  />
+                  <span className="pi-attachment-name">{att.filename}</span>
+                  <button
+                    type="button"
+                    className="pi-attachment-remove"
+                    aria-label={`Remove ${att.filename}`}
+                    onClick={() => onRemoveAttachment(removeTarget)}
+                  >
+                    <CloseIcon size={12} />
+                  </button>
+                </span>
+              );
+            })}
           </div>
         )}
 

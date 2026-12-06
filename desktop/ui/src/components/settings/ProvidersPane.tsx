@@ -119,6 +119,16 @@ export function ProvidersPane({
     [form.id, form.isEditing, providers]
   );
   const hasStoredApiKey = Boolean(editingProvider?.has_api_key);
+  const endpointChanged = Boolean(
+    editingProvider &&
+      (form.api !== editingProvider.api ||
+        form.baseUrl.trim() !== editingProvider.base_url.trim())
+  );
+  const endpointWillClearStoredKey =
+    hasStoredApiKey &&
+    endpointChanged &&
+    !form.clearApiKey &&
+    form.apiKey.trim().length === 0;
 
   const modelOptions = useMemo<readonly Md3SelectOption[]>(
     () => form.models.map((modelId) => ({ value: modelId, label: modelId })),
@@ -686,7 +696,12 @@ export function ProvidersPane({
 
         <label className="md3-field">
           <span className="md3-field-label">
-            API Key {hasStoredApiKey ? "(leave blank to keep existing key)" : "(optional)"}
+            API Key{" "}
+            {endpointWillClearStoredKey
+              ? "(changing API protocol or Base URL clears the stored key unless you enter a new one)"
+              : hasStoredApiKey
+                ? "(leave blank to keep existing key)"
+                : "(optional)"}
           </span>
           <input
             type="password"
@@ -698,6 +713,16 @@ export function ProvidersPane({
             onChange={(e) => updateForm({ ...form, apiKey: e.target.value })}
           />
         </label>
+
+        {endpointWillClearStoredKey && (
+          <div className="md3-error-banner vo-error-banner" role="status" aria-live="polite">
+            <AlertIcon size={15} className="vo-error-banner-icon" />
+            <span>
+              Changing the API protocol or base URL clears the stored API key on save. Enter a new
+              API key above if this endpoint requires authentication.
+            </span>
+          </div>
+        )}
 
         {hasStoredApiKey && (
           <label className="vo-checkbox-row">

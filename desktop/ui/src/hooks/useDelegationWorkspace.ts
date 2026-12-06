@@ -12,12 +12,14 @@ import {
   type HandoffView,
   type MergeQueueEntry,
   type SpawnSubagentRequest,
+  type SubagentBudget,
   type SubagentTaskItem,
 } from "../types/verity";
 
 export interface UseDelegationWorkspaceParams {
   readonly desktopRuntime: boolean;
   readonly activeProjectPath: string | null;
+  readonly activeSessionId?: string | null;
   readonly generation: string;
   readonly isStreaming: boolean;
   readonly selectedModel: ModelOption | null;
@@ -103,6 +105,7 @@ function mergeTrackedIntoSubagents(
 export function useDelegationWorkspace({
   desktopRuntime,
   activeProjectPath,
+  activeSessionId = null,
   generation,
   isStreaming,
   selectedModel,
@@ -119,6 +122,8 @@ export function useDelegationWorkspace({
   const pollInFlightRef = useRef(false);
   const pollDirtyRef = useRef(false);
   const cleanupsDuringPollRef = useRef<Set<string>>(new Set());
+  const manualParentsRef = useRef<Map<string, string>>(new Map());
+  const localLimitsRef = useRef<Map<string, SubagentBudget>>(new Map());
   const latestRefreshRef = useRef<(() => Promise<void>) | null>(null);
   const generationRef = useRef(generation);
   generationRef.current = generation;
@@ -279,13 +284,22 @@ export function useDelegationWorkspace({
         setSubagents((previous) => {
           const current = results.map((result) => {
             const old = previous.find((task) => task.taskId === result.task_id);
-            const parentSessionId = links[result.task_id] ?? old?.parentSessionId ?? null;
+            const parentSessionId =
+              links[result.task_id] ??
+              old?.parentSessionId ??
+              manualParentsRef.current.get(result.task_id) ??
+              null;
             const repoPath = repoPathById.get(result.task_id) ?? old?.repoPath ?? activeProjectPath ?? null;
+            const knownBudget = old?.budget ?? localLimitsRef.current.get(result.task_id) ?? null;
             if (old && confirmedCleanups.has(result.task_id)) return { ...old, parentSessionId, repoPath };
             if (old?.result && old.result.lifecycle !== "running" && result.lifecycle === "running") {
               return { ...old, parentSessionId, repoPath };
             }
-            return { ...delegationTask(result), goal: old?.goal ?? result.task_id, parentSessionId, repoPath };
+            const projected = delegationTask(result, undefined, knownBudget);
+            if (projected.budget && (projected.budget.toolCallsLimit > 0 || projected.budget.wallClockSecsLimit > 0)) {
+              localLimitsRef.current.set(result.task_id, projected.budget);
+            }
+            return { ...projected, goal: old?.goal ?? result.task_id, parentSessionId, repoPath };
           });
           const launching: SubagentTaskItem[] = [];
           for (const tracked of liveTracked) {
@@ -385,6 +399,16 @@ export function useDelegationWorkspace({
         if (!selectedModel) {
           throw new Error("Configure a provider and model before delegating.");
         }
+        const ownerSessionId = activeSessionId && activeSessionId.trim().length > 0 ? activeSessionId : null;
+        if (ownerSessionId) {
+          manualParentsRef.current.set(req.taskId, ownerSessionId);
+        }
+        localLimitsRef.current.set(req.taskId, {
+          toolCallsUsed: 0,
+          toolCallsLimit: req.maxToolCalls,
+          wallClockSecsUsed: 0,
+          wallClockSecsLimit: req.timeoutSecs,
+        });
         setSelectedTaskId(req.taskId);
         setManualTask({ taskId: req.taskId, repoPath: activeProjectPath });
         setCancellingManual(false);
@@ -401,7 +425,11 @@ export function useDelegationWorkspace({
             max_tool_calls: req.maxToolCalls,
           },
         });
-        const item: SubagentTaskItem = { ...delegationTask(result, req), repoPath: activeProjectPath };
+        const item: SubagentTaskItem = {
+          ...delegationTask(result, req, localLimitsRef.current.get(req.taskId) ?? null),
+          parentSessionId: ownerSessionId,
+          repoPath: activeProjectPath,
+        };
         setSubagents((prev) => [item, ...prev.filter((t) => t.taskId !== item.taskId)]);
         setSelectedTaskId(item.taskId);
         setRawLogLines((prev) => [
@@ -417,7 +445,7 @@ export function useDelegationWorkspace({
         setManualTask(null);
       }
     },
-    [activeProjectPath, desktopRuntime, selectedModel, thinkingLevel, refreshRunLog]
+    [activeProjectPath, activeSessionId, desktopRuntime, selectedModel, thinkingLevel, refreshRunLog]
   );
 
   const handleCancelManualTask = useCallback(async () => {
