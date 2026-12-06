@@ -193,10 +193,22 @@ fn approval_rejects_changed_candidate_and_advances_clean_checkout_once() {
         read_ref(repo.path(), "refs/heads/advanced").unwrap(),
         Some(advanced)
     );
+    assert!(run_git(repo.path(), &["checkout", "--detach", "HEAD"])
+        .unwrap()
+        .status
+        .success());
+    assert!(matches!(
+        approve_and_merge(repo.path(), &task_id, "HEAD", &digest_hex),
+        Err(OrchestratorError::RefNotFound(_))
+    ));
+    assert!(run_git(repo.path(), &["checkout", "main"])
+        .unwrap()
+        .status
+        .success());
     let MergeResult::Merged {
         commit,
         already_merged: false,
-    } = approve_and_merge(repo.path(), &task_id, "refs/heads/main", &digest_hex).unwrap()
+    } = approve_and_merge(repo.path(), &task_id, "HEAD", &digest_hex).unwrap()
     else {
         panic!("expected clean merge");
     };
