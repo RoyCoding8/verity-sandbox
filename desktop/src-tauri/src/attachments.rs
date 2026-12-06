@@ -27,13 +27,13 @@ fn decode_b64_char(b: u8) -> Option<u8> {
 /// Strictly decodes standard padded RFC 4648 base64 (no whitespace or non-alphabet bytes).
 fn decode_base64_strict(input: &str) -> Result<Vec<u8>, String> {
     let bytes = input.as_bytes();
-    if bytes.is_empty() || bytes.len() % 4 != 0 {
+    if bytes.is_empty() || !bytes.len().is_multiple_of(4) {
         return Err("image attachment base64 payload has invalid length".to_string());
     }
     let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
-    let chunks = bytes.chunks_exact(4);
-    let last_idx = bytes.len() / 4 - 1;
-    for (idx, chunk) in chunks.enumerate() {
+    let (chunks, _) = bytes.as_chunks::<4>();
+    let last_idx = chunks.len() - 1;
+    for (idx, chunk) in chunks.iter().enumerate() {
         let a = decode_b64_char(chunk[0])
             .ok_or_else(|| "image attachment contains invalid base64 data".to_string())?;
         let b = decode_b64_char(chunk[1])

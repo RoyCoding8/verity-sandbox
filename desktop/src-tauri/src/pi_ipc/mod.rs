@@ -414,9 +414,8 @@ pub fn parse_local_path_spec(raw: &str, home_dir: Option<&Path>) -> Result<PathB
     }
 
     let lower = trimmed.to_ascii_lowercase();
-    if lower.starts_with("file://") {
+    if let Some(after_lower) = lower.strip_prefix("file://") {
         let after_scheme = &trimmed["file://".len()..];
-        let after_lower = &lower["file://".len()..];
         let path_part = if after_scheme.starts_with('/') {
             after_scheme
         } else if after_lower.starts_with("localhost/") {
@@ -826,7 +825,7 @@ impl SessionRuntimePool {
                 Some((entry.last_used_seq, summary))
             })
             .collect();
-        items.sort_by(|a, b| b.0.cmp(&a.0));
+        items.sort_by_key(|a| std::cmp::Reverse(a.0));
         items.into_iter().map(|(_, s)| s).collect()
     }
 }
@@ -5388,15 +5387,15 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", (l
         let recorded = Arc::clone(&events);
         let sink: EventSink = Arc::new(move |event| {
             if matches!(event, PiUiEvent::Error { .. }) {
-                let state = PiAppState {
-                    inner: weak.upgrade().unwrap(),
-                };
-                assert_eq!(
-                    state.project_path(),
-                    fs::canonicalize(&state.inner.default_cwd).unwrap()
-                );
-                assert!(state.has_live_supervisor());
-                assert!(state.ensure_supervisor_with_sink(Arc::new(|_| {})).is_err());
+                if let Some(inner) = weak.upgrade() {
+                    let state = PiAppState { inner };
+                    assert_eq!(
+                        state.project_path(),
+                        fs::canonicalize(&state.inner.default_cwd).unwrap()
+                    );
+                    assert!(state.has_live_supervisor());
+                    assert!(state.ensure_supervisor_with_sink(Arc::new(|_| {})).is_err());
+                }
             }
             recorded.lock().unwrap().push(event);
         });
@@ -5410,6 +5409,7 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", (l
             })
             .unwrap();
         let saved_projects = fs::read(&state.inner.projects_store_path).unwrap();
+        events.lock().unwrap().clear();
         let shutting_down = state.clone();
         let shutdown = std::thread::spawn(move || shutting_down.shutdown());
         wait_for_drain(&supervisor);

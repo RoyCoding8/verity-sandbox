@@ -1023,14 +1023,26 @@ fn check_stale_redo(
         return Ok(());
     }
     let expected_entries = list_tree_entries(shadow, &expected)?;
+    let expected_dirs: HashSet<String> = expected_entries
+        .keys()
+        .flat_map(|path| collect_ancestor_strings(path))
+        .map(|anc| fs_key(&anc))
+        .collect();
     let mut expected_blobs = Vec::new();
     for (rel, _) in affected_paths {
         if expected_entries.get(rel).map(String::as_str) == Some("blob") {
             expected_blobs.push(rel.clone());
-        } else if EntryDigest::read(project, rel)? != EntryDigest::Missing {
-            return Err(format!(
-                "stale redo: affected path '{rel}' changed after revert"
-            ));
+        } else {
+            let expected_digest = if expected_dirs.contains(&fs_key(rel)) {
+                EntryDigest::Dir
+            } else {
+                EntryDigest::Missing
+            };
+            if EntryDigest::read(project, rel)? != expected_digest {
+                return Err(format!(
+                    "stale redo: affected path '{rel}' changed after revert"
+                ));
+            }
         }
     }
     if !expected_blobs.is_empty() {
