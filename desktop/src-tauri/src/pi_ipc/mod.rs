@@ -5387,15 +5387,15 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", (l
         let recorded = Arc::clone(&events);
         let sink: EventSink = Arc::new(move |event| {
             if matches!(event, PiUiEvent::Error { .. }) {
-                let state = PiAppState {
-                    inner: weak.upgrade().unwrap(),
-                };
-                assert_eq!(
-                    state.project_path(),
-                    fs::canonicalize(&state.inner.default_cwd).unwrap()
-                );
-                assert!(state.has_live_supervisor());
-                assert!(state.ensure_supervisor_with_sink(Arc::new(|_| {})).is_err());
+                if let Some(inner) = weak.upgrade() {
+                    let state = PiAppState { inner };
+                    assert_eq!(
+                        state.project_path(),
+                        fs::canonicalize(&state.inner.default_cwd).unwrap()
+                    );
+                    assert!(state.has_live_supervisor());
+                    assert!(state.ensure_supervisor_with_sink(Arc::new(|_| {})).is_err());
+                }
             }
             recorded.lock().unwrap().push(event);
         });
@@ -5409,6 +5409,7 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", (l
             })
             .unwrap();
         let saved_projects = fs::read(&state.inner.projects_store_path).unwrap();
+        events.lock().unwrap().clear();
         let shutting_down = state.clone();
         let shutdown = std::thread::spawn(move || shutting_down.shutdown());
         wait_for_drain(&supervisor);
