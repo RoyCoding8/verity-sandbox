@@ -83,19 +83,42 @@ pub fn save_ui_settings_at(
     let payload = serde_json::to_vec_pretty(&normalized)
         .map_err(|e| format!("failed to serialize UI settings: {e}"))?;
 
+    let mirror_path = project_path
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(|raw| {
+            validate_project_dir(Path::new(raw))
+                .map(|dir| dir.join(".verity").join(UI_SETTINGS_FILENAME))
+        })
+        .transpose()?;
+
     let _guard = UI_SETTINGS_WRITE_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
 
-    atomic_write_bytes(config_path, &payload, false)?;
+    // Write the project mirror before the global file and roll it back if the global write fails,
+    // so a failed save never leaves global settings ahead of the mirror read by the extension.
+    let prior_mirror = match mirror_path.as_deref() {
+        Some(path) => {
+            let previous = std::fs::read(path).ok();
+            atomic_write_bytes(path, &payload, false)?;
+            Some((path, previous))
+        }
+        None => None,
+    };
 
-    if let Some(raw_project_path) = project_path
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    {
-        let project_dir = validate_project_dir(Path::new(raw_project_path))?;
-        let mirror_path = project_dir.join(".verity").join(UI_SETTINGS_FILENAME);
-        atomic_write_bytes(&mirror_path, &payload, false)?;
+    if let Err(err) = atomic_write_bytes(config_path, &payload, false) {
+        if let Some((path, previous)) = prior_mirror {
+            match previous {
+                Some(bytes) => {
+                    let _ = atomic_write_bytes(path, &bytes, false);
+                }
+                None => {
+                    let _ = std::fs::remove_file(path);
+                }
+            }
+        }
+        return Err(err);
     }
 
     Ok(normalized)
@@ -184,6 +207,34 @@ mod tests {
             serde_json::from_slice(&fs::read(&mirror_path).unwrap()).unwrap();
         assert_eq!(json["autoBackgroundAfterSecs"], 3600);
         assert_eq!(json["thinkingDisplayMode"], "verbose");
+
+        // V107: failed mirror validation/write must not advance global config ahead of mirror.
+        let missing_project = root.join("missing-project");
+        assert!(save_ui_settings_at(
+            &config_path,
+            UiSettings {
+                auto_background_after_secs: 30,
+                thinking_display_mode: "concise".to_string(),
+            },
+            Some(&missing_project.to_string_lossy()),
+        )
+        .is_err());
+        assert_eq!(load_ui_settings_at(&config_path).unwrap(), saved);
+        assert_eq!(load_ui_settings_at(&mirror_path).unwrap(), saved);
+
+        // V107: failed global config write must roll back the project mirror.
+        let blocked_config = root.join("blocked-config-dir");
+        fs::create_dir_all(&blocked_config).unwrap();
+        assert!(save_ui_settings_at(
+            &blocked_config,
+            UiSettings {
+                auto_background_after_secs: 45,
+                thinking_display_mode: "concise".to_string(),
+            },
+            Some(&project_dir.to_string_lossy()),
+        )
+        .is_err());
+        assert_eq!(load_ui_settings_at(&mirror_path).unwrap(), saved);
 
         let _ = fs::remove_dir_all(&root);
     }

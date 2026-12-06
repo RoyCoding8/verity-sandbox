@@ -25,9 +25,10 @@ use crate::providers::{
     build_pi_provider_env, default_store_path, ensure_verity_pi_extension_path, ProviderStore,
 };
 use crate::snapshots::{
-    capture_snapshot, find_checkpoint_with_lineage, load_checkpoint_store,
-    normalize_prompt_preview, record_turn_checkpoint, recover_project_restore, redo_last_revert,
-    redo_targeted_revert_checked, revert_to_snapshot_for_session, save_last_redo,
+    capture_snapshot, find_checkpoint_with_lineage, load_checkpoint_store, load_session_lineage,
+    normalize_prompt_preview, record_session_lineage_edges, record_turn_checkpoint,
+    recover_project_restore, redo_last_revert, redo_targeted_revert_checked,
+    revert_to_snapshot_for_session, save_last_redo,
 };
 use parsers::{
     fallback_model, fork_candidate_items, has_transcript, models_from_providers,
@@ -1894,7 +1895,48 @@ impl PiAppState {
         Ok(())
     }
 
-    fn record_session_parent(&self, child_id: &str, parent_id: &str) {
+    /// Persists an updated project registry before parking the active supervisor so a failed
+    /// `projects.json` write never disconnects or shuts down a working active chat (V105).
+    fn persist_registry_and_park_locked(
+        &self,
+        old_project_id: &str,
+        park_active: bool,
+        updated: Option<ProjectRegistry>,
+    ) -> Result<(), String> {
+        if park_active {
+            let is_draining = self
+                .inner
+                .supervisor
+                .lock()
+                .expect("supervisor lock poisoned")
+                .as_ref()
+                .is_some_and(|sup| sup.shutdown_status() == ShutdownState::Draining);
+            if is_draining {
+                return Err("Pi shutdown has not settled. Its supervisor was retained; retry shutdown before continuing.".to_string());
+            }
+        }
+        if let Some(updated) = updated {
+            let previous = self
+                .inner
+                .registry
+                .lock()
+                .expect("registry lock poisoned")
+                .clone();
+            updated.save_atomic(&self.inner.projects_store_path)?;
+            if park_active {
+                if let Err(err) = self.park_active_supervisor_locked(old_project_id) {
+                    let _ = previous.save_atomic(&self.inner.projects_store_path);
+                    return Err(err);
+                }
+            }
+            *self.inner.registry.lock().expect("registry lock poisoned") = updated;
+        } else if park_active {
+            self.park_active_supervisor_locked(old_project_id)?;
+        }
+        Ok(())
+    }
+
+    fn record_session_parent(&self, project_dir: &Path, child_id: &str, parent_id: &str) {
         let child = child_id.trim();
         let parent = parent_id.trim();
         if child.is_empty()
@@ -1910,6 +1952,37 @@ impl PiAppState {
             .lock()
             .expect("session_parents lock poisoned")
             .insert(child.to_string(), parent.to_string());
+        let _ =
+            record_session_lineage_edges(project_dir, &[(child.to_string(), parent.to_string())]);
+    }
+
+    fn persist_scanned_session_lineage(project_dir: &Path, sessions: &[PiSessionSummary]) {
+        let mut edges = Vec::new();
+        for session in sessions {
+            let Some(parent_ref) = session
+                .parent_session_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|p| !p.is_empty() && *p != "default-session")
+            else {
+                continue;
+            };
+            let resolved_parent = sessions
+                .iter()
+                .find(|s| s.id == parent_ref || s.path == parent_ref)
+                .map(|s| s.id.as_str())
+                .or_else(|| {
+                    (!parent_ref.contains('/') && !parent_ref.contains('\\')).then_some(parent_ref)
+                });
+            if let Some(parent_id) = resolved_parent {
+                if parent_id != session.id.as_str() {
+                    edges.push((session.id.clone(), parent_id.to_string()));
+                }
+            }
+        }
+        if !edges.is_empty() {
+            let _ = record_session_lineage_edges(project_dir, &edges);
+        }
     }
 
     fn session_lineage(&self, project_dir: &Path, active_session_id: Option<&str>) -> Vec<String> {
@@ -1922,6 +1995,8 @@ impl PiAppState {
         let archived = load_archived_session_ids_from(&self.inner.session_meta_path);
         let project_id = project_from_path(project_dir).id;
         let sessions = scan_project_sessions_with_archived(&project_id, project_dir, &archived);
+        Self::persist_scanned_session_lineage(project_dir, &sessions);
+        let persisted_parents = load_session_lineage(project_dir).unwrap_or_default();
         let parent_map = self
             .inner
             .session_parents
@@ -1934,20 +2009,22 @@ impl PiAppState {
         let mut current = start.to_string();
         while seen.insert(current.clone()) {
             lineage.push(current.clone());
-            let disk_parent = sessions
+            let raw_disk_parent = sessions
                 .iter()
                 .find(|s| s.id == current)
                 .and_then(|s| s.parent_session_id.as_deref())
                 .map(str::trim)
-                .filter(|p| !p.is_empty() && *p != "default-session")
-                .map(|parent_ref| {
-                    sessions
-                        .iter()
-                        .find(|s| s.id == parent_ref || s.path == parent_ref)
-                        .map(|s| s.id.clone())
-                        .unwrap_or_else(|| parent_ref.to_string())
-                });
-            let next = disk_parent.or_else(|| parent_map.get(&current).cloned());
+                .filter(|p| !p.is_empty() && *p != "default-session");
+            let resolved_disk_parent = raw_disk_parent.and_then(|parent_ref| {
+                sessions
+                    .iter()
+                    .find(|s| s.id == parent_ref || s.path == parent_ref)
+                    .map(|s| s.id.clone())
+            });
+            let next = resolved_disk_parent
+                .or_else(|| parent_map.get(&current).cloned())
+                .or_else(|| persisted_parents.get(&current).cloned())
+                .or_else(|| raw_disk_parent.map(ToString::to_string));
             match next {
                 Some(parent_id) if !parent_id.is_empty() && parent_id != "default-session" => {
                     current = parent_id;
@@ -2084,8 +2161,10 @@ impl PiAppState {
     ) -> Vec<PiSessionSummary> {
         let mut all = Vec::new();
         for proj in projects {
+            let proj_path = Path::new(&proj.path);
             let mut proj_sessions =
-                scan_project_sessions_with_archived(&proj.id, Path::new(&proj.path), archived_ids);
+                scan_project_sessions_with_archived(&proj.id, proj_path, archived_ids);
+            Self::persist_scanned_session_lineage(proj_path, &proj_sessions);
             all.append(&mut proj_sessions);
         }
         all.sort_by(|a, b| {
@@ -2361,20 +2440,14 @@ impl PiAppState {
                         // V023: Persist validated project registration/removal even when Pi
                         // cannot start, returning the startup error for disconnected state.
                         let _transition = self.inner.lock_supervisors()?;
-                        self.park_active_supervisor_locked(&old_project_id)?;
-                        next.save_atomic(&self.inner.projects_store_path)?;
-                        *self.inner.registry.lock().expect("registry lock poisoned") = next;
+                        self.persist_registry_and_park_locked(&old_project_id, true, Some(next))?;
                         return Ok(Some(startup_err));
                     }
                 }
             }
         }
         let _transition = self.inner.lock_supervisors()?;
-        if replacing {
-            self.park_active_supervisor_locked(&old_project_id)?;
-        }
-        next.save_atomic(&self.inner.projects_store_path)?;
-        *self.inner.registry.lock().expect("registry lock poisoned") = next;
+        self.persist_registry_and_park_locked(&old_project_id, replacing, Some(next))?;
         Ok(None)
     }
 
@@ -2983,11 +3056,7 @@ impl PiAppState {
                 "Pi session preparation was interrupted. Retry the session change.".to_string(),
             );
         }
-        self.park_active_supervisor_locked(old_project_id)?;
-        if let Some(updated) = updated {
-            updated.save_atomic(&self.inner.projects_store_path)?;
-            *self.inner.registry.lock().expect("registry lock poisoned") = updated;
-        }
+        self.persist_registry_and_park_locked(old_project_id, true, updated)?;
         *self
             .inner
             .supervisor
@@ -3095,8 +3164,7 @@ impl PiAppState {
                         .is_some_and(|cur| Arc::ptr_eq(&cur, &reused));
                     if !is_same {
                         let _transition = self.inner.lock_supervisors()?;
-                        self.park_active_supervisor_locked(&current_project.id)?;
-                        if current_project.id != target.id {
+                        let updated = if current_project.id != target.id {
                             let mut registry = self
                                 .inner
                                 .registry
@@ -3104,9 +3172,11 @@ impl PiAppState {
                                 .expect("registry lock poisoned")
                                 .clone();
                             registry.set_active_project(Path::new(&target.path))?;
-                            registry.save_atomic(&self.inner.projects_store_path)?;
-                            *self.inner.registry.lock().expect("registry lock poisoned") = registry;
-                        }
+                            Some(registry)
+                        } else {
+                            None
+                        };
+                        self.persist_registry_and_park_locked(&current_project.id, true, updated)?;
                         *self
                             .inner
                             .supervisor
@@ -3230,7 +3300,13 @@ impl PiAppState {
             })?;
         if let Some(confirmed) = result.as_mut() {
             if let Some(ref parent_id) = parent_session {
-                self.record_session_parent(&confirmed.session.id, parent_id);
+                let (projects, active_project) = self.snapshot_projects();
+                let project_dir = projects
+                    .iter()
+                    .find(|p| p.id == confirmed.session.project_id)
+                    .map(|p| PathBuf::from(&p.path))
+                    .unwrap_or_else(|| PathBuf::from(&active_project.path));
+                self.record_session_parent(&project_dir, &confirmed.session.id, parent_id);
             }
             confirmed.session.parent_session_id = parent_session;
         }
@@ -3383,12 +3459,11 @@ impl PiAppState {
             self.record_pooled_session_summary(&result.session);
         }
         self.record_project_last_session(&project.id, Some(&result.session.id));
-        let parent_id = result
-            .session
-            .parent_session_id
-            .as_deref()
-            .unwrap_or(&parent.id);
-        self.record_session_parent(&result.session.id, parent_id);
+        let parent_id = match result.session.parent_session_id.as_deref().map(str::trim) {
+            Some(p) if !p.is_empty() && p != parent.path.trim() => p,
+            _ => &parent.id,
+        };
+        self.record_session_parent(Path::new(&project.path), &result.session.id, parent_id);
         Ok(result)
     }
 
@@ -3817,8 +3892,11 @@ impl PiAppState {
             };
 
         if forked_from_parent {
-            let parent_id = session.parent_session_id.as_deref().unwrap_or(&parent.id);
-            self.record_session_parent(&session.id, parent_id);
+            let parent_id = match session.parent_session_id.as_deref().map(str::trim) {
+                Some(p) if !p.is_empty() && p != parent.path.trim() => p,
+                _ => &parent.id,
+            };
+            self.record_session_parent(&project_dir, &session.id, parent_id);
         }
 
         *self
@@ -6637,6 +6715,15 @@ lines.on("line", (line) => {
             Some(&dir),
         );
         assert_eq!(from_htm.html, "<html>htm-ok</html>");
+
+        // V086: relative export paths resolve against project_root (not process cwd).
+        let from_relative = parse_export_html(
+            &parse_json(r#"{"path":"  session.html  "}"#).unwrap(),
+            None,
+            Some(&dir),
+        );
+        assert_eq!(from_relative.path, valid_html.to_string_lossy().as_ref());
+        assert_eq!(from_relative.html, "<html>temp-ok</html>");
 
         // Reject /etc/passwd
         let passwd = parse_export_html(

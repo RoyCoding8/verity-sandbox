@@ -1,13 +1,15 @@
 use super::git::ensure_shadow_git_dir;
 use super::journal::{redo_targeted_revert_locked, RestoreJournal};
 use super::{
-    checkpoints_path_for_project, shadow_git_dir_for_project, validate_tree_oid, CheckpointStore,
-    LastRedoState, TurnCheckpoint, SNAPSHOT_GIT_LOCK,
+    checkpoints_path_for_project, shadow_git_dir_for_project, snapshot_dir_for_project,
+    validate_tree_oid, CheckpointStore, LastRedoState, TurnCheckpoint, SNAPSHOT_GIT_LOCK,
 };
 use crate::fs_util::{
-    acquire_store_lock, atomic_write_bytes_with_tmp, read_json_or_default_typed, JsonReadError,
+    acquire_store_lock, atomic_write_bytes, atomic_write_bytes_with_tmp, read_json_or_default,
+    read_json_or_default_typed, JsonReadError,
 };
 use crate::projects::normalize_project_path;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -17,6 +19,65 @@ use verity_core::restore_policy::{
 };
 
 pub(super) static CHECKPOINT_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+pub fn session_lineage_path_for_project(project_dir: &Path) -> PathBuf {
+    snapshot_dir_for_project(project_dir).join("session-lineage.json")
+}
+
+pub fn load_session_lineage(project_dir: &Path) -> Result<BTreeMap<String, String>, String> {
+    let path = session_lineage_path_for_project(project_dir);
+    read_json_or_default(&path, "session lineage file")
+}
+
+pub fn record_session_lineage_edges(
+    project_dir: &Path,
+    edges: &[(String, String)],
+) -> Result<(), String> {
+    let valid: Vec<(&str, &str)> = edges
+        .iter()
+        .filter_map(|(child, parent)| {
+            let child = child.trim();
+            let parent = parent.trim();
+            if child.is_empty()
+                || parent.is_empty()
+                || child == "default-session"
+                || parent == "default-session"
+                || child == parent
+            {
+                None
+            } else {
+                Some((child, parent))
+            }
+        })
+        .collect();
+    if valid.is_empty() {
+        return Ok(());
+    }
+
+    let path = session_lineage_path_for_project(project_dir);
+    let _guard = SNAPSHOT_GIT_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let _file_lock = acquire_store_lock(&path)?;
+    let mut map: BTreeMap<String, String> = match read_json_or_default_typed(&path) {
+        Ok(existing) => existing,
+        Err(JsonReadError::Io(e)) => {
+            return Err(JsonReadError::Io(e).format(&path, "session lineage file"));
+        }
+        Err(JsonReadError::Parse(_)) => BTreeMap::new(),
+    };
+    let mut changed = false;
+    for (child, parent) in valid {
+        if map.get(child).map(String::as_str) != Some(parent) {
+            map.insert(child.to_string(), parent.to_string());
+            changed = true;
+        }
+    }
+    if !changed {
+        return Ok(());
+    }
+    let json = serde_json::to_string_pretty(&map)
+        .map_err(|e| format!("failed to serialize session lineage: {e}"))?;
+    atomic_write_bytes(&path, json.as_bytes(), false)
+}
 
 pub fn normalize_prompt_preview(prompt: &str) -> String {
     prompt
