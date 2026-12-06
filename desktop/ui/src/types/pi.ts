@@ -47,6 +47,7 @@ export function isAllowedRasterMime(mime: string): mime is AllowedRasterMime {
 }
 
 export interface PendingAttachment {
+  readonly id?: string;
   readonly filename: string;
   readonly mime_type: AllowedRasterMime;
   readonly base64_data: string;
@@ -234,6 +235,7 @@ export interface SubagentCompletionNotice {
   readonly mode: string;
   readonly elapsedSecs: number;
   readonly status: string;
+  readonly lifecycle?: string;
   readonly checking?: string;
   readonly reason?: string;
   readonly failureKind?: string;

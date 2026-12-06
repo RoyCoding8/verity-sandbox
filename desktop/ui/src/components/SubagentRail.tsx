@@ -36,9 +36,20 @@ interface StatusPresentation {
   tone: StatusTone;
 }
 
-function statusPresentation(status: SubagentStatus): StatusPresentation {
+export function statusPresentation(
+  status: SubagentStatus,
+  mode?: SubagentMode,
+  phase?: string | null
+): StatusPresentation {
   switch (status) {
     case "running":
+      if (
+        (mode === "tested" || mode === "formal") &&
+        typeof phase === "string" &&
+        phase.trim().toLowerCase() === "checking"
+      ) {
+        return { label: "Checking", tone: "info" };
+      }
       return { label: "Running", tone: "info" };
     case "awaiting_spec_review":
       return { label: "Review", tone: "warning" };
@@ -178,7 +189,7 @@ export function SubagentRail({
 
   function renderTaskCard(task: SubagentTaskItem) {
     const selected = task.taskId === selectedTaskId;
-    const statusInfo = statusPresentation(task.status);
+    const statusInfo = statusPresentation(task.status, task.mode, task.result?.phase);
     const toolRatio = budgetRatio(
       task.budget?.toolCallsUsed ?? 0,
       task.budget?.toolCallsLimit ?? 0

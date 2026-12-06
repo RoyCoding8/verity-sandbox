@@ -878,6 +878,22 @@
   background: color-mix(in srgb, currentColor 12%, transparent);
 }
 
+.vo-snackbar-action {
+  color: var(--verity-info);
+  background: transparent;
+  border: 1px solid color-mix(in srgb, currentColor 28%, transparent);
+  border-radius: 9999px;
+  padding: 4px 10px;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.vo-snackbar-action:hover {
+  background: color-mix(in srgb, currentColor 12%, transparent);
+}
+
 @media (max-width: 640px) {
   .vo-merge-meta {
     grid-template-columns: 1fr;
