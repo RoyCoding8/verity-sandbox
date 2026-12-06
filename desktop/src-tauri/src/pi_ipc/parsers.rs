@@ -1424,10 +1424,10 @@ pub fn parse_history_tree_raw(raw: &str) -> Vec<HistoryTreeNode> {
                 "leafId" | "leaf_id" | "activeLeafId" | "active_leaf_id" if leaf.is_none() => {
                     leaf = serde_json::from_str::<String>(val_slice).ok();
                 }
-                "nodes" | "tree" | "entries" if arr_slice.is_none() => {
-                    if val_slice.trim_start().starts_with('[') {
-                        arr_slice = Some(val_slice);
-                    }
+                "nodes" | "tree" | "entries"
+                    if arr_slice.is_none() && val_slice.trim_start().starts_with('[') =>
+                {
+                    arr_slice = Some(val_slice);
                 }
                 _ => {}
             }

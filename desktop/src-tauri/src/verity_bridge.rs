@@ -654,11 +654,7 @@ fn extract_tool_exit_code_json(value: &serde_json::Value) -> Option<i32> {
                 .get("details")
                 .and_then(|d| json_i32_field(d, &["exitCode", "exit_code"]))
         })
-        .or_else(|| {
-            value
-                .get("result")
-                .and_then(|r| extract_tool_exit_code_json(r))
-        })
+        .or_else(|| value.get("result").and_then(extract_tool_exit_code_json))
 }
 
 fn extract_content_parts(

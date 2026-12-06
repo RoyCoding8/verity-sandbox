@@ -414,9 +414,8 @@ pub fn parse_local_path_spec(raw: &str, home_dir: Option<&Path>) -> Result<PathB
     }
 
     let lower = trimmed.to_ascii_lowercase();
-    if lower.starts_with("file://") {
+    if let Some(after_lower) = lower.strip_prefix("file://") {
         let after_scheme = &trimmed["file://".len()..];
-        let after_lower = &lower["file://".len()..];
         let path_part = if after_scheme.starts_with('/') {
             after_scheme
         } else if after_lower.starts_with("localhost/") {
@@ -826,7 +825,7 @@ impl SessionRuntimePool {
                 Some((entry.last_used_seq, summary))
             })
             .collect();
-        items.sort_by(|a, b| b.0.cmp(&a.0));
+        items.sort_by_key(|a| std::cmp::Reverse(a.0));
         items.into_iter().map(|(_, s)| s).collect()
     }
 }
