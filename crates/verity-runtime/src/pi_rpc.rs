@@ -635,147 +635,181 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use verity_core::delegation::Execution;
 
-    fn test_execution() -> Execution {
-        Execution {
-            provider: "openai".into(),
-            model: "gpt-5".into(),
-            thinking: None,
-            timeout_secs: 5,
-            max_tool_calls: 2,
+    struct TempDir(PathBuf);
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let seq = NEXT.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir()
+                .join(format!("verity-pirpc-{label}-{}-{seq}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
         }
     }
 
-    fn selected_script(body: &str) -> String {
-        format!(
+    fn run_shell_case(
+        label: &str,
+        body: &str,
+        prompt: &str,
+        timeout: Duration,
+        inactivity_timeout: Duration,
+        inspect_dir: impl FnOnce(&std::path::Path),
+    ) -> Result<PiPromptResult, PiRpcError> {
+        let dir = TempDir::new(label);
+        let script = format!(
             r#"read -r m
 printf '%s\n' '{{"type":"response","id":"verity-model","success":true}}'
 read -r s
 printf '%s\n' '{{"type":"response","id":"verity-state","success":true,"data":{{"model":{{"provider":"openai","id":"gpt-5"}}}}}}'
 {body}"#
-        )
-    }
-
-    fn shell_config(cwd: PathBuf, script: &str) -> PiRpcConfig {
-        PiRpcConfig {
+        );
+        let cfg = PiRpcConfig {
             program: "/bin/sh".into(),
-            args: vec!["-c".into(), script.into()],
-            cwd,
-            timeout: Duration::from_secs(2),
-            inactivity_timeout: Duration::from_secs(120),
+            args: vec!["-c".into(), script],
+            cwd: std::env::current_dir().unwrap(),
+            timeout,
+            inactivity_timeout,
             max_tool_calls: 2,
-        }
-    }
-
-    fn shell_prompt(body: &str) -> Result<PiPromptResult, PiRpcError> {
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let seq = NEXT.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("verity-pirpc-{}-{seq}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let script = selected_script(body);
-        let cfg = shell_config(std::env::current_dir().unwrap(), &script);
+        };
+        let execution = Execution {
+            provider: "openai".into(),
+            model: "gpt-5".into(),
+            thinking: None,
+            timeout_secs: 5,
+            max_tool_calls: 2,
+        };
         let cancelled = AtomicBool::new(false);
         let res = run_selected_pi_prompt(
             &cfg,
-            &test_execution(),
+            &execution,
             &[],
-            "test message",
+            prompt,
             &cancelled,
-            &dir.join("worker"),
+            &dir.0.join("worker"),
         );
-        let _ = std::fs::remove_dir_all(&dir);
+        inspect_dir(&dir.0);
         res
     }
 
+    fn shell_prompt(body: &str) -> Result<PiPromptResult, PiRpcError> {
+        run_shell_case(
+            "proto",
+            body,
+            "test message",
+            Duration::from_secs(2),
+            Duration::from_secs(120),
+            |_| {},
+        )
+    }
+
     #[test]
-    fn waits_for_settlement_after_retry() {
-        let result = shell_prompt(
-            r#"read -r prompt
+    fn shell_protocol_outcomes() {
+        enum Expected {
+            Text(&'static str),
+            ExactProtocol(&'static str),
+            AnyProtocol,
+        }
+        let cases = [
+            (
+                "waits for settlement after retry",
+                r#"read -r prompt
 printf '%s\n' '{"type":"message_update","delta":"discarded"}'
 printf '%s\n' '{"type":"agent_end","willRetry":true}'
 printf '%s\n' '{"type":"message_update","delta":"answer"}'
 printf '%s\n' '{"type":"agent_end","willRetry":false}'
 printf '%s\n' '{"type":"agent_settled","aborted":false}'"#,
-        )
-        .unwrap();
-        assert_eq!(result.final_text, "answer");
-    }
-
-    #[test]
-    fn propagates_matching_prompt_rejection() {
-        let result = shell_prompt(
-            r#"read -r prompt
+                Expected::Text("answer"),
+            ),
+            (
+                "keeps stdin open until settled",
+                r#"read -r prompt
+(sleep 0.15; printf '%s\n' '{"type":"agent_settled","summary":"done"}') &
+read -r unexpected || printf '%s\n' '{"type":"error","error":"stdin closed early"}'"#,
+                Expected::Text("done"),
+            ),
+            (
+                "uses final assistant message when no text streamed",
+                r#"read -r prompt
+printf '%s\n' '{"type":"agent_end","messages":[{"role":"assistant","content":[{"type":"text","text":"before tool"}]},{"role":"assistant","stopReason":"stop","content":[{"type":"thinking","thinking":"private"},{"type":"text","text":"final "},{"type":"text","text":"answer"}]}]}'"#,
+                Expected::Text("final answer"),
+            ),
+            (
+                "propagates matching prompt rejection",
+                r#"read -r prompt
 printf '%s\n' '{"type":"response","id":"different","command":"prompt","success":false,"error":"ignored"}'
 printf '%s\n' '{"type":"response","id":"verity-task","command":"prompt","success":false,"error":"no model"}'
 printf '%s\n' '{"type":"agent_end"}'"#,
-        );
-        assert_eq!(result, Err(PiRpcError::protocol("no model")));
-    }
-
-    #[test]
-    fn keeps_stdin_open_until_settled() {
-        let result = shell_prompt(
-            r#"read -r prompt
-(sleep 0.15; printf '%s\n' '{"type":"agent_settled","summary":"done"}') &
-read -r unexpected || printf '%s\n' '{"type":"error","error":"stdin closed early"}'"#,
-        )
-        .unwrap();
-        assert_eq!(result.final_text, "done");
+                Expected::ExactProtocol("no model"),
+            ),
+            (
+                "rejects assistant failure at settlement",
+                r#"read -r prompt
+printf '%s\n' '{"type":"message_end","message":{"role":"assistant","stopReason":"error","errorMessage":"provider failed"}}'
+printf '%s\n' '{"type":"agent_end","willRetry":false}'
+printf '%s\n' '{"type":"agent_settled"}'"#,
+                Expected::ExactProtocol("provider failed"),
+            ),
+            (
+                "rejects malformed JSON",
+                r#"read -r prompt; printf '%s\n' 'invalid JSON' '{"type":"agent_end"}'"#,
+                Expected::AnyProtocol,
+            ),
+            (
+                "rejects close before settlement",
+                "read -r prompt",
+                Expected::AnyProtocol,
+            ),
+        ];
+        for (name, body, expected) in cases {
+            let result = shell_prompt(body);
+            match expected {
+                Expected::Text(text) => assert_eq!(result.unwrap().final_text, text, "{name}"),
+                Expected::ExactProtocol(msg) => {
+                    assert_eq!(result, Err(PiRpcError::protocol(msg)), "{name}");
+                }
+                Expected::AnyProtocol => {
+                    assert!(matches!(result, Err(PiRpcError::Protocol { .. })), "{name}");
+                }
+            }
+        }
     }
 
     #[test]
     fn times_out_when_worker_does_not_read_prompt() {
-        let dir = std::env::temp_dir().join(format!("verity-pirpc-to-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let script = selected_script("sleep 5");
-        let mut cfg = shell_config(std::env::current_dir().unwrap(), &script);
-        cfg.timeout = Duration::from_millis(200);
         let started = Instant::now();
-        let cancelled = AtomicBool::new(false);
-        let result = run_selected_pi_prompt(
-            &cfg,
-            &test_execution(),
-            &[],
+        let result = run_shell_case(
+            "to",
+            "sleep 5",
             &"a".repeat(256 * 1024),
-            &cancelled,
-            &dir.join("worker"),
+            Duration::from_millis(200),
+            Duration::from_secs(120),
+            |_| {},
         );
-        let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(result, Err(PiRpcError::Timeout { tool_calls: 0 }));
         assert!(started.elapsed() < Duration::from_secs(3));
     }
 
     #[test]
-    fn rejects_malformed_output_and_close_before_settlement() {
-        for body in [
-            r#"read -r prompt; printf '%s\n' 'invalid JSON' '{"type":"agent_end"}'"#,
-            "read -r prompt",
-        ] {
-            assert!(matches!(
-                shell_prompt(body),
-                Err(PiRpcError::Protocol { .. })
-            ));
-        }
-        // Early stdout close includes exit status + bounded, redacted stderr tail while retaining full worker.stderr.
-        let dir = std::env::temp_dir().join(format!("verity-pirpc-stderr-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let script = selected_script(
+    fn rejects_early_close_with_bounded_redacted_stderr() {
+        let mut full_stderr = String::new();
+        let err = run_shell_case(
+            "stderr",
             r#"read -r prompt
 i=0; while [ "$i" -lt 80 ]; do printf 'noise-line-%02d ' "$i" >&2; i=$((i + 1)); done
 printf '\033[31mOPENAI_API_KEY=sk-secretvalue1234567890 Bearer tok_supersecret999 fatal boom\033[0m\n' >&2
 exit 42"#,
-        );
-        let cfg = shell_config(std::env::current_dir().unwrap(), &script);
-        let cancelled = AtomicBool::new(false);
-        let err = run_selected_pi_prompt(
-            &cfg,
-            &test_execution(),
-            &[],
             "stderr test",
-            &cancelled,
-            &dir.join("worker"),
+            Duration::from_secs(2),
+            Duration::from_secs(120),
+            |dir| {
+                full_stderr = std::fs::read_to_string(dir.join("worker.stderr")).unwrap();
+            },
         )
         .unwrap_err();
         let msg = err.to_string();
@@ -791,31 +825,8 @@ exit 42"#,
             "len={}",
             stderr_part.len()
         );
-        let full_stderr = std::fs::read_to_string(dir.join("worker.stderr")).unwrap();
         assert!(full_stderr.contains("noise-line-00"));
         assert!(full_stderr.contains("fatal boom"));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn rejects_assistant_failure_at_settlement() {
-        let result = shell_prompt(
-            r#"read -r prompt
-printf '%s\n' '{"type":"message_end","message":{"role":"assistant","stopReason":"error","errorMessage":"provider failed"}}'
-printf '%s\n' '{"type":"agent_end","willRetry":false}'
-printf '%s\n' '{"type":"agent_settled"}'"#,
-        );
-        assert_eq!(result, Err(PiRpcError::protocol("provider failed")));
-    }
-
-    #[test]
-    fn uses_final_assistant_message_when_no_text_was_streamed() {
-        let result = shell_prompt(
-            r#"read -r prompt
-printf '%s\n' '{"type":"agent_end","messages":[{"role":"assistant","content":[{"type":"text","text":"before tool"}]},{"role":"assistant","stopReason":"stop","content":[{"type":"thinking","thinking":"private"},{"type":"text","text":"final "},{"type":"text","text":"answer"}]}]}'"#,
-        )
-        .unwrap();
-        assert_eq!(result.final_text, "final answer");
     }
 
     #[test]
@@ -846,8 +857,7 @@ printf '%s
                 name: "silent worker hits inactivity timeout before hard cap",
                 timeout_ms: 5_000,
                 inactivity_ms: 250,
-                body: "read -r prompt
-sleep 3",
+                body: "read -r prompt\nsleep 3",
                 expected: Err(PiRpcError::InactivityTimeout { tool_calls: 0 }),
             },
             Case {
@@ -863,26 +873,16 @@ done"#,
                 expected: Err(PiRpcError::Timeout { tool_calls: 0 }),
             },
         ];
-        for (idx, case) in cases.iter().enumerate() {
-            let dir =
-                std::env::temp_dir().join(format!("verity-pirpc-wd-{}-{idx}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&dir);
-            std::fs::create_dir_all(&dir).unwrap();
-            let script = selected_script(case.body);
-            let mut cfg = shell_config(std::env::current_dir().unwrap(), &script);
-            cfg.timeout = Duration::from_millis(case.timeout_ms);
-            cfg.inactivity_timeout = Duration::from_millis(case.inactivity_ms);
+        for case in &cases {
             let started = Instant::now();
-            let cancelled = AtomicBool::new(false);
-            let result = run_selected_pi_prompt(
-                &cfg,
-                &test_execution(),
-                &[],
+            let result = run_shell_case(
+                "wd",
+                case.body,
                 "watchdog test",
-                &cancelled,
-                &dir.join("worker"),
+                Duration::from_millis(case.timeout_ms),
+                Duration::from_millis(case.inactivity_ms),
+                |_| {},
             );
-            let _ = std::fs::remove_dir_all(&dir);
             match &case.expected {
                 Ok(expected_text) => {
                     let out =
