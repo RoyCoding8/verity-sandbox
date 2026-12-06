@@ -1643,6 +1643,28 @@ async function main() {
       const r4 = tracker.begin("mode", "one-at-a-time");
       assert.deepEqual(tracker.confirm("mode", r4, "one-at-a-time"), { isLatest: true });
       assert.equal(tracker.reject("mode", r3).isLatest, false);
+
+      // V048: empty queue_update arriving before image-only message_end(user) still delivers the image message
+      let qState = dispatchAction(base, { type: "prompt_submitted", message: userMsg("local-u1", "First turn") }, "v048.submit");
+      qState = dispatchAction(qState, {
+        type: "queued_prompt_submitted",
+        item: { id: "q-img-1", kind: "followUp", text: "", attachments: [imgAttachment("shot.png", "iVBORw==", 5)], createdAtMs: 10 },
+      }, "v048.enqueueImg");
+      qState = dispatchAction(qState, {
+        type: "pi_event",
+        event: parsePiUiEventPayload({ type: "queue_update", steering: [], follow_up: [], pending_count: 0 }),
+      }, "v048.emptyQueueUpdate");
+      const imgEndEv = parsePiUiEventPayload({
+        type: "message_end",
+        message_id: "u-img-delivered",
+        message: { role: "user", content: [{ type: "image", mimeType: "image/png", data: "iVBORw==" }] },
+      });
+      assert.equal(imgEndEv?.type, "message_end");
+      assert.equal(imgEndEv?.attachments?.length, 1);
+      qState = dispatchAction(qState, { type: "pi_event", event: imgEndEv }, "v048.deliverImg");
+      const deliveredUser = qState.messages.find((m) => m.id === "u-img-delivered");
+      assert.ok(deliveredUser, "V048: image-only follow-up must not disappear");
+      assert.equal(deliveredUser.attachments?.[0]?.base64_data, "iVBORw==");
     }]);
 
     let scenariosPassed = 0;

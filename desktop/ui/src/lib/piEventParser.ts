@@ -1,7 +1,9 @@
 import { isRecord } from "../types/delegation";
 import {
+  isAllowedRasterMime,
   isThinkingLevel,
   type DialogKind,
+  type PendingAttachment,
   type PiBashResult,
   type PiUiEvent,
   type SubagentCompletionNotice,
@@ -256,6 +258,67 @@ function extractMessageContentParts(
   };
 }
 
+function parseImageAttachment(raw: Record<string, unknown>, idx: number): PendingAttachment | null {
+  const source = isRecord(raw["source"]) ? raw["source"] : null;
+  const mime =
+    readFirstString(raw, "mime_type", "mimeType", "media_type", "mediaType") ??
+    (source ? readFirstString(source, "media_type", "mediaType", "mime_type", "mimeType") : null);
+  const data =
+    readFirstString(raw, "base64_data", "base64Data", "data") ??
+    (source ? readFirstString(source, "data", "base64_data", "base64Data") : null);
+  if (!mime || !isAllowedRasterMime(mime) || !data) return null;
+  const ext = mime.split("/")[1] || "png";
+  const filename = readFirstString(raw, "filename", "name") ?? `image-${idx + 1}.${ext}`;
+  const rawSize = raw["size_bytes"] ?? raw["sizeBytes"];
+  const size_bytes =
+    typeof rawSize === "number" && Number.isFinite(rawSize) && rawSize >= 0
+      ? rawSize
+      : Math.floor((data.length * 3) / 4);
+  return { filename, mime_type: mime, base64_data: data, size_bytes };
+}
+
+function collectAttachmentsFromContainer(container: Record<string, unknown> | null): PendingAttachment[] {
+  if (!container) return [];
+  const out: PendingAttachment[] = [];
+  const rawAttachments = container["attachments"];
+  if (Array.isArray(rawAttachments)) {
+    for (const item of rawAttachments) {
+      if (!isRecord(item)) continue;
+      const parsed = parseImageAttachment(item, out.length);
+      if (parsed) out.push(parsed);
+    }
+  }
+  const rawContent = container["content"];
+  if (Array.isArray(rawContent)) {
+    for (const item of rawContent) {
+      if (!isRecord(item)) continue;
+      const blockType = readFirstString(item, "type");
+      if (blockType !== "image" && blockType !== "input_image") continue;
+      const parsed = parseImageAttachment(item, out.length);
+      if (parsed) out.push(parsed);
+    }
+  }
+  return out;
+}
+
+function extractMessageAttachments(
+  raw: Record<string, unknown>,
+  directMsg: Record<string, unknown> | null
+): readonly PendingAttachment[] {
+  const fromDirect = [
+    ...collectAttachmentsFromContainer(raw),
+    ...collectAttachmentsFromContainer(directMsg),
+  ];
+  if (fromDirect.length > 0) return fromDirect;
+  const rawParsed = parseRawJsonRecord(raw);
+  if (!rawParsed) return [];
+  const rawMsg = isRecord(rawParsed["message"]) ? rawParsed["message"] : null;
+  return [
+    ...collectAttachmentsFromContainer(rawParsed),
+    ...collectAttachmentsFromContainer(rawMsg),
+  ];
+}
+
 export function parseTrackedDelegations(raw: unknown): readonly TrackedDelegationSummary[] {
   if (!Array.isArray(raw)) return [];
   const items: TrackedDelegationSummary[] = [];
@@ -409,6 +472,7 @@ export function parsePiUiEventPayload(raw: unknown): PiUiEvent | null {
           }
         }
       }
+      const attachments = extractMessageAttachments(raw, directMsg);
       return {
         type,
         message_id: readMessageId(raw, directMsg),
@@ -418,6 +482,7 @@ export function parsePiUiEventPayload(raw: unknown): PiUiEvent | null {
         role: readFirstString(raw, "role") ?? (directMsg ? readFirstString(directMsg, "role") : null),
         ...(customType !== null ? { custom_type: customType } : {}),
         ...(details !== null ? { details } : {}),
+        ...(attachments.length > 0 ? { attachments } : {}),
         text: readFirstString(raw, "text") ?? directExtracted.text,
         thinking: readFirstString(raw, "thinking") ?? directExtracted.thinking,
         error_message:

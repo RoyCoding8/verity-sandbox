@@ -1076,7 +1076,7 @@ export function usePiWorkspace() {
         const targetSession = current.sessions.find((s) => s.id === nextActiveTab.sessionId);
         if (!targetSession) return;
         const switched = await switchSession(targetSession);
-        if (!switched) return;
+        if (!switched || stateRef.current.activeSessionId !== targetSession.id) return;
       }
     }
     dispatch({ type: "close_tab", tabId });
