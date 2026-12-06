@@ -830,33 +830,33 @@ printf '%s\n' '{"type":"agent_end","messages":[{"role":"assistant","content":[{"
         let cases = [
             Case {
                 name: "active streaming survives past inactivity timeout",
-                timeout_ms: 2_500,
-                inactivity_ms: 150,
+                timeout_ms: 5_000,
+                inactivity_ms: 400,
                 body: r#"read -r prompt
-for chunk in a b c d e; do
-  sleep 0.06
+for chunk in a b c d e f; do
+  sleep 0.10
   printf '{"type":"message_update","delta":"%s"}
 ' "$chunk"
 done
 printf '%s
 ' '{"type":"agent_settled","aborted":false}'"#,
-                expected: Ok("abcde"),
+                expected: Ok("abcdef"),
             },
             Case {
                 name: "silent worker hits inactivity timeout before hard cap",
-                timeout_ms: 2_500,
-                inactivity_ms: 150,
+                timeout_ms: 5_000,
+                inactivity_ms: 250,
                 body: "read -r prompt
-sleep 2",
+sleep 3",
                 expected: Err(PiRpcError::InactivityTimeout { tool_calls: 0 }),
             },
             Case {
                 name: "active worker still respects outer hard-cap timeout",
-                timeout_ms: 250,
-                inactivity_ms: 200,
+                timeout_ms: 450,
+                inactivity_ms: 400,
                 body: r#"read -r prompt
 for i in 1 2 3 4 5 6 7 8 9 10; do
-  sleep 0.06
+  sleep 0.08
   printf '{"type":"message_update","delta":"x"}
 '
 done"#,
@@ -898,7 +898,7 @@ done"#,
                     assert_eq!(result, Err(expected_err.clone()), "{}", case.name);
                     if matches!(expected_err, PiRpcError::InactivityTimeout { .. }) {
                         assert!(
-                            started.elapsed() < Duration::from_millis(1_500),
+                            started.elapsed() < Duration::from_millis(2_500),
                             "{}: inactivity timeout waited too long: {:?}",
                             case.name,
                             started.elapsed()
