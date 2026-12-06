@@ -120,9 +120,11 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
 
-      - name: Prepare UI dist placeholder for Tauri context
+      - name: Install frontend dependencies
         working-directory: desktop/ui
-        run: mkdir -p dist
+        run: |
+          npm ci
+          mkdir -p dist
 
       - name: Check formatting (Tauri Rust shell)
         run: cargo fmt --manifest-path desktop/src-tauri/Cargo.toml -- --check

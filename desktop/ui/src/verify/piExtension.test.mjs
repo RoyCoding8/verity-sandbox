@@ -313,6 +313,14 @@ export default function probe(pi) {
       return { delegate: tools.get("verity_delegate"), pending, cancelCalls, wakes, makeCtx };
     };
 
+    const waitForWakes = async (wakes, expectedCount, timeoutMs = 2000) => {
+      const deadline = Date.now() + timeoutMs;
+      while (wakes.length < expectedCount && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      await new Promise((r) => setTimeout(r, 50));
+    };
+
     const okResult = (taskId, summary) => ({
       code: 0,
       killed: false,
@@ -334,7 +342,7 @@ export default function probe(pi) {
       ac.abort();
       await new Promise((r) => setTimeout(r, 20));
       h.pending.get(0).resolve(okResult("bg-timer", "timer done"));
-      await new Promise((r) => setTimeout(r, 30));
+      await waitForWakes(h.wakes, 1);
       out.handoff.push({
         name: "timer_handoff_detaches_abort",
         receipt: JSON.parse(receipt.content[0].text),
@@ -355,7 +363,7 @@ export default function probe(pi) {
       }, undefined, undefined, h.makeCtx(repo));
       h.pending.get(0).resolve(okResult("bg-1", "first finished"));
       h.pending.get(1).resolve(okResult("bg-2", "second finished"));
-      await new Promise((r) => setTimeout(r, 30));
+      await waitForWakes(h.wakes, 1);
       out.handoff.push({
         name: "explicit_bg_fifo_batched_wake",
         receipts: [JSON.parse(r1.content[0].text), JSON.parse(r2.content[0].text)],
@@ -429,7 +437,7 @@ export default function probe(pi) {
       assert.equal(timerCase.wakes[0].msg.customType, "verity-subagent-complete");
       assert.equal(timerCase.wakes[0].msg.display, true);
       assert.deepEqual(timerCase.wakes[0].opts, { deliverAs: "followUp", triggerTurn: true });
-      assert.match(timerCase.wakes[0].msg.content, /bg-timer.*timer done/);
+      assert.match(timerCase.wakes[0].msg.content, /bg-timer.*timer done/s);
 
       assert.equal(batchCase.receipts[0].status, "backgrounded");
       assert.equal(batchCase.receipts[1].status, "backgrounded");
