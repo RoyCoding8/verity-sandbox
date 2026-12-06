@@ -1,7 +1,3 @@
-/* ==========================================================================
-   Verity Sidebar — Razor-Thin 60px Collapsible Icon Rail & Project Chat Drawer
-   ========================================================================== */
-
 .verity-sidebar {
   width: 60px;
   flex-shrink: 0;
@@ -37,7 +33,6 @@
   box-shadow: 4px 0 24px rgba(15, 23, 42, 0.06);
 }
 
-/* Brand / rail toggle header */
 .verity-sidebar-header {
   display: flex;
   align-items: center;
@@ -99,7 +94,6 @@
   white-space: nowrap;
 }
 
-/* Collapsed & expanded primary icon stack */
 .verity-rail-nav {
   display: flex;
   flex-direction: column;
@@ -161,7 +155,6 @@
   text-overflow: ellipsis;
 }
 
-/* Expanded grouped projects & chats section */
 .verity-projects-section {
   flex: 1;
   min-height: 0;
@@ -273,7 +266,6 @@
   box-shadow: 0 0 0 2px var(--md-sys-color-primary-container);
 }
 
-/* Scrollable list of collapsible project groups */
 .verity-project-groups {
   flex: 1;
   min-height: 0;
@@ -434,7 +426,6 @@
   background: color-mix(in srgb, currentColor 14%, transparent);
 }
 
-/* Nested sessions inside a project group */
 .verity-project-sessions {
   display: flex;
   flex-direction: column;
@@ -626,7 +617,6 @@
   outline: none;
 }
 
-/* Collapsible Archived section at bottom of projects area */
 .verity-archived-section {
   margin-top: 6px;
   padding-top: 8px;
@@ -668,12 +658,10 @@
   padding-left: 8px;
 }
 
-/* Spacer pushes footer to bottom when collapsed */
 .verity-rail-spacer {
   flex: 1;
 }
 
-/* Bottom pinned footer: Provider Settings + Theme Toggle */
 .verity-sidebar-footer {
   display: flex;
   flex-direction: column;
@@ -704,7 +692,6 @@
   justify-content: center;
 }
 
-/* Nested child subagent runs under their parent chat */
 .verity-session-branch {
   display: flex;
   flex-direction: column;

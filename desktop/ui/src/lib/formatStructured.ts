@@ -1,7 +1,3 @@
-// ============================================================
-// Pure Structured JSON & Verity Handoff Detection (Zero React)
-// ============================================================
-
 export interface VerityHandoffPayload {
   readonly candidateCommit: string;
   readonly shortCommit: string;
@@ -101,10 +97,6 @@ function findMatchingClose(input: string, start: number): number {
   return -1;
 }
 
-/**
- * Only treat standalone line-bounded `{...}` / `[...]` payloads as structured
- * JSON blocks so normal prose containing inline `{...}` substrings is never split.
- */
 function isStandaloneJsonStart(input: string, idx: number): boolean {
   const ch = input[idx];
   if (ch !== "{" && ch !== "[") return false;
@@ -142,7 +134,6 @@ export function parseStructuredSegments(input: string): readonly StructuredSegme
       const classified = classifyParsedJson(parsed, trimmed);
       if (classified) return [classified];
     } catch {
-      // Fall through to standalone line-bounded JSON scanner.
     }
   }
 
@@ -151,7 +142,6 @@ export function parseStructuredSegments(input: string): readonly StructuredSegme
   let i = 0;
 
   while (i < input.length) {
-    // Skip fenced markdown code blocks so we preserve user/model code fences verbatim.
     if (input.startsWith("```", i)) {
       const fenceEnd = input.indexOf("```", i + 3);
       if (fenceEnd === -1) break;
@@ -179,7 +169,6 @@ export function parseStructuredSegments(input: string): readonly StructuredSegme
             continue;
           }
         } catch {
-          // Not valid JSON; advance normally.
         }
       }
     }

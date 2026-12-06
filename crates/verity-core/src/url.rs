@@ -194,8 +194,6 @@ fn is_ipv4_loopback_bytes(host: &[u8]) -> bool {
     matches!(parse_ipv4_octets(host), Some([127, _, _, _]))
 }
 
-/// Allocation-free loopback host predicate verified directly by Kani.
-/// Matches `localhost` (ASCII case-insensitive), IPv4 `127.0.0.0/8`, and IPv6 `[::1]`.
 pub fn is_loopback_host_bytes(host: &[u8]) -> bool {
     host.eq_ignore_ascii_case(b"localhost") || host == b"[::1]" || is_ipv4_loopback_bytes(host)
 }
@@ -336,38 +334,26 @@ fn validate_url_bytes_inner(
     Ok(())
 }
 
-/// Allocation-free byte-level URL validator verified directly by Kani.
-/// Rejects empty URLs, whitespace/control chars, non-http(s) schemes (or non-https
-/// when `require_https` is true), non-loopback `http://`, embedded `@` credentials,
-/// `?` query, `#` fragment, and empty/malformed hosts or ports.
 pub fn validate_provider_url_bytes(bytes: &[u8], require_https: bool) -> Result<(), ProviderError> {
     validate_url_bytes_inner(bytes, require_https, false)
 }
 
-/// Allocation-free byte-level external sign-in URL validator (`https://` strictly).
 pub fn validate_external_sign_in_url_bytes(bytes: &[u8]) -> Result<(), ProviderError> {
     validate_provider_url_bytes(bytes, true)
 }
 
-/// Allocation-free byte-level external open URL validator (`https://` anywhere, `http://` on
-/// loopback hosts only, allowing `?` query and `#` fragment while rejecting whitespace,
-/// control characters, embedded `@` credentials in authority, and invalid hosts/ports).
 pub fn validate_external_open_url_bytes(raw: &[u8]) -> Result<(), ProviderError> {
     validate_url_bytes_inner(raw, false, true)
 }
 
-/// Validates a custom provider base URL (`https://`, or `http://` on loopback hosts only).
 pub fn validate_provider_url(url: &str) -> Result<(), ProviderError> {
     validate_provider_url_bytes(url.as_bytes(), false)
 }
 
-/// Validates an external sign-in URL (`https://` strictly).
 pub fn validate_external_sign_in_url(url: &str) -> Result<(), ProviderError> {
     validate_external_sign_in_url_bytes(url.as_bytes())
 }
 
-/// Validates an external URL to open in the user's browser, trimming outer whitespace and
-/// allowing `https://` anywhere or `http://` on loopback hosts with optional query/fragment.
 pub fn validate_external_open_url(raw: &str) -> Result<String, ProviderError> {
     let trimmed = raw.trim();
     validate_external_open_url_bytes(trimmed.as_bytes())?;
@@ -437,7 +423,6 @@ mod tests {
             validate_provider_url("https://a-.b.com/v1"),
             Err(ProviderError::InvalidHost)
         );
-        // Preserves current documented / verdict_gate.rs invariant rejecting '@' anywhere in URL.
         assert_eq!(
             validate_provider_url("https://api.example.com/@org/v1"),
             Err(ProviderError::EmbeddedCredentials)

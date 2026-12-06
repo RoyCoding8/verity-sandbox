@@ -49,7 +49,6 @@ thread_local! {
     static BUDGET: RefCell<Option<(Deadline, Arc<AtomicBool>)>> = const { RefCell::new(None) };
 }
 
-/// Apply one absolute budget to synchronous Git calls on the current thread.
 pub fn with_deadline<T>(
     started: Instant,
     timeout: Duration,
@@ -88,7 +87,6 @@ fn git_command(repo_dir: &Path, args: &[&str]) -> Command {
     cmd
 }
 
-/// Runs git with scrubbed environment variables and disabled hooks/prompts.
 pub fn run_git(repo_dir: &Path, args: &[&str]) -> Result<Output, GitError> {
     let mut cmd = git_command(repo_dir, args);
     let output = BUDGET
@@ -129,8 +127,6 @@ fn run_git_with_stdin(
         .map_err(GitError::Io)
 }
 
-/// Batch-reads blob contents for a set of object IDs via `git cat-file --batch`.
-/// Fails closed if any requested blob exceeds `MAX_CAT_FILE_BLOB_BYTES`.
 pub(crate) fn cat_file_batch(
     repo_dir: &Path,
     oids: &[&str],
@@ -263,7 +259,6 @@ pub fn is_ancestor(
     }
 }
 
-/// Creates a locked detached worktree. Git rejects a path already in use.
 pub fn create_worktree(
     repo_dir: &Path,
     worktree_path: &Path,
@@ -293,7 +288,6 @@ pub fn create_worktree(
     Ok(worktree_path.to_path_buf())
 }
 
-/// Removes a registered worktree, including its lock and worktree metadata.
 pub fn remove_worktree(repo_dir: &Path, worktree_path: &Path) -> Result<(), GitError> {
     let wt_str = worktree_path
         .to_str()
@@ -305,7 +299,6 @@ pub fn remove_worktree(repo_dir: &Path, worktree_path: &Path) -> Result<(), GitE
     Ok(())
 }
 
-/// Stages all non-gitignored changes inside a worktree and creates a commit.
 pub fn commit_worktree_changes(worktree_dir: &Path, message: &str) -> Result<CommitOid, GitError> {
     require_git_ok(worktree_dir, &["add", "--all"])?;
     require_git_ok(
@@ -325,8 +318,6 @@ pub fn commit_worktree_changes(worktree_dir: &Path, message: &str) -> Result<Com
         .ok_or_else(|| GitError::InvalidOutput("missing HEAD after commit".to_string()))
 }
 
-/// Extracts validated regular-file changes from both sides of a committed diff.
-/// Git tree names are case-sensitive, regardless of the checkout filesystem.
 pub fn changed_paths(
     repo_dir: &Path,
     base: &CommitOid,
@@ -349,8 +340,6 @@ pub fn changed_paths(
     parse_raw_diff_z(&bytes).map_err(GitError::InvalidOutput)
 }
 
-/// Lock-free 3-way merge via `git merge-tree --write-tree` (Git 2.38+).
-/// Distinguishes clean merges from structured conflicts instead of throwing.
 pub fn merge_tree(
     repo_dir: &Path,
     target_oid: &CommitOid,
@@ -408,7 +397,6 @@ pub fn commit_tree(
     CommitOid::parse(&hex).map_err(|e| GitError::InvalidOutput(e.to_string()))
 }
 
-/// Atomic compare-and-swap ref update via `git update-ref --no-deref`.
 pub fn update_ref_cas(
     repo_dir: &Path,
     ref_name: &str,
@@ -480,9 +468,6 @@ pub(crate) fn integrate_branch(
     // `git switch` can never advance an unintended branch.
     update_ref_cas(repo_dir, branch, merged, Some(expected))?;
 
-    // Only update the local index and working tree if HEAD is still on `branch`.
-    // If HEAD switched away before this check, `branch` has already been safely
-    // advanced via CAS without touching the other branch or its working tree.
     if !is_head_on_branch(repo_dir, branch)? {
         return Ok(());
     }

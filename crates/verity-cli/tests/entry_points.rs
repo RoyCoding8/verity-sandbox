@@ -136,7 +136,6 @@ fn cli_rejects_legacy_execution_and_exposes_shared_schema() {
         .get("mode")
         .is_some());
 
-    // BrokenPipe on closed stdout exits cleanly without panicking.
     let mut pipe_child = Command::new(env!("CARGO_BIN_EXE_verity"))
         .arg("schema")
         .stdout(Stdio::piped())
@@ -184,7 +183,6 @@ fn cli_log_on_clean_repo_does_not_create_verity_dir() {
     assert!(log.stdout.is_empty());
     assert!(!temp.0.join(".verity").exists());
 
-    // Missing path and regular file must fail with non-zero exit.
     let missing = temp.0.join("does-not-exist");
     let file = temp.0.join("not-a-dir");
     fs::write(&file, "x").unwrap();
@@ -311,7 +309,6 @@ fn cli_routes_review_approval_and_checkout_errors() {
         Some("merged")
     );
 
-    // Corrupt delegation result is reported by both CLI `results` and MCP `verity_results`.
     let corrupt_dir = repo.join(".git/verity-delegations/corrupt-entry");
     fs::create_dir_all(&corrupt_dir).unwrap();
     fs::write(corrupt_dir.join("result.json"), "{bad json").unwrap();
@@ -565,7 +562,6 @@ esac
         ("fail", "MODE_FAIL", 5, "failed", false),
         ("timeout", "MODE_TIMEOUT", 1, "timed_out", false),
     ] {
-        // CLI boundary
         let cli_req = make_req(&format!("cli-{label}"), goal, timeout_secs);
         let out = Command::new(env!("CARGO_BIN_EXE_verity"))
             .args(["delegate", &cli_req])
@@ -586,7 +582,6 @@ esac
         );
         assert_eq!(json_str(&receipt, "lifecycle"), Some(expected_lifecycle));
 
-        // MCP boundary (keep stdin open until response arrives so EOF does not cancel the delegate)
         let mcp_req = make_req(&format!("mcp-{label}"), goal, timeout_secs);
         let reply = mcp_delegate_call(&pi_script, 1, &mcp_req, None);
         let mcp_receipt = parse_json(tool_text(&reply, !expect_ok)).unwrap();
@@ -600,7 +595,6 @@ esac
         );
     }
 
-    // Cancelled lifecycle via MCP notifications/cancelled also returns isError: true with receipt.
     let cancel_req = make_req("mcp-cancel", "MODE_TIMEOUT", 10);
     let cancel_reply = mcp_delegate_call(&pi_script, 42, &cancel_req, Some(200));
     let cancel_receipt = parse_json(tool_text(&cancel_reply, true)).unwrap();

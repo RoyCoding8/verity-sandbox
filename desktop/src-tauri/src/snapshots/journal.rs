@@ -68,8 +68,6 @@ pub fn recover_project_restore(project_dir: &Path) -> Result<(), String> {
     })
 }
 
-/// Discards a stuck or corrupt `restore.journal` (and any leftover staging directories) for
-/// `project_dir`. Returns `Ok(true)` if a journal was removed, `Ok(false)` if none existed.
 pub fn discard_interrupted_restore(project_dir: &Path) -> Result<bool, String> {
     let _guard = SNAPSHOT_GIT_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let project = normalize_project_path(project_dir);
@@ -749,8 +747,6 @@ impl RestoreJournal {
             }
         }
 
-        // Stage and validate all pending restores BEFORE deleting any working-tree files so a
-        // checkout-index failure aborts cleanly with zero files removed from the project.
         let stage = if !pending_restores.is_empty() {
             let stage_result = (|| -> Result<StageDirGuard, String> {
                 let stage = fresh_stage_dir(shadow)?;
@@ -894,8 +890,6 @@ impl RestoreJournal {
     }
 }
 
-/// Reverts ONLY the files differing between `target_tree_oid` and the working tree, preserving
-/// exact `mtime` on untouched files and running preflight collision checks before disk mutation.
 pub fn revert_to_snapshot(
     project_dir: &Path,
     target_tree_oid: &str,
@@ -903,8 +897,6 @@ pub fn revert_to_snapshot(
     revert_to_snapshot_for_session(project_dir, target_tree_oid, None)
 }
 
-/// Like [`revert_to_snapshot`], additionally recording `session_id` alongside the pre-revert
-/// snapshot in the restore journal so Undo Revert remains available after crash recovery.
 pub fn revert_to_snapshot_for_session(
     project_dir: &Path,
     target_tree_oid: &str,

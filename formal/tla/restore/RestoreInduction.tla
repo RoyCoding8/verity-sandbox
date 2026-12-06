@@ -1,8 +1,6 @@
 ---- MODULE RestoreInduction ----
 EXTENDS Restore
 
-\* The incoming event is overwritten on every step and has no effect on Next.
-\* Use one representative per phase after checking it satisfies the invariants.
 ProbeEvent(p) == IF p = "Idle" THEN "Reopened"
                  ELSE IF p = "WaitFork" THEN "EditedPath"
                  ELSE IF p = "WaitNewSession" THEN "PiNewSession"

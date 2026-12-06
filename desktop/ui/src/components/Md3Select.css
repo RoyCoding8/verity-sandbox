@@ -1,8 +1,3 @@
-/* ==========================================================================
-   Material Design 3 Expressive Select & Elevated Menu
-   Variants: pill (composer), tonal (sidebar picker), field (modals/forms)
-   ========================================================================== */
-
 .md3-select-root {
   position: relative;
   display: inline-flex;
@@ -16,7 +11,6 @@
   width: 100%;
 }
 
-/* Trigger base */
 .md3-select-trigger {
   display: inline-flex;
   align-items: center;
@@ -84,7 +78,6 @@
   color: var(--md-sys-color-on-surface);
 }
 
-/* Variant: pill (composer inline selectors) */
 .md3-select-trigger--pill {
   height: 32px;
   padding: 0 10px;
@@ -104,7 +97,6 @@
   background: var(--md-sys-color-surface-container-highest);
 }
 
-/* Variant: tonal (sidebar project picker) */
 .md3-select-trigger--tonal {
   width: 100%;
   height: 36px;
@@ -129,7 +121,6 @@
   background: var(--md-sys-color-surface-container-highest);
 }
 
-/* Variant: field (forms & modals) */
 .md3-select-trigger--field {
   width: 100%;
   min-height: 38px;
@@ -159,7 +150,6 @@
   box-shadow: 0 0 0 3px var(--md-sys-color-primary-container);
 }
 
-/* Elevated MD3 Popover Menu (portaled to document.body) */
 .md3-select-menu {
   position: fixed;
   box-sizing: border-box;
@@ -214,7 +204,6 @@
   }
 }
 
-/* Menu Option Item */
 .md3-select-option {
   width: 100%;
   display: flex;

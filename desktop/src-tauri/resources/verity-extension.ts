@@ -332,7 +332,6 @@ async function recordParentSessionLink(repo: string, taskId: string, sessionId: 
         links = parsed as Record<string, string>;
       }
     } catch {
-      // missing or unreadable; start fresh
     }
     const existingOwner = typeof links[taskId] === "string" ? links[taskId].trim() : "";
     if (existingOwner) return false;
@@ -341,7 +340,6 @@ async function recordParentSessionLink(repo: string, taskId: string, sessionId: 
     await writeFile(linksPath, JSON.stringify(links, null, 2), "utf8");
     return true;
   } catch {
-    // best-effort metadata; never block delegation
     return false;
   }
 }
@@ -357,7 +355,6 @@ async function removeParentSessionLinkIfOwner(repo: string, taskId: string, sess
     delete links[taskId];
     await writeFile(linksPath, JSON.stringify(links, null, 2), "utf8");
   } catch {
-    // best-effort cleanup
   }
 }
 

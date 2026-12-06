@@ -17,7 +17,6 @@ fn spec_is_valid_ipv4_octet(part: &[u8]) -> bool {
     }
 }
 
-/// Independent loopback host specification (does not call `is_loopback_host_bytes`).
 fn spec_is_loopback_host(host: &[u8]) -> bool {
     if host.eq_ignore_ascii_case(b"localhost") || host == b"[::1]" {
         return true;
@@ -50,10 +49,6 @@ fn spec_is_loopback_host(host: &[u8]) -> bool {
         && spec_is_valid_ipv4_octet(&host[dot2 + 1..])
 }
 
-/// External sign-in URL injection and scheme laws over all slices of length <= 17.
-///
-/// Proves panic-freedom, strict `https://` enforcement, and rejection of embedded credentials
-/// (`@`), query (`?`), fragment (`#`), whitespace/control bytes, and non-`https://` schemes.
 #[kani::proof]
 #[kani::unwind(19)]
 pub fn prove_provider_url_injection_and_scheme_laws() {
@@ -136,7 +131,6 @@ pub fn prove_provider_url_injection_and_scheme_laws() {
     );
 }
 
-/// Three-digit port syntax on a qualified DNS name and a bracketed IPv6 address.
 #[kani::proof]
 #[kani::unwind(26)]
 pub fn prove_sign_in_with_full_authorities() {
@@ -152,7 +146,6 @@ pub fn prove_sign_in_with_full_authorities() {
     kani::cover!(first == b'4', "qualified_dns_and_ipv6_kill_short_url_cap");
 }
 
-/// Loopback host oracle equivalence (host_len <= 15) and `http://` loopback-only enforcement.
 #[kani::proof]
 #[kani::unwind(17)]
 pub fn prove_provider_loopback_host_laws() {
@@ -175,8 +168,6 @@ pub fn prove_provider_loopback_host_laws() {
         "loopback_ipv4_reachable"
     );
 
-    // Bounded `http://` loopback enforcement:
-    // 1. Symbolic IPv4 `http://127.0.0.X` vs non-loopback `http://128.0.0.X` (constant non-'[' host).
     let is_127: bool = kani::any();
     let last_byte: u8 = kani::any();
     let url = [
@@ -208,16 +199,13 @@ pub fn prove_provider_loopback_host_laws() {
         "remote_http_reject_reachable"
     );
 
-    // 2. Concrete loopback `http://localhost` and `http://[::1]` accepted.
     assert!(validate_provider_url_bytes(b"http://localhost", false).is_ok());
     assert!(validate_provider_url_bytes(b"http://[::1]", false).is_ok());
 }
 
-/// Provider ID laws (len <= 8) and external open URL injection/scheme/credentials laws (len <= 15).
 #[kani::proof]
 #[kani::unwind(18)]
 pub fn prove_provider_id_and_external_open_url_laws() {
-    // 1. Symbolic provider ID validation for all byte slices of length <= 8.
     let id_buf: [u8; 8] = kani::any();
     let id_len: usize = kani::any();
     kani::assume(id_len <= 8);
@@ -240,7 +228,6 @@ pub fn prove_provider_id_and_external_open_url_laws() {
         assert_eq!(id_res, Err(ProviderError::InvalidProviderIdChar));
     }
 
-    // Oversized provider ID (> 64 bytes) is rejected immediately without panic.
     let over_id = [b'a'; 65];
     assert_eq!(
         validate_provider_id_bytes(&over_id),
@@ -257,8 +244,6 @@ pub fn prove_provider_id_and_external_open_url_laws() {
         "provider_id_char_reject_reachable"
     );
 
-    // 2. Symbolic external open URL validation for all byte slices of length <= 15
-    // (wide enough for loopback `http://[::1]` of length 12 to be reachable).
     let url_buf: [u8; 15] = kani::any();
     let url_len: usize = kani::any();
     kani::assume(url_len <= 15);
@@ -311,7 +296,6 @@ pub fn prove_provider_id_and_external_open_url_laws() {
         );
     }
 
-    // Concrete query/fragment acceptance on https:// and loopback http://, and remote http:// rejection.
     assert!(validate_external_open_url_bytes(b"https://a?q=1#f").is_ok());
     assert!(validate_external_open_url_bytes(b"http://[::1]?q#f").is_ok());
     assert_eq!(

@@ -1,11 +1,3 @@
-/* ==========================================================================
-   Verity Formal Verification Rail — Calm MD3 Expressive Styles
-   Applies to SubagentRail, SpecReviewDrawer, and RunLogDrawer.
-   Monochrome-first tonal elevation across both dark and light themes:
-   right rail (surface-container-low) -> panel cards (surface-container).
-   ========================================================================== */
-
-/* Shared panel card (one tonal step above right rail) */
 .vr-panel,
 .vr-panel--surface {
   width: 100%;
@@ -106,7 +98,6 @@
   padding: 4px 2px 0;
 }
 
-/* Full-pill action buttons */
 .vr-btn {
   display: inline-flex;
   align-items: center;
@@ -201,10 +192,6 @@
   background: var(--md-sys-color-surface-container-high);
   color: var(--md-sys-color-on-surface);
 }
-
-/* ==========================================================================
-   SubagentRail — Spawn Form & Task Rows
-   ========================================================================== */
 
 .vr-spawn-form {
   background: var(--md-sys-color-surface-container-low);
@@ -324,7 +311,6 @@
   font-weight: 500;
 }
 
-/* Quiet tonal task items */
 .vr-task-list {
   display: flex;
   flex-direction: column;
@@ -371,7 +357,6 @@
   gap: 8px;
 }
 
-/* Flat 6px status dots — zero glow, zero pulse */
 .vr-status-dot {
   width: 6px;
   height: 6px;
@@ -410,7 +395,6 @@
   white-space: nowrap;
 }
 
-/* Single primary status indicator per task row */
 .vr-status-label {
   display: inline-flex;
   align-items: center;
@@ -500,7 +484,6 @@
   color: var(--verity-danger);
 }
 
-/* Expanded budget meters separated by adaptive hairline */
 .vr-budget-block {
   display: flex;
   flex-direction: column;
@@ -535,7 +518,6 @@
   font-family: var(--font-mono);
 }
 
-/* Ultra-slim 3px calm progress meters */
 .vr-progress-track {
   width: 100%;
   height: 3px;
@@ -561,10 +543,6 @@
 .vr-progress-fill--danger {
   background: var(--verity-danger);
 }
-
-/* ==========================================================================
-   SpecReviewDrawer — Quiet Tonal Layer Blocks, Spec Panes, Diff Section
-   ========================================================================== */
 
 .vr-drawer-meta-bar {
   display: flex;
@@ -610,7 +588,6 @@
   color: var(--verity-success);
 }
 
-/* Layer 1 & Layer 2 Status Blocks — monochrome tonal surface + restrained status pill */
 .vr-layer-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
@@ -688,7 +665,6 @@
   font-variant-numeric: tabular-nums;
 }
 
-/* Violation alert banner — restrained tonal block with crimson accent edge */
 .vr-violation-banner {
   background: var(--md-sys-color-surface-container-low);
   color: var(--md-sys-color-on-surface);
@@ -728,7 +704,6 @@
   color: var(--md-sys-color-on-surface);
 }
 
-/* Spec & Back-translation panes — flat wrapper, quiet tonal content well */
 .vr-split-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
@@ -781,7 +756,6 @@
   white-space: pre-wrap;
 }
 
-/* Collapsible diff section — adaptive hairline divider */
 .vr-collapsible {
   background: transparent;
   border: none;
@@ -847,7 +821,6 @@
   border: none;
 }
 
-/* Unified diff viewer — subtle 9% line tints for effortless code readability */
 .vr-diff-viewer {
   margin: 0;
   font-family: var(--font-mono);
@@ -902,7 +875,6 @@
   color: var(--md-sys-color-on-surface);
 }
 
-/* SpecReviewDrawer footer & optional rejection reason */
 .vr-drawer-footer {
   display: flex;
   flex-direction: column;
@@ -950,10 +922,6 @@
   gap: 8px;
   margin-left: auto;
 }
-
-/* ==========================================================================
-   RunLogDrawer — Pill Search, Filter Chips & Hairline Ledger
-   ========================================================================== */
 
 .vr-search-wrap {
   position: relative;
@@ -1150,7 +1118,6 @@
   color: var(--md-sys-color-on-surface);
 }
 
-/* Shared empty state — quiet tonal fill, zero dashed border */
 .vr-empty-state {
   padding: 24px 16px;
   text-align: center;

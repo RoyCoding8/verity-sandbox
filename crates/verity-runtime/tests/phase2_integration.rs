@@ -41,7 +41,6 @@ fn git_worktree_merge_tree_and_cas_ref_lifecycle() {
     let diffs = changed_paths(&repo, &base, &cand).unwrap();
     assert_eq!(diffs, vec![RelPath::parse(file).unwrap()]);
 
-    // Clean lock-free merge-tree + commit-tree + CAS ref update.
     let merged_tree = match merge_tree(&repo, &base, &cand).unwrap() {
         MergeOutcome::Clean { tree_oid } => tree_oid,
         MergeOutcome::Conflict { .. } => panic!("expected clean merge"),
@@ -49,10 +48,8 @@ fn git_worktree_merge_tree_and_cas_ref_lifecycle() {
     let merged_commit = commit_tree(&repo, &merged_tree, &[&base, &cand], "merge task-1").unwrap();
     update_ref_cas(&repo, "refs/heads/main", &merged_commit, Some(&base)).unwrap();
 
-    // Stale CAS update must fail.
     assert!(update_ref_cas(&repo, "refs/heads/main", &cand, Some(&base)).is_err());
 
-    // Conflict detection test: edit same line from base in a second worktree.
     let wt2 = root.path().join("worktrees/task-2");
     create_worktree(&repo, &wt2, &TaskId::parse("task-2").unwrap(), &base).unwrap();
     fs::write(

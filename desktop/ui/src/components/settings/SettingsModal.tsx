@@ -43,19 +43,15 @@ export interface SettingsModalProps {
   readonly open: boolean;
   readonly initialSection?: SettingsSectionId;
   readonly onClose: () => void;
-  // General
   readonly autoBackgroundAfterSecs?: number;
   readonly thinkingDisplayMode?: ThinkingDisplayMode;
   readonly onChangeAutoBackgroundAfterSecs?: (secs: number) => void;
   readonly onChangeThinkingDisplayMode?: (mode: ThinkingDisplayMode) => void;
-  // Appearance
   readonly theme: ThemeMode;
   readonly onToggleTheme: () => void;
-  // Providers
   readonly providers: readonly PublicProviderProfile[];
   readonly onSaveProvider: (input: ProviderProfileInput) => Promise<void>;
   readonly onDeleteProvider: (id: string) => Promise<void>;
-  // Session & Skills
   readonly autoCompactionEnabled: boolean;
   readonly autoRetryEnabled: boolean;
   readonly steeringMode: PiQueueMode;
@@ -71,7 +67,6 @@ export interface SettingsModalProps {
   readonly onRefreshStats: () => void;
   readonly commands: readonly SlashOrSkillCommand[];
   readonly onInsertCommand: (commandText: string) => void;
-  // Snapshots
   readonly canRedoRevert?: boolean;
   readonly lastRevertedFiles?: readonly string[];
   readonly isCompacting?: boolean;
@@ -79,7 +74,6 @@ export interface SettingsModalProps {
   readonly onOpenHistoryTree?: () => void;
   readonly onOpenFork?: () => void;
   readonly onCompactContext?: () => void;
-  // Archive
   readonly sessions?: readonly PiSessionSummary[];
   readonly projects?: readonly PiProject[];
   readonly onArchiveSession?: (sessionId: string, archived: boolean) => void;
@@ -156,7 +150,6 @@ export function SettingsModal({
 
   useEscapeKey(open, onClose);
 
-  // `/` shortcut focuses the settings search input
   useEffect(() => {
     if (!open) return;
     function handleKeyDown(e: KeyboardEvent) {

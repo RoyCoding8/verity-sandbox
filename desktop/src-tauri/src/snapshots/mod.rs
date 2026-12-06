@@ -457,7 +457,6 @@ pub(crate) mod tests {
         assert_eq!(env.read("a.txt"), "new a");
         assert_eq!(env.read("z.txt"), "user edit");
 
-        // Escape hatch clears the corrupt journal cleanly and is idempotent.
         assert!(discard_interrupted_restore(&env.project).unwrap());
         assert!(!discard_interrupted_restore(&env.project).unwrap());
 
@@ -492,13 +491,11 @@ pub(crate) mod tests {
         env.write("z.txt", "new z");
         interrupt_restore(&env, "revert", &checkpoint, "staging", 0);
 
-        // No temporary staging files or markers should ever be created in the working tree.
         for entry in fs::read_dir(&env.project).unwrap() {
             let name = entry.unwrap().file_name().to_string_lossy().into_owned();
             assert!(!name.starts_with(".verity-restore-"), "unexpected {name}");
         }
 
-        // Recovery uses a fresh staging directory and converges cleanly.
         load_checkpoint_store(&env.project).unwrap();
         assert_eq!([env.read("a.txt"), env.read("z.txt")], ["old a", "old z"]);
     }
@@ -672,13 +669,11 @@ pub(crate) mod tests {
 
         let snap1 = env.capture();
         assert_eq!(snap1.len(), 40);
-        // Non-git directory uses shadow gitdir without creating project/.git.
         assert!(!env.path(".git").exists());
         assert!(shadow_git_dir_for_project(&env.project)
             .join("HEAD")
             .exists());
 
-        // Empty-diff revert touches zero files; empty-files redo still verifies tree OID exists.
         thread::sleep(Duration::from_millis(30));
         assert!(env.revert(&snap1).unwrap().reverted_files.is_empty());
         assert_eq!(
@@ -806,7 +801,6 @@ pub(crate) mod tests {
                 expect_files: &[("secret.env", "local-secret-do-not-overwrite")],
                 ..Default::default()
             },
-            // Previously indexed file added to .gitignore and edited in place.
             Case {
                 prefix: "rev-reign",
                 initial: &[("secret.env", "tracked-v1")],
@@ -1079,7 +1073,6 @@ pub(crate) mod tests {
         assert_eq!(reloaded.checkpoints[0].entry_id, "e-1");
         fs::remove_file(&quarantined[0]).unwrap();
 
-        // Corrupt checkpoints during revert-with-code also quarantine and fall back cleanly.
         let corrupt = b"{malformed checkpoints";
         fs::write(&cp_path, corrupt).unwrap();
         let script = r#"

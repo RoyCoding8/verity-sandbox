@@ -47,14 +47,12 @@ pub(crate) fn read_json_or_default<T: serde::de::DeserializeOwned + Default>(
     read_json_or_default_typed(path).map_err(|e| e.format(path, label))
 }
 
-/// Returns the first string value found for any of `keys` on `val`.
 pub(crate) fn opt_str(val: &JsonValue, keys: &[&str]) -> Option<String> {
     keys.iter()
         .find_map(|k| val.get(k).and_then(JsonValue::as_str))
         .map(ToString::to_string)
 }
 
-/// Returns the first non-empty (trimmed) string value found for any of `keys` on `val`.
 pub(crate) fn opt_non_empty_str(val: &JsonValue, keys: &[&str]) -> Option<String> {
     keys.iter()
         .find_map(|k| val.get(k).and_then(JsonValue::as_str))
@@ -67,9 +65,6 @@ fn non_empty_env_str(value: Option<&str>) -> Option<&str> {
     value.map(str::trim).filter(|v| !v.is_empty())
 }
 
-/// Resolves the Verity config directory from explicit environment values, respecting
-/// `VERITY_HOME` first, then `HOME` / `USERPROFILE` / `HOMEDRIVE`+`HOMEPATH` + `.verity`,
-/// and finally falling back to relative `.verity`.
 pub fn resolve_verity_home_from_env(
     verity_home: Option<&str>,
     home: Option<&str>,
@@ -89,8 +84,6 @@ pub fn resolve_verity_home_from_env(
     PathBuf::from(".verity")
 }
 
-/// Resolves the Verity config directory from the process environment, respecting `VERITY_HOME`
-/// first for deterministic tests, otherwise falling back to `~/.verity`.
 pub fn default_verity_home() -> PathBuf {
     let verity_home = env::var("VERITY_HOME").ok();
     let home = env::var("HOME").ok();
@@ -106,9 +99,6 @@ pub fn default_verity_home() -> PathBuf {
     )
 }
 
-/// Atomically writes `bytes` to `path` via an explicit unique temp path (`create_new`, `sync_all`,
-/// and `rename`), enforcing `0o600` permissions on Unix when `owner_only_unix` is `true` and
-/// cleaning up the temp file on any write/rename error.
 pub fn atomic_write_bytes_with_tmp(
     path: &Path,
     tmp_path: &Path,
@@ -164,8 +154,6 @@ pub fn atomic_write_bytes_with_tmp(
     write_result
 }
 
-/// Atomically writes `bytes` to `path` using a unique temp file in the target directory
-/// (`create_new` + `sync_all` + `rename` + cleanup on error).
 pub fn atomic_write_bytes(path: &Path, bytes: &[u8], owner_only_unix: bool) -> Result<(), String> {
     let parent = path
         .parent()
@@ -180,8 +168,6 @@ pub fn atomic_write_bytes(path: &Path, bytes: &[u8], owner_only_unix: bool) -> R
     atomic_write_bytes_with_tmp(path, &tmp_path, bytes, owner_only_unix)
 }
 
-/// Portable interprocess advisory lock backed by an exclusive `.lock` file created with
-/// `OpenOptions::create_new`. Cleans up on drop and breaks stale locks from crashed processes.
 pub(crate) struct FileLockGuard {
     path: PathBuf,
 }
@@ -219,8 +205,6 @@ fn store_lock_is_stale(lock_path: &Path) -> bool {
     false
 }
 
-/// Acquires a portable per-store interprocess lockfile (`<parent>/.<name>.lock`) with bounded
-/// retry and stale-lock recovery.
 pub(crate) fn acquire_store_lock(store_path: &Path) -> Result<FileLockGuard, String> {
     let parent = store_path
         .parent()
@@ -365,7 +349,6 @@ mod tests {
             assert_eq!(mode, 0o600);
         }
 
-        // Renaming onto an existing directory fails and cleans up the temp file.
         let blocking_dir = dir.join("is-a-dir");
         fs::create_dir_all(&blocking_dir).unwrap();
         let err = atomic_write_bytes(&blocking_dir, b"data", false).unwrap_err();

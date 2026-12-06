@@ -71,7 +71,6 @@ pub fn delegate_with_options(
     };
     let (repo, directory) = match git::with_deadline(started, timeout, &options.cancelled, locate) {
         Err(reason) if deadline.abort_signal(&options.cancelled) != AbortSignal::None => {
-            // Resolve controller storage within the cleanup budget to persist the abort.
             with_cleanup_git(locate).map_err(|_| reason)?
         }
         located => located?,

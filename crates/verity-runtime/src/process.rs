@@ -889,6 +889,6 @@ mod tests {
             rc, 0,
             "dropped ProcessTree child {pid} is still alive or unreaped"
         );
-        assert_eq!(io::Error::last_os_error().raw_os_error(), Some(3)); // ESRCH
+        assert_eq!(io::Error::last_os_error().raw_os_error(), Some(3));
     }
 }

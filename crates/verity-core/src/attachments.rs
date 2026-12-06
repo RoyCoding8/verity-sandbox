@@ -1,14 +1,9 @@
-//! Pure zero-IO image attachment metadata and payload validation shared by desktop and Kani proofs.
-
 use std::fmt;
 
-/// Maximum allowed decoded image attachment size in bytes (10 MiB).
 pub const MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
 
-/// Exact RFC 4648 padded Base64 byte limit corresponding to [`MAX_IMAGE_BYTES`].
 pub const MAX_BASE64_IMAGE_BYTES: usize = MAX_IMAGE_BYTES.div_ceil(3) * 4;
 
-/// Allowed image MIME types for chat attachments.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ImageMimeType {
     Png,
@@ -18,7 +13,6 @@ pub enum ImageMimeType {
 }
 
 impl ImageMimeType {
-    /// Parses an ASCII image MIME type byte slice (case-insensitive).
     pub fn parse_bytes(raw: &[u8]) -> Option<Self> {
         if raw.eq_ignore_ascii_case(b"image/png") {
             Some(Self::Png)
@@ -33,7 +27,6 @@ impl ImageMimeType {
         }
     }
 
-    /// Returns the canonical lowercase MIME type string.
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::Png => "image/png",
@@ -73,7 +66,6 @@ impl fmt::Display for AttachmentError {
 
 impl std::error::Error for AttachmentError {}
 
-/// Allocation-free byte-level validator for pending attachment metadata (verified directly by Kani).
 pub fn validate_pending_attachment_meta_bytes(
     filename: &[u8],
     mime_type: &[u8],
@@ -109,7 +101,6 @@ pub fn validate_pending_attachment_meta_bytes(
     Ok(mime)
 }
 
-/// Validates pending attachment metadata at the IPC boundary.
 pub fn validate_pending_attachment_meta(
     filename: &str,
     mime_type: &str,
@@ -128,7 +119,6 @@ pub fn validate_pending_attachment_meta(
     Ok(mime)
 }
 
-/// Validates an image MIME type and raw decoded payload length.
 pub fn validate_image_bytes(
     mime_type: &str,
     bytes: &[u8],

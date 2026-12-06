@@ -103,7 +103,6 @@ mod tests {
         initial.save_atomic(&store_path).unwrap();
         let saved_bytes = fs::read(&store_path).unwrap();
 
-        // Simulate transient PermissionDenied at startup (only effective for non-root).
         fs::set_permissions(&store_path, fs::Permissions::from_mode(0o000)).unwrap();
         if fs::read(&store_path).is_err() {
             let mut degraded = load_or_init_projects(&store_path, &default_proj);
@@ -114,18 +113,15 @@ mod tests {
                 "must not quarantine on I/O error"
             );
 
-            // Restore read permissions; degraded registry must still refuse to clobber disk.
             fs::set_permissions(&store_path, fs::Permissions::from_mode(0o644)).unwrap();
             let err = degraded.save_atomic(&store_path).unwrap_err();
             assert!(err.contains("degraded startup read"), "{err}");
             assert_eq!(fs::read(&store_path).unwrap(), saved_bytes);
 
-            // Deleting a degraded store and recreating via save_atomic clears the degraded flag.
             fs::remove_file(&store_path).unwrap();
             degraded.save_atomic(&store_path).unwrap();
             degraded.save_atomic(&store_path).unwrap();
 
-            // Restore original store bytes and verify a clean reload recovers both projects.
             fs::write(&store_path, &saved_bytes).unwrap();
             let reloaded = load_or_init_projects(&store_path, &default_proj);
             assert_eq!(reloaded.projects.len(), 2);
@@ -157,7 +153,6 @@ mod tests {
         assert_eq!(backups.len(), 1);
         assert_eq!(fs::read(&backups[0]).unwrap(), corrupt);
 
-        // When the quarantine suffix exceeds 255 characters, refuse to overwrite the corrupt file.
         let long_meta = root.join(format!("{}-session-meta.json", "a".repeat(222)));
         fs::write(&long_meta, corrupt).unwrap();
         let error = set_session_archived_at(&long_meta, "session-a", true).unwrap_err();
@@ -180,7 +175,6 @@ mod tests {
             fs::create_dir_all(dir).unwrap();
         }
 
-        // Distinct deterministic IDs even when two projects share the same basename.
         let id_a1 = derive_project_id(&fs::canonicalize(&same_a).unwrap());
         let id_a2 = derive_project_id(&fs::canonicalize(&same_a).unwrap());
         let id_b = derive_project_id(&fs::canonicalize(&same_b).unwrap());
@@ -193,14 +187,12 @@ mod tests {
         assert_eq!(reg.projects[0].name, "alpha");
         assert!(store_path.is_file());
 
-        // Adding the same project again (even via non-canonical path) deduplicates.
         let non_canonical_a = proj_a.join(".").join("../alpha");
         let added_a = reg.add_project(&non_canonical_a).unwrap();
         reg.save_atomic(&store_path).unwrap();
         assert_eq!(reg.projects.len(), 1);
         assert_eq!(added_a.id, reg.projects[0].id);
 
-        // Adding a second project persists both and activates beta.
         let added_b = reg.add_project(&proj_b).unwrap();
         reg.save_atomic(&store_path).unwrap();
         assert_eq!(reg.projects.len(), 2);
@@ -209,10 +201,8 @@ mod tests {
             Some(added_b.path.as_str())
         );
 
-        // Non-existent directory is rejected.
         assert!(reg.add_project(&root.join("does-not-exist")).is_err());
 
-        // Switching active project persists across reload.
         let switched = reg.set_active_project(&proj_a).unwrap();
         reg.save_atomic(&store_path).unwrap();
         assert_eq!(switched.id, added_a.id);
@@ -226,7 +216,6 @@ mod tests {
             Some(added_a.path.as_str())
         );
 
-        // Removing the active project switches active to the remaining project (beta).
         let (_, _, next_active) = reloaded.remove_project(&proj_a).unwrap();
         reloaded.save_atomic(&store_path).unwrap();
         assert_eq!(reloaded.projects.len(), 1);
@@ -254,7 +243,6 @@ mod tests {
         let canon_proj = fs::canonicalize(&proj).unwrap();
         let canon_other = fs::canonicalize(&other_proj).unwrap();
 
-        // 1. Encoded Pi agent sessions subdir
         let encoded_dir = pi_sessions_root.join(encode_pi_session_dir_name(&canon_proj));
         fs::create_dir_all(&encoded_dir).unwrap();
         let s1_path = encoded_dir.join("2026-11-20_sess-1.jsonl");
@@ -274,7 +262,6 @@ mod tests {
         )
         .unwrap();
 
-        // 2. Project-local .pi/sessions/
         let local_sessions = canon_proj.join(".pi").join("sessions");
         fs::create_dir_all(&local_sessions).unwrap();
         write_session_jsonl(
@@ -285,7 +272,6 @@ mod tests {
             &canon_proj,
         );
 
-        // 3. Another project's session in pi_sessions_root must NOT be included
         let other_encoded = pi_sessions_root.join(encode_pi_session_dir_name(&canon_other));
         assert_eq!(other_encoded, encoded_dir);
         write_session_jsonl(
@@ -296,7 +282,6 @@ mod tests {
             &canon_other,
         );
 
-        // 4. Sibling dir (e.g. symlink alias) must still be scanned even when encoded_dir has sessions.
         let alias_dir = pi_sessions_root.join("--alias-my-repo--");
         fs::create_dir_all(&alias_dir).unwrap();
         write_session_jsonl(
@@ -321,7 +306,6 @@ mod tests {
         assert_eq!(scanned[1].message_count, 1);
         assert_eq!(scanned[2].id, "sess-alias");
 
-        // Merging live session deduplicates by ID/path and puts live session first.
         let live = PiSessionSummary {
             id: "sess-1".to_string(),
             project_id: "proj-1".to_string(),
@@ -372,7 +356,6 @@ mod tests {
         assert!(archived.contains("sess-a"));
         assert!(meta_path.is_file());
 
-        // Reload from disk and verify scanned sessions get tagged properly.
         let reloaded = load_archived_session_ids_from(&meta_path);
         assert!(reloaded.contains("sess-a"));
         assert!(!reloaded.contains("sess-b"));
@@ -387,7 +370,6 @@ mod tests {
         assert_eq!(b.project_id, "proj-x");
         assert!(!b.archived);
 
-        // Unarchive persists cleanly.
         let unarchived = set_session_archived_at(&meta_path, "sess-a", false).unwrap();
         assert!(!unarchived.contains("sess-a"));
         assert!(load_archived_session_ids_from(&meta_path).is_empty());
@@ -422,7 +404,6 @@ mod tests {
         let mut registered = ProjectRegistry::default();
         registered.add_project(&proj).unwrap();
 
-        // Rejects non-jsonl, outside-sessions .jsonl, and unregistered project-local .jsonl.
         for (target, reg) in [
             (&non_jsonl, &registered),
             (&outside_jsonl, &registered),
@@ -437,7 +418,6 @@ mod tests {
             assert!(target.exists());
         }
 
-        // Allows deleting .jsonl inside global root and registered project-local .pi/sessions/.
         for target in [&global_sess, &local_sess] {
             assert!(delete_session_file_with_root(
                 &target.to_string_lossy(),
@@ -448,7 +428,6 @@ mod tests {
             assert!(!target.exists());
         }
 
-        // Deleting an already-deleted file is idempotent Ok(false).
         assert!(!delete_session_file_with_root(
             &local_sess.to_string_lossy(),
             Some(&pi_root),
@@ -456,7 +435,6 @@ mod tests {
         )
         .unwrap());
 
-        // Symlink inside sessions dir is unlinked directly without deleting its target.
         #[cfg(unix)]
         {
             let link_path = local_dir.join("linked.jsonl");

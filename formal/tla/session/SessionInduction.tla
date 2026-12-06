@@ -10,7 +10,6 @@ IndInit ==
     /\ backend = Frontier(ui, stream)
     /\ confirmed \in [Generations -> Sessions]
     /\ request \in {r \in Requests: r = NoRequest \/ r.gen <= ui.gen}
-    \* Every receipt predicate is history-only. Updates check actual receipts.
     /\ receipt = EmptyReceipt
     /\ TypeOK /\ IndInv
 

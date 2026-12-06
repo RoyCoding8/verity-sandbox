@@ -691,8 +691,6 @@ fn baseline_tests_cannot_be_deleted_weakened_or_reconfigured() {
 
 #[test]
 fn runner_config_freeze_and_nested_project_boundaries() {
-    // Full runner_config filename matrix is covered in verity-core::check_policy;
-    // exercise representative root, nested, and parent config paths across the real Git boundary.
     for path in ["conftest.py", ".cargo/config.toml"] {
         let repo = Repository::new();
         let base = repo.head();
@@ -705,7 +703,6 @@ fn runner_config_freeze_and_nested_project_boundaries() {
         assert!(err.contains(path), "{err}");
     }
 
-    // Candidates can add production files and new tests without triggering runner-config rejection.
     let repo = Repository::new();
     let base = repo.head();
     let checks = repo.tested_checks();
@@ -729,7 +726,6 @@ fn runner_config_freeze_and_nested_project_boundaries() {
     assert!(!new_frozen.contains_key("src/appconfig.rs"));
     assert!(new_frozen.contains_key("tests/new.test.mjs"));
 
-    // Nested projects freeze parent configs, skip unrelated language tests, and reject parent hooks.
     let nested = Repository::new();
     let base = nested.commit_files(
         &[
@@ -850,7 +846,6 @@ fn controller_rejects_added_hooks_in_tested_and_formal_modes_before_checking() {
             );
             assert!(result.checks.is_empty());
 
-            // Pre-launch formal validation rejects artifacts not tracked in base_ref.
             let mut missing_check = formal_check_fixture(
                 "missing",
                 FormalAdapter::Tlaps,
@@ -958,7 +953,6 @@ fn selected_pi_large_prompt_delivery_timeout_and_cancellation() {
     use verity_runtime::pi_rpc::PiRpcError;
     let repo = Repository::new();
 
-    // 1. Finishes when worker reads the full 4 MiB prompt.
     let ok = selected_rpc_fixture(
         &repo,
         "pass",
@@ -970,7 +964,6 @@ fn selected_pi_large_prompt_delivery_timeout_and_cancellation() {
     assert_eq!(ok.final_text, "received 4194304 bytes");
     assert!(ok.settled);
 
-    // 2. Timeout includes model selection time and retains blocked writer error.
     let started = Instant::now();
     let timed_out = selected_rpc_fixture(
         &repo,
@@ -994,7 +987,6 @@ fn selected_pi_large_prompt_delivery_timeout_and_cancellation() {
         "terminated blocked writer must retain its error"
     );
 
-    // 3. Cancellation unblocks while worker stops reading.
     let cancelled = AtomicBool::new(false);
     std::thread::scope(|scope| {
         let worker = scope.spawn(|| {
@@ -1025,8 +1017,6 @@ fn selected_pi_large_prompt_delivery_timeout_and_cancellation() {
 
 #[test]
 fn formal_untracked_hygiene_and_unavailable_adapter_boundaries() {
-    // Full Lean elaborator hook and Kani/Verus hygiene bypass matrices live in
-    // verity-core::hygiene; exercise one representative untracked file per adapter here.
     let repo = Repository::new();
     let evidence = repo.path().join("formal-boundary-evidence");
     fs::create_dir(&evidence).unwrap();
@@ -1235,7 +1225,6 @@ fn native_failures_retain_work_and_never_become_checked_passes() {
     assert_eq!(result.lifecycle, Lifecycle::Cancelled);
     assert!(result.worktree_path.is_none());
 
-    // Tool-call budget overflow preserves observed tool_calls and BudgetExceeded failure_kind.
     let mut budget_req = repo.request("tool-budget", "tested");
     budget_req.execution.max_tool_calls = 4;
     let budget_res = delegate_with_options(budget_req, options("tool-budget")).unwrap();
@@ -1247,7 +1236,6 @@ fn native_failures_retain_work_and_never_become_checked_passes() {
         "{budget_res:?}"
     );
 
-    // Upstream 503/auth_unavailable worker error classifies as UpstreamUnavailable.
     let upstream_res = delegate_with_options(
         repo.request("upstream-503", "tested"),
         options("upstream-503"),
@@ -1264,7 +1252,6 @@ fn native_failures_retain_work_and_never_become_checked_passes() {
         "{upstream_res:?}"
     );
 
-    // Terminal delegation outcomes are recorded durably in RunLog across restarts.
     let log_lines = verity_runtime::handoff::RunLog::open(repo.path())
         .unwrap()
         .read_lines()

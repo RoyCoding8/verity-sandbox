@@ -59,7 +59,6 @@ function buildTreeRows(
       return { rows: [], matchCount: 0 };
     }
 
-    // Keep ancestor chain visible so branch hierarchy remains readable while filtering
     const included = new Set<string>(matches);
     for (const id of matches) {
       let current = nodeById.get(id);

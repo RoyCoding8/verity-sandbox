@@ -353,7 +353,6 @@ mod tests {
             }
             server.join().unwrap();
         }
-        // Thin limb wiring check: full URL validation matrix is proved in formal/src/provider_laws.rs.
         assert!(models_url("ftp://example.com/v1").is_err());
         let error = scan_models_at(
             &path,
@@ -470,7 +469,6 @@ mod tests {
             Some("sk-super-secret-123")
         );
 
-        // Idempotent delete returns true once, then false.
         assert!(updated.remove("local-vllm").unwrap());
         assert!(!updated.remove("local-vllm").unwrap());
 
@@ -492,7 +490,6 @@ mod tests {
             .unwrap();
         assert_eq!(google.api, "google-generative-ai");
 
-        // Upsert enforces env-key uniqueness and delegates URL validation to verity-core.
         for (id, base_url, sign_in_url, expected) in [
             (
                 "my_gemini",
@@ -514,7 +511,6 @@ mod tests {
             assert!(err.contains(expected), "{id}: {err}");
         }
 
-        // from_json rejects duplicate IDs and env-key collisions.
         for (json, expected) in [
             (
                 r#"{"version":1,"profiles":[
@@ -562,7 +558,6 @@ mod tests {
             ))
             .unwrap();
 
-        // StoredProviderProfile Debug redacts present keys and renders None cleanly.
         let stored_with_key = format!("{:?}", store.profiles[0]);
         assert!(stored_with_key.contains("[REDACTED]"), "{stored_with_key}");
         assert!(!stored_with_key.contains(secret), "{stored_with_key}");
@@ -634,11 +629,9 @@ mod tests {
             VERITY_PI_EXTENSION_SOURCE
         );
 
-        // Second call is an idempotent no-op when content matches.
         let second = ensure_verity_pi_extension_at(&ext_path).unwrap();
         assert_eq!(second, ext_path);
 
-        // Stale or corrupted content is atomically reconciled.
         fs::write(&ext_path, "stale-content").unwrap();
         let repaired = ensure_verity_pi_extension_at(&ext_path).unwrap();
         assert_eq!(repaired, ext_path);

@@ -36,16 +36,10 @@ export interface BuiltinSlashInvocation {
   readonly args: string;
 }
 
-/**
- * Strips any leading `/` characters and surrounding whitespace from a slash command name.
- */
 export function normalizeSlashName(name: string): string {
   return name.trim().replace(/^\/+/, "").trim();
 }
 
-/**
- * Ensures a slash command name has exactly one leading `/`.
- */
 export function displaySlashName(name: string): string {
   const normalized = normalizeSlashName(name);
   return `/${normalized}`;
@@ -186,10 +180,6 @@ function inferCommandSource(cmd: PiCommandInfo, normalizedName: string): PiComma
   return "extension";
 }
 
-/**
- * Merges built-in slash commands with live Pi commands (`get_commands`),
- * deduplicating by normalized lowercase name and preserving `source` and `location`.
- */
 export function mergeSlashCommands(
   piCommands: readonly PiCommandInfo[]
 ): MergedSlashCommand[] {
@@ -241,11 +231,6 @@ export function mergeSlashCommands(
   return Array.from(byKey.values());
 }
 
-/**
- * Filters slash commands against user input with or without a leading `/`,
- * ranking exact matches first, then prefix matches on `normalizedName`,
- * then substring matches on `normalizedName`, then description matches.
- */
 export function filterSlashCommands(
   commands: readonly MergedSlashCommand[],
   input: string
@@ -277,9 +262,6 @@ export function filterSlashCommands(
   return ranked.map((entry) => entry.cmd);
 }
 
-/**
- * Parses `!cmd` (include in context) and `!!cmd` (exclude from context) bash shortcuts.
- */
 export function parseBashPrefix(input: string): BashPrefixInvocation | null {
   const trimmed = input.trim();
   if (trimmed.startsWith("!!")) {
@@ -303,11 +285,6 @@ export function parseBashPrefix(input: string): BashPrefixInvocation | null {
   return null;
 }
 
-/**
- * Parses built-in slash command invocations such as `/new`, `/name <title>`,
- * `/compact [instructions]`, `/fork`, `/tree`, `/export [path]`, `/session`,
- * `/copy`, `/model [name]`, `/thinking [level]`, and `/settings`.
- */
 export function parseBuiltinSlashInvocation(
   input: string
 ): BuiltinSlashInvocation | null {
@@ -331,11 +308,6 @@ export function parseBuiltinSlashInvocation(
   };
 }
 
-/**
- * Parses an optional filesystem path argument (e.g. for `/export [path]`),
- * unwrapping matching surrounding double or single quotes while preserving
- * Windows backslashes and interior spaces.
- */
 export function parseOptionalPathArg(rawArgs: string): string | undefined {
   const trimmed = rawArgs.trim();
   if (!trimmed) return undefined;
@@ -348,10 +320,6 @@ export function parseOptionalPathArg(rawArgs: string): string | undefined {
   return unwrapped.length > 0 ? unwrapped : undefined;
 }
 
-/**
- * Returns a user-facing notice when `input` is a local shell (`!` / `!!`) or
- * built-in slash command that must not be queued as model text while streaming.
- */
 export function localCommandQueueRejection(input: string): string | null {
   const trimmed = input.trim();
   if (!trimmed) return null;

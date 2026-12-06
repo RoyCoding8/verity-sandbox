@@ -80,10 +80,6 @@ export interface ChatTranscriptProps {
   readonly onOpenSubagentTab?: (task: SubagentTaskItem) => void;
 }
 
-// ============================================================
-// Brain Icon (for Deep-Code muted thinking rows)
-// ============================================================
-
 export function BrainIcon({ size = 14, className }: { readonly size?: number; readonly className?: string }) {
   return (
     <svg
@@ -103,10 +99,6 @@ export function BrainIcon({ size = 14, className }: { readonly size?: number; re
     </svg>
   );
 }
-
-// ============================================================
-// External Links & Attachment Boundary Validation
-// ============================================================
 
 export async function handleExternalLinkClick(
   event: MouseEvent<HTMLAnchorElement>,
@@ -141,10 +133,6 @@ export async function handleLocalPathClick(
     onError(error instanceof Error ? error.message : String(error), "error");
   }
 }
-
-// ============================================================
-// GFM Markdown Renderer (micromark + 1,000-char highlight guard)
-// ============================================================
 
 const HIGHLIGHT_CHAR_LIMIT = 1000;
 
@@ -312,10 +300,6 @@ const MarkdownView = memo(function MarkdownView({
     </div>
   );
 });
-
-// ============================================================
-// Structured JSON & Verity Handoff Renderer
-// ============================================================
 
 const CollapsibleJsonBlock = memo(function CollapsibleJsonBlock({
   formatted,
@@ -490,10 +474,6 @@ export const StructuredContent = memo(function StructuredContent({
   }
   return body;
 });
-
-// ============================================================
-// TerminalBlock Tool-Call Row (dsh pattern)
-// ============================================================
 
 const ANSI_ESC_RE = /(?:\u001b\[[0-9;?]*[ -/]*[@-~]|\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\))/g;
 const TERMINAL_FOLD_THRESHOLD = 16;
@@ -680,10 +660,6 @@ export function ToolCallRow({
   );
 }
 
-// ============================================================
-// Borderless Muted Single-Line Thinking Row (Deep-Code style)
-// ============================================================
-
 export function ThinkingRow({
   thinking,
   streaming = false,
@@ -745,10 +721,6 @@ export function ThinkingRow({
     </div>
   );
 }
-
-// ============================================================
-// Single "Worked for Xs v" Collapsible Turn Header
-// ============================================================
 
 export function formatWorkedDuration(durationMs?: number | null, stopped = false): string {
   const prefix = stopped ? "Stopped after" : "Worked for";
@@ -883,10 +855,6 @@ export function WorkedSection({
   );
 }
 
-// ============================================================
-// Quiet Starter Prompt Lines & Thinking Indicator
-// ============================================================
-
 export interface StarterSuggestion {
   readonly id: string;
   readonly label: string;
@@ -930,10 +898,6 @@ function ThinkingConstellation({ animated }: { readonly animated: boolean }) {
     </span>
   );
 }
-
-// ============================================================
-// Inline Subagent Card
-// ============================================================
 
 function subagentStatusMeta(status: SubagentStatus): { label: string; tone: "running" | "success" | "warning" | "danger" } {
   switch (status) {
@@ -1062,10 +1026,6 @@ function InlineSubagentCard({
     </div>
   );
 }
-
-// ============================================================
-// Structured Subagent Completion Notice Card
-// ============================================================
 
 const LEGACY_NOTICE_LINE_RE = /^-\s+([^\s(]+)\s+\(([^)]+)\):\s*(.+)$/;
 const LEGACY_EVIDENCE_RE = /\s*\[evidence:\s*([^\]]+)\]\s*$/;
@@ -1205,7 +1165,6 @@ function SubagentNoticeCard({
           }, 1800);
         }
       } catch {
-        // Ignore clipboard errors in restricted contexts.
       }
     }
   }
@@ -1302,10 +1261,6 @@ function SubagentNoticeCard({
     </aside>
   );
 }
-
-// ============================================================
-// Turn Grouping & Subagent Anchoring (Pure Helpers)
-// ============================================================
 
 type TranscriptBlock =
   | { readonly kind: "user"; readonly message: PiChatMessage; readonly userTurnIndex: number }
@@ -1411,7 +1366,6 @@ export function anchorSubagentsToTurns(
     matchedTaskIds.add(task.taskId);
   };
 
-  // Pass 1: exact taskId boundary match inside tool calls or assistant message text/thinking.
   for (const task of scopedSubagents) {
     for (const turn of assistantTurns) {
       const matchesTurn = turn.messages.some((msg) => {
@@ -1437,7 +1391,6 @@ export function anchorSubagentsToTurns(
     }
   }
 
-  // Pass 2: match remaining subagents chronologically to unmatched delegate tool call slots.
   for (const task of scopedSubagents) {
     if (matchedTaskIds.has(task.taskId)) continue;
     const slot = delegateSlots.find((s) => !s.used);
@@ -1447,7 +1400,6 @@ export function anchorSubagentsToTurns(
     }
   }
 
-  // Remaining subagents with no matching turn stay in the orphan fallback section.
   const orphans = scopedSubagents.filter((t) => !matchedTaskIds.has(t.taskId));
   return { byTurnId, orphans };
 }
@@ -1499,7 +1451,6 @@ function collectTurnSteps(
       continue;
     }
 
-    // Legacy fallback for messages without chronological steps
     if (m.thinking && m.thinking.trim().length > 0) {
       steps.push({
         kind: "thinking",
@@ -1533,10 +1484,6 @@ function collectTurnSteps(
 
   return steps;
 }
-
-// ============================================================
-// ChatTranscript
-// ============================================================
 
 export function ChatTranscript({
   sessionId,
@@ -1624,7 +1571,6 @@ export function ChatTranscript({
     (m) => m.role === "assistant" && Boolean(m.streaming)
   );
 
-  // message.steps is the single source of truth for tool calls; keep liveTools prop accepted for API compatibility.
   void liveTools;
 
   const blocks = useMemo(() => groupTranscriptBlocks(messages), [messages]);
@@ -1901,7 +1847,6 @@ export function ChatTranscript({
                   );
                 }
 
-                // Assistant turn block: live "Working for Xs" -> collapsible activity summary + chronological steps + final answer
                 const turnMsgs = block.messages;
                 const isTurnStreaming =
                   turnMsgs.some((m) => Boolean(m.streaming)) ||

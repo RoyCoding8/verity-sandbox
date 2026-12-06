@@ -273,8 +273,6 @@ pub fn redo_last_revert(
     Ok(restored)
 }
 
-/// Match Pi's entry identity across the lineage. Older checkpoints stored local ordinals, so
-/// their prompt previews can identify a possible missing binding but cannot select a snapshot.
 pub fn find_checkpoint_with_lineage(
     store: &CheckpointStore,
     session_ids: &[String],

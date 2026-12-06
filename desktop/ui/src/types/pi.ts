@@ -1,7 +1,3 @@
-// ============================================================
-// Pi Wire & Domain Types (Boundary-Validated)
-// ============================================================
-
 export type ProviderApiKind =
   | "openai-completions"
   | "openai-responses"
@@ -136,11 +132,6 @@ export interface ResolvedContextUsage {
   readonly percent: number | null;
 }
 
-/**
- * Resolves current context-window occupancy from Pi's nested `contextUsage`
- * (falling back to flat `contextTokens`/`contextWindow`/`contextUsagePercent`),
- * without substituting cumulative session `tokens.total`.
- */
 export function resolveContextUsage(stats: PiSessionStats | null | undefined): ResolvedContextUsage {
   if (!stats) return { tokens: null, contextWindow: null, percent: null };
   const nested = stats.contextUsage;

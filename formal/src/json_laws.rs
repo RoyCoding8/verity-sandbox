@@ -1,12 +1,8 @@
-// Kani formal verification harnesses for json_laws.
-
 use verity_core::json::{
     classify_json_escape, classify_json_number, decode_utf16_surrogate_pair, parse_hex4_bytes,
     validate_json_number_bytes, JsonEscape, JsonNumberKind,
 };
 
-/// Law: UTF-16 surrogate pair decoding and 4-byte hex parsing are total,
-/// panic-free, and exact for all 16-bit code units and 4-byte inputs.
 #[kani::proof]
 pub fn prove_utf16_surrogate_pair_and_hex4_laws() {
     let hi: u16 = kani::any();
@@ -98,7 +94,6 @@ fn json_number_grammar(bytes: &[u8]) -> bool {
     integer_valid && mantissa_parts.next().is_none_or(decimal_digits)
 }
 
-/// Exact RFC 8259 number syntax over all byte slices of length zero to eight.
 #[kani::proof]
 #[kani::unwind(10)]
 pub fn prove_json_number_syntax_laws() {
@@ -121,13 +116,9 @@ pub fn prove_json_number_syntax_laws() {
     );
     kani::cover!(!valid && bytes == b"1.2.3", "second_decimal_point_rejected");
 }
-/// Law: JSON number serialization classification never emits non-finite floats
-/// (all NaN/+Inf/-Inf bit patterns map to `NonFinite`), and string escape
-/// classification never passes through control chars (< 0x20), `"`, or `\`.
 #[kani::proof]
 #[kani::unwind(6)]
 pub fn prove_json_number_serialization_and_escape_laws() {
-    // 1. All non-finite IEEE-754 bit patterns (sign=0/1, exp=0x7ff, any mantissa) -> NonFinite.
     let sign: u64 = kani::any();
     let mantissa: u64 = kani::any();
     let nonfinite_bits =
@@ -145,7 +136,6 @@ pub fn prove_json_number_serialization_and_escape_laws() {
         "nonfinite_neg_inf_classified"
     );
 
-    // 2. Bounded finite integers convert losslessly without overflow.
     let iv: i32 = kani::any();
     let int_f = iv as f64;
     assert_eq!(
@@ -154,7 +144,6 @@ pub fn prove_json_number_serialization_and_escape_laws() {
     );
     assert_eq!(classify_json_number(-0.0), JsonNumberKind::Integer(0));
 
-    // 3. Bounded non-integer finite values stay finite Float.
     let half_base: i16 = kani::any();
     let frac_f = (half_base as f64) + 0.5;
     match classify_json_number(frac_f) {
@@ -164,10 +153,8 @@ pub fn prove_json_number_serialization_and_escape_laws() {
         _ => unreachable!("x + 0.5 for i16 must classify as finite Float"),
     }
 
-    // Large finite integer at threshold >= 1e15 falls back to finite Float.
     assert_eq!(classify_json_number(1e15), JsonNumberKind::Float(1e15));
 
-    // 4. Total escape classification across all Unicode scalar values `char`.
     let ch: char = kani::any();
     let esc = classify_json_escape(ch);
     if (ch as u32) < 0x20 || ch == '"' || ch == '\\' {

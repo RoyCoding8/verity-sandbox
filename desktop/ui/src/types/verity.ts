@@ -1,10 +1,5 @@
 import { isRecord, type DelegationMode, type DelegationResult, type ModeKind } from "./delegation";
 export { isRecord };
-/**
- * Domain types and boundary parsers for Verity's formal-verification UI.
- * Wire shapes mirror `desktop/src-tauri/src/verity_bridge.rs` and
- * `crates/verity-runtime/src/handoff.rs` (`RunLog`).
- */
 
 export type VerifierKind = "kani" | "lean";
 
@@ -130,10 +125,6 @@ export interface RunLogEntry {
   timestamp?: string;
 }
 
-// ---------------------------------------------------------------------------
-// Pure domain helpers & boundary parsers (zero React dependencies)
-// ---------------------------------------------------------------------------
-
 export function formatVerifierLabel(verifier: VerifierKind | null): string {
   if (verifier === null) {
     return "No verifier";
@@ -255,11 +246,6 @@ export function classifyRunLogKind(kind: string): RunLogCategory {
   return "Other";
 }
 
-/**
- * Parses a single raw `.verity/run-log.jsonl` line at the UI boundary.
- * Returns null for blank lines and preserves malformed non-empty lines as an
- * explicit `unparsed` receipt rather than throwing or dropping audit history.
- */
 export function parseRunLogLine(
   rawLine: string,
   lineNumber: number
@@ -286,7 +272,6 @@ export function parseRunLogLine(
       };
     }
   } catch {
-    // Fall through to unparsed receipt so audit lines are never silently dropped.
   }
   return {
     task_id: `line-${lineNumber}`,

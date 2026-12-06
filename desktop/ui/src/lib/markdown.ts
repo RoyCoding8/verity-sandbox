@@ -1,7 +1,3 @@
-// ============================================================
-// GFM Markdown Renderer (micromark + GFM + strict URI hygiene)
-// ============================================================
-
 import { micromark } from "micromark";
 import { gfm, gfmHtml } from "micromark-extension-gfm";
 import { sanitizeUri } from "micromark-util-sanitize-uri";
@@ -64,7 +60,6 @@ export function classifyMarkdownHref(rawHref: string): MarkdownLinkTarget {
   }
 
   // Reject protocol-relative / UNC network paths (prevents Windows NTLM leaks)
-  // and in-page fragment / bare query links.
   if (
     entityDecoded.startsWith("//") ||
     entityDecoded.startsWith("\\\\") ||
@@ -74,13 +69,10 @@ export function classifyMarkdownHref(rawHref: string): MarkdownLinkTarget {
     return { kind: "blocked" };
   }
 
-  // Windows absolute drive path (C:\... or C:/...)
   if (WINDOWS_DRIVE_RE.test(entityDecoded)) {
     return { kind: "local", path: entityDecoded };
   }
 
-  // Reject unknown multi-character URI schemes, while allowing root filenames
-  // with :line or :line:col suffixes (e.g. README.md:12, Cargo.toml:4:1).
   const schemeMatch = SCHEME_PREFIX_RE.exec(schemeProbe);
   if (schemeMatch) {
     const [, prefix, rest] = schemeMatch;
@@ -90,7 +82,6 @@ export function classifyMarkdownHref(rawHref: string): MarkdownLinkTarget {
     }
   }
 
-  // POSIX absolute (/path), home-relative (~/path), or workspace-relative (src/app.ts, ./README.md)
   return { kind: "local", path: entityDecoded };
 }
 
@@ -196,12 +187,6 @@ function renderGfmChunk(markdown: string): string {
   return wrapRenderedTables(sanitizeRenderedImages(sanitizeRenderedLinks(rawHtml)));
 }
 
-/**
- * Splits fenced code blocks into React-rendered CodeBlock segments (for copy
- * button, syntax highlight guard, and content-visibility) while rendering all
- * prose, tables, lists, task lists, blockquotes, and nested inline GFM via
- * micromark with omitHtml (`allowDangerousHtml: false`) and URI sanitization.
- */
 const REF_DEF_START_RE = /^ {0,3}\[(?:[^\]\\]|\\.)+\]:(?:[ \t]*$|[ \t]+\S)/;
 const REF_DEF_LABEL_ONLY_RE = /^ {0,3}\[(?:[^\]\\]|\\.)+\]:[ \t]*$/;
 const REF_DEF_TITLE_LINE_RE = /^ {0,3}(?:"[^"]*"|'[^']*'|\([^)]*\))[ \t]*$/;
@@ -303,10 +288,6 @@ export function parseMarkdownSegments(source: string): readonly MarkdownSegment[
   return segments;
 }
 
-/**
- * Strips markdown syntax for collapsed 1-line previews (thinking rows,
- * subagent cards) so raw `**`, `#`, backticks, or link syntax never leak.
- */
 export function stripMarkdownToPlainText(markdown: string): string {
   if (!markdown) return "";
   return markdown
@@ -328,11 +309,6 @@ export function stripMarkdownToPlainText(markdown: string): string {
     .trim();
 }
 
-/**
- * Splits thinking markdown on line breaks before stripping syntax and joins
- * distinct non-empty lines/headings with ` · ` instead of collapsing `\n\n`
- * into a single space.
- */
 export function extractThinkingPreview(markdown: string): string {
   if (!markdown) return "";
   const lines = markdown

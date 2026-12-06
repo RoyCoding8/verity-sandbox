@@ -206,11 +206,9 @@ export function useDelegationWorkspace({
       const logs = await tauriApi.listRunLog(activeProjectPath);
       setRawLogLines((previous) => [...new Set([...previous, ...logs])]);
     } catch {
-      // Non-fatal: keep existing lines when run log cannot be read.
     }
   }, [desktopRuntime, activeProjectPath]);
 
-  // Hydrate initial tracked delegations on mount / project switch.
   useEffect(() => {
     if (!desktopRuntime) return;
     let cancelled = false;

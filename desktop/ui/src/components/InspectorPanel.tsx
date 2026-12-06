@@ -153,7 +153,6 @@ export function InspectorPanel({
     [subagents]
   );
 
-  // Expanded by default when completed subagents exist (and none running) or when running agents exist
   const [lineageExpanded, setLineageExpanded] = useState(
     () => previousAgents.length > 0 || runningAgents.length > 0
   );
@@ -193,7 +192,6 @@ export function InspectorPanel({
     try {
       setGitStatus(await tauriApi.gitRepoStatus(projectPath));
     } catch {
-      // Keep last known status on transient failure.
     } finally {
       setGitBusy(false);
     }
@@ -227,7 +225,6 @@ export function InspectorPanel({
 
   return (
     <section className="ip-card" aria-label="Workspace inspector">
-      {/* 1. Project Header */}
       <div className="ip-section ip-header-section">
         <div className="ip-active-title" title={activeTitle}>
           {activeTitle}
@@ -249,7 +246,6 @@ export function InspectorPanel({
         </button>
       </div>
 
-      {/* 2. Git Widget */}
       <div className="ip-section">
         {gitStatus.isGitRepo ? (
           <div className="ip-git-status">
@@ -295,7 +291,6 @@ export function InspectorPanel({
         )}
       </div>
 
-      {/* 3. Context Window */}
       <div className="ip-section ip-context-section">
         <div className="ip-context-header">
           <span className="ip-section-title">Context Window</span>
@@ -331,7 +326,6 @@ export function InspectorPanel({
         </button>
       </div>
 
-      {/* 4. Collapsible Lineage */}
       <div className="ip-section ip-lineage-section">
         <div className="ip-lineage-header">
           <span className="ip-section-title">Lineage</span>
@@ -414,7 +408,6 @@ export function InspectorPanel({
         )}
       </div>
 
-      {/* 5. Workspace Actions */}
       <div className="ip-section">
         <span className="ip-section-title">Workspace Actions</span>
         <div className="ip-verity-tools">

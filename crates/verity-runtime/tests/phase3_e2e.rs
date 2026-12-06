@@ -118,7 +118,6 @@ fn verify_safe_sub() {
     assert!(spec.contains("pub fn safe_sub"));
     assert!(spec.contains("assert!(r <= a);"));
     assert!(spec.contains("kani::cover!(a > b"));
-    // Implementation body line must NOT leak into the main agent's spec view.
     assert!(!spec.contains("secret_internal_body"));
 
     let oid_b = CommitOid::parse(&"b".repeat(40)).unwrap();
@@ -236,7 +235,6 @@ fn approval_rejects_changed_candidate_and_advances_clean_checkout_once() {
 fn approve_and_merge_rejects_tampered_verdict_and_hygiene_on_disk() {
     let repo = DemoRepo::new("verity-p3-tamper-handoff");
 
-    // 1. Write a handoff with VerdictStatus::Counterexample, tamper on disk to flip status -> "pass".
     let task_id = TaskId::parse("tampered-verdict").unwrap();
     let source = "pub fn safe_add(a: u32, b: u32) -> u32 { a.saturating_add(b) }\n";
     let candidate = repo.commit_candidate(&task_id, "src/math.rs", source);
@@ -254,7 +252,6 @@ fn approve_and_merge_rejects_tampered_verdict_and_hygiene_on_disk() {
     fs::write(&handoff_path, tampered_json).unwrap();
     repo.assert_corrupt_rejected(&task_id, &digest_hex);
 
-    // 2. Write a handoff with a hygiene violation, tamper on disk to clear violations & set clean=true.
     let hygiene_task = TaskId::parse("tampered-hygiene").unwrap();
     let dirty_source = "pub fn cheat(x: u32) -> u32 { kani::assume(false); x }\n";
     let (dirty_persisted, dirty_path) = repo.handoff(

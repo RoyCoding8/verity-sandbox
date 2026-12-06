@@ -89,7 +89,6 @@ function persistSidebarUi(projectId: string, state: StoredSidebarUiState): void 
     if (typeof localStorage === "undefined") return;
     localStorage.setItem(`${SIDEBAR_UI_STORAGE_PREFIX}${projectId}`, JSON.stringify(state));
   } catch {
-    // Ignore storage errors in restricted contexts.
   }
 }
 

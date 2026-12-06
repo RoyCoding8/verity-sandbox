@@ -19,7 +19,6 @@ function readFirstString(obj: Record<string, unknown>, ...keys: string[]): strin
   return null;
 }
 
-/** Preserves whitespace-only strings (e.g. " " and "\n") while treating "" as absent. */
 function readFirstNonEmpty(obj: Record<string, unknown>, ...keys: string[]): string | null {
   for (const key of keys) {
     const v = obj[key];
@@ -61,7 +60,6 @@ function readToolArgsRecord(raw: Record<string, unknown>): Record<string, unknow
         const parsed: unknown = JSON.parse(val);
         if (isRecord(parsed)) return parsed;
       } catch {
-        // Ignore invalid JSON string arguments.
       }
     }
   }
@@ -387,9 +385,6 @@ function parseRawJsonRecord(raw: Record<string, unknown>): Record<string, unknow
   }
 }
 
-/**
- * Boundary parser for incoming `pi:event` payloads from Tauri.
- */
 export function parsePiUiEventPayload(raw: unknown): PiUiEvent | null {
   if (!isRecord(raw)) return null;
   const type = readFirstString(raw, "type");

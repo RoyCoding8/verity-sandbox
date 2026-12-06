@@ -1,7 +1,3 @@
-/* ==========================================================================
-   SubagentTabView — Deep-Code Subagent Transcript Canvas (MD3 Tokens)
-   ========================================================================== */
-
 .stv-shell {
   display: flex;
   flex-direction: column;
@@ -27,7 +23,6 @@
   gap: 18px;
 }
 
-/* Centered "Subagent of · <parent>" divider pill */
 .stv-parent-divider {
   display: flex;
   align-items: center;
@@ -78,7 +73,6 @@
   text-overflow: ellipsis;
 }
 
-/* Prompt bubble ("Sent by another agent") */
 .stv-prompt-block {
   display: flex;
   flex-direction: column;

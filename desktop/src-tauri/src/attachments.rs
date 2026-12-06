@@ -4,7 +4,6 @@ pub use verity_core::attachments::{
     MAX_IMAGE_BYTES,
 };
 
-/// Validated image attachment ready for Pi JSONL RPC transmission or UI preview.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingAttachment {
     pub filename: String,
@@ -24,7 +23,6 @@ fn decode_b64_char(b: u8) -> Option<u8> {
     }
 }
 
-/// Strictly decodes standard padded RFC 4648 base64 (no whitespace or non-alphabet bytes).
 fn decode_base64_strict(input: &str) -> Result<Vec<u8>, String> {
     let bytes = input.as_bytes();
     if bytes.is_empty() || !bytes.len().is_multiple_of(4) {
@@ -80,7 +78,6 @@ fn matches_image_magic(mime: ImageMimeType, bytes: &[u8]) -> bool {
 }
 
 impl PendingAttachment {
-    /// Validates attachment metadata, strict base64 decoding, decoded size, and image magic bytes.
     pub fn validate(&self) -> Result<ImageMimeType, String> {
         let mime = validate_pending_attachment_meta(
             &self.filename,
@@ -103,7 +100,6 @@ impl PendingAttachment {
     }
 }
 
-/// Validates a slice of incoming IPC attachments at the Tauri command boundary.
 pub fn validate_pending_attachments(images: &[PendingAttachment]) -> Result<(), String> {
     for image in images {
         image

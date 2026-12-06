@@ -1,6 +1,3 @@
-//! Kani formal verification proof drivers for `verity-core`.
-//! Run with: `cargo kani -p verity-formal`
-
 #[cfg(kani)]
 pub(crate) fn pick<T: Copy>(choices: &[T]) -> T {
     let idx: usize = kani::any();

@@ -9,9 +9,6 @@ enum LeanScanState {
     StringLit,
 }
 
-/// Strips Lean 4 line comments (`--`), nested block comments (`/- ... -/`),
-/// char literals (`'...'`), and string literals (`"..."`) while preserving
-/// line breaks.
 fn strip_lean_source(source: &str) -> String {
     let bytes = source.as_bytes();
     let len = bytes.len();
@@ -112,10 +109,6 @@ fn check_lean_banned_token(token: &str) -> Option<(&'static str, &'static str)> 
     }
 }
 
-/// Layer 1 Lean 4 escape-hatch lint. Blocks sorry, custom axioms, and
-/// compiler-divergence constructs (`partial`, `unsafe`, `@[implemented_by]`,
-/// `@[extern]`, `@[csimp]`, `native_decide`) using a comment-, char-, and
-/// string-aware scanner.
 pub fn hygiene_lint_lean(rel_path: &str, source: &str) -> HygieneReport {
     let mut violations = Vec::new();
     let stripped = strip_lean_source(source);

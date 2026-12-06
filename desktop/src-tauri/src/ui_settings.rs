@@ -96,8 +96,6 @@ pub fn save_ui_settings_at(
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
 
-    // Write the project mirror before the global file and roll it back if the global write fails,
-    // so a failed save never leaves global settings ahead of the mirror read by the extension.
     let prior_mirror = match mirror_path.as_deref() {
         Some(path) => {
             let previous = std::fs::read(path).ok();
@@ -208,7 +206,6 @@ mod tests {
         assert_eq!(json["autoBackgroundAfterSecs"], 3600);
         assert_eq!(json["thinkingDisplayMode"], "verbose");
 
-        // Failed mirror validation/write must not advance global config ahead of mirror.
         let missing_project = root.join("missing-project");
         assert!(save_ui_settings_at(
             &config_path,
@@ -222,7 +219,6 @@ mod tests {
         assert_eq!(load_ui_settings_at(&config_path).unwrap(), saved);
         assert_eq!(load_ui_settings_at(&mirror_path).unwrap(), saved);
 
-        // Failed global config write must roll back the project mirror.
         let blocked_config = root.join("blocked-config-dir");
         fs::create_dir_all(&blocked_config).unwrap();
         assert!(save_ui_settings_at(

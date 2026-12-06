@@ -1,9 +1,5 @@
-// Kani formal verification harnesses for check_policy_laws.
-
 use verity_core::check_policy::accept_counts_core;
 
-/// Law: `accept_counts_core` accepts if and only if process succeeded, at least
-/// one test executed, zero failed, and zero were skipped.
 #[kani::proof]
 pub fn prove_accept_counts_and_policy_laws() {
     let executed: usize = kani::any();

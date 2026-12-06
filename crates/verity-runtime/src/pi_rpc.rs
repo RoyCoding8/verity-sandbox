@@ -13,9 +13,6 @@ use verity_core::pi_wire::{
     MAX_RPC_BYTES,
 };
 
-/// Resolves the Pi CLI executable name across platforms.
-/// On Windows, npm global shims are `.cmd` files, so `"pi"` resolves to
-/// `pi.exe` / `pi.cmd` on `PATH` or `%APPDATA%\npm\pi.cmd` before falling back to `"pi.cmd"`.
 pub fn resolve_pi_program(program: &str) -> String {
     #[cfg(windows)]
     {

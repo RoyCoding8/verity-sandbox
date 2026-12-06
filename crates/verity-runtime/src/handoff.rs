@@ -5,7 +5,6 @@ use verity_core::json::escape_json_string;
 
 pub use verity_core::handoff::{build_spec_handoff, extract_spec_only};
 
-/// Thin append-only JSONL run log replacing the 11-table SQLite journal.
 #[derive(Debug, Clone)]
 pub struct RunLog {
     path: PathBuf,

@@ -13,7 +13,6 @@ Vars == <<SessionVars, watched>>
 EndAttempt == Emit /\ backend.phase = "switching" /\ backend'.phase # "switching"
 AppendsEvent == Len(stream') = Len(stream) + 1
 
-\* The watched dialog's answer, if emitted, stays behind it in the FIFO.
 CancelsWatched ==
     /\ backend.dialog /\ ~backend'.dialog
     /\ AppendsEvent /\ stream'[Len(stream')].kind = "workspace"

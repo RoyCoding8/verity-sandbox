@@ -633,7 +633,6 @@ fn apply_tool_result_fields(
     }
 }
 
-/// Incremental builder for compact JSON worker transcripts from raw Pi RPC JSONL events.
 pub(super) struct TranscriptBuilder {
     task_id: String,
     prompt: String,
@@ -821,8 +820,6 @@ impl TranscriptBuilder {
         }
     }
 
-    /// Consumes one JSONL event line and returns `true` for milestone events
-    /// that should trigger an immediate transcript flush.
     pub(super) fn push_line(&mut self, line: &str) -> bool {
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -968,9 +965,6 @@ impl TranscriptBuilder {
     }
 }
 
-/// Builds a compact JSON worker transcript from raw Pi RPC JSONL events so the
-/// Desktop UI subagent tab can render prompt, thinking, assistant messages,
-/// tool calls/results, and worked duration without re-parsing raw RPC frames.
 #[cfg(test)]
 pub(super) fn build_worker_transcript(
     task_id: &str,
@@ -1113,8 +1107,6 @@ mod tests {
             .unwrap();
         }
 
-        // Simulate a partial Windows worktree removal: `.git` file and git worktree
-        // metadata are gone, while the directory and a previously locked file remain.
         fs::remove_file(worktree.join(".git")).unwrap();
         let admin_dir = git::git_common_dir(&repo)
             .unwrap()
@@ -1161,7 +1153,6 @@ mod tests {
         let (_temp, repo, worktree, intent_path, candidate, candidate_ref) =
             setup_partial_removal_fixture("retry-mismatch", "partial-mismatch", true);
 
-        // Advance candidate ref to a different commit before retry.
         let other = git::read_ref(&repo, "HEAD").unwrap().unwrap();
         assert_ne!(other, candidate);
         git::update_ref_cas(&repo, &candidate_ref, &other, Some(&candidate)).unwrap();
@@ -1174,7 +1165,6 @@ mod tests {
         assert!(worktree.exists());
         assert!(intent_path.exists());
 
-        // Spoofed/replaced directory without matching cleanup token is rejected.
         let (_temp2, repo2, worktree2, _intent2, candidate2, _ref2) =
             setup_partial_removal_fixture("retry-bad-token", "partial-bad-token", true);
         fs::write(worktree2.join(CLEANUP_TOKEN_FILE), "wrong-token").unwrap();
@@ -1197,14 +1187,12 @@ mod tests {
             setup_partial_removal_fixture("cancel-reconcile", "TaskCase", false);
         let dir = task_dir(&repo, &TaskId::parse("TaskCase").unwrap()).unwrap();
 
-        // Write a Running result with a live active lock.
         let mut running = load_result(&repo, "TaskCase").unwrap();
         running.lifecycle = Lifecycle::Running;
         running.checking = CheckingOutcome::Pending;
         atomic_write(&dir.join("result.json"), &running.to_json()).unwrap();
         let active = ActiveTask::acquire_new(dir.join("active")).unwrap();
 
-        // Live task stays Running when loaded, and differently cased cancel is rejected.
         assert_eq!(
             load_result(&repo, "TaskCase").unwrap().lifecycle,
             Lifecycle::Running
@@ -1214,7 +1202,6 @@ mod tests {
         cancel(&repo, "TaskCase").unwrap();
         assert!(dir.join("cancel-requested").is_file());
 
-        // Once the controller dies (active lock dropped), load/list reconcile to Failed.
         drop(active);
         let loaded = load_result(&repo, "TaskCase").unwrap();
         assert_eq!(loaded.lifecycle, Lifecycle::Failed);

@@ -1,10 +1,4 @@
 #!/usr/bin/env node
-/**
- * Executable property-based & trace verification suite for the real
- * TypeScript `tauri.ts` boundary parser and `piStore.ts` reducer.
- *
- * Run via: `node desktop/ui/src/verify/piStore.laws.mjs`
- */
 import assert from "node:assert/strict";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -63,22 +57,18 @@ function isNonProseToolcallRaw(rawPayload) {
     try {
       const p = JSON.parse(rawPayload.raw_json);
       if (checkNested(p) || checkNested(p?.assistantMessageEvent) || checkNested(p?.assistant_message_event) || checkNested(p?.delta)) return true;
-    } catch { /* ignore unparseable raw_json */ }
+    } catch {}
   }
   return false;
 }
 
 function assertStepInvariants(prevState, action, nextState, context, rawPayload = null) {
-  // Law 4: No duplicate tool IDs ever appear across messages or liveTools.
   assertNoDuplicateToolIds(nextState, context);
 
-  // Law 5: pendingQueueCount === 0 whenever isStreaming === false.
   if (!nextState.isStreaming) {
     assert.equal(nextState.pendingQueueCount, 0, `${context}: Law 5 violated (pendingQueueCount=${nextState.pendingQueueCount} while isStreaming=false)`);
   }
 
-  // Law 1: turn_aborted ALWAYS yields isStreaming === false, retryBanner === null,
-  // pendingQueueCount === 0, and zero messages with streaming === true.
   if (action.type === "turn_aborted" && (action.generation === undefined || action.generation === prevState.generation)) {
     assert.equal(nextState.isStreaming, false, `${context}: Law 1 violated (isStreaming !== false)`);
     assert.equal(nextState.retryBanner, null, `${context}: Law 1 violated (retryBanner !== null)`);
@@ -86,20 +76,16 @@ function assertStepInvariants(prevState, action, nextState, context, rawPayload 
     assert.equal(nextState.messages.filter((m) => m.streaming === true).length, 0, `${context}: Law 1 violated (messages still streaming)`);
   }
 
-  // Law 2: process_exited ALWAYS yields isStreaming === false, connectionState === "disconnected",
-  // and hasVisibleError preserved across a trailing agent_settled.
   if (action.type === "pi_event" && action.event.type === "process_exited") {
     assert.equal(nextState.isStreaming, false, `${context}: Law 2 violated (isStreaming !== false)`);
     assert.equal(nextState.connectionState, "disconnected", `${context}: Law 2 violated (connectionState !== "disconnected")`);
     assert.equal(hasVisibleError(nextState), true, `${context}: Law 2 violated (hasVisibleError !== true after process_exited)`);
   }
 
-  // Law 3: message_start(user) and message_end(user) NEVER create an assistant bubble.
   if (action.type === "pi_event" && (action.event.type === "message_start" || action.event.type === "message_end") && action.event.role === "user") {
     assert.equal(countAssistantMessages(nextState), countAssistantMessages(prevState), `${context}: Law 3 violated (${action.event.type}(user) changed assistant message count)`);
   }
 
-  // Law 6: Non-prose toolcall_delta / input_json_delta inside raw_json NEVER leaks into msg.content or msg.thinking.
   if (action.type === "pi_event" && isNonProseToolcallRaw(rawPayload)) {
     assert.equal(action.event.delta ?? null, null, `${context}: Law 6 violated (toolcall_delta leaked into event.delta)`);
     assert.equal(action.event.thinking_delta ?? null, null, `${context}: Law 6 violated (toolcall_delta leaked into event.thinking_delta)`);
@@ -112,15 +98,12 @@ function assertStepInvariants(prevState, action, nextState, context, rawPayload 
     }
   }
 
-  // Law 7: Tool partialOutput/detail preserve literal strings without throwing or corrupting type.
   const allTools = [...nextState.liveTools, ...nextState.messages.flatMap((m) => m.toolCalls ?? [])];
   for (const tool of allTools) {
     if (tool.partialOutput !== undefined) assert.equal(typeof tool.partialOutput, "string", `${context}: Law 7 violated (non-string partialOutput)`);
     if (tool.detail !== undefined) assert.equal(typeof tool.detail, "string", `${context}: Law 7 violated (non-string detail)`);
   }
 
-  // Law 8: Whenever a message has thinkingStartedAtMs and is no longer thinkingStreaming (or !streaming),
-  // thinkingDurationMs is a non-negative finite number.
   for (const msg of nextState.messages) {
     if (msg.thinkingStartedAtMs !== undefined && (msg.thinkingStreaming === false || msg.streaming !== true)) {
       assert.ok(
@@ -176,7 +159,6 @@ async function main() {
 
     const scenarios = [];
 
-    // Shared fixture & event builders
     const mkSession = (id, extra = {}) => ({
       id, projectId: "proj-1", name: id, path: `/tmp/${id}.jsonl`, updatedAt: "now", messageCount: 0, ...extra,
     });
@@ -242,7 +224,6 @@ async function main() {
       }
     }
 
-    // --- Workspace generation & switch invariants ---
     scenarios.push(["NoStaleApply drops old bash output and fork candidates", async () => {
       const { state: old, data } = await bootstrappedState("1");
       const staged = workspace(old, "1", "switching", data);
@@ -284,7 +265,6 @@ async function main() {
       }
     }]);
 
-    // --- Streaming, hydration, stop reasons, errors, retries, abort ---
     scenarios.push(["OpenRouter streaming + surrogate-pair emojis + turn_end/agent_end", () => {
       let s = submitPrompt(createInitialPiState(), "u-1", "Say hi with emojis", "S1.prompt");
       s = dispatchEvent(s, msgStart("or-msg-1", "assistant", true), "S1.message_start");
@@ -427,7 +407,6 @@ async function main() {
     }]);
 
     scenarios.push(["auto_retry_start -> auto_retry_end (failure exhaustion and success recovery)", async () => {
-      // Failure exhaustion preserves queue until agent_settled
       let s = submitPrompt(createInitialPiState(), "u-7", "Retry me", "S7.prompt", "10:06");
       s = dispatchEvent(s, { type: "queue_update", pending_count: 2 }, "S7.queue");
       s = dispatchEvent(s, { type: "auto_retry_start", attempt: 1, maxAttempts: 3, delayMs: 2500, errorMessage: "429 Too Many Requests" }, "S7.retry_start");
@@ -442,7 +421,6 @@ async function main() {
       assert.equal(s.pendingQueueCount, 0);
       assert.equal(s.messages.some((m) => m.streaming), false);
 
-      // auto_retry_end(true) & subsequent assistant success clear earlier transient retry errors
       const { state: base } = await bootstrappedState("1");
       let retry = dispatchAction(base, { type: "prompt_submitted", message: userMsg("u-r1", "Hi"), nowMs: 400 }, "retry.sub");
       retry = dispatchEvent(retry, msgEnd("a-err", { stop_reason: "error", error_message: "429 rate limited" }), "retry.err");
@@ -484,7 +462,6 @@ async function main() {
           assert.equal(s.pendingQueueCount, 0);
           assert.ok(s.extensionSnackbars.some((sb) => sb.tone === "error" && sb.message.includes("Event stream unavailable")));
 
-          // Race: bootstrap_loaded resolving AFTER event_stream_failed must NOT clear the ACL error.
           let raceState = dispatchAction(createInitialPiState(), { type: "bootstrap_start" }, "S9.race.start");
           raceState = dispatchAction(raceState, { type: "event_stream_failed", error: errMsg }, "S9.race.acl");
           raceState = dispatchAction(raceState, { type: "bootstrap_loaded", data: mkBootstrap({ projects: [], sessions: [] }) }, "S9.race.loaded");
@@ -539,7 +516,6 @@ async function main() {
       assert.equal(s.isStreaming, false);
     }]);
 
-    // --- Pure command, bash, compaction, tool, extension, model, and revert boundaries ---
     scenarios.push(["Slash command normalization, merging, filtering, /clone, queue guard, and path arg parsing", () => {
       assert.equal(normalizeSlashName("/skill:foo"), "skill:foo");
       assert.equal(normalizeSlashName("  ///compact  "), "compact");
@@ -553,7 +529,6 @@ async function main() {
         { trigger: "/", name: "compact", description: "Compact conversation context with optional focus instructions", insertText: "/compact ", source: "builtin" },
       ]);
       assert.equal(merged.filter((c) => c.normalizedName === "compact").length, 1);
-      // /clone registered as builtin slash command
       assert.ok(merged.some((c) => c.normalizedName === "clone"));
 
       for (const query of ["/ski", "ski"]) {
@@ -576,7 +551,6 @@ async function main() {
         assert.deepEqual(parseBuiltinSlashInvocation(input), expected, `parseBuiltinSlashInvocation(${input})`);
       }
 
-      // Local command queue guard
       for (const [input, blocked] of [
         ["!ls", true], ["!!git status", true], ["/compact", true], ["/model opus", true],
         ["/new", true], ["normal follow-up", false], ["/custom-skill arg", false],
@@ -584,7 +558,6 @@ async function main() {
         assert.equal(localCommandQueueRejection(input) !== null, blocked, `queue guard: ${input}`);
       }
 
-      // parseOptionalPathArg handles quoted Windows paths and bare paths
       for (const [raw, expected] of [
         ["", undefined], ["   ", undefined], ["report.html", "report.html"],
         ['"C:\\Users\\Jane Doe\\session export.html"', "C:\\Users\\Jane Doe\\session export.html"],
@@ -604,7 +577,6 @@ async function main() {
         assert.deepEqual(parseBashPrefix(input), expected, `parseBashPrefix(${input})`);
       }
 
-      // Null bash response completes with empty result
       let s = piReducer(createInitialPiState(), { type: "bash_started", command: "echo ok" });
       s = piReducer(s, { type: "workspace_event", event: {
         kind: "bash_finished", generation: "0", payload: { command: "echo ok", response: parsePiBashResult(null) },
@@ -612,7 +584,6 @@ async function main() {
       assert.equal(s.bashRunning, false);
       assert.match(s.messages[0].content, /\(no output\)/);
 
-      // bash_execution_update streams output and bash_finished preserves truncated + fullOutputPath
       const { state: base } = await bootstrappedState("1");
       let bState = dispatchAction(base, { type: "bash_started", command: "cat big.log" }, "bash.start");
       bState = dispatchEvent(bState, { type: "bash_execution_update", output: "line 1\n", done: false }, "bash.chunk");
@@ -627,7 +598,6 @@ async function main() {
     }]);
 
     scenarios.push(["compaction_start and compaction_end state transitions (result/summary preference and error toast)", () => {
-      // Parser preference: result over summary, fallback to summary
       for (const [wire, expectedSummary] of [
         [{ type: "compaction_end", aborted: false, will_retry: false, error_message: null, result: "Compacted via result", summary: "Legacy summary" }, "Compacted via result"],
         [{ type: "compaction_end", aborted: false, will_retry: false, error_message: null, summary: "Fallback summary" }, "Fallback summary"],
@@ -679,7 +649,6 @@ async function main() {
       assert.equal(t2?.detail, "fn main() {}");
       assert.equal(s.liveTools.length, 0);
 
-      // Tool command, argsSummary, exitCode, and JSON detail formatting
       let c = dispatchAction(createInitialPiState(), { type: "prompt_submitted", message: userMsg("u-cmd", "Run tests"), nowMs: 1_000 }, "cmd.submit");
       c = dispatchEvent(c, toolEvent("start", "tc-bash-1", "bash", { args: { command: "cargo test -p verity-core" } }, true), "cmd.start");
       c = dispatchEvent(c, toolEvent("update", "tc-bash-1", "bash", { partial_output: "running 4 tests\ntest scope::ok ... FAILED" }, true), "cmd.update");
@@ -851,7 +820,6 @@ async function main() {
         assert.equal(findMsg(s, "m-19")?.content, expected);
       }
 
-      // Non-prose toolcall_delta and input_json_delta never leak
       s = dispatchEvent(s, msgUpdate("m-19", {
         delta: null,
         raw_json: JSON.stringify({ type: "message_update", message: { id: "m-19", role: "assistant" }, assistantMessageEvent: { type: "toolcall_delta", delta: '{"path":"crates/verity-core/src/scope.rs"}' } }),
@@ -941,7 +909,6 @@ async function main() {
     }]);
 
     scenarios.push(["prompt_failed and restore_composer (orphan cleanup, draft/attachment restore, edit preservation, generation fencing)", () => {
-      // (a) Preserves newer draft typed while request was pending
       let s1 = piReducer(createInitialPiState(), { type: "set_draft", draft: "First draft" });
       const edit1 = s1.composerEdit;
       s1 = piReducer(s1, { type: "prompt_submitted", message: userMsg("pending", "First draft", "") });
@@ -950,7 +917,6 @@ async function main() {
       assert.equal(s1.draft, "New draft");
       assert.deepEqual(s1.messages, []);
 
-      // (b) Removes orphaned optimistic message and restores draft + attachments when composer unchanged
       const att = imgAttachment("diagram.png", "iVBORw0KGgo=", 12);
       let s2 = submitPrompt(createInitialPiState(), "u-existing", "Prior message", "S23.existing");
       s2 = dispatchEvent(s2, msgEnd("a-existing", { stop_reason: "stop", text: "Prior reply" }), "S23.existing_reply");
@@ -969,7 +935,6 @@ async function main() {
       assert.equal(s2.draft, "  Retry this prompt  ");
       assert.deepEqual(s2.attachments, [att]);
 
-      // (c) Generation fencing on prompt_failed and restore_composer
       let s3 = workspace(createInitialPiState(), "2", "connected", null, false);
       s3 = piReducer(s3, { type: "set_draft", draft: "new workspace draft" });
       const editInNewGen = s3.composerEdit;
@@ -1007,7 +972,6 @@ async function main() {
       assert.equal(s2.generation, "3");
       assert.equal(s2.sessionStats, null);
 
-      // Active agent_settled invalidates sessionStats; background agent_settled does not
       let s3 = dispatchAction(switched, { type: "set_session_stats", stats: { contextTokens: 1000, contextWindow: 100000 } }, "stats.set");
       const settledEv = parsePiUiEventPayload({ type: "agent_settled", summary: null });
       s3 = dispatchAction(s3, wsPi(s3.generation, settledEv, "sess-other"), "stats.bgSettle");
@@ -1023,15 +987,12 @@ async function main() {
 
       s = piReducer(s, { type: "pi_event", event: { type: "extension_ui_request", id: "dlg-1", kind: "confirm", title: "Confirm?" } });
       assert.equal(s.extensionDialogs.length, 1);
-      // Same-generation connected event preserves extensionDialogs
       s = workspace(s, "5", "connected", null, true);
       assert.equal(s.extensionDialogs.length, 1);
       assert.equal(s.extensionDialogs[0].id, "dlg-1");
-      // Disconnected or generation bump clears extensionDialogs
       assert.equal(workspace(s, "5", "disconnected", null, false).extensionDialogs.length, 0);
       assert.equal(workspace(s, "6", "connected", null, false).extensionDialogs.length, 0);
 
-      // Dialog metadata (description/message, placeholder, prefill) + deadlineMs
       const { state: base } = await bootstrappedState("10");
       const sessA = base.sessions[0];
       const sessB = mkSession("sess-b", { projectId: base.activeProjectId, name: "Chat B", updatedAt: "Just now" });
@@ -1050,7 +1011,6 @@ async function main() {
       assert.equal(d.extensionDialogs[1].prefill, "v0.9.0");
       assert.equal(d.extensionDialogs[1].deadlineMs, 5000);
 
-      // extension_ui_closed & close_dialog remove active and buffered dialogs
       let multi = dispatchAction(d, { type: "session_switched", session: sessB, messages: [] }, "dialog.switchB");
       multi = dispatchEvent(multi, dialogReq("dlg-b", { title: "B?" }), "dialog.reqB");
       multi = dispatchAction(multi, { type: "pi_event", event: parsePiUiEventPayload({ type: "extension_ui_closed", id: "dlg-b" }) }, "dialog.closeActive");
@@ -1078,7 +1038,6 @@ async function main() {
       assert.equal(isThinkingExpanded(s.thinkingDisplayMode, s.thinkingExpandedOverrides, "m2"), false);
       assert.equal(isThinkingExpanded(s.thinkingDisplayMode, s.thinkingExpandedOverrides, "m1"), true);
 
-      // Tab open/select/close parent fallback
       s = dispatchAction(s, { type: "session_switched", session: mkSession("sess-main", { name: "Launch test subagent", messageCount: 1 }), messages: [] }, "tabs.switch_main");
       assert.equal(s.activeTabId, mainTabId("sess-main"));
       assert.equal(s.openTabs.length, 1);
@@ -1096,12 +1055,10 @@ async function main() {
       assert.equal(s.activeTabId, mainTabId("sess-main"));
       assert.equal(workspaceTabId(s.openTabs[0]), mainTabId("sess-main"));
 
-      // Closing sole main tab is a safe no-op
       s = dispatchAction(s, { type: "close_tab", tabId: mainTabId("sess-main") }, "tabs.close_sole_main");
       assert.equal(s.openTabs.length, 1);
       assert.equal(s.activeTabId, mainTabId("sess-main"));
 
-      // forget_session prunes deleted main + child subagent tabs; closing a main tab with sibling switches cleanly
       const sess1 = mkSession("s-keep", { projectId: "p1", name: "Keep" });
       const sess2 = mkSession("s-del", { projectId: "p1", name: "Delete me" });
       let ts = dispatchAction(createInitialPiState(), { type: "session_switched", session: sess1, messages: [] }, "tab.s1");
@@ -1253,7 +1210,6 @@ async function main() {
       assert.match(html, /<img[^>]*src="http:\/\/127\.0\.0\.1:8080\/p\.png"/);
       assert.doesNotMatch(html, /secret\.png|example\.com\/p\.png|data:image/);
 
-      // Markdown reference-style links across code fences (ignoring definitions inside fences)
       for (const [md, mustContain, mustNotContain] of [
         ["See [docs][d].\n\n```ts\nconst x = 1;\n```\n\n[d]: https://example.com/docs", 'href="https://example.com/docs"', null],
         ["[g]: https://example.com/guide\n\n```ts\nconst y = 2;\n```\n\nRead [guide][g].", 'href="https://example.com/guide"', null],
@@ -1266,7 +1222,6 @@ async function main() {
     }]);
 
     scenarios.push(["interleaved steps, agent_end(willRetry) vs agent_settled, turn timestamps, background sessionId isolation, and subagent transcript parsing", () => {
-      // 1. Interleaved thinking -> text -> tool_call -> text preserved verbatim in steps
       let s = dispatchAction(createInitialPiState(), { type: "prompt_submitted", message: userMsg("u-steps", "Inspect scope.rs"), nowMs: 10_000 }, "steps.submit");
       assert.equal(s.activeTurnStartedAtMs, 10_000);
       s = dispatchEvent(s, msgStart("a-steps"), "steps.ms");
@@ -1281,7 +1236,6 @@ async function main() {
       assert.equal(msg?.steps?.[3].kind === "text" ? msg.steps[3].text : "", "All bounds verified.");
       assert.equal(s.liveTools.length, 0);
 
-      // 2. Table-driven agent_end(willRetry) vs agent_settled semantics
       for (const tc of [
         { wire: { type: "agent_end", willRetry: true }, expectedType: "turn_end", staysStreaming: true },
         { wire: { type: "agent_end", willRetry: false }, expectedType: "turn_end", staysStreaming: true },
@@ -1299,7 +1253,6 @@ async function main() {
         }
       }
 
-      // 3. Background sessionId pi events update sessionBuffers without mutating active session
       const sessA = mkSession("sess-a", { name: "Active" });
       const sessB = mkSession("sess-b", { name: "Background" });
       let bg = dispatchAction(createInitialPiState(), { type: "session_switched", session: sessA, messages: [userMsg("ua", "Hi A")] }, "bg.init");
@@ -1311,7 +1264,6 @@ async function main() {
       assert.equal(bg.sessionBuffers[sessB.id]?.messages[0]?.content, "Background output");
       assert.deepEqual(bg.streamingSessionIds, [sessB.id]);
 
-      // 3b. Background extension_ui_request persists in sessionBuffers and restores on session switch
       bg = dispatchAction(bg, { ...wsPi(bg.generation, dialogReq("bg-dlg-1", { title: "Approve background step?", options: ["Yes", "No"] }), sessB.id), nowMs: 20_600 }, "bg.dialog");
       assert.deepEqual(bg.extensionDialogs, []);
       assert.equal(bg.sessionBuffers[sessB.id]?.extensionDialogs[0]?.id, "bg-dlg-1");
@@ -1326,7 +1278,6 @@ async function main() {
       bg = dispatchAction(bg, { type: "session_switched", session: sessA, messages: [userMsg("ua", "Hi A")] }, "bg.switch_a_after_answer");
       assert.deepEqual(bg.sessionBuffers[sessB.id]?.extensionDialogs, []);
 
-      // 3c. parseSubagentTranscriptView decodes native Rust wire fields and toolResult/args/isError/exitCode
       for (const tc of [
         {
           label: "camelCase native Rust wire shape",
@@ -1359,7 +1310,6 @@ async function main() {
         assert.equal(parsed.entries[1]?.content, tc.expectedAnswer, tc.label);
         assert.equal(parsed.entries[1]?.timestamp, tc.expectedTs, tc.label);
       }
-      // toolResult maps to role:"tool" and preserves args/isError/exitCode
       const parsedErrTr = parseSubagentTranscriptView({
         task_id: "sub-err",
         entries: [
@@ -1374,7 +1324,6 @@ async function main() {
       assert.equal(parsedErrTr.entries[1].exitCode, 101);
       assert.equal(parsedErrTr.entries[1].isError, true);
 
-      // 4. prompt_submitted after a settled turn never reopens/mutates prior turn; reused message_id allocates fresh ID
       let settled = piReducer(s, { type: "pi_event", event: parsePiUiEventPayload({ type: "agent_settled", summary: "done" }), nowMs: 14_500 });
       const prevEndedAt = findMsg(settled, "a-steps")?.turnEndedAtMs;
       assert.equal(prevEndedAt, 14_500);
@@ -1388,7 +1337,6 @@ async function main() {
       assert.notEqual(newestMsg.id, "a-steps");
       assert.equal(newestMsg.streaming, true);
 
-      // 5. summarizeActivitySteps buckets commands, reads, edits, searches, agents, other tools, and failures
       const activity = summarizeActivitySteps([
         { kind: "thinking", id: "th-1", text: "Plan", durationMs: 3000 },
         ...[["t1", "bash", "done"], ["t2", "ctx_execute", "error"], ["t3", "read", "done"], ["t4", "edit", "done"],
@@ -1404,7 +1352,6 @@ async function main() {
     }]);
 
     scenarios.push(["Custom notices, delegations_changed parsing, and per-session isolation", () => {
-      // role:"custom" verity-subagent-complete stores as role:"notice" without splitting active streaming turn
       let ns = streamTurn(createInitialPiState(), "Delegate work", "a-live", ["Working on main..."], "notice.t1", "u-live");
       ns = dispatchEvent(ns, { type: "message_start", message_id: "n-sub-1", role: "custom", customType: "verity-subagent-complete" }, "notice.start");
       ns = dispatchEvent(ns, {
@@ -1421,7 +1368,6 @@ async function main() {
       assert.equal(noticeMsg?.noticeDetails?.notices[0]?.phase, "finished");
       assert.equal(findMsg(ns, "a-live")?.streaming, true);
 
-      // raw_json fallback for details & delegations_changed wire parsing
       const parsedRawNotice = parsePiUiEventPayload({
         type: "message_end", message_id: "n-sub-raw", role: "custom",
         text: "[verity-subagent-complete] Background delegation finished (raw-task)",
@@ -1441,7 +1387,6 @@ async function main() {
       assert.equal(parsedDelegations?.delegations.length, 1);
       assert.equal(parsedDelegations?.delegations[0]?.task_id, "live-1");
 
-      // Per-session compaction + undo revert + failed-switch preservation + stale turn_aborted + follow-up timer reset
       const sess1 = mkSession("s-keep", { projectId: "p1", name: "Keep" });
       const sess2 = mkSession("s-del", { projectId: "p1", name: "Delete me" });
       let iso = dispatchAction(createInitialPiState(), { type: "session_switched", session: sess1, messages: [userMsg("u1", "A")] }, "iso.s1");
@@ -1470,13 +1415,11 @@ async function main() {
     }]);
 
     scenarios.push(["Wire-parity state transitions (catalog, settings hydration, providers_updated, live queue, drafts, contextUsage, optimistic settle, FIFO attachments, fork prefill)", async () => {
-      // Initial empty catalog keeps selectedModel null
       const fresh = createInitialPiState();
       assert.deepEqual(fresh.models, []);
       assert.equal(fresh.selectedModel, null);
 
       const { state: base, data: fixture } = await bootstrappedState("1");
-      // bootstrap_loaded hydrates optional Pi runtime settings
       const hydrated = dispatchAction(base, {
         type: "bootstrap_loaded",
         data: { ...fixture, autoCompactionEnabled: false, autoRetryEnabled: false, steeringMode: "all", followUpMode: "all" },
@@ -1486,7 +1429,6 @@ async function main() {
       assert.equal(hydrated.steeringMode, "all");
       assert.equal(hydrated.followUpMode, "all");
 
-      // providers_updated removes stale custom provider models and updates selectedModel
       const customProv = (models) => [{ id: "custom-a", name: "Custom A", api: "openai-completions", base_url: "http://127.0.0.1:8080/v1", models, sign_in_url: null, has_api_key: true }];
       let prov = dispatchAction(hydrated, { type: "providers_updated", providers: customProv(["m-old", "m-keep"]) }, "providers.add");
       prov = dispatchAction(prov, { type: "model_selected", model: { provider: "custom-a", modelId: "m-old", label: "m-old" } }, "providers.sel");
@@ -1494,7 +1436,6 @@ async function main() {
       assert.equal(prov.models.some((m) => m.provider === "custom-a" && m.modelId === "m-old"), false);
       assert.notEqual(prov.selectedModel?.modelId, "m-old");
 
-      // Same-session bootstrap_loaded preserves live pendingQueue even when server messages grew
       let liveQ = dispatchAction(hydrated, { type: "prompt_submitted", message: userMsg("local-q1", "Start"), nowMs: 100 }, "liveQueue.start");
       liveQ = dispatchAction(liveQ, { type: "queued_prompt_submitted", item: { id: "st-1", kind: "steer", text: "Steer now", createdAtMs: 120 }, nowMs: 120 }, "liveQueue.q");
       liveQ = dispatchAction(liveQ, { type: "bootstrap_loaded", data: { ...fixture, messages: [...liveQ.messages, { id: "a-extra", role: "assistant", content: "Partial", timestamp: "10:01" }] } }, "liveQueue.refresh");
@@ -1502,7 +1443,6 @@ async function main() {
       assert.equal(liveQ.pendingQueue.length, 1);
       assert.equal(liveQ.pendingQueue[0].text, "Steer now");
 
-      // Per-session draft and attachments isolated across session_switched
       const imgA = imgAttachment("a.png", "AA==");
       const imgB = imgAttachment("b.png", "BB==");
       let d = dispatchAction(hydrated, { type: "set_draft", draft: "Draft in A" }, "drafts.draftA");
@@ -1518,7 +1458,6 @@ async function main() {
       assert.ok(typeof d.attachments[0].id === "string" && d.attachments[0].id.length > 0);
       assert.deepEqual(d.attachments.map(({ id: _id, ...rest }) => rest), [imgA]);
 
-      // resolveContextUsage prefers nested contextUsage and never substitutes cumulative tokens.total
       for (const [stats, expected] of [
         [{ tokens: { total: 95000 }, contextWindow: 200000, contextUsage: { tokens: 12000, contextWindow: 200000, percent: 6 } }, { tokens: 12000, contextWindow: 200000, percent: 6 }],
         [{ tokens: { total: 95000 }, contextWindow: 200000 }, { tokens: null, contextWindow: 200000, percent: null }],
@@ -1527,13 +1466,11 @@ async function main() {
         assert.deepEqual(resolveContextUsage(stats), expected);
       }
 
-      // Optimistic prompt settles cleanly on agent_settled with no assistant turn
       let extCmd = dispatchAction(hydrated, { type: "prompt_submitted", message: userMsg("local-ext", "/custom-ext"), nowMs: 200 }, "extCmd.sub");
       extCmd = dispatchEvent(extCmd, { type: "agent_settled", summary: null }, "extCmd.settle");
       assert.equal(extCmd.isStreaming, false);
       assert.equal(extCmd.activeTurnStartedAtMs, null);
 
-      // Duplicate captions with distinct images, FIFO queue preservation, and expanded /skill correlation
       let qState = dispatchAction(hydrated, { type: "prompt_submitted", message: userMsg("local-sk", "/skill:audit"), nowMs: 300 }, "skill.sub");
       qState = dispatchEvent(qState, { type: "message_end", message_id: "srv-sk", role: "user", text: "Expanded audit instructions..." }, "skill.echo");
       assert.equal(qState.messages.filter((m) => m.role === "user" && (m.id === "srv-sk" || m.id === "local-sk")).length, 1);
@@ -1543,7 +1480,6 @@ async function main() {
       assert.equal(qState.pendingQueue.length, 1);
       assert.deepEqual(qState.pendingQueue[0].attachments, [imgB]);
 
-      // Fork/revert prefill preserves attachments alongside text
       let forked = dispatchAction(hydrated, { type: "session_created", session: sessB, messages: [], restoredPrompt: "Retry image", restoredAttachments: [imgA] }, "forkPrefill.fork");
       assert.equal(forked.editorPrefillText, "Retry image");
       assert.deepEqual(forked.editorPrefillAttachments, [imgA]);
@@ -1557,14 +1493,12 @@ async function main() {
       const sessA = base.sessions[0];
       const sessB = mkSession("sess-b", { projectId: base.activeProjectId, name: "Chat B", updatedAt: "Just now" });
 
-      // Workspace catalog update applies even when disconnected on the same generation
       let disc = workspace(base, "10", "disconnected", { ...fixture, sessions: [sessA, sessB] });
       assert.equal(disc.connectionState, "disconnected");
       assert.equal(disc.sessions.length, 2);
       disc = workspace(disc, "10", "disconnected", { ...fixture, sessions: [sessA] });
       assert.deepEqual(disc.sessions.map((s) => s.id), [sessA.id]);
 
-      // Background notify routes to global toasts tagged with session name; setStatus & setWidget persist in SessionBuffer
       let bg = dispatchAction(base, { type: "session_switched", session: sessB, messages: [] }, "bgEffect.seedB");
       bg = dispatchAction(bg, { type: "session_switched", session: sessA, messages: base.messages }, "bgEffect.toA");
       for (const raw of [
@@ -1588,7 +1522,6 @@ async function main() {
       const sessA = base.sessions[0];
       const sessB = mkSession("sess-b", { projectId: base.activeProjectId, name: "Chat B", updatedAt: "Just now" });
 
-      // Monotonic modal request fencing drops stale responses after close or newer open
       const forkModal = { kind: "fork", candidates: [{ entryId: "e1", preview: "Hi", timestamp: "10:00", canFork: true }] };
       const histModal = { kind: "history", nodes: [{ id: "n1", parentId: null, role: "user", preview: "x", timestamp: "10:00", depth: 0, isActiveBranch: true }] };
       let mState = dispatchAction(base, { type: "begin_workspace_modal", requestId: 1 }, "modalFence.open1");
@@ -1602,7 +1535,6 @@ async function main() {
       mState = dispatchAction(mState, { type: "workspace_modal", generation: mState.generation, requestId: 3, modal: forkModal }, "modalFence.fresh3");
       assert.equal(mState.modal?.kind, "fork");
 
-      // Two attachments with identical filename keep distinct IDs and remove individually
       let aState = dispatchAction(base, { type: "add_attachment", attachment: imgAttachment("screenshot.png", "MQ==", 1) }, "attachId.add1");
       aState = dispatchAction(aState, { type: "add_attachment", attachment: imgAttachment("screenshot.png", "Mg==", 2) }, "attachId.add2");
       assert.equal(aState.attachments.length, 2);
@@ -1611,7 +1543,6 @@ async function main() {
       aState = dispatchAction(aState, { type: "remove_attachment", id: aState.attachments[0].id, filename: "screenshot.png" }, "attachId.rm1");
       assert.deepEqual(aState.attachments.map((a) => [a.id, a.base64_data]), [[keepId, "Mg=="]]);
 
-      // Project-scoped openTabs restored on bootstrap_loaded (filtering stale IDs)
       const memStorage = new Map();
       const prevStorage = globalThis.localStorage;
       try {
@@ -1631,7 +1562,6 @@ async function main() {
         else globalThis.localStorage = prevStorage;
       }
 
-      // Optimistic setting tracker tracks confirmed value independently of latest in-flight request
       const tracker = createOptimisticSettingTracker();
       tracker.confirmExternal("mode", "one-at-a-time");
       const r1 = tracker.begin("mode", "one-at-a-time");
@@ -1644,7 +1574,6 @@ async function main() {
       assert.deepEqual(tracker.confirm("mode", r4, "one-at-a-time"), { isLatest: true });
       assert.equal(tracker.reject("mode", r3).isLatest, false);
 
-      // Two image-only follow-ups delivered one-at-a-time render A then B in order (not B twice)
       let qState = dispatchAction(base, { type: "prompt_submitted", message: userMsg("local-u1", "First turn") }, "imgQueue.submit");
       qState = dispatchAction(qState, {
         type: "queued_prompt_submitted",
@@ -1688,9 +1617,6 @@ async function main() {
       console.log(`  [PASS] Scenario ${scenariosPassed}: ${name}`);
     }
 
-    // ------------------------------------------------------------
-    // Part B: 500-trace property-based fuzzer over piReducer
-    // ------------------------------------------------------------
     const TRACE_COUNT = 500;
     const rand = createPrng(0x5eed2026);
     const msgIdPool = ["m-1", "m-2", "m-3", "u-1", null];
@@ -1766,7 +1692,6 @@ async function main() {
         const next = piReducer(state, action);
         assertStepInvariants(state, action, next, ctx, rawPayload);
 
-        // Law 2 trailing-agent_settled probe from every process_exited state
         if (action.type === "pi_event" && action.event.type === "process_exited") {
           const settledEvent = parsePiUiEventPayload({ type: "agent_settled", summary: "trailing" });
           const afterSettled = piReducer(next, { type: "pi_event", event: settledEvent });

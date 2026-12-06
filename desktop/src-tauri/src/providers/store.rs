@@ -43,8 +43,6 @@ impl fmt::Debug for StoredProviderProfile {
     }
 }
 
-/// WebView-safe projection of a provider profile.
-/// Structurally omits raw `api_key` so secrets can never cross the IPC boundary.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PublicProviderProfile {
     pub id: String,
@@ -83,8 +81,6 @@ pub struct ProviderProfileInput {
     pub sign_in_url: Option<String>,
     #[serde(default)]
     pub models: Vec<String>,
-    /// A non-empty value replaces the key. An empty value clears it.
-    /// An omitted value preserves the key only for the same endpoint and API.
     #[serde(default)]
     pub api_key: Option<String>,
 }
@@ -158,9 +154,6 @@ pub fn default_pi_extension_path() -> PathBuf {
         .join(VERITY_PI_EXTENSION_FILENAME)
 }
 
-/// Idempotently writes the embedded Verity Pi provider extension to `path`
-/// only when missing or when its bytes differ. Uses atomic temp-file + rename
-/// so interrupted writes never leave a partial extension on disk.
 pub fn ensure_verity_pi_extension_at(path: &Path) -> Result<PathBuf, String> {
     if let Ok(existing) = fs::read(path) {
         if existing == VERITY_PI_EXTENSION_SOURCE.as_bytes() {
@@ -172,8 +165,6 @@ pub fn ensure_verity_pi_extension_at(path: &Path) -> Result<PathBuf, String> {
     Ok(path.to_path_buf())
 }
 
-/// Ensures the embedded Verity Pi provider extension is materialized at
-/// `~/.verity/extensions/verity-extension.ts`.
 pub fn ensure_verity_pi_extension_path() -> Result<PathBuf, String> {
     ensure_verity_pi_extension_at(&default_pi_extension_path())
 }
@@ -331,9 +322,6 @@ impl ProviderStore {
         serde_json::to_string(&store).expect("serializing provider store should not fail")
     }
 
-    /// Atomically persists the store using a `0o600` temp file in the target
-    /// directory followed by `rename` so secrets are never world-readable and
-    /// interrupted writes never corrupt the existing file.
     pub fn save_atomic(&self, path: &Path) -> Result<(), String> {
         let payload = self.to_json();
         atomic_write_bytes(path, payload.as_bytes(), true)
@@ -423,9 +411,6 @@ impl ProviderStore {
     }
 }
 
-/// Builds environment variable pairs injected strictly into the Pi child process:
-/// - `VERITY_DESKTOP_PROVIDERS`: JSON array of provider metadata referencing key env var names (no raw secrets).
-/// - `VERITY_DESKTOP_KEY_<ID>`: raw API key for each provider that has a configured key.
 pub fn build_pi_provider_env(store: &ProviderStore) -> Vec<(String, String)> {
     let mut env_pairs = Vec::new();
     let mut metadata = Vec::with_capacity(store.profiles.len());

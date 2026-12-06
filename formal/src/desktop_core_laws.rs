@@ -1,5 +1,3 @@
-// Kani formal verification harnesses for desktop_core_laws.
-
 use verity_core::attachments::{
     validate_image_bytes, validate_pending_attachment_meta_bytes, AttachmentError, ImageMimeType,
     MAX_BASE64_IMAGE_BYTES, MAX_IMAGE_BYTES,
@@ -32,7 +30,6 @@ fn path_components(path: &[u8; 3]) -> ([u32; 3], usize) {
     (keys, count)
 }
 
-/// Compare restore overlap with nonempty component-prefix semantics.
 #[kani::proof]
 #[kani::unwind(8)]
 pub fn prove_restore_policy_laws() {
@@ -69,9 +66,6 @@ fn any_answer_kind() -> DialogAnswerKind {
     ])
 }
 
-/// Law: `compute_deadline_ms` never overflows, `is_expired` is monotonic and false when `None`,
-/// `validate_dialog_answer_kind` enforces exact dialog/answer compatibility across all 12 pairs,
-/// and `parse_timeout_ms_f64` rejects invalid/non-positive/oversized floats.
 #[kani::proof]
 pub fn prove_extension_ui_deadline_and_kind_laws() {
     let now_ms: u64 = kani::any();
@@ -126,13 +120,9 @@ pub fn prove_extension_ui_deadline_and_kind_laws() {
     kani::cover!(!valid, "answer_invalid");
 }
 
-/// Law: `validate_pending_attachment_meta_bytes` accepts iff filename is non-empty after trim with
-/// no control chars, MIME is an allowed image type, `1 <= size_bytes <= MAX_IMAGE_BYTES`, and
-/// `ceil(size_bytes * 4 / 3) <= base64_len <= ceil(size_bytes / 3) * 4`.
 #[kani::proof]
 #[kani::unwind(16)]
 pub fn prove_attachment_meta_and_restore_entry_laws() {
-    // Symbolic attachment metadata validation across all usize size_bytes and base64_len.
     let fname_buf: [u8; 4] = kani::any();
     let fname_len: usize = kani::any();
     kani::assume(fname_len <= 4);

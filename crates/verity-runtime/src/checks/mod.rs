@@ -382,7 +382,6 @@ mod tests {
             result.reason
         );
 
-        // Missing or out-of-tree include! targets must fail closed rather than silently skipping.
         fs::write(sb.root.join("outside.inc"), "let _ = 1;\n").unwrap();
         for (inc_expr, expected_substr) in [
             ("missing.inc", "unresolvable include!"),
@@ -962,7 +961,6 @@ mod tests {
         );
         assert_eq!(phases.first().map(String::as_str), Some("version"));
 
-        // A precompiled artifact inside project_dir must still be rejected.
         sb.commit_file(
             "lean_pkg/InProject.olean",
             "precompiled",

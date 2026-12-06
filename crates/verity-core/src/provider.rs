@@ -66,7 +66,6 @@ impl fmt::Display for ProviderError {
 
 impl std::error::Error for ProviderError {}
 
-/// Allocation-free byte-level provider ID validator (1..=64 ASCII `[A-Za-z0-9_-]`).
 pub fn validate_provider_id_bytes(raw: &[u8]) -> Result<(), ProviderError> {
     if raw.is_empty() || raw.len() > 64 {
         return Err(ProviderError::InvalidProviderIdLength);
@@ -82,13 +81,11 @@ pub fn validate_provider_id_bytes(raw: &[u8]) -> Result<(), ProviderError> {
     Ok(())
 }
 
-/// Validates a custom provider profile identifier (`1..=64` ASCII letters, digits, `-`, `_`).
 pub fn validate_provider_id(raw: &str) -> Result<String, ProviderError> {
     validate_provider_id_bytes(raw.as_bytes())?;
     Ok(raw.to_string())
 }
 
-/// Derives the desktop environment variable name for a provider profile API key.
 pub fn provider_env_key_name(id: &str) -> String {
     let suffix: String = id
         .bytes()

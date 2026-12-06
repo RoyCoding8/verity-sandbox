@@ -67,10 +67,6 @@ export {
   validateProviderBaseUrl,
 };
 
-// ============================================================
-// Runtime Detection & IPC Wrappers
-// ============================================================
-
 export function isTauriRuntime(): boolean {
   return (
     typeof window !== "undefined" &&
@@ -132,11 +128,6 @@ export function parseGitRepoStatus(raw: unknown): GitRepoStatus {
     behind: parseNonNegInt(raw.behind, 0),
   };
 }
-
-
-// ============================================================
-// Typed Tauri IPC Client (with Seamless Browser Preview Mode)
-// ============================================================
 
 export const tauriApi = {
   isDesktop: isTauriRuntime,
@@ -301,7 +292,6 @@ export const tauriApi = {
   respondExtensionUi: (dialogId: string, answer: ExtensionUiAnswer, expectedGeneration = "0"): Promise<void> =>
     ipc("pi_extension_ui_response", { expectedGeneration, dialogId, answer }, () => previewRuntime.respondExtensionUi(dialogId, answer)),
 
-  // --- Provider CRUD (exact Rust commands in desktop/src-tauri/src/providers.rs) ---
   scanProviderModels: (input: ProviderModelScanInput): Promise<readonly string[]> =>
     ipc("scan_provider_models", { input }, () => {
       throw new Error("Model scanning requires the desktop app. Add model IDs manually in browser preview.");
@@ -316,7 +306,6 @@ export const tauriApi = {
   deleteProvider: (id: string): Promise<boolean> =>
     ipc("delete_provider", { id }, () => previewRuntime.deleteProvider(id)),
 
-  // --- Verity Orchestration Commands (exact Rust commands in verity_bridge.rs) ---
   listRunLog: (repoPath: string): Promise<readonly string[]> =>
     ipc("list_run_log", { repoPath }, () => []),
 
@@ -373,7 +362,6 @@ export const tauriApi = {
       throw new Error("Merge approval requires the native runtime");
     }),
 
-  // --- UI Settings, Explorer, Git & Subagent Transcripts ---
   async getUiSettings(): Promise<UiSettings> {
     return parseUiSettings(await ipc<unknown>("get_ui_settings", undefined, () => previewRuntime.getUiSettings()));
   },

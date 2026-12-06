@@ -9,7 +9,6 @@ use verity_core::extension_ui_core::{
 };
 use verity_core::json::{to_json_string, JsonValue};
 
-/// Branded identifier for an Extension UI dialog request.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct DialogId(String);
@@ -34,7 +33,6 @@ impl fmt::Display for DialogId {
     }
 }
 
-/// Supported Pi Extension UI dialog types.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DialogKind {
@@ -69,7 +67,6 @@ impl DialogKind {
     }
 }
 
-/// Open Extension UI dialog tracked by `ExtensionUiTracker`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingDialog {
     pub id: DialogId,
@@ -91,7 +88,6 @@ fn system_now_epoch_ms() -> u64 {
         .min(u64::MAX as u128) as u64
 }
 
-/// User or timeout answer for an Extension UI dialog.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "data", rename_all = "snake_case")]
 pub enum ExtensionUiAnswer {
@@ -110,7 +106,6 @@ impl ExtensionUiAnswer {
     }
 }
 
-/// Validated response ready to be serialized as a Pi `extension_ui_response` JSONL line.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExtensionUiResponse {
     pub id: DialogId,
@@ -118,7 +113,6 @@ pub struct ExtensionUiResponse {
 }
 
 impl ExtensionUiResponse {
-    /// Converts this validated response into a `JsonValue` object matching Pi RPC schema.
     pub fn to_json_value(&self) -> JsonValue {
         let mut map = BTreeMap::new();
         map.insert(
@@ -140,7 +134,6 @@ impl ExtensionUiResponse {
         JsonValue::Object(map)
     }
 
-    /// Serializes this response to a single-line JSON string (without trailing newline).
     pub fn to_jsonl(&self) -> String {
         to_json_string(&self.to_json_value())
     }
@@ -182,7 +175,6 @@ impl fmt::Display for ExtensionUiError {
 
 impl std::error::Error for ExtensionUiError {}
 
-/// Parses an incoming Pi `extension_ui_request` JSON object at the RPC boundary.
 pub fn parse_extension_ui_request(val: &JsonValue) -> Result<PendingDialog, ExtensionUiError> {
     let raw_id = val
         .get("id")
@@ -262,7 +254,6 @@ pub fn parse_extension_ui_request(val: &JsonValue) -> Result<PendingDialog, Exte
     })
 }
 
-/// Fire-and-forget Extension UI effect (`notify`, `setStatus`, `setWidget`, `setTitle`, `set_editor_text`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExtensionUiEffectPayload {
     pub method: String,
@@ -284,8 +275,6 @@ pub struct ExtensionUiEffectPayload {
     pub text: Option<String>,
 }
 
-/// Parses a fire-and-forget Pi `extension_ui_request` effect (`notify`, `setStatus`,
-/// `setWidget`, `setTitle`, `set_editor_text`) so it can be forwarded to the UI instead of dropped.
 pub fn parse_extension_ui_effect(val: &JsonValue) -> Option<ExtensionUiEffectPayload> {
     let raw_method = val
         .get("method")
@@ -344,8 +333,6 @@ struct TrackedDialog {
     deadline_ms: Option<u64>,
 }
 
-/// Tracks open Pi Extension UI dialogs (`select`/`confirm`/`input`/`editor`) with optional
-/// timeout deadlines and produces validated `extension_ui_response` payloads.
 #[derive(Debug, Default)]
 pub struct ExtensionUiTracker {
     epoch: Option<Instant>,
@@ -376,7 +363,6 @@ impl ExtensionUiTracker {
         self.open.remove(id).map(|entry| entry.dialog)
     }
 
-    /// Registers a new open dialog using `Instant::now()`, returning any expired cancellations.
     pub fn register(
         &mut self,
         dialog: PendingDialog,
@@ -384,8 +370,6 @@ impl ExtensionUiTracker {
         self.register_at(dialog, Instant::now())
     }
 
-    /// Registers a new open dialog at an explicit timestamp (purging stale expired entries first)
-    /// and returns cancellation responses for any dialogs purged due to timeout.
     pub fn register_at(
         &mut self,
         dialog: PendingDialog,
@@ -409,13 +393,10 @@ impl ExtensionUiTracker {
         Ok(expired)
     }
 
-    /// Purges all dialogs whose deadline has elapsed at `Instant::now()`, returning cancellation responses.
     pub fn purge_expired(&mut self) -> Vec<ExtensionUiResponse> {
         self.purge_expired_at(Instant::now())
     }
 
-    /// Validates an answer against the tracked dialog without removing it from the tracker,
-    /// so callers can perform fallible I/O before calling [`Self::remove`].
     pub fn validate_resolve(
         &mut self,
         id: &DialogId,
@@ -424,7 +405,6 @@ impl ExtensionUiTracker {
         self.validate_resolve_at(id, answer, Instant::now())
     }
 
-    /// Validates an answer against an open dialog at an explicit timestamp without removing it.
     pub fn validate_resolve_at(
         &mut self,
         id: &DialogId,
@@ -449,7 +429,6 @@ impl ExtensionUiTracker {
         })
     }
 
-    /// Validates and resolves an open dialog at an explicit timestamp.
     pub fn resolve_at(
         &mut self,
         id: &DialogId,
@@ -461,7 +440,6 @@ impl ExtensionUiTracker {
         Ok(resp)
     }
 
-    /// Purges all dialogs whose deadline has elapsed at `now`, returning cancellation responses.
     pub fn purge_expired_at(&mut self, now: Instant) -> Vec<ExtensionUiResponse> {
         let now_ms = self.now_ms(now);
         let expired_ids: Vec<DialogId> = self
@@ -538,7 +516,6 @@ mod tests {
             )
             .unwrap();
 
-        // Wrong answer kind is rejected and dialog remains open.
         assert_eq!(
             tracker.resolve_at(
                 &confirm_id,
@@ -570,7 +547,6 @@ mod tests {
         );
         assert_eq!(tracker.open_count(), 0);
 
-        // Select dialog validates options.
         let select_id = DialogId::parse("dlg-select").unwrap();
         tracker
             .register_at(
@@ -609,7 +585,6 @@ mod tests {
             Some("beta")
         );
 
-        // Input and Editor accept values and cancellation.
         let input_id = DialogId::parse("dlg-input").unwrap();
         let editor_id = DialogId::parse("dlg-editor").unwrap();
         tracker
@@ -699,11 +674,9 @@ mod tests {
         assert_eq!(expired.len(), 1);
         assert_eq!(expired[0].id, id);
         assert_eq!(expired[0].answer, ExtensionUiAnswer::Cancelled);
-        // Second purge is idempotent.
         assert!(tracker
             .purge_expired_at(t0 + Duration::from_secs(6))
             .is_empty());
-        // Resolving an already-purged dialog returns UnknownDialog.
         assert_eq!(
             tracker.resolve_at(
                 &id,
@@ -713,7 +686,6 @@ mod tests {
             Err(ExtensionUiError::UnknownDialog(id))
         );
 
-        // Registering a new dialog returns cancellation responses for previously expired dialogs.
         let id2 = DialogId::parse("dlg-timeout-2").unwrap();
         let id3 = DialogId::parse("dlg-fresh").unwrap();
         assert!(tracker
@@ -772,7 +744,6 @@ mod tests {
         assert_eq!(dialog.timeout_ms, Some(1500));
         assert!(dialog.deadline_ms.is_some_and(|d| d >= before_ms + 1500));
 
-        // Huge timeout delegates to verity_core::extension_ui_core::parse_timeout_ms_f64 and clears deadline.
         let huge = parse_json(
             r#"{"type":"extension_ui_request","id":"req-huge","method":"confirm","title":"Huge","timeout":1e20}"#,
         )
@@ -831,7 +802,6 @@ mod tests {
         assert_eq!(eff.method, "set_editor_text");
         assert_eq!(eff.text.as_deref(), Some("/compact focus on auth"));
 
-        // Interactive dialog methods are NOT fire-and-forget effects.
         let confirm = parse_json(
             r#"{"type":"extension_ui_request","id":"d1","method":"confirm","title":"Sure?"}"#,
         )

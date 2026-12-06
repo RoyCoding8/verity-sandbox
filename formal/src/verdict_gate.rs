@@ -18,8 +18,6 @@ fn any_check_ref() -> KaniCheckRef<'static> {
     }
 }
 
-/// All report flags and lists of up to three checks and two required probes.
-/// Check names range over the two required names and one unmatched name.
 #[kani::proof]
 #[kani::unwind(5)]
 pub fn prove_verdict_and_hygiene_gate() {
@@ -138,11 +136,6 @@ pub fn prove_verdict_and_hygiene_gate() {
     );
 }
 
-/// Law: `validate_kani_export_summary_core` fails closed whenever the process
-/// did not exit cleanly, `total_properties != checks_len`, the breakdown counts
-/// overflow or disagree with `total_properties`, any property failed or is
-/// undetermined, an unwind/recursion bound failure occurred, `verified == 0`,
-/// or no passing assertion was reported.
 #[kani::proof]
 pub fn prove_kani_export_summary_gate_laws() {
     let exit_ok: bool = kani::any();

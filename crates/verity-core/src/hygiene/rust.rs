@@ -4,8 +4,6 @@ use super::{
 use crate::verdict::{HygieneReport, HygieneViolation};
 use std::collections::BTreeSet;
 
-/// Checks whether `bytes[pos..]` starts a Rust raw string literal (`r"..."`,
-/// `r#"..."#`, `br#"..."#`, `cr#"..."#`) and returns `(content_start, hash_count)`.
 pub fn match_rust_raw_string_start(bytes: &[u8], pos: usize) -> Option<(usize, usize)> {
     if pos > 0 && is_ident_byte(bytes[pos - 1]) {
         return None;
@@ -30,9 +28,6 @@ pub fn match_rust_raw_string_start(bytes: &[u8], pos: usize) -> Option<(usize, u
     }
 }
 
-/// Returns the byte index immediately after a closed raw string literal whose
-/// content starts at `content_start` with `hashes` `#` delimiters, or `None`
-/// if the raw string literal is unclosed.
 pub fn find_rust_raw_string_end(
     bytes: &[u8],
     content_start: usize,
@@ -55,8 +50,6 @@ pub fn find_rust_raw_string_end(
     None
 }
 
-/// Returns the byte index immediately after a normal `"..."` Rust string literal
-/// starting at `pos` (where `bytes[pos] == b'"'`).
 pub fn find_rust_string_end(bytes: &[u8], pos: usize) -> usize {
     let mut i = pos + 1;
     let len = bytes.len();
@@ -72,15 +65,10 @@ pub fn find_rust_string_end(bytes: &[u8], pos: usize) -> usize {
     len
 }
 
-/// Checks whether `bytes[pos..]` starts a Rust char literal (as opposed to a
-/// lifetime like `'a` or `'static`) and returns the byte index right after the
-/// closing `'`.
 pub fn match_rust_char_literal(bytes: &[u8], pos: usize) -> Option<usize> {
     match_char_literal(bytes, pos, false, 14)
 }
 
-/// If `bytes[pos..]` starts a Rust raw string, normal string, or char literal,
-/// returns the byte index immediately after that literal.
 pub fn skip_rust_literal(bytes: &[u8], pos: usize) -> Option<usize> {
     if let Some((content_start, hashes)) = match_rust_raw_string_start(bytes, pos) {
         return Some(find_rust_raw_string_end(bytes, content_start, hashes).unwrap_or(bytes.len()));
@@ -91,8 +79,6 @@ pub fn skip_rust_literal(bytes: &[u8], pos: usize) -> Option<usize> {
     match_rust_char_literal(bytes, pos)
 }
 
-/// Parses a Rust string literal (`"..."` or `r#"..."#`) at `pos` and returns
-/// `(unescaped_value, next_index)`. Returns `None` if unclosed or not a string literal.
 pub fn parse_rust_string_literal(source: &str, pos: usize) -> Option<(String, usize)> {
     let bytes = source.as_bytes();
     if let Some((content_start, hashes)) = match_rust_raw_string_start(bytes, pos) {
@@ -158,9 +144,6 @@ enum RustScanState {
     RawStringLit(usize),
 }
 
-/// Strips Rust line comments (`//`) and nested block comments (`/* ... */`),
-/// and when `strip_literals` is true also replaces string and char literals
-/// with whitespace while preserving 1-to-1 line numbering.
 pub fn strip_rust_source(source: &str, strip_literals: bool) -> String {
     let bytes = source.as_bytes();
     let len = bytes.len();
@@ -294,10 +277,6 @@ pub fn strip_rust_source(source: &str, strip_literals: bool) -> String {
     out
 }
 
-/// Visits each token and its 1-based line number in comment- and literal-stripped
-/// Rust source in a single zero-allocation pass. Preserves `r#use`, `r#as`, and
-/// `r#self` so raw identifiers do not spoof Rust keywords and corrupt import state,
-/// while normalizing other `r#<ident>` tokens to `<ident>`.
 pub(super) fn for_each_rust_token<'a>(stripped: &'a str, mut emit: impl FnMut(&'a str, usize)) {
     let bytes = stripped.as_bytes();
     let len = bytes.len();
@@ -367,8 +346,6 @@ pub fn rust_tokens_from_stripped(stripped: &str) -> Vec<(&str, usize)> {
     tokens
 }
 
-/// Extracts literal file paths referenced by `include!("...")` (including raw
-/// string literals and `core::include!` / `std::include!`) in Rust source.
 pub fn extract_rust_include_paths(source: &str) -> Vec<String> {
     let stripped = strip_rust_source(source, false);
     let bytes = stripped.as_bytes();

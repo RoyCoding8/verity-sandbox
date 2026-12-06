@@ -1,5 +1,3 @@
-//! Formal verification of Verity core branded types (`TaskId`, `CommitOid`, `RelPath`, `SpecDigest`).
-
 use verity_core::types::{
     validate_commit_oid_bytes, validate_rel_path_bytes, validate_spec_digest_bytes,
     validate_task_id_bytes, TypeError,
@@ -74,7 +72,6 @@ pub fn prove_task_id_and_hex_digest_laws() {
         assert!(res.is_err());
     }
 
-    // Oversized TaskId (> 128 bytes) must always be rejected without panic.
     let oversized = [b'a'; 129];
     assert_eq!(
         validate_task_id_bytes(&oversized),
@@ -103,7 +100,6 @@ pub fn prove_task_id_and_hex_digest_laws() {
         "task_id_dotgit_reject_reachable"
     );
 
-    // CommitOid & SpecDigest length laws: any short slice (<= 8 bytes) must fail.
     assert_eq!(
         validate_commit_oid_bytes(slice),
         Err(TypeError::InvalidCommitOid)
@@ -113,7 +109,6 @@ pub fn prove_task_id_and_hex_digest_laws() {
         Err(TypeError::InvalidSpecDigest)
     );
 
-    // Symbolic 40-byte CommitOid: only lowercase hex passes; 40-byte SpecDigest always fails.
     let mut oid40 = [b'a'; 40];
     let idx40: usize = kani::any();
     kani::assume(idx40 < 40);
@@ -127,7 +122,6 @@ pub fn prove_task_id_and_hex_digest_laws() {
         Err(TypeError::InvalidSpecDigest)
     );
 
-    // Symbolic 64-byte CommitOid & SpecDigest: only lowercase hex passes for both.
     let mut hex64 = [b'0'; 64];
     let idx64: usize = kani::any();
     kani::assume(idx64 < 64);
@@ -139,7 +133,6 @@ pub fn prove_task_id_and_hex_digest_laws() {
     assert_eq!(oid64_res.is_ok(), is_lower_hex_64);
     assert_eq!(digest_res.is_ok(), is_lower_hex_64);
 
-    // Wrong-length hex slices (39, 41, 63, 65) are rejected.
     let hex65 = [b'f'; 65];
     assert_eq!(
         validate_commit_oid_bytes(&hex65[..39]),
@@ -189,13 +182,11 @@ pub fn prove_rel_path_traversal_and_windows_laws() {
     if let Ok(end) = res {
         assert!(end > 0 && end <= slice.len());
         let trimmed = &slice[..end];
-        // Never absolute Unix, trailing slash, or Windows drive prefix
         assert!(trimmed[0] != b'/');
         assert!(trimmed[end - 1] != b'/');
         if trimmed.len() >= 2 {
             assert!(!(trimmed[0].is_ascii_alphabetic() && trimmed[1] == b':'));
         }
-        // Never contains backslash, NUL, colon, or control chars
         let mut i = 0;
         while i < trimmed.len() {
             assert!(trimmed[i] != b'\\');
@@ -204,7 +195,6 @@ pub fn prove_rel_path_traversal_and_windows_laws() {
             assert!(trimmed[i] >= 0x20 && trimmed[i] != 0x7f);
             i += 1;
         }
-        // One arbitrary segment represents all segments without unrolling a validator per segment.
         let start: usize = kani::any();
         let stop: usize = kani::any();
         if start <= stop

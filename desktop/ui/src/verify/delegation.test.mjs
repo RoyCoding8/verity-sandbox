@@ -129,7 +129,6 @@ test("four-mode desktop boundaries and review preserve runtime evidence", async 
     assert.equal(resolveDelegationRepoPath(...args), expected, label);
   }
 
-  // Rejecting an approved handoff deletes approvedIds[taskId] and removes unmerged queue entry
   const revoked = revokeSpecApproval(
     { "t-rej": true, "t-keep": true },
     [
@@ -142,7 +141,6 @@ test("four-mode desktop boundaries and review preserve runtime evidence", async 
   assert.equal(revoked.approvedIds["t-keep"], true);
   assert.deepEqual(revoked.mergeEntries.map((e) => e.taskId), ["t-keep"]);
 
-  // failure_kind parsing and distinct Timed out vs Failed labels
   for (const [lifecycle, failureKind, expectedStatus, expectedLabel] of [
     ["timed_out", "wall_clock_timeout", "timed_out", "Timed out"],
     ["failed", "checker_failed", "failed", "Failed"],
@@ -163,7 +161,6 @@ test("four-mode desktop boundaries and review preserve runtime evidence", async 
   }
   assert.throws(() => parseDelegationResult({ ...result, failure_kind: 123 }));
 
-  // Configured limits preserved across polls + Checking phase label in tested/formal modes
   const withLimits = parseDelegationResult({ ...result, limits: { timeout_secs: 180, max_tool_calls: 25 } });
   const fromPersisted = delegationTask(withLimits, null, { toolCallsUsed: 0, toolCallsLimit: 10, wallClockSecsUsed: 0, wallClockSecsLimit: 60 });
   assert.equal(fromPersisted.budget.toolCallsLimit, 25);
@@ -180,7 +177,6 @@ test("four-mode desktop boundaries and review preserve runtime evidence", async 
     assert.equal(statusPresentation(status, mode, phase).label, expectedLabel);
   }
 
-  // Exact task_id boundary matching (job-1 never matches job-10) and parentSessionId scoping
   for (const [haystack, id, expected] of [
     ["Spawned job-10 now", "job-1", false],
     ["Spawned job-1 now", "job-1", true],
@@ -201,7 +197,6 @@ test("four-mode desktop boundaries and review preserve runtime evidence", async 
   assert.deepEqual(anchored.byTurnId.get("t1")?.map((s) => s.taskId), ["job-10"]);
   assert.deepEqual(anchored.orphans.map((s) => s.taskId), ["job-1"]);
 
-  // Identical task_id across two repos stays distinct and resolves to the right repo
   const mergedDup = mergePolledDelegations([
     { repoPath: "/repo-a", results: [{ ...result, task_id: "dup-1", lifecycle: "running" }], links: { "dup-1": "sess-a" } },
     { repoPath: "/repo-b", results: [{ ...result, task_id: "dup-1", lifecycle: "running" }], links: { "dup-1": "sess-b" } },

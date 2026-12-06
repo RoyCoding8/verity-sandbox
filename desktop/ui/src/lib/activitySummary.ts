@@ -71,10 +71,6 @@ function classifyToolBucket(toolName: string): ToolBucket {
   return "other";
 }
 
-/**
- * Claude Code-style display-only collapsed activity summary for settled assistant turns.
- * Buckets non-text `workSteps` into concise natural-language phrases and surfaces tool errors.
- */
 export function summarizeActivitySteps(
   steps: readonly PiTurnStep[],
   durationMs?: number | null,

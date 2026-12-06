@@ -1,9 +1,3 @@
-/* ==========================================================================
-   ExtensionToastLayer — Material Design 3 Floating Toasts
-   Non-blocking fixed container (pointer-events: none) with interactive items.
-   ========================================================================== */
-
-/* Floating Toast Stack (Top-Center, clear of bottom-right snackbars & top-right widgets) */
 .etl-toast-stack {
   position: fixed;
   top: 68px;

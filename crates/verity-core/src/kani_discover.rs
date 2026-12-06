@@ -4,7 +4,6 @@ use crate::hygiene::{
 };
 use crate::types::RelPath;
 
-/// A discovered `#[kani::proof]` harness target in a Rust source file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KaniProofTarget {
     pub name: String,
@@ -13,8 +12,6 @@ pub struct KaniProofTarget {
     pub probes: Vec<String>,
 }
 
-/// Scans `kani::cover!(...)` starting at the opening delimiter `(`, `[`, or `{`
-/// and returns `(optional_label, index_after_closing_delim)`.
 fn extract_cover_label(source: &str, open_pos: usize) -> (Option<String>, usize) {
     let bytes = source.as_bytes();
     let len = bytes.len();
@@ -54,7 +51,6 @@ fn extract_cover_label(source: &str, open_pos: usize) -> (Option<String>, usize)
     (label, i)
 }
 
-/// Returns true if a whitespace-stripped outer attribute body denotes a Kani proof harness.
 fn is_kani_proof_attr(compact: &str) -> bool {
     if compact == "kani::proof" {
         return true;
@@ -72,8 +68,6 @@ fn is_kani_proof_attr(compact: &str) -> bool {
     false
 }
 
-/// Discovers `#[kani::proof]` (and `#[cfg_attr(kani, kani::proof)]`) harnesses and their
-/// labeled `kani::cover!` probes from Rust source files, ignoring comments and string literals.
 pub fn discover_kani_proofs(files: &[(RelPath, String)]) -> Vec<KaniProofTarget> {
     let mut targets: Vec<KaniProofTarget> = Vec::new();
 
@@ -90,13 +84,11 @@ pub fn discover_kani_proofs(files: &[(RelPath, String)]) -> Vec<KaniProofTarget>
         let mut body_depth = 0usize;
 
         while i < len {
-            // Skip literals so strings containing `#[kani::proof]` or `kani::cover!` never match.
             if let Some(next_i) = skip_rust_literal(bytes, i) {
                 i = next_i;
                 continue;
             }
 
-            // Detect outer attribute `#[...]` such as `#[kani::proof]`.
             if bytes[i] == b'#' && bytes.get(i + 1) == Some(&b'[') {
                 let attr_start = i + 2;
                 let mut j = attr_start;

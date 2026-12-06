@@ -111,17 +111,14 @@ fn is_store_degraded(store_path: &Path) -> bool {
     store_keys(store_path).iter().any(|k| set.contains(k))
 }
 
-/// Default path for the persistent project registry (`~/.verity/projects.json` or `$VERITY_HOME/projects.json`).
 pub fn default_projects_store_path() -> PathBuf {
     default_verity_home().join("projects.json")
 }
 
-/// Default path for persistent session archive metadata (`~/.verity/session-meta.json` or `$VERITY_HOME/session-meta.json`).
 pub fn default_session_meta_path() -> PathBuf {
     default_verity_home().join("session-meta.json")
 }
 
-/// Loads archived session IDs from an explicit `session-meta.json` path.
 pub fn load_archived_session_ids_from(meta_path: &Path) -> HashSet<String> {
     try_load_archived_session_ids_from(meta_path).unwrap_or_else(|err| {
         eprintln!("{err}");
@@ -161,7 +158,6 @@ fn load_archived_session_ids_unlocked(meta_path: &Path) -> Result<HashSet<String
         .collect())
 }
 
-/// Atomically updates the archived flag for `session_id` at an explicit `session-meta.json` path.
 pub fn set_session_archived_at(
     meta_path: &Path,
     session_id: &str,
@@ -220,10 +216,6 @@ fn project_local_pi_sessions_owner(canon_parent: &Path) -> Option<&Path> {
     }
 }
 
-/// Safely deletes a Pi `.jsonl` session file after verifying it resides inside Pi's sessions
-/// directory or a registered project's `.pi/sessions/` directory. Symlinks are unlinked
-/// directly without following or deleting their targets. Returns `Ok(true)` if deleted,
-/// `Ok(false)` if the file did not exist or `session_path` was empty.
 pub fn delete_session_file_with_root(
     session_path: &str,
     pi_sessions_root: Option<&Path>,
@@ -287,12 +279,10 @@ pub fn delete_session_file_with_root(
     Ok(true)
 }
 
-/// Canonicalizes a path if possible, falling back to the original path if it cannot be canonicalized.
 pub fn normalize_project_path(path: &Path) -> PathBuf {
     fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
-/// Validates that `path` exists and is a directory, returning its canonicalized `PathBuf`.
 pub fn validate_project_dir(path: &Path) -> Result<PathBuf, String> {
     let raw = path.to_string_lossy();
     if raw.trim().is_empty() {
@@ -307,7 +297,6 @@ pub fn validate_project_dir(path: &Path) -> Result<PathBuf, String> {
     fs::canonicalize(path).map_err(|e| format!("failed to canonicalize project path: {}", e))
 }
 
-/// Computes a deterministic 64-bit FNV-1a hash of the canonical path string.
 fn fnv1a_64(input: &[u8]) -> u64 {
     let mut hash: u64 = 0xcbf29ce484222325;
     for &b in input {
@@ -317,7 +306,6 @@ fn fnv1a_64(input: &[u8]) -> u64 {
     hash
 }
 
-/// Derives a deterministic, collision-resistant project ID from a canonicalized path.
 pub fn derive_project_id(canonical_path: &Path) -> String {
     let path_str = canonical_path.to_string_lossy();
     let name = canonical_path
@@ -339,7 +327,6 @@ pub fn derive_project_id(canonical_path: &Path) -> String {
     format!("proj-{}-{:08x}", slug.trim_matches('-'), hash & 0xffff_ffff)
 }
 
-/// Builds a `PiProject` record from a directory path (canonicalizing when possible).
 pub fn project_from_path(path: &Path) -> PiProject {
     let canonical = normalize_project_path(path);
     let name = canonical
@@ -357,12 +344,10 @@ pub fn project_from_path(path: &Path) -> PiProject {
 }
 
 impl ProjectRegistry {
-    /// Loads a `ProjectRegistry` from disk, returning default empty registry if file does not exist.
     pub fn load(store_path: &Path) -> Result<Self, String> {
         read_json_or_default(store_path, "projects store")
     }
 
-    /// Atomically persists the project registry to disk.
     pub fn save_atomic(&self, store_path: &Path) -> Result<(), String> {
         let _guard = PROJECTS_WRITE_LOCK
             .lock()
@@ -387,7 +372,6 @@ impl ProjectRegistry {
             .map_err(|e| format!("failed to persist projects store: {}", e))
     }
 
-    /// Returns the currently active `PiProject`, if any.
     pub fn active_project(&self) -> Option<&PiProject> {
         if let Some(active_path) = self.active_project_path.as_deref() {
             if let Some(found) = self.projects.iter().find(|p| p.path == active_path) {
@@ -397,7 +381,6 @@ impl ProjectRegistry {
         self.projects.first()
     }
 
-    /// Validates, deduplicates, and adds a project directory, marking it active.
     pub fn add_project(&mut self, path: &Path) -> Result<PiProject, String> {
         let canonical = validate_project_dir(path)?;
         let canonical_str = canonical.to_string_lossy().to_string();
@@ -416,9 +399,6 @@ impl ProjectRegistry {
         Ok(project)
     }
 
-    /// Removes a project matching `path`. If it was active and another project remains,
-    /// switches `active_project_path` to the next available project.
-    /// Returns `(removed, active_changed, new_active_project)`.
     pub fn remove_project(
         &mut self,
         path: &Path,
@@ -455,13 +435,10 @@ impl ProjectRegistry {
         Ok((removed, active_was_removed, new_active))
     }
 
-    /// Sets the active project to `path` (validating that the directory exists).
-    /// If the directory is already registered, activates it; otherwise registers and activates it.
     pub fn set_active_project(&mut self, path: &Path) -> Result<PiProject, String> {
         self.add_project(path)
     }
 
-    /// Updates the last confirmed session ID for `project_id`. Returns `true` if changed.
     pub fn set_last_session_id(&mut self, project_id: &str, session_id: Option<&str>) -> bool {
         let normalized = session_id
             .map(str::trim)
@@ -502,7 +479,6 @@ fn quarantine_store(store_path: &Path) -> io::Result<PathBuf> {
     }
 }
 
-/// Loads the project registry, using `default_cwd` when no projects can be loaded.
 pub fn load_or_init_projects(store_path: &Path, default_cwd: &Path) -> ProjectRegistry {
     let _guard = PROJECTS_WRITE_LOCK
         .lock()
@@ -540,7 +516,6 @@ pub fn load_or_init_projects(store_path: &Path, default_cwd: &Path) -> ProjectRe
         }
     };
 
-    // Deduplicate any stale duplicate entries while preserving order.
     let mut seen = HashSet::new();
     registry.projects.retain(|p| {
         let norm = normalize_project_path(Path::new(&p.path))

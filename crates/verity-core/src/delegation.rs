@@ -60,9 +60,6 @@ pub enum ModeKind {
     Formal,
 }
 
-/// Pure delegation outcome transition enforcing abort precedence (`Cancelled` >
-/// `TimedOut` > failure), fail-closed checking for `Tested`/`Formal`, and
-/// `CheckingOutcome::NotChecked` for `Audit`/`Unchecked`.
 #[cfg_attr(verus_only, verus_spec(outcome =>
     ensures outcome_law(abort, mode, worker_ok, checks_passed, outcome),
     no_unwind

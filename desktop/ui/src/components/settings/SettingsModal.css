@@ -1,7 +1,3 @@
-/* ==========================================================================
-   SettingsModal — Unified Two-Pane Settings Dialog (MD3 Tokens)
-   ========================================================================== */
-
 .sm-dialog {
   width: min(880px, calc(100vw - 32px));
   height: min(680px, calc(100vh - 48px));
@@ -11,7 +7,6 @@
   overflow: hidden;
 }
 
-/* Left Navigation Rail */
 .sm-rail {
   width: 236px;
   flex-shrink: 0;
@@ -168,7 +163,6 @@
   font-variant-numeric: tabular-nums;
 }
 
-/* Right Content Pane */
 .sm-content {
   flex: 1;
   min-width: 0;
@@ -238,7 +232,6 @@
   color: var(--md-sys-color-on-surface-variant);
 }
 
-/* Setting rows */
 .sm-setting-list {
   display: flex;
   flex-direction: column;
@@ -281,7 +274,6 @@
   color: var(--md-sys-color-on-surface-variant);
 }
 
-/* Number input */
 .sm-number-input-wrap {
   display: inline-flex;
   align-items: center;
@@ -302,7 +294,6 @@
   min-width: 24px;
 }
 
-/* MD3 Switch */
 .sm-switch {
   position: relative;
   width: 46px;
@@ -345,7 +336,6 @@
   transform: translateX(20px);
 }
 
-/* Segmented Control */
 .sm-segmented {
   display: inline-flex;
   align-items: center;
@@ -386,7 +376,6 @@
   font-weight: 600;
 }
 
-/* Quick Actions */
 .sm-quick-actions {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
@@ -462,7 +451,6 @@
   flex-shrink: 0;
 }
 
-/* Stats */
 .sm-stats-stack {
   display: flex;
   flex-direction: column;
@@ -588,7 +576,6 @@
   font-variant-numeric: tabular-nums;
 }
 
-/* Commands & Skills */
 .sm-filter-pills {
   display: flex;
   flex-wrap: wrap;
@@ -717,7 +704,6 @@
   flex-shrink: 0;
 }
 
-/* Snapshots & Archive */
 .sm-snapshot-files {
   display: flex;
   flex-wrap: wrap;

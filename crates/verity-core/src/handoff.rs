@@ -75,9 +75,6 @@ pub fn can_approve_with_digest(
     )
 }
 
-/// Extracts ONLY formal definitions, public signatures, contracts, assume/unwind
-/// lines, and reachability probes from changed files so the main agent reviews
-/// the trust boundary without loading proof scripts or full implementation bodies.
 pub fn extract_spec_only(verifier: VerifierKind, files: &[(RelPath, String)]) -> String {
     let mut sections = Vec::new();
     for (rel, content) in files {
@@ -125,8 +122,6 @@ pub fn extract_spec_only(verifier: VerifierKind, files: &[(RelPath, String)]) ->
     sections.join("\n\n")
 }
 
-/// Runs Layer 1 hygiene lints over all changed files, extracts the spec-only view,
-/// computes the canonical `SpecDigest`, and returns a `SpecHandoff` bundle.
 pub fn build_spec_handoff(
     candidate_commit: CommitOid,
     files: &[(RelPath, String)],
@@ -326,7 +321,6 @@ mod json_codec {
         Ok(value)
     }
 
-    /// Serializes a `PersistedHandoff` to deterministic JSON.
     pub fn handoff_to_json(record: &PersistedHandoff) -> String {
         let h = &record.handoff;
         let dto = PersistedHandoffDto {

@@ -145,7 +145,6 @@ pub enum JsonNumberKind {
     Float(f64),
 }
 
-/// Pure finite/integer classification used by JSON serialization and verified by Kani.
 pub fn classify_json_number(n: f64) -> JsonNumberKind {
     if !n.is_finite() {
         JsonNumberKind::NonFinite
@@ -163,7 +162,6 @@ pub enum JsonEscape {
     Passthrough,
 }
 
-/// Pure character escape classification used by `escape_json_string` and verified by Kani.
 pub fn classify_json_escape(ch: char) -> JsonEscape {
     match ch {
         '"' => JsonEscape::Static("\\\""),

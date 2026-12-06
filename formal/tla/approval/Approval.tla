@@ -3,9 +3,6 @@ EXTENDS Naturals, Sequences
 
 CONSTANTS Modes, UseExpectedOid
 
-\* Two attempts, two candidate identities, two existing branches, one external action.
-\* Candidate identity stands in for a validated review digest. Handoff records and
-\* Git objects are immutable after reading. Publication replaces one complete record.
 Attempts == {"A", "B"}
 Branches == {"target", "other"}
 Evidence == {"accepted", "inconclusive", "rejected"}
@@ -196,10 +193,6 @@ CompareAndSwap(a) ==
        \/ Integration(a, "cas", "none", "refused")
     /\ UNCHANGED <<index, disk>>
 
-\* Index and disk each record the committed tree identity and one tracked edit.
-\* Fast-forward abstracts a completed Git command. It includes clean application,
-\* retained unrelated edits, an already-current HEAD, and refusal without a write.
-\* Interrupted Git commands and untracked or ignored paths are outside this bound.
 FastForward(a) ==
     LET attempt == attempts[a]
         onTarget == branch = "target"
@@ -210,8 +203,6 @@ FastForward(a) ==
                  /\ index[2] # "affected" /\ disk[2] # "affected"
     IN
     /\ attempt.phase = "merge"
-    \* Target ref update is pinned to "target" via CAS; index and disk only advance
-    \* when HEAD is still on "target".
     /\ \/ /\ ready
           /\ Integration(a, "merge", "target", "applied")
           /\ index' = <<attempt.merged, index[2]>>

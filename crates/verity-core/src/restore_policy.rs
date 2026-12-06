@@ -1,5 +1,3 @@
-//! Pure restore-policy helpers shared between the desktop snapshot engine and Kani proofs.
-
 #[cfg(verus_only)]
 use self::proof::{
     checkpoint_law, eligible_checkpoint, entry_action_law, legacy_checkpoint, resolved_session,
@@ -14,11 +12,8 @@ pub(crate) mod proof;
 #[cfg_attr(verus_only, verus_verify)]
 const UNRESOLVED_IDS: [&str; 3] = ["default-session", "session-new", "session-revert"];
 
-/// Unresolved placeholder session IDs that must never own a revert/redo checkpoint.
 pub const UNRESOLVED_SESSION_IDS: &[&str] = &UNRESOLVED_IDS;
 
-/// Returns `Some(trimmed)` if `session_id` represents a real resolved session identity,
-/// or `None` if it is empty/whitespace or one of the unresolved placeholder IDs.
 #[cfg_attr(verus_only, verus_spec(result =>
     ensures match result {
         Some(id) => resolved_session(session_id@) == Some(id@),
@@ -34,7 +29,6 @@ pub fn resolved_session_id(session_id: &str) -> Option<&str> {
     }
 }
 
-/// Git diff-tree status class for a path changed between a target snapshot and the current tree.
 #[cfg_attr(verus_only, verus_verify)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RestoreDiffStatus {
@@ -44,7 +38,6 @@ pub enum RestoreDiffStatus {
     TypeChanged,
 }
 
-/// Action required to restore a single path to its state in the target snapshot tree.
 #[cfg_attr(verus_only, verus_verify)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RestoreEntryAction {
@@ -53,8 +46,6 @@ pub enum RestoreEntryAction {
     RefuseIfPresent,
 }
 
-/// Classifies the filesystem restore action for a diff entry given whether the path exists
-/// as a blob in the target snapshot tree.
 #[cfg_attr(verus_only, verus_spec(action =>
     ensures entry_action_law(status, in_target_tree, action),
     no_unwind
@@ -75,7 +66,6 @@ pub fn classify_restore_entry(
     }
 }
 
-/// Result of selecting a checkpoint candidate for a target Pi entry within a session lineage.
 #[cfg_attr(verus_only, verus_verify)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CheckpointMatch {
@@ -84,7 +74,6 @@ pub enum CheckpointMatch {
     None,
 }
 
-/// Minimal metadata for a stored turn checkpoint used during lineage matching.
 #[cfg_attr(verus_only, verus_verify)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CheckpointCandidate<'a> {
@@ -93,10 +82,6 @@ pub struct CheckpointCandidate<'a> {
     pub valid_tree_oid: bool,
 }
 
-/// Selects the unique checkpoint index matching `target_entry_id` within `lineage_session_ids`.
-///
-/// Rejects legacy `turn-<digits>` entry IDs, invalid tree OIDs, and unresolved session IDs,
-/// and returns [`CheckpointMatch::Ambiguous`] if multiple valid in-lineage candidates match.
 #[cfg_attr(verus_only, verus_spec(result =>
     ensures checkpoint_law(candidates@, lineage_session_ids@, target_entry_id, result),
 ))]
@@ -161,8 +146,6 @@ fn matches_checkpoint(candidate: &CheckpointCandidate<'_>, lineage: &[&str], tar
         && candidate.entry_id == target
 }
 
-/// Collects all strict ancestor directory paths of `rel_path`, splitting on both `/` and `\`
-/// and normalizing output separators to `/`.
 pub fn collect_ancestors(rel_path: &str) -> Vec<String> {
     let parts: Vec<&str> = rel_path
         .split(['/', '\\'])
@@ -183,10 +166,6 @@ pub fn collect_ancestors(rel_path: &str) -> Vec<String> {
     out
 }
 
-/// Returns `true` iff `a` and `b` refer to the same relative path or one is an ancestor of the
-/// other, comparing component-wise across both `/` and `\` separators with zero allocations.
-///
-/// Empty or separator-only paths never overlap any path.
 pub fn paths_overlap(a: &str, b: &str) -> bool {
     paths_overlap_bytes(a.as_bytes(), b.as_bytes())
 }
@@ -195,17 +174,12 @@ fn is_path_sep(b: u8) -> bool {
     b == b'/' || b == b'\\'
 }
 
-/// Zero-allocation single-loop byte-slice core of [`paths_overlap`].
-/// Safe for UTF-8 because ASCII `/` (`0x2F`) and `\` (`0x5C`) never appear inside multibyte
-/// UTF-8 sequences.
 pub fn paths_overlap_bytes(a: &[u8], b: &[u8]) -> bool {
     let mut ia = 0usize;
     let mut ib = 0usize;
     let mut in_seg = false;
     let mut matched_any = false;
 
-    // Upper bound: skipping separators + matching bytes + closing matched segments
-    // takes at most `a.len() + b.len()` steps, plus 1 final step to observe EOF.
     let max_steps = a.len().saturating_add(b.len()).saturating_add(1);
     for _ in 0..max_steps {
         if !in_seg {
@@ -246,7 +220,6 @@ pub fn paths_overlap_bytes(a: &[u8], b: &[u8]) -> bool {
     matched_any
 }
 
-/// Returns `true` iff `entry_id` uses the legacy ordinal format `turn-<digits>`.
 #[cfg_attr(verus_only, verus_spec(result =>
     ensures result == legacy_checkpoint(entry_id.spec_bytes()),
     no_unwind

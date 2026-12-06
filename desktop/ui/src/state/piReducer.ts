@@ -34,10 +34,6 @@ import { detectPreferredTheme, type ThemeMode } from "../theme/md3";
 import { isRecord } from "../types/delegation";
 import { parseSubagentNoticeDetails } from "../lib/piEventParser";
 
-// ============================================================
-// Pure State Types
-// ============================================================
-
 export interface SessionBuffer {
   readonly messages: readonly PiChatMessage[];
   readonly isStreaming: boolean;
@@ -109,7 +105,6 @@ export type ActiveModal =
 
 export interface ComposerRecallState {
   readonly history: readonly string[];
-  /** `null` when editing fresh draft; `0..history.length-1` when browsing recalled entries. */
   readonly index: number | null;
   readonly draftSnapshot: string;
 }
@@ -232,7 +227,6 @@ export function persistProjectTabIds(projectId: string, openTabs: readonly Works
       .map((tab) => tab.sessionId);
     localStorage.setItem(`${OPEN_TABS_STORAGE_PREFIX}${projectId}`, JSON.stringify(sessionIds));
   } catch {
-    // Ignore storage errors in restricted contexts.
   }
 }
 
@@ -327,7 +321,6 @@ function readStoredTheme(): ThemeMode {
     const stored = typeof window !== "undefined" ? window.localStorage?.getItem(THEME_STORAGE_KEY) : null;
     if (stored === "light" || stored === "dark") return stored;
   } catch {
-    // Ignore storage access failures in restricted environments.
   }
   return detectPreferredTheme();
 }
@@ -336,7 +329,6 @@ export function persistTheme(theme: ThemeMode): void {
   try {
     if (typeof window !== "undefined") window.localStorage?.setItem(THEME_STORAGE_KEY, theme);
   } catch {
-    // Ignore storage access failures in restricted environments.
   }
 }
 
@@ -589,10 +581,6 @@ export function createInitialPiState(): PiWorkspaceState {
   };
 }
 
-// ============================================================
-// Pure ComposerRecall Helpers
-// ============================================================
-
 export function recallUp(
   recall: ComposerRecallState,
   currentDraft: string
@@ -617,10 +605,6 @@ export function recallDown(
   const nextIdx = recall.index + 1;
   return { recall: { ...recall, index: nextIdx }, nextDraft: recall.history[nextIdx] };
 }
-
-// ============================================================
-// Discriminated Reducer Actions
-// ============================================================
 
 export type PiAction =
   | { readonly type: "workspace_event"; readonly event: PiWorkspaceEvent; readonly nowMs?: number }
@@ -720,10 +704,6 @@ const TURN_SCOPED_EVENTS = new Set<PiUiEvent["type"]>([
 function isNonAssistantMessageRole(role: string | null | undefined): boolean {
   return Boolean(role && NON_ASSISTANT_ROLES.has(role));
 }
-
-// ============================================================
-// Chronological Turn Steps & Tool Helpers
-// ============================================================
 
 function ensureMessageSteps(m: PiChatMessage): readonly PiTurnStep[] {
   if (m.steps !== undefined) return m.steps;
@@ -1032,7 +1012,6 @@ export function extractToolDetailLine(raw: string): string | undefined {
         }
       }
     } catch {
-      // Partial or non-JSON output; fall through to line scan.
     }
   }
   for (const line of trimmed.split(/\r?\n/)) {
@@ -1086,7 +1065,6 @@ function findLastUserIndex(messages: readonly PiChatMessage[]): number {
 function resolveAssistantTarget(messages: readonly PiChatMessage[], targetId: string | null): AssistantTarget {
   const lastUserIdx = findLastUserIndex(messages);
   if (targetId) {
-    // Prefer a matching message in the current turn that has not been sealed.
     for (let i = messages.length - 1; i > lastUserIdx; i -= 1) {
       if (messages[i].id === targetId) {
         if (messages[i].role === "user" || messages[i].role === "notice") {
@@ -1097,7 +1075,6 @@ function resolveAssistantTarget(messages: readonly PiChatMessage[], targetId: st
         }
       }
     }
-    // Check if targetId belongs to a user/notice message earlier in history.
     const earlierIdx = messages.findIndex((m) => m.id === targetId);
     if (earlierIdx >= 0 && (messages[earlierIdx].role === "user" || messages[earlierIdx].role === "notice")) {
       return { kind: "user_message" };
@@ -1185,7 +1162,6 @@ function updateToolCall(
       : state;
   }
 
-  // Fallback match when tool_call_id is null: scan current turn assistant messages from newest to oldest.
   const turnStartIdx = findCurrentTurnStartIndex(state.messages);
   for (let i = state.messages.length - 1; i >= turnStartIdx; i -= 1) {
     const m = state.messages[i];
@@ -1209,7 +1185,6 @@ function insertPendingQueueItem(
   item: PendingQueueItem
 ): readonly PendingQueueItem[] {
   if (item.kind === "followUp") return [...queue, item];
-  // Place steering items after existing steering items and before follow-up items.
   const firstFollowUpIdx = queue.findIndex((entry) => entry.kind === "followUp");
   if (firstFollowUpIdx < 0) return [...queue, item];
   return [...queue.slice(0, firstFollowUpIdx), item, ...queue.slice(firstFollowUpIdx)];
@@ -1233,7 +1208,6 @@ function reconcilePendingQueue(
     for (let i = 0; i < pool.length; i += 1) {
       if (pool[i].kind === kind) kindIndices.push(i);
     }
-    // When Pi delivers from the front (FIFO), remaining items align with the tail of our local queue.
     if (kindIndices.length > texts.length) {
       const tailIndices = kindIndices.slice(kindIndices.length - texts.length);
       const tailAllMatch = texts.every(
@@ -1374,7 +1348,6 @@ export function applyPiEvent(state: PiWorkspaceState, event: PiUiEvent, nowMsArg
             ),
           };
         }
-        // Never reopen or mutate a settled or prior-turn message; allocate a fresh ID.
         id = nextClientId("stream");
       }
       return {
@@ -1418,7 +1391,6 @@ export function applyPiEvent(state: PiWorkspaceState, event: PiUiEvent, nowMsArg
         let steps = [...baseSteps];
 
         if (thinkingPhase === "start" || thinkingDelta.length > 0) {
-          // Close any open streaming text step before starting/continuing thinking.
           if (steps.length > 0) {
             const last = steps[steps.length - 1];
             if (last.kind === "text" && last.streaming) {
@@ -1471,7 +1443,6 @@ export function applyPiEvent(state: PiWorkspaceState, event: PiUiEvent, nowMsArg
         }
 
         if (delta.length > 0) {
-          // Close any open streaming thinking step when text arrives.
           steps = steps.map((step): PiTurnStep => {
             if (step.kind === "thinking" && step.streaming) {
               return {
@@ -1587,8 +1558,6 @@ export function applyPiEvent(state: PiWorkspaceState, event: PiUiEvent, nowMsArg
           return state;
         }
 
-        // First: correlate against an unconfirmed optimistic prompt_submitted user message at the head of this turn
-        // (covers exact echo, image-only prompt echo, and expanded slash/skill/template prompts).
         const lastUserIdx = findLastUserIndex(state.messages);
         const hasAssistantAfterLastUser =
           lastUserIdx >= 0 && state.messages.slice(lastUserIdx + 1).some((m) => m.role === "assistant");
@@ -1615,8 +1584,6 @@ export function applyPiEvent(state: PiWorkspaceState, event: PiUiEvent, nowMsArg
         const eventAttachments =
           event.attachments && event.attachments.length > 0 ? event.attachments : undefined;
 
-        // Second: correlate an image-only queued follow-up already popped by an earlier queue_update
-        // before inspecting remaining pendingQueue entries (prevents image B from being consumed when image A arrives).
         const deliveredImages = state.deliveredImageQueue ?? [];
         if (userText.length === 0 && deliveredImages.length > 0) {
           const [promoted, ...restDelivered] = deliveredImages;
@@ -1641,14 +1608,12 @@ export function applyPiEvent(state: PiWorkspaceState, event: PiUiEvent, nowMsArg
           };
         }
 
-        // Third: promote matching item from pendingQueue into state.messages at true chronological position.
         let queueIdx = state.pendingQueue.findIndex((item) => {
           const itemText = item.text.trim();
           if (userText.length > 0) return itemText === userText;
           return itemText.length === 0 && Boolean(item.attachments?.length);
         });
         if (queueIdx < 0 && userText.length > 0) {
-          // Correlate expanded skill/template queued prompt (e.g. `/skill:foo` expanded by Pi).
           queueIdx = state.pendingQueue.findIndex((item) => {
             const itemText = item.text.trim();
             return itemText.startsWith("/") || itemText.startsWith("$");
@@ -1684,7 +1649,6 @@ export function applyPiEvent(state: PiWorkspaceState, event: PiUiEvent, nowMsArg
 
         if (!userText && !eventAttachments) return state;
 
-        // Deduplicate against an immediately preceding non-local user message only when no assistant turn intervened.
         if (lastUserIdx >= 0 && !hasAssistantAfterLastUser) {
           const prevUser = state.messages[lastUserIdx];
           if (userText.length > 0 && prevUser.content.trim() === userText) {
@@ -2459,7 +2423,6 @@ function piReducerCore(state: PiWorkspaceState, action: PiAction): PiWorkspaceSt
               ? piReducer(state, { type: "bootstrap_loaded", data })
               : applyWorkspaceCatalog(state, data))
           : state;
-        // Preserve live turns during same-generation updates or in-flight switch attempts (before a new session commits).
         const preserveLiveTurn =
           (!changed && (phase === "connected" || phase === "switching")) ||
           (changed && !data && phase === "switching");

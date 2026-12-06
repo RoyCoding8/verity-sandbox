@@ -51,12 +51,7 @@ use verity_core::json::parse_json;
 use verity_core::json::JsonValue;
 use workspace_stream::{WorkspaceEmitter, WorkspacePhase, WorkspaceStream};
 
-/// Tauri event name emitted for every Pi stdout event.
 pub const PI_EVENT_NAME: &str = "pi:event";
-
-// ============================================================
-// Launch Env & MCP Binary Resolution (Pure Boundary Helpers)
-// ============================================================
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum VerityBinError {
@@ -135,9 +130,6 @@ fn resolve_verity_mcp_bin_from(
     Ok(None)
 }
 
-/// Builds the full child-process environment for Pi:
-/// - `VERITY_DESKTOP_PROVIDERS` + `VERITY_DESKTOP_KEY_<ID>` from the `0o600` provider store
-/// - `VERITY_MCP_BIN` + `VERITY_MCP_ARGS=mcp` when a local `verity` binary is available
 pub fn build_pi_launch_env(
     store: &ProviderStore,
     verity_mcp_bin: Option<&Path>,
@@ -152,8 +144,6 @@ pub fn build_pi_launch_env(
     env_pairs
 }
 
-/// Builds the default Pi RPC session configuration, attaching `--extension <path>`
-/// when the Verity provider registration extension is available.
 pub fn build_default_pi_config(
     project_path: PathBuf,
     extension_path: Option<&Path>,
@@ -165,8 +155,6 @@ pub fn build_default_pi_config(
     }
 }
 
-/// Validates an external URL at the boundary, allowing `https://` or loopback `http://`
-/// with a non-empty host, no embedded credentials, and no whitespace or control characters.
 pub fn validate_external_open_url(raw: &str) -> Result<String, String> {
     verity_core::provider::validate_external_open_url(raw).map_err(|e| e.to_string())
 }
@@ -290,9 +278,7 @@ fn launch_os_browser(url: &str) -> Result<(), String> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LocalOpenAction {
-    /// Open a directory in the OS file explorer.
     OpenDirectory(PathBuf),
-    /// Open a safe non-executable file in the OS default viewer or editor.
     OpenFile(PathBuf),
     /// Reveal an executable, script, shortcut, or unknown-extension file in the OS
     /// file explorer without executing it (prevents Windows ShellExecuteW / PATHEXT RCE).
@@ -607,10 +593,6 @@ fn launch_local_open_action(action: &LocalOpenAction) -> Result<(), String> {
         }
     }
 }
-
-// ============================================================
-// Pure RPC Response Boundary Parsers
-// ============================================================
 
 fn checkpoint_candidates(sup: &PiSessionSupervisor) -> Option<Vec<ForkCandidate>> {
     let response = sup.rpc(PiRpcCommand::GetForkMessages).ok()?;
@@ -976,9 +958,6 @@ impl Drop for PiAppStateInner {
     }
 }
 
-/// Managed Tauri v2 state owning the long-lived `PiSessionSupervisor` lifecycle.
-/// Cheaply cloneable (`Arc`) so async Tauri commands can offload blocking IPC
-/// work onto `tauri::async_runtime::spawn_blocking`.
 #[derive(Clone)]
 pub struct PiAppState {
     inner: Arc<PiAppStateInner>,
@@ -1057,7 +1036,6 @@ impl PiAppState {
         }
     }
 
-    /// Creates default desktop state using the persisted project registry and standard provider store.
     pub fn new_default() -> Self {
         let default_cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         Self::new_inner(
@@ -1069,7 +1047,6 @@ impl PiAppState {
         )
     }
 
-    /// Creates state with explicit paths and base `PiSessionConfig` (used for deterministic tests).
     pub fn with_config(
         project_path: PathBuf,
         provider_store_path: PathBuf,
@@ -1086,7 +1063,6 @@ impl PiAppState {
         )
     }
 
-    /// Returns the active project path.
     pub fn project_path(&self) -> PathBuf {
         let guard = self.inner.registry.lock().expect("registry lock poisoned");
         guard
@@ -1108,9 +1084,6 @@ impl PiAppState {
         (guard.projects.clone(), active)
     }
 
-    /// Notifies the running Pi supervisor that `providers.json` changed so Pi
-    /// restarts with updated `VERITY_DESKTOP_PROVIDERS` and `VERITY_DESKTOP_KEY_<ID>`
-    /// environment variables once idle (or immediately if already idle).
     pub fn notify_providers_changed(&self) {
         let _workspace = self.lock_workspace();
         self.inner
@@ -1150,9 +1123,7 @@ impl PiAppState {
                         to_shutdown.push(Arc::clone(sup));
                     }
                 }
-                Ok(ReloadDisposition::DeferredUntilSettled) => {
-                    // `reload_hook` will set `provider_reload_pending` once `agent_settled` or `abort` arrives.
-                }
+                Ok(ReloadDisposition::DeferredUntilSettled) => {}
                 Err(_) => {
                     self.inner
                         .provider_reload_pending
@@ -1161,7 +1132,6 @@ impl PiAppState {
             }
         }
 
-        // Shut down any idle pooled supervisors while leaving streaming/busy ones running.
         let pooled_candidates: Vec<(String, Arc<PiSessionSupervisor>)> = self
             .inner
             .session_pool
@@ -1207,9 +1177,6 @@ impl PiAppState {
         }
     }
 
-    /// Idempotently returns a live `PiSessionSupervisor`, reconciling any exited/stale instance
-    /// and injecting `0o600` provider env vars + `VERITY_MCP_BIN` into the child process.
-    /// Retains any draining owner and joins stopped readers before publishing a replacement.
     pub fn ensure_supervisor_with_sink(
         &self,
         event_sink: EventSink,
@@ -1794,7 +1761,6 @@ impl PiAppState {
         }
     }
 
-    /// Stops any active, pending, or pooled Pi supervisors owned by a removed project.
     fn stop_project_supervisors(&self, project_id: &str, project_path: &Path) {
         let canonical = normalize_project_path(project_path);
         let mut to_stop: Vec<Arc<PiSessionSupervisor>> = Vec::new();
@@ -1894,8 +1860,6 @@ impl PiAppState {
         Ok(())
     }
 
-    /// Persists an updated project registry before parking the active supervisor so a failed
-    /// `projects.json` write never disconnects or shuts down a working active chat.
     fn persist_registry_and_park_locked(
         &self,
         old_project_id: &str,
@@ -2080,7 +2044,6 @@ impl PiAppState {
         }
     }
 
-    /// Returns true only after all owned supervisors have stopped and their readers have joined.
     pub fn shutdown(&self) -> bool {
         match self.inner.shutdown() {
             Ok(()) => true,
@@ -2091,8 +2054,6 @@ impl PiAppState {
         }
     }
 
-    /// Returns whether a live supervisor is currently active.
-    /// Returns currently tracked live delegations for the requested session (or active session when omitted).
     pub fn tracked_delegations(&self, session_id: Option<&str>) -> Vec<TrackedDelegationSummary> {
         let requested = session_id.map(str::trim).filter(|s| !s.is_empty());
         if let Some(sid) = requested {
@@ -2150,8 +2111,6 @@ impl PiAppState {
                 .expect("session_pool lock poisoned")
                 .has_live()
     }
-
-    // --- Pure/Testable IPC Operation Implementations ---
 
     fn scan_all_project_sessions(
         &self,
@@ -2436,8 +2395,6 @@ impl PiAppState {
                 match stage_res {
                     Ok(()) => return Ok(None),
                     Err(startup_err) => {
-                        // Persist validated project registration/removal even when Pi
-                        // cannot start, returning the startup error for disconnected state.
                         let _transition = self.inner.lock_supervisors()?;
                         self.persist_registry_and_park_locked(&old_project_id, true, Some(next))?;
                         return Ok(Some(startup_err));
@@ -2611,8 +2568,6 @@ impl PiAppState {
         };
 
         if !is_active {
-            // Non-active deletion: evict and shut down ONLY the target session's Pi handle
-            // (closing any open OS file handle before unlinking) without disturbing other chats.
             if let Some(pooled) = self
                 .inner
                 .session_pool
@@ -2688,8 +2643,6 @@ impl PiAppState {
             .as_ref()
             .ok_or("Cannot leave the active chat while Pi is unavailable.")?;
 
-        // If the active chat is currently streaming, shut down ONLY its Pi handle before
-        // unlinking so the OS file handle is closed cleanly on Windows.
         if !sup.activity().is_idle() {
             {
                 let _transition = self.inner.lock_supervisors()?;
@@ -2771,8 +2724,6 @@ impl PiAppState {
             return self.bootstrap_with_sink(event_sink);
         }
 
-        // If a replacement session already has its own live pooled supervisor, promote it and
-        // shut down the deleted session's supervisor before unlinking the file.
         let pooled_replacement = replacement.and_then(|next| {
             self.inner
                 .session_pool
@@ -2820,8 +2771,6 @@ impl PiAppState {
             return self.bootstrap_with_sink(event_sink);
         }
 
-        // Standard idle active-session deletion: switch away or create a fresh session on the
-        // live supervisor, close any separate pooled handle for `session_id`, then unlink.
         let response = if let Some(next) = replacement {
             sup.rpc(PiRpcCommand::SwitchSession {
                 session_path: next.path.clone(),
@@ -3123,8 +3072,6 @@ impl PiAppState {
         };
         self.require_no_draining_supervisor()?;
 
-        // Fast path: reuse an already-live supervisor for the target session from the pool
-        // unless its provider configuration is stale and it is idle.
         if let Some(target_sid) = expected_session_id {
             let current_rev = self.inner.provider_config_rev.load(Ordering::Acquire);
             let pooled = self
@@ -3701,8 +3648,6 @@ impl PiAppState {
 
         let fork_candidates = checkpoint_candidates(&sup).unwrap_or_default();
 
-        // Step 2: Resolve target user turn without blindly indexing uncompacted fork history:
-        // (1) exact entry_id match, (2) unambiguous normalized prompt_text match.
         let mut ambiguous_prompt = false;
         let resolved: Option<(usize, &ForkCandidate)> = fork_candidates
             .iter()
@@ -4639,8 +4584,6 @@ impl PiAppState {
                         .map(|_| *source)
                 })
             });
-            // Keep live pooled extension dialog routes across session activation instead of
-            // draining all dialogs on switch. Still cancel attempt-scoped dialogs and dead routes.
             let mut prev_dialogs = std::mem::take(&mut stream.dialogs);
             let mut cancellations = Vec::new();
             let mut closed_notifications: Vec<(String, Option<String>)> = Vec::new();
@@ -4849,10 +4792,6 @@ fn tauri_workspace_emitter<R: Runtime>(app: &AppHandle<R>) -> WorkspaceEmitter {
         let _ = app_handle.emit(PI_EVENT_NAME, event);
     })
 }
-
-// ============================================================
-// 40 Thin Async Tauri v2 IPC Commands (offloaded via spawn_blocking)
-// ============================================================
 
 pub async fn run_blocking<T, F>(f: F) -> Result<T, String>
 where
@@ -6799,12 +6738,10 @@ lines.on("line", (line) => {
             "<html>htm-ok</html>"
         );
 
-        // Relative export paths resolve against project_root (not process cwd).
         let from_relative = eval("  session.html  ");
         assert_eq!(from_relative.path, valid_html.to_string_lossy().as_ref());
         assert_eq!(from_relative.html, "<html>temp-ok</html>");
 
-        // Reject /etc/passwd, non-HTML extensions, and real .html files outside allowed roots.
         let outside_html = Path::new(env!("CARGO_MANIFEST_DIR")).join("../ui/index.html");
         assert!(outside_html.is_file());
         for rejected in [
@@ -6818,7 +6755,6 @@ lines.on("line", (line) => {
             );
         }
 
-        // Reject symlinks even when pointing to a valid .html file inside allowed root.
         #[cfg(unix)]
         {
             let link_path = dir.join("link.html");
@@ -6931,7 +6867,6 @@ lines.on("line", (line) => {
 
     #[test]
     fn degraded_mode_bootstraps_and_persists_model_and_thinking_without_pi_cli() {
-        // 1. Empty provider store returns selectable catalog models and persists model/thinking edits.
         let empty_dir = unique_temp_dir("degraded-empty");
         let empty_state = PiAppState::with_config(
             empty_dir.clone(),
@@ -6976,7 +6911,6 @@ lines.on("line", (line) => {
         empty_state.shutdown();
         let _ = fs::remove_dir_all(&empty_dir);
 
-        // 2. Saved custom provider store surfaces its models cleanly when Pi CLI is absent.
         let dir = unique_temp_dir("degraded-provider");
         let store_path = dir.join("providers.json");
         save_provider(
@@ -7153,7 +7087,6 @@ lines.on("line", (line) => {
             }
         });
 
-        // 1. pi_bootstrap (lazily spawns supervisor and injects env)
         let boot = state.bootstrap_with_sink(Arc::clone(&sink)).unwrap();
         assert!(state.has_live_supervisor());
         assert_eq!(boot.active_session_id, "sess-live");
@@ -7177,7 +7110,6 @@ lines.on("line", (line) => {
             Some(fs::canonicalize(fake_verity_bin).unwrap()),
         );
 
-        // 2. pi_switch_session
         let switched = state
             .switch_session_with_sink(
                 Arc::clone(&sink),
@@ -7189,7 +7121,6 @@ lines.on("line", (line) => {
         assert_eq!(switched.session.id, "sess-2");
         assert_eq!(switched.messages[0].content, "switched");
 
-        // 3. pi_new_session
         let created = state
             .new_session_with_sink(Arc::clone(&sink), None, Some("sess-live".to_string()))
             .unwrap();
@@ -7200,7 +7131,6 @@ lines.on("line", (line) => {
             Some("sess-live")
         );
 
-        // 4. pi_set_session_name
         let renamed = state
             .set_session_name_with_sink(
                 Arc::clone(&sink),
@@ -7211,39 +7141,33 @@ lines.on("line", (line) => {
             .unwrap();
         assert_eq!(renamed.name, "Renamed Session");
 
-        // 5. pi_get_tree
         let tree = state.get_tree_with_sink(Arc::clone(&sink)).unwrap();
         assert_eq!(tree.len(), 1);
         assert_eq!(tree[0].id, "n1");
 
-        // 6. pi_get_fork_messages
         let forks = state
             .get_fork_messages_with_sink(Arc::clone(&sink))
             .unwrap();
         assert_eq!(forks.len(), 1);
         assert_eq!(forks[0].entry_id, "e1");
 
-        // 7. pi_fork
         let forked = state
             .fork_with_sink(Arc::clone(&sink), "e1".to_string())
             .unwrap();
         assert_eq!(forked.session.id, "sess-fork");
         assert_eq!(forked.messages[0].content, "forked msg");
 
-        // 8. pi_clone
         let cloned = state
             .clone_with_sink(Arc::clone(&sink), Some("e1".to_string()))
             .unwrap();
         assert_eq!(cloned.session.id, "sess-clone");
         assert_eq!(cloned.messages[0].content, "cloned msg");
 
-        // 9. pi_export_html
         let exported = state
             .export_html_with_sink(Arc::clone(&sink), Some("/tmp/out.html".to_string()))
             .unwrap();
         assert_eq!(exported.html, "<html>exported</html>");
 
-        // 10. pi_set_model
         let model = state
             .set_model_with_sink(
                 Arc::clone(&sink),
@@ -7253,13 +7177,11 @@ lines.on("line", (line) => {
             .unwrap();
         assert_eq!(model.model_id, "gpt-6.1-sol");
 
-        // 11. pi_set_thinking_level
         let level = state
             .set_thinking_level_with_sink(Arc::clone(&sink), ThinkingLevel::Xhigh)
             .unwrap();
         assert_eq!(level, ThinkingLevel::Xhigh);
 
-        // 11b. pi_compact and additional live-supervisor RPCs
         state
             .compact_with_sink(Arc::clone(&sink), Some("brief".to_string()))
             .unwrap();
@@ -7306,7 +7228,6 @@ lines.on("line", (line) => {
             "high"
         );
 
-        // 12. pi_prompt (triggers live message_start + extension_ui_request)
         let img = PendingAttachment {
             filename: "shot.png".to_string(),
             mime_type: "image/png".to_string(),
@@ -7326,7 +7247,6 @@ lines.on("line", (line) => {
             .recv_timeout(Duration::from_secs(3))
             .expect("should receive extension_ui_request event");
 
-        // 18. pi_extension_ui_response
         state
             .live_supervisor()
             .unwrap()
@@ -7336,15 +7256,12 @@ lines.on("line", (line) => {
             )
             .unwrap();
 
-        // 13. pi_steer
         state
             .steer_with_sink(Arc::clone(&sink), "focus".to_string(), vec![])
             .unwrap();
 
-        // 15. pi_clear_queue
         state.clear_queue_with_sink(Arc::clone(&sink)).unwrap();
 
-        // 14. pi_follow_up (triggers agent_settled)
         state
             .follow_up_with_sink(Arc::clone(&sink), "wrap up".to_string(), vec![])
             .unwrap();
@@ -7352,11 +7269,9 @@ lines.on("line", (line) => {
             .recv_timeout(Duration::from_secs(3))
             .expect("should receive agent_settled event");
 
-        // 16. pi_abort & 17. pi_abort_retry
         state.abort_with_sink(Arc::clone(&sink)).unwrap();
         state.abort_retry_with_sink(Arc::clone(&sink)).unwrap();
 
-        // Verify live events reached the EventSink.
         let recorded = events.lock().unwrap();
         assert!(recorded
             .iter()
@@ -7369,7 +7284,6 @@ lines.on("line", (line) => {
             .any(|e| matches!(e, PiUiEvent::AgentSettled { .. })));
         drop(recorded);
 
-        // Idempotent shutdown.
         state.shutdown();
         state.shutdown();
         assert!(!state.has_live_supervisor());
@@ -7392,7 +7306,6 @@ lines.on("line", (line) => {
         let state = PiAppState::with_config(dir.clone(), store_path, config);
         let sink: EventSink = Arc::new(|_| {});
 
-        // Boundary validation rejects empty inputs without spawning the child process.
         assert!(state
             .switch_session_with_sink(Arc::clone(&sink), "p1".to_string(), "   ".to_string())
             .is_err());
@@ -7425,7 +7338,6 @@ lines.on("line", (line) => {
             .answer_workspace_dialog(0, " ".to_string(), ExtensionUiAnswer::Cancelled)
             .is_err());
 
-        // Thin limb wiring check across prompt/steer/follow_up: full attachment matrix is proved in formal/src/desktop_core_laws.rs.
         let bad_img = PendingAttachment {
             filename: "evil.svg".to_string(),
             mime_type: "image/svg+xml".to_string(),
@@ -7452,7 +7364,6 @@ lines.on("line", (line) => {
             .contains("invalid image attachment"));
         assert!(!state.has_live_supervisor());
 
-        // Calling ensure_supervisor_with_sink twice reuses the exact same live supervisor.
         let sup1 = state
             .ensure_supervisor_with_sink(Arc::clone(&sink))
             .unwrap();
@@ -7462,7 +7373,6 @@ lines.on("line", (line) => {
             .unwrap();
         assert!(Arc::ptr_eq(&sup1, &sup2));
 
-        // After shutting down the underlying supervisor, ensure_supervisor_with_sink reconciles and respawns.
         sup1.shutdown();
         let sup3 = state
             .ensure_supervisor_with_sink(Arc::clone(&sink))
@@ -7614,7 +7524,6 @@ lines.on("line", (line) => {
             fs::canonicalize(&proj_a).unwrap()
         );
 
-        // Add project B -> persists both, switches active, respawns Pi in proj_b.
         let boot_b = state
             .add_project_with_sink(Arc::clone(&sink), proj_b.to_string_lossy().to_string())
             .unwrap();
@@ -7624,7 +7533,6 @@ lines.on("line", (line) => {
             fs::canonicalize(&proj_b).unwrap()
         );
 
-        // Switch back to project A -> respawns Pi in proj_a.
         let boot_back = state
             .switch_project_with_sink(Arc::clone(&sink), proj_a.to_string_lossy().to_string())
             .unwrap();
@@ -7633,7 +7541,6 @@ lines.on("line", (line) => {
             fs::canonicalize(&proj_a).unwrap()
         );
 
-        // Remove active project A -> falls back to project B and respawns in proj_b.
         let boot_removed = state
             .remove_project_with_sink(Arc::clone(&sink), proj_a.to_string_lossy().to_string())
             .unwrap();
@@ -7890,7 +7797,6 @@ fi"#,
             &canon_b,
         );
 
-        // Mock Pi tracks current session id/path across switch_session and new_session.
         let config = FakePiHarness::new()
             .preamble(format!(
                 "CUR_ID=\"sess-a1\"\nCUR_PATH=\"{}\"",
@@ -7920,7 +7826,6 @@ printf '{"type":"response","id":"%s","command":"switch_session","success":true,"
         let state = PiAppState::with_config(canon_a.clone(), store_path, config);
         let sink: EventSink = Arc::new(|_| {});
 
-        // Register project B, then switch back to project A as active.
         let _ = state
             .add_project_with_sink(Arc::clone(&sink), canon_b.to_string_lossy().to_string())
             .unwrap();
@@ -7931,7 +7836,6 @@ printf '{"type":"response","id":"%s","command":"switch_session","success":true,"
         let proj_a_id = project_from_path(&canon_a).id;
         let proj_b_id = project_from_path(&canon_b).id;
 
-        // Bootstrap must return sessions for BOTH registered projects, tagged with exact project_id.
         assert_eq!(boot.projects.len(), 2);
         assert_eq!(boot.active_project_id, proj_a_id);
         let s_a1 = boot
@@ -7954,7 +7858,6 @@ printf '{"type":"response","id":"%s","command":"switch_session","success":true,"
         assert_eq!(s_b1.project_id, proj_b_id);
         assert!(!s_a1.archived && !s_a2.archived && !s_b1.archived);
 
-        // Archive sess-b1 and verify persisted archived flag.
         let after_arch = state
             .archive_session_with_sink(Arc::clone(&sink), "sess-b1".to_string(), true)
             .unwrap();
@@ -7967,7 +7870,6 @@ printf '{"type":"response","id":"%s","command":"switch_session","success":true,"
                 .archived
         );
 
-        // Unarchive sess-b1.
         let after_unarch = state
             .archive_session_with_sink(Arc::clone(&sink), "sess-b1".to_string(), false)
             .unwrap();
@@ -7980,7 +7882,6 @@ printf '{"type":"response","id":"%s","command":"switch_session","success":true,"
                 .archived
         );
 
-        // Delete active session sess-a1: must delete a1.jsonl on disk and switch to sess-a2.
         let after_del_a1 = state
             .delete_session_with_sink(Arc::clone(&sink), "sess-a1".to_string())
             .unwrap();
@@ -7988,7 +7889,6 @@ printf '{"type":"response","id":"%s","command":"switch_session","success":true,"
         assert!(after_del_a1.sessions.iter().all(|s| s.id != "sess-a1"));
         assert_eq!(after_del_a1.active_session_id, "sess-a2");
 
-        // Delete remaining active session sess-a2: must delete a2.jsonl and start a fresh session.
         let after_del_a2 = state
             .delete_session_with_sink(Arc::clone(&sink), "sess-a2".to_string())
             .unwrap();
@@ -8007,8 +7907,6 @@ printf '{"type":"response","id":"%s","command":"switch_session","success":true,"
         fs::create_dir_all(&project_dir).unwrap();
         let store_path = dir.join("providers.json");
 
-        // Fake Pi that strictly rejects any synthetic local-*/stream-*/msg-* ID on `fork`,
-        // and returns real Pi-shaped `{ text, cancelled }` without `{ session, messages }`.
         let config = FakePiHarness::new()
             .preamble("FORK_COUNT=0")
             .on(
@@ -8046,8 +7944,6 @@ esac"#,
         let state = PiAppState::with_config(project_dir.clone(), store_path, config);
         let sink: EventSink = Arc::new(|_| {});
 
-        // 1. Revert "local-2" resolved via user_turn_index = Some(1) -> forks "srv-u2" directly,
-        // refreshes real session metadata via get_state() + get_messages().
         let rev2 = state
             .revert_turn_with_sink(
                 Arc::clone(&sink),
@@ -8063,7 +7959,6 @@ esac"#,
         assert_eq!(rev2.messages[0].id, "srv-u1");
         assert_eq!(rev2.restored_prompt.as_deref(), Some("Second real prompt"));
 
-        // 2. Revert "local-1" resolved via normalized prompt_text (even without user_turn_index).
         let rev1 = state
             .revert_turn_with_sink(
                 Arc::clone(&sink),
@@ -8077,7 +7972,6 @@ esac"#,
         assert!(rev1.messages.is_empty());
         assert_eq!(rev1.restored_prompt.as_deref(), Some("First real prompt"));
 
-        // 3. Unresolved local ID with no matching index/prompt must fail cleanly without calling fork.
         let err = state
             .revert_turn_with_sink(
                 Arc::clone(&sink),
@@ -8161,7 +8055,6 @@ fi"#,
         let boot = state.bootstrap_with_sink(Arc::clone(&sink)).unwrap();
         assert_eq!(boot.active_session_id, "sess-root");
 
-        // Foreign and default-session checkpoints share the first turn ID.
         crate::snapshots::record_turn_checkpoint(
             &project_dir,
             "sess-foreign".into(),
@@ -8181,7 +8074,6 @@ fi"#,
         )
         .unwrap();
 
-        // Failed prompt must NOT persist an orphan checkpoint.
         assert!(state
             .prompt_with_sink(
                 Arc::clone(&sink),
@@ -8196,7 +8088,6 @@ fi"#,
         assert_eq!(checkpoints[0].session_id, "sess-foreign");
         assert_eq!(checkpoints[1].session_id, "default-session");
 
-        // Turn 1 (captures v0 synchronously before prompt returns).
         state
             .prompt_with_sink(
                 Arc::clone(&sink),
@@ -8207,13 +8098,11 @@ fi"#,
             )
             .unwrap();
         settled_rx.recv_timeout(Duration::from_secs(3)).unwrap();
-        // Immediately visible without any polling sleep!
         let checkpoints = load_checkpoint_store(&project_dir).unwrap().checkpoints;
         assert_eq!(checkpoints.len(), 3);
         assert_eq!(checkpoints[2].session_id, "sess-root");
         assert_eq!(checkpoints[2].entry_id, "u-1");
 
-        // Turn 2 (captures v1 synchronously).
         fs::write(&code_file, "v1\n").unwrap();
         state
             .prompt_with_sink(
@@ -8230,7 +8119,6 @@ fi"#,
         assert_eq!(checkpoints[3].session_id, "sess-root");
         assert_eq!(checkpoints[3].entry_id, "u-2");
 
-        // Edit to v2, then revert to Turn two -> forks into sess-fork-1 and restores v1.
         fs::write(&code_file, "v2\n").unwrap();
         fs::write(dir.join("reject-fork"), "").unwrap();
         let err = state
@@ -8267,14 +8155,12 @@ fi"#,
         assert_eq!(rev_t2.session.id, "sess-fork-1");
         assert_eq!(fs::read_to_string(&code_file).unwrap(), "v1\n");
 
-        // Add secret.env to .gitignore and edit it -> preflight collision must fail BEFORE forking Pi!
         fs::write(project_dir.join(".gitignore"), "secret.env\n").unwrap();
         fs::write(&secret_file, "edited-secret\n").unwrap();
         let err = state
             .revert_turn_with_sink(Arc::clone(&sink), "u-1".to_string(), true, None, None)
             .unwrap_err();
         assert!(err.contains("preflight collision"), "unexpected err: {err}");
-        // Chat session MUST NOT have forked to sess-fork-2, and secret.env must be untouched.
         assert_eq!(
             state.inner.active_session_id.lock().unwrap().as_deref(),
             Some("sess-fork-1")
@@ -8479,8 +8365,6 @@ printf '{"type":"response","id":"%s","command":"switch_session","success":true,"
         state.notify_providers_changed();
         assert!(!state.has_live_supervisor());
 
-        // Subsequent workspace_request while Connected must transparently respawn with fresh env
-        // and resume s-1 on the replacement child (which boots on s-2).
         let stats = state
             .workspace_request(1, |sink| state.get_session_stats_with_sink(sink))
             .expect("provider reload while connected must not wedge desktop");
@@ -8551,7 +8435,6 @@ printf '{"type":"response","id":"%s","command":"switch_session","success":true,"
             .recv_timeout(Duration::from_secs(3))
             .expect("expected routed extension_ui_request");
 
-        // Hold supervisor_transition (simulating draining shutdown/promotion) while answering dialog.
         let _hold = state.inner.supervisor_transition.lock().unwrap();
         let worker_state = state.clone();
         let (done_tx, done_rx) = mpsc::channel();
@@ -8577,8 +8460,6 @@ printf '{"type":"response","id":"%s","command":"switch_session","success":true,"
         fs::create_dir_all(&proj).unwrap();
         let store_path = dir.join("providers.json");
 
-        // Sabotage the shadow git objects path so capture_snapshot fails while
-        // recover_project_restore still succeeds (no restore-journal.json present).
         let shadow = crate::snapshots::shadow_git_dir_for_project(&proj);
         fs::create_dir_all(&shadow).unwrap();
         fs::write(shadow.join("objects"), "not a directory").unwrap();
@@ -8939,7 +8820,6 @@ printf '{"type":"response","id":"%s","command":"switch_session","success":true,"
         let gen1 = state.stream().generation;
         assert!(gen1 > 0);
 
-        // Terminate the live Pi supervisor and forward the unexpected ProcessExited event.
         let active_src = state.stream().active_source.expect("active source");
         state.live_supervisor().expect("live supervisor").shutdown();
         state.stream().forward(
@@ -8952,7 +8832,6 @@ printf '{"type":"response","id":"%s","command":"switch_session","success":true,"
         assert!(matches!(state.stream().phase, WorkspacePhase::Disconnected));
         assert!(state.stream().active_source.is_none());
 
-        // Reconnect with expected_generation == 0 must respawn, not republish Disconnected.
         state
             .bootstrap_or_reconnect(emitter, 0)
             .expect("reconnect after ProcessExited must succeed");

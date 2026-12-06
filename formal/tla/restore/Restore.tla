@@ -1,17 +1,6 @@
 ---- MODULE Restore ----
 EXTENDS Naturals, Sequences
 
-\* One code-and-chat Revert with two changed files, starting with or without
-\* an older redo record. Redo can be retried across sessions.
-\* snapshots.rs preflights before per-file application, then pi_ipc.rs calls
-\* Pi. Compensation and Redo compare affected paths to the restored tree.
-\* The model checks separate file and metadata effects. A process may stop
-\* between actions. Reopen takes session identity as input; it does not model
-\* Pi's session files, interrupted syscalls, or power-loss durability.
-\* Concurrent Verity processes and edits after preflight are outside the bound.
-\* RestoreJournal.tla checks reopening during file application, including
-\* repeated crashes during recovery. Reopen here abstracts that file protocol.
-
 CONSTANT SkipStaleCheck
 VARIABLE state
 
@@ -46,8 +35,6 @@ Preflight ==
     /\ \/ state' = [state EXCEPT !.phase = "RevertApply", !.event = "Step"]
        \/ state' = [state EXCEPT !.phase = "Idle", !.event = "PreflightRefused"]
 
-\* Each successful removal or checkout advances one file. Staging or I/O
-\* failure can follow an already completed file.
 Apply(phase, version, finishingPhase, event) ==
     /\ state.phase = phase
     /\ state.wrote < Len(state.files)
@@ -79,8 +66,6 @@ PiRejected ==
     /\ state' = [state EXCEPT !.phase = "CompensatePreflight", !.event = "PiRejected",
                  !.start = state.files, !.startOverlap = state.overlap, !.wrote = 0]
 
-\* The independent writer can act while Pi is outstanding or between requests.
-\* Each edit is to one relevant path or one disjoint sibling before preflight.
 IndependentEdit ==
     /\ state.phase \in {"WaitFork", "WaitNewSession", "Idle"}
     /\ \/ /\ state.files[1] # "Edited"
@@ -104,8 +89,6 @@ SaveRedo ==
         state' = [state EXCEPT !.phase = "Idle", !.redo = IF saved THEN "New" ELSE state.redo,
                   !.event = IF saved THEN "RedoSaved" ELSE "RedoSaveFailed"]
 
-\* A caller can select a different session between requests. The record is
-\* owned by Child and binds this Revert's two tree identities and file set.
 StartRedo ==
     /\ state.phase = "Idle"
     /\ \E caller \in {"Parent", "Child"} :

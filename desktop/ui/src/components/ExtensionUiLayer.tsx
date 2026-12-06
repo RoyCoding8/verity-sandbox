@@ -79,7 +79,6 @@ export function ExtensionUiLayer({
 
   const isResponding = activeDialogId !== null && respondingId === activeDialogId;
 
-  // Reset form state and focus the topmost dialog whenever the head of the FIFO queue changes
   useEffect(() => {
     setTextValue(activeDialogPrefill);
     setSelectedOptionIndex(activeDialogDefaultIndex);
@@ -96,7 +95,6 @@ export function ExtensionUiLayer({
     }
   }, [activeDialogId, activeDialogDefaultIndex, activeDialogPrefill, activeDialogTimeoutMs, activeDialogDeadlineMs]);
 
-  // Countdown + auto-cancel using absolute deadlineMs when present (or receipt-time timeoutMs fallback)
   useEffect(() => {
     if (!activeDialogId) return;
     const deadline =
@@ -170,7 +168,6 @@ export function ExtensionUiLayer({
     return () => window.removeEventListener("keydown", handleKeyDown, true);
   }, [activeDialogId, activeDialogKind, submitResponse]);
 
-  // Track per-snackbar timers so adding a new snackbar never resets existing timers
   useEffect(() => {
     const timers = snackbarTimersRef.current;
     const activeIds = new Set(snackbars.map((sb) => sb.id));
@@ -194,7 +191,6 @@ export function ExtensionUiLayer({
     }
   }, [snackbars]);
 
-  // Clean up all pending snackbar timers on unmount
   useEffect(() => {
     const timers = snackbarTimersRef.current;
     return () => {

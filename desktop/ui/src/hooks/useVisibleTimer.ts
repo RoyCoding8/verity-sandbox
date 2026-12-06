@@ -1,10 +1,5 @@
 import { useEffect, useRef, useState } from "react";
 
-/**
- * Visible-only 1Hz elapsed-seconds timer (`dsh` pattern):
- * ticks once per second only while `active` is true and the tab is visible,
- * and freezes immediately once settled.
- */
 export function useVisibleElapsedSeconds(
   active: boolean,
   initialSecs = 0

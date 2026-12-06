@@ -1,7 +1,3 @@
-// ============================================================
-// Lightweight Syntax Highlighter (Pure TS, Precompiled Regexes)
-// ============================================================
-
 export type SyntaxLang = "rust" | "ts" | "lean" | "json" | "bash" | "plain";
 export type TokenKind = "plain" | "keyword" | "string" | "comment" | "number" | "type" | "property";
 

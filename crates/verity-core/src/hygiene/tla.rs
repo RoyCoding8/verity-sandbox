@@ -1,8 +1,6 @@
 use super::{for_each_ident_token, push_char_at};
 use crate::verdict::{HygieneReport, HygieneViolation};
 
-/// Strips TLA+ line comments (`\* ...`), nested block comments (`(* ... *)`),
-/// and string literals (`"..."`) while preserving line breaks.
 pub fn tla_code(source: &str) -> String {
     let bytes = source.as_bytes();
     let len = bytes.len();
@@ -59,8 +57,6 @@ pub fn tla_code(source: &str) -> String {
     code
 }
 
-/// Layer 1 TLA+/TLC assumption lint. Blocks `ASSUME`, `ASSUMPTION`, and `AXIOM`
-/// outside comments and string literals.
 pub fn hygiene_lint_tlc(rel_path: &str, source: &str) -> HygieneReport {
     let mut violations = Vec::new();
     let stripped = tla_code(source);

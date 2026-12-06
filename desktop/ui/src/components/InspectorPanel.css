@@ -1,7 +1,3 @@
-/* ==========================================================================
-   InspectorPanel — Deep-Code Right-Hand Workspace Inspector (MD3 Tokens)
-   ========================================================================== */
-
 .ip-card {
   width: 100%;
   display: flex;
@@ -89,7 +85,6 @@
   flex-shrink: 0;
 }
 
-/* Git Widget */
 .ip-git-status {
   display: flex;
   flex-direction: column;
@@ -153,7 +148,6 @@
   font-variant-numeric: tabular-nums;
 }
 
-/* Context Window */
 .ip-context-header {
   display: flex;
   align-items: baseline;
@@ -233,7 +227,6 @@
   cursor: not-allowed;
 }
 
-/* Lineage */
 .ip-lineage-header {
   display: flex;
   align-items: center;
@@ -400,7 +393,6 @@
   flex-shrink: 0;
 }
 
-/* Workspace Actions quick access pills */
 .ip-verity-tools {
   display: flex;
   flex-direction: row;

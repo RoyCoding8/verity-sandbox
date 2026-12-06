@@ -130,7 +130,6 @@ test("verification views display decisions made from persisted handoff and merge
     assert.equal(enabledButton(html, button), expected, label);
   }
 
-  // SpecReviewDrawer accepts optional diff_text from HandoffView
   const handoffWithDiff = { ...cleanHandoff, diff_text: "@@ -1,1 +1,1 @@\n+verified" };
   const diffHtml = render(SpecReviewDrawer, { handoff: handoffWithDiff, diffText: handoffWithDiff.diff_text, onApprove: noop, onReject: noop });
   assert.match(diffHtml, /Changed Paths &amp; Implementation Diff/);
@@ -207,7 +206,6 @@ test("InspectorPanel, SubagentTabView, and unified SettingsModal render cleanly"
   assert.match(runningInspectorHtml, /Running \(1\)/);
   assert.match(runningInspectorHtml, /4s/);
 
-  // Nested contextUsage renders current occupancy instead of cumulative tokens.total
   const nestedStatsHtml = render(InspectorPanel, inspectorProps({
     stats: { tokens: { total: 150000 }, contextUsage: { tokens: 12000, contextWindow: 200000, percent: 6 } },
     activeTab: { kind: "main", sessionId: "s-1", title: "Main chat" },
@@ -226,7 +224,6 @@ test("InspectorPanel, SubagentTabView, and unified SettingsModal render cleanly"
   assert.match(thinkHtml, /Check scope\.rs/);
   assert.doesNotMatch(thinkHtml, /\*\*/);
 
-  // ThinkingRow passes workspacePath so relative links in worker reasoning resolve as local paths
   const thinkLinkHtml = render(ThinkingRow, {
     thinking: "Check [scope](crates/verity-core/src/scope.rs:12) next.",
     defaultExpanded: true,
@@ -286,7 +283,6 @@ test("InspectorPanel, SubagentTabView, and unified SettingsModal render cleanly"
     for (const pattern of patterns) assert.match(html, pattern, `section=${section} missing ${pattern}`);
   }
 
-  // HistoryTreeModal renders Active from isActive, gates Fork on canFork/role, and shows entryKind/summary
   const historyHtml = render(HistoryTreeModal, {
     open: true, onForkFromNode: noop, onClose: noop,
     nodes: [
@@ -299,7 +295,6 @@ test("InspectorPanel, SubagentTabView, and unified SettingsModal render cleanly"
   assert.match(historyHtml, /Summarized 12 turns/);
   assert.equal((historyHtml.match(/>Fork</g) ?? []).length, 1);
 
-  // ExtensionUiLayer dialogs (description/placeholder/prefill, empty select) and snackbar action
   const extConfirmHtml = render(ExtensionUiLayer, extUiProps({
     dialogs: [{ id: "d1", kind: "confirm", title: "Proceed?", description: "Runs migration", options: [], timeoutMs: null }],
   }));
@@ -322,7 +317,6 @@ test("InspectorPanel, SubagentTabView, and unified SettingsModal render cleanly"
   assert.match(selectEmptyHtml, /\(empty\)/);
   assert.equal(enabledButton(selectEmptyHtml, "Select"), true);
 
-  // resolveNoticeTone prioritizes lifecycle (cancelled, timed_out) before isError
   for (const [notice, expectedTone, expectedLabel] of [
     [{ status: "failed", lifecycle: "cancelled", isError: true }, "warning", "Cancelled"],
     [{ status: "failed", lifecycle: "timed_out", isError: true }, "warning", "Timed out"],
@@ -335,7 +329,6 @@ test("InspectorPanel, SubagentTabView, and unified SettingsModal render cleanly"
     assert.equal(res.label, expectedLabel);
   }
 
-  // resolveCompletions + applyCompletionText replace whole command token around mid-token caret and keep trailing args
   const comp = resolveCompletions("/clfoo --flag", 3, mergeSlashCommands([]), [], [], null);
   assert.ok(comp && comp.triggerStart === 0 && comp.triggerEnd === 6);
   const applied = applyCompletionText("/clfoo --flag", comp, comp.items[0].insertText);

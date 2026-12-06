@@ -23,7 +23,6 @@ verus! {
 
     pub open spec fn stable_path_view<P: AsRef<str>>() -> bool {
         &&& P::has_scope_ref()
-        // Tie the generic AsRef target's projection to the actual str view.
         &&& forall|value: &str| #[trigger] P::ref_chars(value) == value@
     }
 

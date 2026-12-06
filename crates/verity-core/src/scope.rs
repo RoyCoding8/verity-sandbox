@@ -21,7 +21,6 @@ pub enum ScopeError {
     ForbiddenPath(RelPath),
 }
 
-/// Allocation-free scope violation classification referencing the offending index.
 #[cfg_attr(verus_only, verus_verify)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScopeViolationKind {
@@ -50,8 +49,6 @@ impl fmt::Display for ScopeError {
 
 impl std::error::Error for ScopeError {}
 
-/// Allocation-free byte-level containment check: returns true if `prefix` is non-empty
-/// and `path` equals `prefix` or sits directly beneath `prefix/`.
 #[cfg_attr(verus_only, verus_spec(result =>
     ensures result == within_prefix(path@, prefix@),
     no_unwind
@@ -77,7 +74,6 @@ pub fn within_bytes(path: &[u8], prefix: &[u8]) -> bool {
     path.len() == prefix.len() || path[prefix.len()] == b'/'
 }
 
-/// Allocation-free string containment check delegating to `within_bytes`.
 #[cfg_attr(verus_only, verus_spec(result =>
     ensures result == within_prefix(path.spec_bytes(), prefix.spec_bytes()),
     no_unwind
@@ -114,7 +110,6 @@ fn matches_scope<P: AsRef<str>>(path: &str, prefixes: &[P]) -> bool {
     false
 }
 
-/// Allocation-free core scope check.
 #[cfg_attr(verus_only, verus_spec(result =>
     requires stable_path_view::<P>(),
     ensures scope_result(result, changed_paths@, write_scope@, forbidden@),
@@ -151,8 +146,6 @@ pub fn check_scope_core<P: AsRef<str>>(
     Ok(())
 }
 
-/// Validates that a write task's diff is non-empty, contained in `write_scope`,
-/// and disjoint from `forbidden` (with `forbidden` taking precedence).
 #[cfg_attr(verus_only, verus_spec(result =>
     ensures scope_error(result, changed_paths@, write_scope@, forbidden@),
 ))]
@@ -180,8 +173,6 @@ mod tests {
     #[test]
     fn scope_decision_smoke_cases() {
         use ScopeViolationKind::*;
-        // Unbounded soundness is proved in `scope/proof.rs` (Verus); keep a fast
-        // table-driven smoke matrix over each decision branch and boundary.
         type Case<'a> = (
             &'a str,
             &'a [&'a str],

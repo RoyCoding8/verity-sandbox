@@ -33,7 +33,6 @@ const MAX_STDERR_LINE_BYTES: usize = 512;
 const ABORT_COMMAND_TIMEOUT: Duration = Duration::from_secs(3);
 pub const BASH_COMMAND_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
-/// Configuration for spawning a long-lived Pi JSONL RPC subprocess.
 #[derive(Debug, Clone)]
 pub struct PiSessionConfig {
     pub program: String,
@@ -47,7 +46,6 @@ pub struct PiSessionConfig {
 pub use verity_runtime::pi_rpc::resolve_pi_program;
 
 impl PiSessionConfig {
-    /// Standard long-lived Pi RPC configuration (`pi --mode rpc`), persisting sessions per project `cwd`.
     pub fn default_pi(cwd: PathBuf) -> Self {
         Self {
             program: resolve_pi_program("pi"),
@@ -59,13 +57,11 @@ impl PiSessionConfig {
         }
     }
 
-    /// Enables or disables ephemeral `--no-session` mode (useful for isolated unit tests).
     pub fn with_no_session(mut self, no_session: bool) -> Self {
         self.no_session = no_session;
         self
     }
 
-    /// Appends `--extension <path>` to the Pi CLI arguments.
     pub fn with_extension(mut self, extension_path: &Path) -> Self {
         self.args.push("--extension".to_string());
         self.args.push(extension_path.to_string_lossy().to_string());
@@ -145,7 +141,6 @@ impl From<ExtensionUiError> for PiSessionError {
     }
 }
 
-/// Disposition returned by `request_provider_reload`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReloadDisposition {
@@ -184,12 +179,8 @@ fn format_stderr_tail(buf: &Mutex<VecDeque<String>>) -> Option<String> {
     }
 }
 
-/// Event callback sink so `main.rs` can wire `app.emit("pi:event", event)` without
-/// coupling `pi_session` to Tauri runtime types.
 pub type EventSink = Arc<dyn Fn(PiUiEvent) + Send + Sync>;
 
-/// Callback invoked when a provider reload executes (either immediately while idle
-/// or deferred upon `agent_settled` / `abort`).
 pub type ReloadHook = Arc<dyn Fn() + Send + Sync>;
 
 type PendingMap = HashMap<RequestId, mpsc::Sender<Result<PiRpcResponse, PiSessionError>>>;
@@ -273,7 +264,6 @@ fn flush_expired_extension_ui(ext_ui: &Mutex<ExtensionUiTracker>, stdin: &StdinS
     }
 }
 
-/// Long-lived supervisor managing a `pi --mode rpc --no-session` child process.
 pub struct PiSessionSupervisor {
     config: PiSessionConfig,
     child: Arc<Mutex<Option<ProcessTree>>>,
@@ -320,7 +310,6 @@ fn abort_ok_response(id: RequestId) -> PiRpcResponse {
 }
 
 impl PiSessionSupervisor {
-    /// Spawns the configured Pi JSONL RPC child process and starts its background stdout and stderr readers.
     pub fn spawn(
         mut config: PiSessionConfig,
         event_sink: EventSink,
@@ -647,9 +636,6 @@ impl PiSessionSupervisor {
                             ShutdownState::Stopped;
                     }
                     drop(tasks);
-                    // Transport is already closed; transition activity and clear
-                    // extension UI immediately even if a tracked delegation keeps the
-                    // supervisor in Draining state.
                     {
                         let mut act = r_activity.lock().expect("activity lock poisoned");
                         if let Ok(tr) = transition_session(*act, SessionCommand::ProcessExited) {
@@ -662,7 +648,6 @@ impl PiSessionSupervisor {
                     }
                 }
 
-                // Fail any still-waiting callers so nobody hangs when the child exits.
                 {
                     let mut map = r_pending.lock().expect("pending lock poisoned");
                     for (_, tx) in map.drain() {
@@ -672,9 +657,6 @@ impl PiSessionSupervisor {
                     }
                 }
 
-                // Emit ProcessExited immediately on unexpected transport loss even when
-                // a draining supervisor still owns a tracked delegation so the UI never stays
-                // stranded in Working.
                 if !was_shutdown {
                     emit_process_exited(&r_sink, &r_exit_emitted, exit_code, tail);
                 }
@@ -711,7 +693,6 @@ impl PiSessionSupervisor {
         })
     }
 
-    /// Returns the current `SessionActivity` snapshot.
     pub fn activity(&self) -> SessionActivity {
         let activity = *self.activity.lock().expect("activity lock poisoned");
         let draining =
@@ -726,7 +707,6 @@ impl PiSessionSupervisor {
         }
     }
 
-    /// Includes a retained supervisor that is still draining delegation controllers.
     pub fn is_alive(&self) -> bool {
         match *self.shutdown_state.lock().expect("shutdown lock poisoned") {
             ShutdownState::Stopped => return false,
@@ -762,19 +742,15 @@ impl PiSessionSupervisor {
         self.provider_config_rev.store(rev, Ordering::Release);
     }
 
-    /// Returns the recent captured stderr lines from the Pi child process, if any.
     pub fn stderr_tail(&self) -> Option<String> {
         format_stderr_tail(&self.stderr_buf)
     }
 
-    /// Returns a snapshot of currently tracked active delegations for this supervisor.
     pub fn tracked_delegations(&self) -> Vec<TrackedDelegationSummary> {
         let tasks = self.delegations.lock().expect("delegation lock poisoned");
         snapshot_tracked_delegations(&tasks)
     }
 
-    /// Requests a provider reload: runs immediately if `Idle`, defers until `agent_settled`/`abort`
-    /// if `Streaming`, or returns `SessionError::Busy` while compacting/switching.
     pub fn request_provider_reload(&self) -> Result<ReloadDisposition, PiSessionError> {
         if *self.shutdown_state.lock().expect("shutdown lock poisoned") != ShutdownState::Running {
             return Err(PiSessionError::AlreadyShutdown);
@@ -802,7 +778,6 @@ impl PiSessionSupervisor {
         }
     }
 
-    /// Rolls back a pre-send state transition on error without clobbering `Idle` or `reload_deferred`.
     fn rollback_pre_transition(&self, cmd: &PiRpcCommand, previous: SessionActivity) {
         let mut trigger_reload = false;
         {
@@ -846,9 +821,6 @@ impl PiSessionSupervisor {
         }
     }
 
-    /// Forces recovery from a wedged or dead Pi process during `Abort`:
-    /// kills the process tree, transitions activity to `Idle`, clears open dialogs,
-    /// emits synthetic `AgentSettled` followed by `ProcessExited`, and runs any deferred provider reload.
     fn force_abort_recovery(&self) -> Result<(), PiSessionError> {
         self.shutdown();
         self.finish_abort_recovery(None)
@@ -894,8 +866,6 @@ impl PiSessionSupervisor {
         Ok(())
     }
 
-    /// Settles an optimistic `Streaming` transition back to `Idle` when Pi's `prompt` RPC
-    /// reports that an extension command handled the prompt synchronously without starting a turn.
     pub(crate) fn settle_handled_prompt(&self) {
         let trigger_reload = {
             let mut act = self.activity.lock().expect("activity lock poisoned");
@@ -911,8 +881,6 @@ impl PiSessionSupervisor {
         }
     }
 
-    /// Sends any of the 24 typed Pi RPC commands, enforcing `verity_core::session::transition_session`
-    /// and awaiting the correlated RPC response (except `extension_ui_response`, which is fire-and-forget).
     pub fn send_command(&self, cmd: PiRpcCommand) -> Result<Option<PiRpcResponse>, PiSessionError> {
         self.send_command_with_timeout(cmd, None)
     }
@@ -956,7 +924,6 @@ impl PiSessionSupervisor {
         };
         let deadline = Instant::now() + timeout;
 
-        // Apply pre-send state machine transition where applicable.
         let pre_transition = cmd.session_command();
 
         let previous_activity = if let Some(scmd) = pre_transition {
@@ -1009,7 +976,6 @@ impl PiSessionSupervisor {
             });
         }
 
-        // Complete synchronous exclusive transitions (Compacting / SwitchingSession) regardless of outcome.
         match &cmd {
             PiRpcCommand::Compact { .. } => {
                 let mut act = self.activity.lock().expect("activity lock poisoned");
@@ -1086,13 +1052,11 @@ impl PiSessionSupervisor {
         }
     }
 
-    /// Sends a correlated Pi RPC command and returns its response.
     pub(crate) fn rpc(&self, cmd: PiRpcCommand) -> Result<PiRpcResponse, PiSessionError> {
         self.send_command(cmd)?
             .ok_or_else(|| PiSessionError::Protocol("expected correlated rpc response".to_string()))
     }
 
-    /// Sends a correlated Pi RPC command with an explicit timeout override and returns its response.
     pub(crate) fn rpc_with_timeout(
         &self,
         cmd: PiRpcCommand,
@@ -1102,8 +1066,6 @@ impl PiSessionSupervisor {
             .ok_or_else(|| PiSessionError::Protocol("expected correlated rpc response".to_string()))
     }
 
-    /// Validates an answer against the tracked Extension UI dialog and writes
-    /// `extension_ui_response` to Pi stdin.
     pub fn extension_ui_response(
         &self,
         dialog_id: &DialogId,
@@ -1143,8 +1105,6 @@ impl PiSessionSupervisor {
         Ok(resp)
     }
 
-    /// Idempotently shuts down the Pi child process tree, closes stdin, drains waiters,
-    /// and joins the background stdout and stderr reader threads.
     pub fn shutdown(&self) {
         self.shutdown_until(Instant::now() + Duration::from_secs(30));
     }
@@ -1211,8 +1171,6 @@ impl PiSessionSupervisor {
             );
         }
         let started = Instant::now();
-        // Give the first pass time to send cancellation markers even when the drain
-        // deadline has already expired.
         let cancel_budget = deadline
             .saturating_duration_since(started)
             .max(Duration::from_millis(500));
@@ -1279,7 +1237,6 @@ impl PiSessionSupervisor {
         let until = deadline.min(cleanup_deadline());
         close_transport(&self.child, &self.stdin, until);
 
-        // Drain any remaining waiters.
         {
             let mut map = self.pending.lock().expect("pending lock poisoned");
             for (_, tx) in map.drain() {
@@ -1793,7 +1750,6 @@ mod tests {
             );
         }
 
-        // Missing `success` must NOT default to true.
         let missing_success =
             parse_json(r#"{"type":"response","id":"req-1","error":"bad params"}"#).unwrap();
         let resp = parse_rpc_response(&missing_success).unwrap();
@@ -1803,7 +1759,6 @@ mod tests {
         let empty_resp = parse_json(r#"{"type":"response","id":"req-2"}"#).unwrap();
         assert!(!parse_rpc_response(&empty_resp).unwrap().success);
 
-        // Id-less parse-error response routes to PiUiEvent::Error.
         let idless_raw = r#"{"type":"response","success":false,"error":"invalid json line"}"#;
         let idless_val = parse_json(idless_raw).unwrap();
         assert!(parse_rpc_response(&idless_val).is_none());
@@ -1877,14 +1832,12 @@ mod tests {
 
         let sup = PiSessionSupervisor::spawn(cfg, sink, reload_hook).expect("spawn mock pi");
 
-        // Idle reload executes immediately.
         assert_eq!(
             sup.request_provider_reload().unwrap(),
             ReloadDisposition::ExecutedImmediately
         );
         assert_eq!(reloads.load(Ordering::SeqCst), 1);
 
-        // Steer while Idle is rejected by verity_core::session::transition_session.
         assert_eq!(
             sup.rpc(PiRpcCommand::Steer {
                 message: "too early".into(),
@@ -1893,22 +1846,18 @@ mod tests {
             Err(PiSessionError::Session(SessionError::NotStreaming))
         );
 
-        // Correlated get_state command succeeds.
         let state = sup.rpc(PiRpcCommand::GetState).expect("get_state");
         assert!(state.success);
         assert_eq!(state.command.as_deref(), Some("get_state"));
 
-        // Start prompt -> transitions to Streaming.
         assert!(sup.rpc(prompt_cmd("say hi")).expect("prompt").success);
         assert!(sup.activity().is_streaming());
 
-        // Single-flight exclusivity: second prompt while Streaming is rejected.
         assert_eq!(
             sup.rpc(prompt_cmd("overlap")),
             Err(PiSessionError::Session(SessionError::NotIdle))
         );
 
-        // Request provider reload while Streaming -> deferred (does not run yet).
         assert_eq!(
             sup.request_provider_reload().unwrap(),
             ReloadDisposition::DeferredUntilSettled
@@ -1916,7 +1865,6 @@ mod tests {
         assert_eq!(reloads.load(Ordering::SeqCst), 1);
         assert!(sup.activity().reload_deferred());
 
-        // Steer while Streaming increments pending queue.
         let steer_resp = sup
             .rpc(PiRpcCommand::Steer {
                 message: "focus".into(),
@@ -1926,7 +1874,6 @@ mod tests {
         assert!(steer_resp.success);
         assert_eq!(sup.activity().pending_queue(), 1);
 
-        // FollowUp while Streaming triggers agent_settled from mock script.
         let fu_resp = sup
             .rpc(PiRpcCommand::FollowUp {
                 message: "finish".into(),
@@ -1939,7 +1886,6 @@ mod tests {
             .recv_timeout(Duration::from_secs(3))
             .expect("should receive agent_settled");
 
-        // Wait briefly for reload_hook right after sink(agent_settled).
         let deadline = Instant::now() + Duration::from_secs(2);
         while reloads.load(Ordering::SeqCst) < 2 && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(10));
@@ -1971,7 +1917,6 @@ mod tests {
             .any(|e| matches!(e, PiUiEvent::AgentSettled { .. })));
         drop(recorded);
 
-        // Idempotent shutdown + Drop.
         sup.shutdown();
         sup.shutdown();
         assert_eq!(
@@ -2433,8 +2378,6 @@ done
             }
         );
 
-        // Table-driven MessageUpdate cases: nested deltas, thinking lifecycle, snake_case,
-        // whitespace-only deltas, Anthropic content_block_delta, unknown input_json_delta, and flat keys.
         type UpdateCase<'a> = (
             &'a str,
             Option<&'a str>,
@@ -2573,7 +2516,6 @@ done
             );
         }
 
-        // Non-prose toolcall and lifecycle message_update envelopes are suppressed.
         for raw in [
             r#"{"type":"message_update","message":{"id":"m1"},"assistantMessageEvent":{"type":"toolcall_start","toolCall":{"id":"tc1","name":"bash"}}}"#,
             r#"{"type":"message_update","message":{"id":"m1"},"assistantMessageEvent":{"type":"toolcall_delta","delta":"{\"cmd\":\"ls\"}"}}"#,
@@ -2588,7 +2530,6 @@ done
             );
         }
 
-        // Nested message_end with thinking + text + toolCall content blocks + errorMessage.
         let end_raw = r#"{"type":"message_end","message":{"id":"msg-42","role":"assistant","stopReason":"stop","errorMessage":"partial warning","content":[{"type":"thinking","thinking":"First thought"},{"type":"thinking","thinking":"Second thought"},{"type":"toolCall","id":"tc-1","name":"read"},{"type":"text","text":"Final answer"}]}}"#;
         assert_eq!(
             parse_pi_ui_event(&parse_json(end_raw).unwrap(), end_raw).unwrap(),
@@ -2605,7 +2546,6 @@ done
             }
         );
 
-        // Notice message_end preserves customType and details.
         let notice_raw = r#"{"type":"message_end","message":{"id":"n-1","role":"custom","customType":"verity-subagent-complete","details":{"task_id":"w-1","status":"completed"},"content":"done"}}"#;
         assert_eq!(
             parse_pi_ui_event(&parse_json(notice_raw).unwrap(), notice_raw).unwrap(),
@@ -2622,7 +2562,6 @@ done
             }
         );
 
-        // Live tool_execution_start, update, end wrappers and extract_tool_output_text.
         let bash_start = r#"{"type":"tool_execution_start","toolCallId":"tc-b","toolName":"bash","args":{"command":"cargo test"}}"#;
         assert_eq!(
             parse_pi_ui_event(&parse_json(bash_start).unwrap(), bash_start).unwrap(),
@@ -2681,7 +2620,6 @@ done
             Some("clean text".to_string())
         );
 
-        // DelegationsChanged wire shape matches UI contract.
         let del_ev = PiUiEvent::DelegationsChanged {
             delegations: vec![TrackedDelegationSummary {
                 tool_call_id: "tc-d".to_string(),
@@ -2703,7 +2641,6 @@ done
             })
         );
 
-        // agent_end settles only when willRetry/will_retry is absent; otherwise emits TurnEnd.
         for (raw, expected) in [
             (
                 r#"{"type":"agent_end","messages":[]}"#,
@@ -2753,7 +2690,6 @@ done
             );
         }
 
-        // BOM-prefixed line and serde_json conversion fallback.
         let bom_val = parse_jsonl_line("\u{feff}{\"type\":\"message_update\",\"delta\":\"ok\"}")
             .expect("must strip BOM and parse");
         assert_eq!(bom_val.get("delta").and_then(JsonValue::as_str), Some("ok"));
@@ -2769,7 +2705,6 @@ done
             Some("fallback")
         );
 
-        // extension_ui_request reuses validated timeout and rejects huge values.
         for (raw, id, title, expected_timeout) in [
             (
                 r#"{"type":"extension_ui_request","id":"dlg-huge","method":"confirm","title":"Huge","timeout":1e20}"#,
@@ -2869,7 +2804,6 @@ done
         assert_eq!(text_chunks.len(), 2);
         assert_eq!(text_chunks[0].0, "first ");
         assert_eq!(text_chunks[1].0, "second");
-        // Chunk 1 must arrive significantly before chunk 2 (proving line-by-line streaming with zero EOF buffering).
         let gap = text_chunks[1].1.saturating_duration_since(text_chunks[0].1);
         assert!(
             gap >= Duration::from_millis(120),
@@ -2939,7 +2873,6 @@ sleep 0.2
             "extension_ui_request dlg-keep",
         );
 
-        // Close stdin without resetting the tracker to simulate a broken-pipe write failure.
         {
             let mut stdin = sup.stdin.lock().expect("stdin lock poisoned");
             *stdin = None;

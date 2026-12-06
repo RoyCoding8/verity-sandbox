@@ -11,9 +11,6 @@ RefChoices(attempt, headBranch, ref) ==
       [] attempt.phase = "merge" /\ ref = headBranch -> {attempt.expected, attempt.merged, other}
       [] OTHER -> {"base"}
 
-\* TLC checks each conjunct on its own projection. Other attempts keep the
-\* tracked record, checkout branch, and checkout history fixed. Their writes
-\* can change refs and trees, which TypeOK permits at every step.
 VARIABLES tracked, checked
 IndState == <<State, tracked, checked>>
 

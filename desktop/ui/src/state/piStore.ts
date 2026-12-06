@@ -41,10 +41,6 @@ import {
 
 export * from "./piReducer";
 
-// ============================================================
-// Unified Workspace Hook
-// ============================================================
-
 export function usePiWorkspace() {
   const [state, dispatch] = useReducer(piReducer, undefined, createInitialPiState);
   const [bootstrapNonce, setBootstrapNonce] = useState(0);
@@ -61,8 +57,6 @@ export function usePiWorkspace() {
   const slashExecutingRef = useRef(false);
   const changingWorkspaceRef = useRef(false);
 
-
-  // Hydrate persisted UI settings on mount
   useEffect(() => {
     let active = true;
     void tauriApi
@@ -79,18 +73,15 @@ export function usePiWorkspace() {
     };
   }, []);
 
-  // Sync dynamic MD3 tokens and persist theme preference whenever theme changes
   useEffect(() => {
     applyMd3Theme(state.theme);
     persistTheme(state.theme);
   }, [state.theme]);
 
-  // Clear optimistic setting rollback cache on every workspace/session generation change
   useEffect(() => {
     settingTrackerRef.current.reset();
   }, [state.generation]);
 
-  // Bootstrap workspace data + subscribe to Pi JSONL stdout events
   useEffect(() => {
     let active = true;
     let unlisten: (() => void) | null = null;
@@ -1002,7 +993,6 @@ export function usePiWorkspace() {
   const removeAttachment = useCallback((idOrFilename: string) => dispatch({ type: "remove_attachment", id: idOrFilename, filename: idOrFilename }), []);
   const dismissSnackbar = useCallback((id: string) => dispatch({ type: "dismiss_snackbar", id }), []);
   const dismissWidget = useCallback((id: string) => dispatch({ type: "dismiss_widget", id }), []);
-
 
   const setUiSettings = useCallback(
     async (patch: Partial<UiSettings>) => {

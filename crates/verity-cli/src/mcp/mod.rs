@@ -53,8 +53,6 @@ enum StdioEvent {
     OutputError(io::Error),
 }
 
-/// Minimal local STDIO MCP server (JSON-RPC 2.0) exposing Verity's
-/// verified-subagent workflow to any MCP-compatible host coding agent.
 pub fn run_mcp_stdio() -> io::Result<()> {
     let stdout = Arc::new(Mutex::new(io::stdout()));
     let active = ActiveTasks::default();
@@ -448,7 +446,6 @@ mod tests {
 
     #[test]
     fn concurrent_delegate_cap_rejects_excess_and_output_error_never_blocks_on_full_channel() {
-        // 1. Cap at MAX_CONCURRENT_DELEGATES (8): 9th concurrent delegate gets JSON-RPC error -32000.
         let (events, incoming) = mpsc::sync_channel(16);
         let worker_events = events.clone();
         let (started_tx, started_rx) = mpsc::channel();
@@ -497,7 +494,6 @@ mod tests {
             .unwrap()
             .unwrap();
 
-        // 2. OutputError must not block even when the bounded events channel is completely full.
         let (events, incoming) = mpsc::sync_channel(1);
         let worker_events = events.clone();
         let (done_tx, done_rx) = mpsc::channel();
@@ -519,7 +515,6 @@ mod tests {
         });
         events.send(delegate_request(1)).unwrap();
         failing_rx.recv_timeout(Duration::from_secs(3)).unwrap();
-        // Saturate the 1-slot channel with an input event so try_send hits Full.
         let _ = events.try_send(StdioEvent::Input(Ok(" ".into())));
         let _ = events.try_send(StdioEvent::Eof);
         let err = done_rx

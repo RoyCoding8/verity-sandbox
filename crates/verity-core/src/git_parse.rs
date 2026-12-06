@@ -1,5 +1,3 @@
-//! Pure Git output parsers, branch ref normalization, and merge decision logic.
-
 use crate::types::{CommitOid, RelPath};
 #[cfg(not(verus_only))]
 use serde::{Deserialize, Serialize};
@@ -7,14 +5,12 @@ use std::collections::BTreeMap;
 #[cfg(verus_only)]
 use vstd::prelude::*;
 
-/// Result of a 3-way `git merge-tree --write-tree` computation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MergeOutcome {
     Clean { tree_oid: CommitOid },
     Conflict { conflicted_paths: Vec<RelPath> },
 }
 
-/// Pure decision for whether an approved candidate can be merged onto a target ref.
 #[cfg_attr(verus_only, verus_verify)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MergeAction {
@@ -23,9 +19,6 @@ pub enum MergeAction {
     ProceedToMerge,
 }
 
-/// Decides the approval merge action from ancestry and base-commit equality.
-/// If the candidate is already an ancestor of the target, approval is idempotent
-/// regardless of whether the target has since moved.
 #[cfg_attr(verus_only, verus_spec(action =>
     ensures
         (action == MergeAction::AlreadyMerged) == candidate_is_ancestor_of_target,
@@ -48,11 +41,8 @@ pub fn decide_merge_action(
     }
 }
 
-/// Normalizes a short branch name or full `refs/heads/...` ref into canonical
-/// `refs/heads/...` form. Idempotent on already-normalized refs.
 pub const BRANCH_REF_PREFIX: &str = "refs/heads/";
 
-/// Zero-allocation byte-level branch ref normalizer used by `normalize_branch_ref`.
 pub fn normalize_branch_ref_bytes<'a>(raw: &[u8], buf: &'a mut [u8]) -> Option<&'a [u8]> {
     let prefix = BRANCH_REF_PREFIX.as_bytes();
     if raw.starts_with(prefix) {
@@ -72,8 +62,6 @@ pub fn normalize_branch_ref_bytes<'a>(raw: &[u8], buf: &'a mut [u8]) -> Option<&
     }
 }
 
-/// Normalizes a short branch name or full `refs/heads/...` ref into canonical
-/// `refs/heads/...` form. Idempotent on already-normalized refs.
 pub fn normalize_branch_ref(target_ref: &str) -> String {
     let raw = target_ref.as_bytes();
     let mut buf = vec![0u8; BRANCH_REF_PREFIX.len() + raw.len()];
@@ -84,14 +72,10 @@ pub fn normalize_branch_ref(target_ref: &str) -> String {
     String::from_utf8(buf).expect("prefix and target_ref are valid UTF-8")
 }
 
-/// Returns `true` iff `mode` is a regular-file Git tree mode (or absent `000000`).
-/// Rejects symlinks (`120000`), gitlinks/submodules (`160000`), directories (`040000`), etc.
 pub fn is_regular_git_mode(mode: &[u8]) -> bool {
     matches!(mode, b"000000" | b"100644" | b"100755")
 }
 
-/// Extracts `(old_mode, new_mode)` from a `git diff --raw -z` header line
-/// (`:<old_mode> <new_mode> ...`).
 pub fn parse_raw_diff_header_modes(header: &[u8]) -> Option<(&[u8], &[u8])> {
     let mut mode_fields = header.split(|&b| b == b' ');
     let old_mode = mode_fields
@@ -101,7 +85,6 @@ pub fn parse_raw_diff_header_modes(header: &[u8]) -> Option<(&[u8], &[u8])> {
     Some((old_mode, new_mode))
 }
 
-/// Validates that both old and new modes in a raw diff header are regular files.
 pub fn raw_diff_header_is_regular(header: &[u8]) -> bool {
     matches!(
         parse_raw_diff_header_modes(header),
@@ -110,8 +93,6 @@ pub fn raw_diff_header_is_regular(header: &[u8]) -> bool {
     )
 }
 
-/// Parses `git diff --raw --no-renames --no-abbrev -z` stdout into validated
-/// regular-file `RelPath`s. Rejects non-regular entries (symlinks, submodules, etc.).
 pub fn parse_raw_diff_z(bytes: &[u8]) -> Result<Vec<RelPath>, String> {
     let mut out = Vec::new();
     if bytes.is_empty() {
@@ -138,8 +119,6 @@ pub fn parse_raw_diff_z(bytes: &[u8]) -> Result<Vec<RelPath>, String> {
     Ok(out)
 }
 
-/// Parses `git merge-tree --write-tree --name-only --no-messages -z` stdout.
-/// Rejects an empty conflict path list when `conflicted` (exit status 1) is true.
 pub fn parse_merge_tree_z(conflicted: bool, stdout: &[u8]) -> Result<MergeOutcome, String> {
     let text =
         std::str::from_utf8(stdout).map_err(|_| "non-UTF-8 merge-tree output".to_string())?;
@@ -160,9 +139,6 @@ pub fn parse_merge_tree_z(conflicted: bool, stdout: &[u8]) -> Result<MergeOutcom
     Ok(MergeOutcome::Conflict { conflicted_paths })
 }
 
-/// Parses `git cat-file --batch` stdout into a map of object ID to raw bytes.
-/// Skips `missing` entries and fails closed if any header or body is truncated,
-/// malformed, or exceeds `max_blob_bytes`.
 pub fn parse_cat_file_batch(
     stdout: &[u8],
     max_blob_bytes: usize,
@@ -212,13 +188,6 @@ pub fn parse_cat_file_batch(
     Ok(contents)
 }
 
-/// Parsed summary of `git status --porcelain=v2 --branch`.
-///
-/// - `dirty_count`: tracked entries with unstaged worktree changes (`Y != '.'` on
-///   `1`/`2` records) plus unmerged conflict entries (`u` records).
-/// - `staged_count`: tracked entries with staged index changes (`X != '.'` on
-///   `1`/`2` records).
-/// - `untracked_count`: untracked entries (`? <path>`).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 #[cfg_attr(not(verus_only), derive(Serialize, Deserialize))]
 pub struct GitPorcelainSummary {
@@ -231,7 +200,6 @@ pub struct GitPorcelainSummary {
     pub behind: usize,
 }
 
-/// Parses `git status --porcelain=v2 --branch` stdout into a [`GitPorcelainSummary`].
 pub fn parse_porcelain_v2_branch(stdout: &str) -> GitPorcelainSummary {
     let mut summary = GitPorcelainSummary::default();
 

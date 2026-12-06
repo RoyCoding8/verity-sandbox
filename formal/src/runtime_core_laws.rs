@@ -10,10 +10,6 @@ use verity_core::mcp::{is_valid_jsonrpc_number_id, validate_jsonrpc_id, MAX_SAFE
 use verity_core::pi_wire::check_record_depth_bytes;
 use verity_core::watchdog::{evaluate_watchdog, WatchdogConfig, WatchdogVerdict};
 
-/// Zero-allocation branch ref normalization laws:
-/// - `normalize_branch_ref_bytes` always starts with `"refs/heads/"`, is idempotent,
-///   preserves inputs that already start with `"refs/heads/"`, handles empty refs,
-///   and returns `None` iff the output buffer is too small.
 #[kani::proof]
 #[kani::unwind(20)]
 pub fn prove_merge_decision_and_ref_laws() {
@@ -46,12 +42,10 @@ pub fn prove_merge_decision_and_ref_laws() {
         assert_eq!(&norm[prefix.len()..], raw);
     }
 
-    // Idempotence law: normalizing an already-normalized ref is a no-op.
     let mut buf2 = [0u8; 16];
     let norm2 = normalize_branch_ref_bytes(norm, &mut buf2).expect("buffer fits");
     assert_eq!(norm2, norm);
 
-    // Small-buffer law: returns None iff buffer capacity is smaller than normalized length.
     let small_len: usize = kani::any();
     kani::assume(small_len <= 16);
     let mut small_buf = [0u8; 16];
@@ -75,10 +69,6 @@ pub fn prove_merge_decision_and_ref_laws() {
     kani::cover!(small_res.is_none(), "ref_small_buffer_none_reachable");
 }
 
-/// Git raw diff mode laws over all 6-byte modes:
-/// - `is_regular_git_mode` accepts ONLY `000000`, `100644`, `100755`.
-/// - Symlinks (`120000`), gitlinks/submodules (`160000`), and trees (`040000`) are rejected.
-/// - `raw_diff_header_is_regular` accepts `:old new` iff both `old` and `new` are regular modes.
 #[kani::proof]
 #[kani::unwind(16)]
 pub fn prove_git_raw_diff_mode_laws() {
@@ -94,7 +84,6 @@ pub fn prove_git_raw_diff_mode_laws() {
     assert!(!is_regular_git_mode(b"160000"));
     assert!(!is_regular_git_mode(b"040000"));
 
-    // Construct header ":<old_mode> <new_mode>" without spaces inside modes.
     kani::assume(!old_mode.contains(&b' ') && !new_mode.contains(&b' '));
     let mut header = [0u8; 14];
     header[0] = b':';
@@ -104,17 +93,12 @@ pub fn prove_git_raw_diff_mode_laws() {
     assert_eq!(raw_diff_header_is_regular(&header), old_ok && new_ok);
 }
 
-/// Pi RPC record nesting depth checker laws over bounded symbolic byte streams:
-/// - Never panics or underflows on unmatched closing brackets.
-/// - Brackets inside quoted strings (including escaped quotes/backslashes) never exceed depth 0.
-/// - Unquoted nesting of depth `k` is accepted iff `k <= max_depth`.
 #[kani::proof]
 #[kani::unwind(8)]
 pub fn prove_check_record_depth_laws() {
     let max_depth: usize = kani::any();
     kani::assume(max_depth <= 3);
 
-    // 1. Symbolic 4-byte sequence drawn from JSON structural + string characters.
     let mut buf = [0u8; 4];
     let mut i = 0;
     while i < 4 {
@@ -125,7 +109,6 @@ pub fn prove_check_record_depth_laws() {
     kani::assume(len <= 4);
     let ok = check_record_depth_bytes(&buf[..len], max_depth);
 
-    // Independent reference specification:
     let mut depth = 0usize;
     let mut peak = 0usize;
     let mut in_str = false;
@@ -158,27 +141,20 @@ pub fn prove_check_record_depth_laws() {
     }
     assert_eq!(ok, peak <= max_depth);
 
-    // 2. Quoted brackets never trigger depth failure even at max_depth == 0.
     let quoted = [b'"', b'[', b'{', b'\\', b'"', b'[', b'"'];
     assert!(check_record_depth_bytes(&quoted, 0));
 }
 
-/// MCP JSON-RPC 2.0 request ID validation laws:
-/// - `Null` and `Bool` are always rejected.
-/// - Safe integers `|i| <= 2^53 - 1` are accepted by `is_valid_jsonrpc_number_id`.
-/// - `NaN`, `+/-Infinity`, fractional floats, and integers with `|n| > 2^53 - 1` are rejected.
 #[kani::proof]
 pub fn prove_mcp_id_validation_laws() {
     assert!(validate_jsonrpc_id(&JsonValue::Null).is_err());
     let b: bool = kani::any();
     assert!(validate_jsonrpc_id(&JsonValue::Bool(b)).is_err());
 
-    // Safe integer range law:
     let safe_int: i64 = kani::any();
     kani::assume(safe_int >= -9_007_199_254_740_991 && safe_int <= 9_007_199_254_740_991);
     assert!(is_valid_jsonrpc_number_id(safe_int as f64));
 
-    // Unsafe / non-integer / non-finite rejections:
     assert!(!is_valid_jsonrpc_number_id(f64::NAN));
     assert!(!is_valid_jsonrpc_number_id(f64::INFINITY));
     assert!(!is_valid_jsonrpc_number_id(f64::NEG_INFINITY));
@@ -190,11 +166,6 @@ pub fn prove_mcp_id_validation_laws() {
     assert!(!is_valid_jsonrpc_number_id(frac));
 }
 
-/// Background handoff and parent abort detachment laws:
-/// - `BackgroundThreshold { secs: 0 }` never auto-backgrounds.
-/// - `transition_to_background` is strictly one-way (`Foreground -> Backgrounded`).
-/// - `parent_abort_cancels` is true ONLY for `Foreground` and false after handoff or completion.
-/// - `record_completion` is idempotent on completed states and never re-attaches parent abort.
 #[kani::proof]
 pub fn prove_background_handoff_and_abort_detachment_laws() {
     let threshold_secs: u64 = kani::any();
@@ -249,9 +220,6 @@ pub fn prove_background_handoff_and_abort_detachment_laws() {
     );
 }
 
-/// WakeQueue at-most-once delivery and FIFO ordering laws over symbolic 3-event sequences:
-/// - Each task ID wakes the parent at most once, even if re-enqueued before or after draining.
-/// - Batched drains return task IDs in strict FIFO arrival order without dropping remaining items.
 #[kani::proof]
 #[kani::unwind(5)]
 pub fn prove_wake_queue_at_most_once_and_fifo_laws() {
@@ -284,7 +252,6 @@ pub fn prove_wake_queue_at_most_once_and_fifo_laws() {
         i += 1;
     }
 
-    // Re-enqueuing any already-accepted ID before drain must be rejected.
     if expected_len > 0 {
         assert!(!queue.enqueue_once(expected[0]));
     }
@@ -300,7 +267,6 @@ pub fn prove_wake_queue_at_most_once_and_fifo_laws() {
     let mut j = 0;
     while j < expected_b1 {
         assert_eq!(batch1[j], expected[j]);
-        // Re-enqueuing after drain must still be rejected (at-most-once delivery).
         assert!(!queue.enqueue_once(expected[j]));
         j += 1;
     }
@@ -322,12 +288,6 @@ pub fn prove_wake_queue_at_most_once_and_fifo_laws() {
     kani::cover!(expected_len < 3, "wake_queue_duplicate_suppressed");
 }
 
-/// Watchdog budget monotonicity, saturating-arithmetic safety, and hard-cap dominance laws:
-/// - `evaluate_watchdog` never panics, underflows, or overflows for any `u64` inputs.
-/// - For fixed config/start/activity and `now1 <= now2`, verdicts progress monotonically
-///   (`Continue` -> `InactivityTimeout` -> `HardCapTimeout`, never backwards).
-/// - Once `now.saturating_sub(started_at) >= hard_cap_secs`, `HardCapTimeout` dominates
-///   even an immediate activity reset (`last_activity == now`).
 #[kani::proof]
 pub fn prove_watchdog_monotonicity_and_hard_cap_laws() {
     let cfg = WatchdogConfig {
@@ -359,7 +319,6 @@ pub fn prove_watchdog_monotonicity_and_hard_cap_laws() {
         }
     }
 
-    // Hard-cap dominance over arbitrary activity reset (including `last_activity == now2`).
     let reset_activity: u64 = kani::any();
     if now2.saturating_sub(started_at_secs) >= cfg.hard_cap_secs {
         assert_eq!(

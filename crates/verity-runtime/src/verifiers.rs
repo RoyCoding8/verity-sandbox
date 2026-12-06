@@ -331,7 +331,6 @@ mod tests {
             probes: Vec::new(),
         };
 
-        // 1. Standalone kani without VERITY_CARGO_KANI uses standalone mode.
         let standalone = build_kani_invocation(
             &wt,
             &src_file,
@@ -348,7 +347,6 @@ mod tests {
             .args
             .contains(&src_file.to_string_lossy().into_owned()));
 
-        // 2. cargo-kani binary with Cargo.toml and src/ proof selects Cargo mode.
         let cargo_bin = build_kani_invocation(
             &wt,
             &src_file,
@@ -368,7 +366,6 @@ mod tests {
         assert!(!cargo_bin.args.contains(&"--crate-name".to_string()));
         assert!(!cargo_bin.args.contains(&"kani".to_string()));
 
-        // 3. VERITY_CARGO_KANI pointing at cargo prepends `kani` subcommand.
         let cargo_env = build_kani_invocation(
             &wt,
             &src_file,
@@ -383,7 +380,6 @@ mod tests {
         assert_eq!(cargo_env.args.first().map(String::as_str), Some("kani"));
         assert!(cargo_env.args.contains(&"--manifest-path".to_string()));
 
-        // 3b. Non-absolute VERITY_CARGO_KANI is rejected rather than falling back to bare `cargo`.
         let non_abs = build_kani_invocation(
             &wt,
             &src_file,
@@ -395,7 +391,6 @@ mod tests {
         );
         assert!(non_abs.is_err());
 
-        // 4. Proof outside src/ stays in standalone mode even with cargo-kani.
         let outside_src = build_kani_invocation(
             &wt,
             &root_file,
@@ -408,7 +403,6 @@ mod tests {
         .unwrap();
         assert_eq!(outside_src.mode, KaniMode::Standalone);
 
-        // 5. Repo without Cargo.toml stays in standalone mode.
         fs::remove_file(wt.join("Cargo.toml")).unwrap();
         let no_manifest = build_kani_invocation(
             &wt,

@@ -5,7 +5,6 @@ use crate::verdict::{
     VerdictStatus,
 };
 
-/// Parsed single-harness Kani 0.68.0 `--export-json` report.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KaniExport {
     pub report: KaniReport,
@@ -57,7 +56,6 @@ fn kani_line(source: &JsonValue, field: &str) -> Result<usize, String> {
     }
 }
 
-/// Parses and validates a Kani 0.68.0 `--export-json` document.
 pub fn parse_kani_export(raw: &str) -> Result<KaniExport, String> {
     let root = parse_json(raw).map_err(|e| e.to_string())?;
     let metadata = root.get("metadata").ok_or("missing Kani export metadata")?;
@@ -210,7 +208,6 @@ pub fn parse_kani_export(raw: &str) -> Result<KaniExport, String> {
     })
 }
 
-/// Constructs a failing/non-passing `CheckerVerdict` carrying zero passed checks and probes.
 pub fn no_checker_evidence(status: VerdictStatus, reason: impl Into<String>) -> CheckerVerdict {
     CheckerVerdict {
         status,
@@ -220,10 +217,6 @@ pub fn no_checker_evidence(status: VerdictStatus, reason: impl Into<String>) -> 
     }
 }
 
-/// Pure fail-closed summary gate verified by Kani:
-/// rejects non-zero exit codes, property/check count mismatches, overflowing or
-/// inconsistent summary sums, any failed or undetermined check, unwind/recursion
-/// bound failures, and reports lacking a passing assertion.
 #[allow(clippy::too_many_arguments)]
 pub fn validate_kani_export_summary_core(
     exit_ok: bool,
@@ -288,8 +281,6 @@ fn is_absolute_path_str(path: &str) -> bool {
         && matches!(bytes[2], b'/' | b'\\')
 }
 
-/// Pure string normalization for comparing Kani export source paths against a
-/// candidate worktree target path without touching the filesystem.
 pub fn normalize_kani_source_path(worktree_dir: &str, raw: &str) -> String {
     let base = strip_windows_verbatim_prefix(worktree_dir);
     let raw_clean = strip_windows_verbatim_prefix(raw);
@@ -335,8 +326,6 @@ pub fn normalize_kani_source_path(worktree_dir: &str, raw: &str) -> String {
     format!("{prefix}{}", parts.join("/"))
 }
 
-/// Classifies a raw Kani JSON export against the expected target harness, exit code,
-/// worktree root, and optional standalone crate name.
 pub fn classify_kani_export_with_crate(
     raw: &str,
     exit_code: Option<i32>,

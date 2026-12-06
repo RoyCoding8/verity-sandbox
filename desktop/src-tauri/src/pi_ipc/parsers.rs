@@ -13,10 +13,6 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use verity_core::json::{parse_json, JsonValue};
 
-// ============================================================
-// IPC Domain Types (matching desktop/ui/src/api/tauri.ts)
-// ============================================================
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ThinkingLevel {
@@ -866,8 +862,6 @@ fn reconcile_texts_compatible(msg_norm: &str, canon_norm: &str) -> bool {
     msg_norm == canon_norm || msg_norm.starts_with(canon_norm) || canon_norm.starts_with(msg_norm)
 }
 
-/// Extracts chronological `(entry_id, text)` pairs for user message turns on the active branch
-/// of a Pi session `.jsonl` file (including image-only user turns whose text is empty).
 pub fn extract_jsonl_active_user_entries(session_path: &Path) -> Vec<(String, String)> {
     let Ok(bytes) = fs::read(session_path) else {
         return Vec::new();
@@ -945,8 +939,6 @@ pub fn extract_jsonl_active_user_entries(session_path: &Path) -> Vec<(String, St
         .collect()
 }
 
-/// Reconciles canonical user `entry_id`s from `.jsonl` / tree / fork candidates onto hydrated
-/// `PiChatMessage`s so repeated prompts and image-only user turns carry real entry IDs.
 pub fn reconcile_user_entry_ids(
     messages: &mut [PiChatMessage],
     canonical_user_entries: &[(String, String)],
@@ -970,7 +962,6 @@ pub fn reconcile_user_entry_ids(
         return;
     }
 
-    // Fast path 1: exact 1-to-1 count match (handles repeated prompts & image-only turns).
     if user_indices.len() == canonical.len() {
         let all_compatible =
             user_indices
@@ -990,7 +981,6 @@ pub fn reconcile_user_entry_ids(
         }
     }
 
-    // Fast path 2: tail alignment after compaction (fewer hydrated user turns than canonical).
     if user_indices.len() < canonical.len() {
         let tail = &canonical[canonical.len() - user_indices.len()..];
         let tail_compatible =
@@ -1011,7 +1001,6 @@ pub fn reconcile_user_entry_ids(
         }
     }
 
-    // Ordered fallback: greedily match each user turn in chronological order.
     let mut cursor = 0usize;
     for &idx in &user_indices {
         if !is_synthetic_entry_id(&messages[idx].id) {
@@ -1035,8 +1024,6 @@ pub fn reconcile_user_entry_ids(
     }
 }
 
-/// Returns the next unused `"Untitled"` session title (case-insensitive):
-/// `"Untitled"`, `"Untitled 2"`, `"Untitled 3"`, ...
 pub fn next_untitled_session_name(existing_names: &[String]) -> String {
     let taken: HashSet<String> = existing_names
         .iter()
@@ -1400,8 +1387,6 @@ fn tree_array_elements(raw: &str) -> Option<Vec<&str>> {
     Some(out)
 }
 
-/// Parses a `get_tree` JSON payload, falling back to a zero-recursion iterative tree walker
-/// when deeply nested `children` arrays exceed `verity_core::json::MAX_JSON_DEPTH`.
 pub fn parse_history_tree_raw(raw: &str) -> Vec<HistoryTreeNode> {
     let trimmed = raw.trim().trim_start_matches('\u{feff}');
     if trimmed.is_empty() {
@@ -1647,8 +1632,6 @@ pub(super) fn rpc_response_to_serde_value(resp: &PiRpcResponse) -> serde_json::V
         .unwrap_or(serde_json::Value::Null)
 }
 
-/// Preserves Pi's nested `contextUsage` (`{ tokens, contextWindow, percent }`) while
-/// also exposing top-level convenience fields when absent.
 pub(super) fn normalize_session_stats_value(mut value: serde_json::Value) -> serde_json::Value {
     let Some(obj) = value.as_object_mut() else {
         return value;
@@ -1785,8 +1768,6 @@ pub(super) fn models_from_providers(providers: &[PublicProviderProfile]) -> Vec<
     out
 }
 
-/// Built-in fallback catalog used whenever live Pi RPC, custom `ProviderStore`,
-/// and `~/.pi/agent/models.json` yield no models so the picker is never empty or `"default"`.
 pub fn default_catalog_models() -> Vec<ModelOption> {
     vec![
         ModelOption {
@@ -1812,8 +1793,6 @@ pub fn default_catalog_models() -> Vec<ModelOption> {
     ]
 }
 
-/// Pure boundary parser for `~/.pi/agent/models.json` supporting both Pi's
-/// `{"providers": {"<provider>": {"models": [...]}}}` map and top-level `models` arrays.
 pub fn parse_pi_agent_models(val: &JsonValue) -> Vec<ModelOption> {
     let mut out = Vec::new();
     let mut seen: HashSet<(String, String)> = HashSet::new();
@@ -1870,7 +1849,6 @@ pub fn parse_pi_agent_models(val: &JsonValue) -> Vec<ModelOption> {
     out
 }
 
-/// Reads and parses a Pi agent `models.json` file from an explicit path.
 pub fn load_pi_agent_models_from_path(path: &Path) -> Vec<ModelOption> {
     let Ok(raw) = fs::read_to_string(path) else {
         return Vec::new();
@@ -1881,8 +1859,6 @@ pub fn load_pi_agent_models_from_path(path: &Path) -> Vec<ModelOption> {
     parse_pi_agent_models(&val)
 }
 
-/// Optionally reads `$PI_CODING_AGENT_DIR/models.json` (or `~/.pi/agent/models.json`)
-/// and extracts configured models cleanly.
 pub fn load_pi_agent_models() -> Vec<ModelOption> {
     let models_path = env::var("PI_CODING_AGENT_DIR")
         .ok()
@@ -1909,8 +1885,6 @@ pub fn load_pi_agent_models() -> Vec<ModelOption> {
     }
 }
 
-/// Merges RPC, custom provider store, and Pi agent models deduplicated by `(provider, model_id)`.
-/// Falls back to `default_catalog_models()` if all sources yield no models.
 pub fn merge_models_with_fallback(
     rpc_models: Vec<ModelOption>,
     provider_models: Vec<ModelOption>,

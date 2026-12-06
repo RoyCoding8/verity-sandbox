@@ -102,7 +102,6 @@ export function SubagentTabView({
     task?.handoff?.verdict.reason?.trim() ||
     null;
 
-  // Identify the single final assistant answer entry; everything else collapses under ONE "Worked for Xs v" header.
   const { finalEntryIdx, finalAnswer, lastTimestamp, hasWorkSteps } = useMemo(() => {
     let idx = -1;
     for (let i = entries.length - 1; i >= 0; i -= 1) {

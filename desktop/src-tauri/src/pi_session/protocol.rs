@@ -10,7 +10,6 @@ use std::fmt;
 use verity_core::json::{parse_json, to_json_string, JsonValue};
 use verity_core::session::SessionCommand;
 
-/// Branded request correlation ID for Pi JSONL RPC commands.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(transparent)]
 pub struct RequestId(pub(super) String);
@@ -37,7 +36,6 @@ impl fmt::Display for RequestId {
     }
 }
 
-/// Correlated RPC response returned by Pi for a stdin command.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct PiRpcResponse {
     pub id: RequestId,
@@ -47,7 +45,6 @@ pub struct PiRpcResponse {
     pub error: Option<String>,
 }
 
-/// All 33 typed Pi JSONL RPC stdin commands.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PiRpcCommand {
     GetState,
@@ -125,7 +122,6 @@ pub enum PiRpcCommand {
 }
 
 impl PiRpcCommand {
-    /// Returns the wire `type` string for this Pi RPC command.
     pub fn command_type(&self) -> &'static str {
         match self {
             Self::GetState => "get_state",
@@ -179,7 +175,6 @@ impl PiRpcCommand {
         }
     }
 
-    /// Serializes this command into a single-line JSONL payload with the given correlation ID.
     pub fn to_jsonl(&self, request_id: &RequestId) -> String {
         if let Self::ExtensionUiResponse(resp) = self {
             return resp.to_jsonl();
@@ -281,7 +276,6 @@ fn wire_images(images: &[PendingAttachment]) -> Vec<WireImage<'_>> {
         .collect()
 }
 
-/// Live summary of an active delegation tracked by a Pi session supervisor.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct TrackedDelegationSummary {
     pub tool_call_id: String,
@@ -290,7 +284,6 @@ pub struct TrackedDelegationSummary {
     pub launch_finished: bool,
 }
 
-/// Pi JSONL stdout events forwarded to the Tauri UI via `app.emit("pi:event", ...)`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum PiUiEvent {
@@ -465,7 +458,6 @@ pub enum PiUiEvent {
     },
 }
 
-/// Pure boundary parser converting a Pi stdout JSONL object into a typed `PiUiEvent`.
 pub fn parse_pi_ui_event(val: &JsonValue, raw_json: &str) -> Option<PiUiEvent> {
     let event_type = val.get("type").and_then(JsonValue::as_str)?;
     let raw_json = raw_json.to_string();
@@ -738,15 +730,12 @@ fn opt_str_or_json(val: &JsonValue, keys: &[&str]) -> Option<String> {
     })
 }
 
-/// Maximum byte budget for tool output payloads forwarded over IPC or hydrated into UI state.
 pub const MAX_TOOL_OUTPUT_BYTES: usize = 64 * 1024;
 
-/// Enforces a UTF-8-safe head+tail byte cap on large tool output payloads before IPC/hydration.
 pub fn truncate_tool_output(text: String) -> String {
     truncate_head_tail(&text, MAX_TOOL_OUTPUT_BYTES)
 }
 
-/// Truncates `text` to at most `max_bytes` using a UTF-8-safe head+tail window.
 pub fn truncate_head_tail(text: &str, max_bytes: usize) -> String {
     if text.len() <= max_bytes {
         return text.to_string();
@@ -784,9 +773,6 @@ pub fn truncate_head_tail(text: &str, max_bytes: usize) -> String {
     out
 }
 
-/// Unwraps Pi/Anthropic tool result JSON envelopes (`{"content":[{"type":"text","text":"..."}]}`,
-/// `{"content":[{"text":"..."}]}`, `{"output":"..."}`, `{"text":"..."}`) into clean plain text,
-/// falling back to compact JSON serialization for arbitrary non-text payloads.
 pub fn extract_tool_output_text(val: &JsonValue) -> Option<String> {
     match val {
         JsonValue::Null => None,
@@ -842,8 +828,6 @@ fn opt_i32_from_obj(val: &JsonValue, keys: &[&str]) -> Option<i32> {
     })
 }
 
-/// Extracts a numeric `exitCode` / `exit_code` from a tool result or `tool_execution_end`
-/// payload before nested result envelopes are flattened into text.
 pub fn extract_tool_exit_code(val: &JsonValue) -> Option<i32> {
     const KEYS: &[&str] = &["exitCode", "exit_code"];
     if let Some(code) = opt_i32_from_obj(val, KEYS) {
@@ -909,7 +893,6 @@ pub(super) fn serde_value_to_json_value(v: serde_json::Value) -> JsonValue {
     }
 }
 
-/// Converts a non-null `verity_core::json::JsonValue` into a `serde_json::Value`.
 pub fn json_value_to_serde(val: &JsonValue) -> Option<serde_json::Value> {
     if matches!(val, JsonValue::Null) {
         return None;
@@ -965,9 +948,6 @@ fn is_bare_json_delimiter(line: &str) -> bool {
     matches!(line, "{" | "[" | "}" | "]" | "}," | "],")
 }
 
-/// Produces a compact single-line summary for tool output or arguments.
-/// For pretty-printed JSON objects, extracts a compact `task_id` / `status` / `summary`
-/// headline instead of bare delimiter lines like `{`.
 pub fn summarize_tool_detail(text: &str) -> Option<String> {
     let trimmed = text.trim();
     if trimmed.is_empty() {
@@ -1038,7 +1018,6 @@ fn summarize_tool_args(args: &JsonValue) -> Option<String> {
     None
 }
 
-/// Extracts `(command, args_summary)` from a tool call or `tool_execution_start` JSON payload.
 pub fn extract_tool_command_and_args_summary(
     item: &JsonValue,
     tool_name: &str,
@@ -1068,8 +1047,6 @@ pub fn extract_tool_command_and_args_summary(
     (command, args_summary)
 }
 
-/// Parses a single JSONL line using `verity_core::json::parse_json`, falling back to
-/// `serde_json` so no valid Pi streaming event is ever silently dropped.
 pub fn parse_jsonl_line(raw: &str) -> Option<JsonValue> {
     let trimmed = raw.trim().trim_start_matches('\u{feff}');
     if trimmed.is_empty() {
@@ -1391,8 +1368,6 @@ fn scan_json_value(bytes: &[u8], start: usize) -> Option<usize> {
     }
 }
 
-/// Zero-recursion fallback parser for correlated Pi RPC response lines whose `data` payload
-/// exceeds `verity_core::json::MAX_JSON_DEPTH` / `serde_json` recursion limits (e.g. deep `get_tree`).
 pub(super) fn parse_deep_rpc_response(raw: &str) -> Option<PiRpcResponse> {
     let trimmed = raw.trim().trim_start_matches('\u{feff}');
     let bytes = trimmed.as_bytes();

@@ -205,8 +205,6 @@ impl From<PersistedHandoff> for HandoffView {
     }
 }
 
-/// Lists all persisted handoff JSON files under `<repo>/.verity/handoffs/`,
-/// ignoring stale temp files or non-`.json` artifacts.
 pub fn list_persisted_handoffs(repo_dir: &Path) -> Result<Vec<HandoffView>, String> {
     let dir = repo_dir.join(".verity").join("handoffs");
     if !dir.exists() {
@@ -373,7 +371,6 @@ pub async fn cancel_delegation(
 
 const SESSION_LINKS_REL_PATH: &str = ".verity/session-links.json";
 
-/// Loads the `<repo>/.verity/session-links.json` map (`task_id -> parent_session_id`).
 pub fn load_session_subagent_links(repo_dir: &Path) -> std::collections::BTreeMap<String, String> {
     let path = repo_dir.join(SESSION_LINKS_REL_PATH);
     let Ok(raw) = fs::read_to_string(&path) else {
@@ -402,7 +399,6 @@ fn save_session_subagent_links(
     Ok(())
 }
 
-/// Records `task_id -> parent_session_id` in `<repo>/.verity/session-links.json`.
 pub fn record_session_subagent_link(repo_dir: &Path, task_id: &str, parent_session_id: &str) {
     let tid = task_id.trim();
     let sid = parent_session_id.trim();
@@ -425,8 +421,6 @@ fn resolve_git_common_dir_for_purge(repo_dir: &Path) -> Option<PathBuf> {
     None
 }
 
-/// Cancels and removes subagent delegation records, worktrees, and candidate refs explicitly
-/// linked to `session_id`. Unlinked CLI/manual delegations are never touched.
 pub fn purge_session_subagents(repo_dir: &Path, session_id: &str) -> Vec<String> {
     let sid = session_id.trim();
     if sid.is_empty() || !repo_dir.is_dir() {
@@ -446,12 +440,8 @@ pub fn purge_session_subagents(repo_dir: &Path, session_id: &str) -> Vec<String>
 
     let mut purged = Vec::new();
     for tid in &target_ids {
-        // Best-effort cancel if the worker is still running.
         let _ = delegation::cancel(repo_dir, tid);
 
-        // Remove any retained git worktree under `.verity/worktrees/<tid>` via git so its
-        // registration is cleaned up atomically; if locked or busy, keep the task record and
-        // session link so a later retry can clean it up safely.
         let worktree_dir = repo_dir.join(".verity").join("worktrees").join(tid);
         if worktree_dir.exists() {
             if let Err(err) = verity_runtime::git::remove_worktree(repo_dir, &worktree_dir) {
@@ -463,11 +453,9 @@ pub fn purge_session_subagents(repo_dir: &Path, session_id: &str) -> Vec<String>
             }
         }
 
-        // Delete any candidate ref created for this delegation.
         let candidate_ref = format!("refs/verity/candidates/{tid}");
         let _ = verity_runtime::git::run_git(repo_dir, &["update-ref", "-d", &candidate_ref]);
 
-        // Remove the persisted delegation record directory `<git-common-dir>/verity-delegations/<tid>`.
         if let Some(ref root) = delegations_root {
             let task_dir = root.join(tid);
             if task_dir.exists() {
@@ -1035,8 +1023,6 @@ pub fn read_subagent_transcript(
         verity_dir.join("subagents").join(format!("{tid}.jsonl")),
     ]);
 
-    // Prefer raw JSONL (live or settled) so tool call args, results, is_error, and exit_code
-    // are preserved directly from Pi events.
     if entries.is_empty() {
         for candidate in &transcript_candidates {
             let Ok(raw) = fs::read_to_string(candidate) else {
@@ -1388,7 +1374,6 @@ mod tests {
     fn lists_complete_persisted_handoffs_and_skips_temp_corrupt_and_invalid_files() {
         let repo = unique_temp_dir("bridge-handoffs");
 
-        // Empty repo without .verity/handoffs returns empty list.
         assert!(list_persisted_handoffs(&repo).unwrap().is_empty());
 
         let digest_b = write_sample_handoff(
@@ -1404,7 +1389,6 @@ mod tests {
             "pub fn a() -> u32 { 2 }\nkani::cover!(true);\n",
         );
 
-        // Stale temp files, corrupt JSON, and invalid task-id filenames must be ignored.
         let handoffs_dir = repo.join(".verity").join("handoffs");
         fs::write(handoffs_dir.join("task-c.json.tmp.9999"), "{half written").unwrap();
         fs::write(handoffs_dir.join("task-corrupt.json"), "{not valid json").unwrap();
@@ -1489,7 +1473,6 @@ mod tests {
         )
         .unwrap();
 
-        // Without a transcript file, synthesizes a summary entry from result.json.
         let fallback = read_subagent_transcript(&repo, "task-alpha").unwrap();
         assert_eq!(fallback.task_id, "task-alpha");
         assert_eq!(fallback.prompt, "Audit parser edge cases");
@@ -1499,7 +1482,6 @@ mod tests {
         assert_eq!(fallback.entries[0].role, "assistant");
         assert_eq!(fallback.entries[0].text, "Found 2 edge cases");
 
-        // With a worker.jsonl transcript, parses structured entries.
         fs::write(
             task_dir.join("worker.jsonl"),
             concat!(
@@ -1525,7 +1507,6 @@ mod tests {
         assert_eq!(detailed.entries[1].tool_name.as_deref(), Some("read"));
         assert_eq!(detailed.entries[1].tool_result.as_deref(), Some("ok"));
 
-        // Missing task returns an error.
         assert!(read_subagent_transcript(&repo, "missing-task").is_err());
 
         let _ = fs::remove_dir_all(&repo);

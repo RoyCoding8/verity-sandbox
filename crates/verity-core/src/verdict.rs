@@ -47,7 +47,6 @@ pub struct KaniCheck {
     pub status: CheckStatus,
 }
 
-/// Allocation-free view of a Kani check for zero-heap verification and core classification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KaniCheckRef<'a> {
     pub kind: CheckKind,
@@ -172,10 +171,6 @@ impl fmt::Display for GateError {
 
 impl std::error::Error for GateError {}
 
-/// Allocation-free core classifier verified directly by Kani.
-/// Accepts standard CBMC safety checks alongside assertions and covers, while
-/// failing closed on empty check sets, any failure, unreachable assertion,
-/// undetermined check, solver error, or any unsatisfied/missing `kani::cover!` probe.
 pub fn classify_kani_core<C: CheckView>(
     has_harness_name: bool,
     should_panic: bool,
@@ -348,7 +343,6 @@ pub fn classify_kani_core<C: CheckView>(
     }
 }
 
-/// Delegates classification to `classify_kani_core` and formats human-readable reasons.
 pub fn classify_kani_report(report: &KaniReport, expected_probes: &[&str]) -> CheckerVerdict {
     let core = classify_kani_core(
         !report.harness_name.is_empty(),
@@ -414,7 +408,6 @@ pub fn classify_kani_report(report: &KaniReport, expected_probes: &[&str]) -> Ch
     }
 }
 
-/// Allocation-free core approval gate verified directly by Verus.
 #[cfg_attr(verus_only, verus_spec(result =>
     ensures result == if hygiene_violations != 0 {
         Err(GateError::HygieneFailed(hygiene_violations))

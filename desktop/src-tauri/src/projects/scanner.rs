@@ -7,11 +7,6 @@ use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 use verity_core::json::{parse_json, JsonValue};
 
-// ============================================================
-// Pi Disk Session Scanner & Live Session Merging
-// ============================================================
-
-/// Encodes a project `cwd` path into Pi's `~/.pi/agent/sessions/<encoded-cwd>` directory name.
 pub fn encode_pi_session_dir_name(cwd: &Path) -> String {
     let raw = cwd.to_string_lossy();
     let (path, prefix) = if let Some(path) = raw.strip_prefix(r"\\?\UNC\") {
@@ -30,7 +25,6 @@ pub fn encode_pi_session_dir_name(cwd: &Path) -> String {
     format!("--{prefix}{replaced}--")
 }
 
-/// Resolves Pi's global sessions root (`$PI_CODING_AGENT_DIR/sessions` or `~/.pi/agent/sessions`).
 pub fn default_pi_sessions_root() -> Option<PathBuf> {
     if let Some(agent_dir) = non_empty_env("PI_CODING_AGENT_DIR") {
         return Some(PathBuf::from(agent_dir).join("sessions"));
@@ -45,7 +39,6 @@ pub fn default_pi_sessions_root() -> Option<PathBuf> {
         })
 }
 
-/// Scans Pi `.jsonl` session files on disk for a specific project `cwd` with an explicit archived set.
 pub fn scan_project_sessions_with_archived(
     project_id: &str,
     project_cwd: &Path,
@@ -97,7 +90,6 @@ fn scan_sessions_in_dir(
     }
 }
 
-/// Scans Pi `.jsonl` session files with explicit global sessions root and archived session IDs.
 pub fn scan_project_sessions_with_root_and_archived(
     project_id: &str,
     project_cwd: &Path,
@@ -285,8 +277,6 @@ fn file_mtime_string(path: &Path) -> String {
         .unwrap_or_else(|| "0".to_string())
 }
 
-/// Parses a Pi `.jsonl` session file header and scans lightweight metadata (latest session name,
-/// message count, parent session) without loading full conversation content into memory.
 fn read_lossy_line(reader: &mut BufReader<File>, buf: &mut Vec<u8>) -> Option<String> {
     buf.clear();
     match reader.read_until(b'\n', buf) {
@@ -305,8 +295,6 @@ pub fn parse_jsonl_session_file(
     let mut reader = BufReader::new(file);
     let mut line_buf = Vec::new();
 
-    // Find first non-empty line (session header), decoding lossily so invalid UTF-8 bytes
-    // in a line never abort scanning subsequent metadata lines.
     let header_line = loop {
         let line = read_lossy_line(&mut reader, &mut line_buf)?;
         if !line.trim().is_empty() {
@@ -379,8 +367,6 @@ pub fn parse_jsonl_session_file(
     })
 }
 
-/// Merges disk-scanned sessions with live in-memory session summaries (active + live pooled
-/// draft sessions with no `.jsonl` on disk yet) without creating duplicates.
 pub fn merge_live_sessions_and_disk(
     disk_sessions: Vec<PiSessionSummary>,
     live_sessions: Vec<PiSessionSummary>,
@@ -422,8 +408,6 @@ pub fn merge_live_sessions_and_disk(
     merged
 }
 
-/// Merges disk-scanned sessions with an active in-memory/live session summary so the live Pi
-/// session always appears without creating duplicates.
 pub fn merge_live_and_disk_sessions(
     disk_sessions: Vec<PiSessionSummary>,
     live_session: Option<PiSessionSummary>,

@@ -86,7 +86,6 @@ pub fn handoff_path_for(repo_dir: &Path, task_id: &TaskId) -> PathBuf {
         .join(format!("{}.json", task_id.as_str()))
 }
 
-/// Loads a persisted `SpecHandoff` record from `<repo>/.verity/handoffs/<task_id>.json`.
 pub fn load_handoff(
     repo_dir: &Path,
     task_id: &TaskId,
@@ -128,8 +127,6 @@ fn resolve_target_ref(repo_dir: &Path, target_ref: &str) -> Result<String, Orche
     Ok(branch.to_string())
 }
 
-/// Merges the approved candidate if the target still points to the verified base.
-/// A repeat approval succeeds when the target already includes the candidate.
 pub fn approve_and_merge(
     repo_dir: &Path,
     task_id: &TaskId,

@@ -169,7 +169,6 @@ mod tests {
         let base = test_repo.commit_file("a.txt", "hello\n", "base");
         let repo = repository(test_repo.path()).unwrap();
 
-        // 1. Partial task dir (crash before first result.json write) recovers cleanly.
         let partial_task = TaskId::parse("partial-task").unwrap();
         let partial_dir = task_dir(&repo, &partial_task).unwrap();
         fs::create_dir_all(&partial_dir).unwrap();
@@ -177,11 +176,9 @@ mod tests {
         fs::write(partial_dir.join("request.json"), "{}").unwrap();
         let cand_ref = candidate_ref_for(&partial_task);
         let active = reserve_task_directory(&repo, &partial_dir, &partial_task, &cand_ref).unwrap();
-        // While live controller holds active lock, second reservation is rejected.
         assert!(reserve_task_directory(&repo, &partial_dir, &partial_task, &cand_ref).is_err());
         drop(active);
 
-        // 2. Cleanup after prior crash between worktree removal and update-ref -d / result.json.
         for (task_name, delete_ref_first) in
             [("crash-before-ref", false), ("crash-after-ref", true)]
         {

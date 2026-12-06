@@ -1,10 +1,5 @@
-//! Pure Extension UI dialog deadline and answer-kind state-machine logic.
-
-/// Maximum accepted dialog timeout in milliseconds (`Number.MAX_SAFE_INTEGER`, ~285k years).
-/// Prevents floating-point precision loss, `u64` saturation, and OS `Instant` overflow.
 pub const MAX_TIMEOUT_MS: u64 = (1u64 << 53) - 1;
 
-/// Pure representation of supported Pi Extension UI dialog kinds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DialogKindCore {
     Select,
@@ -34,7 +29,6 @@ impl DialogKindCore {
     }
 }
 
-/// Pure discriminant for an Extension UI dialog answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DialogAnswerKind {
     Cancelled,
@@ -42,9 +36,6 @@ pub enum DialogAnswerKind {
     Value,
 }
 
-/// Parses a JSON floating-point timeout (in milliseconds) into a bounded positive `u64`.
-/// Rejects `NaN`, infinities, `<= 0.0`, sub-millisecond values truncating to `0`, and
-/// values exceeding `MAX_TIMEOUT_MS`.
 pub fn parse_timeout_ms_f64(raw: f64) -> Option<u64> {
     if !raw.is_finite() || raw <= 0.0 || raw > MAX_TIMEOUT_MS as f64 {
         return None;
@@ -53,8 +44,6 @@ pub fn parse_timeout_ms_f64(raw: f64) -> Option<u64> {
     (ms > 0).then_some(ms)
 }
 
-/// Computes `now_ms + timeout_ms` using checked arithmetic.
-/// Returns `None` if `timeout_ms == 0` or if addition overflows `u64`.
 pub fn compute_deadline_ms(now_ms: u64, timeout_ms: u64) -> Option<u64> {
     if timeout_ms == 0 {
         return None;
@@ -62,12 +51,10 @@ pub fn compute_deadline_ms(now_ms: u64, timeout_ms: u64) -> Option<u64> {
     now_ms.checked_add(timeout_ms)
 }
 
-/// Returns `true` iff a dialog with `deadline_ms` has expired at `now_ms`.
 pub fn is_expired(now_ms: u64, deadline_ms: Option<u64>) -> bool {
     deadline_ms.is_some_and(|deadline| now_ms >= deadline)
 }
 
-/// Returns `true` iff `answer` is structurally valid for a dialog of `kind`.
 pub fn validate_dialog_answer_kind(kind: DialogKindCore, answer: DialogAnswerKind) -> bool {
     matches!(
         (kind, answer),

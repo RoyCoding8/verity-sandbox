@@ -1,13 +1,3 @@
-/* ==========================================================================
-   Verity - Expressive MD3 Modals & Extension Overlay Chrome
-   Tonal dialogs, quiet spacing, pill controls, borderless list surfaces,
-   tree branch guides, and sleek floating snackbar pills.
-   ========================================================================== */
-
-/* ==========================================================================
-   Expressive Dialog Shell, Scrim & Modal Inputs
-   ========================================================================== */
-
 .md3-scrim {
   background: var(--verity-scrim);
   backdrop-filter: blur(8px);
@@ -41,7 +31,6 @@
   background: transparent;
 }
 
-/* Modal inputs & textareas — 14px rounded tonal fills */
 .md3-dialog .md3-input,
 .md3-dialog .md3-textarea {
   padding: 10px 14px;
@@ -81,7 +70,6 @@
   background: #ffffff;
 }
 
-/* Shared Modal Header & Heading Chrome */
 .vo-dialog-heading {
   display: flex;
   align-items: flex-start;
@@ -117,7 +105,6 @@
   padding: 1px 6px;
 }
 
-/* Shared Empty State — borderless tonal well */
 .vo-empty-state {
   display: flex;
   flex-direction: column;
@@ -158,7 +145,6 @@
   color: var(--md-sys-color-on-surface-variant);
 }
 
-/* Pill Search Bar with Leading Icon */
 .vo-search-row {
   display: flex;
   align-items: center;
@@ -194,7 +180,6 @@
   font-variant-numeric: tabular-nums;
 }
 
-/* Shared Metadata Row & Error Banner */
 .vo-meta-row {
   display: flex;
   align-items: center;
@@ -243,10 +228,6 @@
   flex-shrink: 0;
   margin-top: 1px;
 }
-
-/* ==========================================================================
-   Merge Queue Modal
-   ========================================================================== */
 
 .vo-merge-list {
   display: flex;
@@ -307,7 +288,6 @@
   align-items: center;
 }
 
-/* Flat metadata grid with adaptive hairline — no nested bordered box */
 .vo-merge-meta {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -408,10 +388,6 @@
   align-items: center;
   gap: 8px;
 }
-
-/* ==========================================================================
-   Provider Settings Modal
-   ========================================================================== */
 
 .vo-provider-list {
   display: flex;
@@ -559,10 +535,6 @@
   align-self: flex-start;
 }
 
-/* ==========================================================================
-   Fork Modal & History Tree Modal
-   ========================================================================== */
-
 .pi-fork-list {
   gap: 10px;
 }
@@ -608,7 +580,6 @@
   flex-shrink: 0;
 }
 
-/* Vertical pass-through line for continuing ancestor branches */
 .vo-tree-guide--line::before {
   content: "";
   position: absolute;
@@ -619,7 +590,6 @@
   background: var(--verity-hairline);
 }
 
-/* Elbow connector for direct parent -> child link */
 .vo-tree-guide--elbow::before {
   content: "";
   position: absolute;
@@ -703,10 +673,6 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-
-/* ==========================================================================
-   Extension UI Layer (FIFO Dialogs, Floating Widgets, Floating Snackbars)
-   ========================================================================== */
 
 .vo-ext-meta {
   display: flex;
@@ -814,7 +780,6 @@
   word-break: break-word;
 }
 
-/* Extension snackbars — sleek floating pills */
 .pi-snackbar.vo-snackbar {
   border: 1px solid var(--verity-hairline);
   border-radius: 16px;

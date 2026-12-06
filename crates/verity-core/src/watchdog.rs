@@ -1,15 +1,10 @@
-//! Pure inactivity and hard-cap watchdog budget evaluator.
-
 #[cfg(not(verus_only))]
 use serde::{Deserialize, Serialize};
 
-/// Default inactivity timeout in seconds (2 minutes).
 pub const DEFAULT_INACTIVITY_SECS: u64 = 120;
 
-/// Default total hard-cap timeout in seconds (30 minutes).
 pub const DEFAULT_HARD_CAP_SECS: u64 = 1800;
 
-/// Watchdog timeout budgets for a running task.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(not(verus_only), derive(Serialize, Deserialize))]
 pub struct WatchdogConfig {
@@ -26,7 +21,6 @@ impl Default for WatchdogConfig {
     }
 }
 
-/// Outcome of evaluating the watchdog budget at a given timestamp.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(not(verus_only), derive(Serialize, Deserialize))]
 pub enum WatchdogVerdict {
@@ -35,11 +29,6 @@ pub enum WatchdogVerdict {
     HardCapTimeout,
 }
 
-/// Evaluates the watchdog budget using saturating arithmetic (no underflow or overflow).
-///
-/// The hard cap always dominates inactivity resets: once
-/// `now_secs.saturating_sub(started_at_secs) >= cfg.hard_cap_secs`, this returns
-/// [`WatchdogVerdict::HardCapTimeout`] regardless of `last_activity_secs`.
 pub const fn evaluate_watchdog(
     cfg: WatchdogConfig,
     started_at_secs: u64,
@@ -80,7 +69,6 @@ mod tests {
     fn evaluate_watchdog_matrix() {
         let cfg = WatchdogConfig::default();
         let cases = [
-            // (started, last_activity, now, expected)
             (
                 100,
                 100,
@@ -106,9 +94,7 @@ mod tests {
                     next_deadline_secs: 1900,
                 },
             ),
-            // Hard cap dominates even when activity happened at `now`.
             (100, 1900, 1900, WatchdogVerdict::HardCapTimeout),
-            // Clock skew / saturating bounds never underflow or overflow.
             (
                 100,
                 50,

@@ -16,8 +16,6 @@ After ==
     THEN [state.expected EXCEPT ![state.next] = Target[state.next]]
     ELSE state.expected
 
-\* The journal describes the completed prefix and at most one atomic change
-\* whose filesystem effect may be ahead of the persisted prefix.
 Prepare ==
     /\ state.phase = "Running" /\ state.next <= Len(Before) /\ ~state.pending
     /\ state' = [state EXCEPT !.pending = TRUE, !.event = "Step"]
@@ -51,9 +49,6 @@ Recover ==
        IN state' = [state EXCEPT !.phase = IF safe THEN "Running" ELSE "Refused",
                     !.event = IF safe THEN "Step" ELSE "Refused"]
 
-\* Matches snapshots.rs::discard_interrupted_restore: from Refused, the user
-\* can explicitly discard restore.journal and stale stage dirs, returning to
-\* Ready without modifying project files so Pi access is unblocked.
 DiscardInterruptedRestore ==
     /\ state.phase = "Refused"
     /\ state' = [state EXCEPT !.phase = "Ready", !.event = "Discarded",

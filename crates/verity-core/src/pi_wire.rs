@@ -1,5 +1,3 @@
-//! Pure Pi RPC wire parsing, state verification, and prompt-turn state machine.
-
 use crate::json::JsonValue;
 use std::collections::BTreeSet;
 use std::fmt;
@@ -7,7 +5,6 @@ use std::fmt;
 pub const MAX_RPC_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_RPC_DEPTH: usize = 128;
 
-/// Message role parsed at the Pi RPC wire boundary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WireRole {
     User,
@@ -17,7 +14,6 @@ pub enum WireRole {
 }
 
 impl WireRole {
-    /// Parses a wire role string into a typed `WireRole` at the RPC boundary.
     pub fn parse_str(raw: &str) -> Self {
         match raw {
             "user" => Self::User,
@@ -28,7 +24,6 @@ impl WireRole {
     }
 }
 
-/// Assistant message stop reason parsed at the Pi RPC wire boundary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WireStopReason {
     Stop,
@@ -40,7 +35,6 @@ pub enum WireStopReason {
 }
 
 impl WireStopReason {
-    /// Parses a wire stop-reason string into a typed `WireStopReason` at the RPC boundary.
     pub fn parse_str(raw: &str) -> Self {
         match raw {
             "stop" | "end_turn" => Self::Stop,
@@ -79,8 +73,6 @@ pub struct PiTurnResult {
     pub settled: bool,
 }
 
-/// Checks that JSON container nesting depth in `bytes` never exceeds `max_depth`,
-/// ignoring brackets inside quoted strings (with backslash escape handling).
 pub fn check_record_depth_bytes(bytes: &[u8], max_depth: usize) -> bool {
     let mut depth = 0usize;
     let mut in_string = false;
@@ -109,7 +101,6 @@ pub fn check_record_depth_bytes(bytes: &[u8], max_depth: usize) -> bool {
     true
 }
 
-/// Validates that a single JSONL RPC record does not exceed `MAX_RPC_DEPTH`.
 pub fn check_record_depth(line: &str) -> Result<(), PiWireError> {
     if check_record_depth_bytes(line.as_bytes(), MAX_RPC_DEPTH) {
         Ok(())
@@ -120,8 +111,6 @@ pub fn check_record_depth(line: &str) -> Result<(), PiWireError> {
     }
 }
 
-/// Extracts text delta from either nested Pi `assistantMessageEvent` (`text_delta`)
-/// or top-level `delta` fields on a `message_update` event.
 pub fn extract_text_delta(val: &JsonValue) -> Option<&str> {
     if let Some(ame) = val.get("assistantMessageEvent") {
         return match ame.get("type").and_then(JsonValue::as_str) {
@@ -135,8 +124,6 @@ pub fn extract_text_delta(val: &JsonValue) -> Option<&str> {
     val.get("delta").and_then(JsonValue::as_str)
 }
 
-/// Verifies that the Pi RPC `get_state` response matches the requested provider,
-/// model, and optional thinking level with no silent fallback.
 pub fn verify_selected_state(
     state: &JsonValue,
     expected_provider: &str,
@@ -170,7 +157,6 @@ pub fn verify_selected_state(
     Ok(())
 }
 
-/// Pure state machine tracking one Pi RPC prompt turn until settlement.
 #[derive(Debug, Default)]
 pub struct PromptTurn {
     text: String,
@@ -436,7 +422,6 @@ fn contains_status_code(haystack: &str, code: &str) -> bool {
     false
 }
 
-/// Classifies transient upstream provider/auth availability failures from a worker error message.
 pub fn is_upstream_unavailable_error(message: &str) -> bool {
     let lower = message.to_ascii_lowercase();
     contains_status_code(&lower, "503")
@@ -572,14 +557,11 @@ mod tests {
     #[test]
     fn paired_tool_call_and_execution_start_are_not_double_counted() {
         let mut turn = PromptTurn::default();
-        // Named pair with toolCallId
         for raw in [
             r#"{"type":"tool_call","toolCallId":"tc-1","name":"read"}"#,
             r#"{"type":"tool_execution_start","toolCallId":"tc-1","name":"read"}"#,
-            // Unnamed pair
             r#"{"type":"tool_call","name":"grep"}"#,
             r#"{"type":"tool_execution_start","name":"grep"}"#,
-            // Standalone tool_execution_start
             r#"{"type":"tool_execution_start","name":"ls"}"#,
             r#"{"type":"agent_settled"}"#,
         ] {

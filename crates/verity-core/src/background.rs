@@ -1,15 +1,9 @@
-//! Pure state machine for one-way foreground-to-background task handoff and
-//! idempotent batched completion wake delivery.
-
 #[cfg(not(verus_only))]
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, VecDeque};
 
-/// Default maximum number of pending wake notifications buffered in a [`WakeQueue`].
 pub const DEFAULT_WAKE_QUEUE_CAPACITY: usize = 64;
 
-/// Elapsed-time threshold before a foreground task automatically hands off to
-/// the background. A value of `0` disables auto-backgrounding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[cfg_attr(not(verus_only), derive(Serialize, Deserialize))]
 pub struct BackgroundThreshold {
@@ -25,15 +19,11 @@ impl BackgroundThreshold {
         Self { secs: 0 }
     }
 
-    /// Returns `true` iff auto-backgrounding is enabled (`secs > 0`) and
-    /// `elapsed_secs >= self.secs`.
     pub const fn should_auto_background(self, elapsed_secs: u64) -> bool {
         self.secs > 0 && elapsed_secs >= self.secs
     }
 }
 
-/// Lifecycle state of a delegated task with respect to foreground ownership
-/// and completion wake delivery.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(not(verus_only), derive(Serialize, Deserialize))]
 pub enum TaskRunState {
@@ -43,9 +33,6 @@ pub enum TaskRunState {
     Notified,
 }
 
-/// One-way transition from [`TaskRunState::Foreground`] to
-/// [`TaskRunState::Backgrounded`]. Rejects already-backgrounded or completed
-/// tasks so ownership handoff cannot be reversed or replayed.
 pub const fn transition_to_background(state: TaskRunState) -> Result<TaskRunState, &'static str> {
     match state {
         TaskRunState::Foreground => Ok(TaskRunState::Backgrounded),
@@ -56,17 +43,10 @@ pub const fn transition_to_background(state: TaskRunState) -> Result<TaskRunStat
     }
 }
 
-/// Returns `true` iff a parent abort signal should cancel this task.
-/// Once a task is backgrounded (or completed), parent abort is detached.
 pub const fn parent_abort_cancels(state: TaskRunState) -> bool {
     matches!(state, TaskRunState::Foreground)
 }
 
-/// Records task completion idempotently:
-/// - `Backgrounded -> CompletedPendingWake`
-/// - `Foreground -> Notified`
-/// - `CompletedPendingWake -> CompletedPendingWake`
-/// - `Notified -> Notified`
 pub const fn record_completion(state: TaskRunState) -> TaskRunState {
     match state {
         TaskRunState::Foreground => TaskRunState::Notified,
@@ -76,9 +56,6 @@ pub const fn record_completion(state: TaskRunState) -> TaskRunState {
     }
 }
 
-/// Zero-allocation fixed-capacity FIFO wake queue with at-most-once
-/// deduplication. Mirrors [`WakeQueue`] for bounded Kani verification without
-/// heap growth paths.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BoundedWakeQueue<T: Copy + Eq + Default, const CAP: usize> {
     pending: [T; CAP],
@@ -160,8 +137,6 @@ impl<T: Copy + Eq + Default, const CAP: usize> BoundedWakeQueue<T, CAP> {
     }
 }
 
-/// Bounded FIFO queue of completed task IDs that guarantees at-most-once wake
-/// delivery per task ID across repeated notifications and batched drains.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WakeQueue {
     capacity: usize,
@@ -200,8 +175,6 @@ impl WakeQueue {
         self.notified.contains(task_id)
     }
 
-    /// Enqueues `task_id` once if it has never been notified and the queue has
-    /// capacity. Returns `true` iff the task ID was accepted into the queue.
     pub fn enqueue_once(&mut self, task_id: impl Into<String>) -> bool {
         let task_id = task_id.into();
         if self.notified.contains(&task_id) || self.pending.len() >= self.capacity {
@@ -212,8 +185,6 @@ impl WakeQueue {
         true
     }
 
-    /// Drains up to `max_batch` completed task IDs in strict FIFO order without
-    /// dropping remaining queued notifications.
     pub fn drain_batch(&mut self, max_batch: usize) -> Vec<String> {
         let count = max_batch.min(self.pending.len());
         let mut batch = Vec::with_capacity(count);

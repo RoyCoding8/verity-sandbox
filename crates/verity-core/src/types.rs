@@ -42,9 +42,6 @@ impl fmt::Display for TypeError {
 
 impl std::error::Error for TypeError {}
 
-/// Pure, allocation-free byte validator for `TaskId` (used by both runtime and Kani proofs).
-/// Rejects empty/oversized IDs, `.`, `..`, any `..` traversal substring, trailing `.`,
-/// `.git`, Windows reserved device names, and non-safe characters.
 pub fn validate_task_id_bytes(bytes: &[u8]) -> Result<(), TypeError> {
     if bytes.is_empty() || bytes.len() > 128 {
         return Err(TypeError::EmptyTaskId);
@@ -85,7 +82,6 @@ fn is_lower_hex(b: u8) -> bool {
     matches!(b, b'0'..=b'9' | b'a'..=b'f')
 }
 
-/// Pure, allocation-free byte validator for 40-char SHA-1 or 64-char SHA-256 lowercase hex OIDs.
 pub fn validate_commit_oid_bytes(bytes: &[u8]) -> Result<(), TypeError> {
     let len = bytes.len();
     if len != 40 && len != 64 {
@@ -101,7 +97,6 @@ pub fn validate_commit_oid_bytes(bytes: &[u8]) -> Result<(), TypeError> {
     Ok(())
 }
 
-/// Pure, allocation-free byte validator for 64-char SHA-256 lowercase hex spec digests.
 pub fn validate_spec_digest_bytes(bytes: &[u8]) -> Result<(), TypeError> {
     if bytes.len() != 64 {
         return Err(TypeError::InvalidSpecDigest);
@@ -150,10 +145,6 @@ fn is_windows_reserved_bytes(segment: &[u8]) -> bool {
     }
 }
 
-/// Pure, allocation-free byte validator for `RelPath` (used by both runtime and Kani proofs).
-/// Rejects empty paths, leading `/`, Windows drive prefixes (`C:`), colons `:`, backslashes `\`,
-/// ASCII control chars (`< 0x20` or `0x7f`), empty/`.`/`..`/trailing-space-or-dot segments,
-/// `.git`, and Windows reserved device names.
 pub fn validate_rel_path_bytes(raw: &[u8]) -> Result<usize, TypeError> {
     if raw.is_empty() {
         return Err(TypeError::EmptyPath);

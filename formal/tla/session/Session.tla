@@ -10,8 +10,6 @@ Phases == {"connected", "switching", "disconnected"}
 Runs == {"idle", "running", "turnEnded", "settled"}
 Sessions == {"A", "B"}
 
-\* Each generation names its immutable confirmed snapshot. Different
-\* generations may represent the same session ID with different snapshots.
 View(gen, session, phase, attempt) ==
     [gen |-> gen, session |-> session, phase |-> phase, attempt |-> attempt, run |-> "idle",
      idle |-> TRUE, readOnly |-> phase # "connected", dialog |-> FALSE, priorLive |-> FALSE]
@@ -90,8 +88,6 @@ Events(v) ==
 After(v, e) ==
     IF e.kind = "workspace" \/ e.view.gen = v.gen THEN e.view ELSE v
 
-\* The old callback and the new child's work share this sender. A queued
-\* workspace snapshot therefore precedes the new child's ordinary messages.
 Emit ==
     /\ Len(stream) < Capacity
     /\ \E e \in Events(backend):

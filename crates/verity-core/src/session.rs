@@ -7,13 +7,9 @@ use vstd::prelude::*;
 #[cfg(verus_only)]
 pub(crate) mod proof;
 
-/// Maximum number of queued steer/follow-up turns while streaming.
 #[cfg_attr(verus_only, verus_verify)]
 pub const MAX_PENDING_QUEUE: u16 = u16::MAX;
 
-/// Pure Pi desktop session activity state machine.
-/// Illegal combinations (such as a non-zero pending queue or deferred reload
-/// while idle, compacting, or switching sessions) are unrepresentable by type.
 #[cfg_attr(verus_only, verus_verify)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionActivity {
@@ -109,9 +105,6 @@ pub struct SessionTransition {
     pub run_provider_reload: bool,
 }
 
-/// Applies a single `SessionCommand` to `activity`, enforcing session exclusivity,
-/// bounded queue increments, deferred provider reloads during streaming, and
-/// universal idempotent recovery on `Abort` and `ProcessExited`.
 #[cfg_attr(verus_only, verus_spec(result =>
     ensures transition_law(activity, command, result),
     no_unwind
@@ -256,8 +249,6 @@ pub fn transition_session(
     }
 }
 
-/// Rolls back a pre-send state transition when dispatching `command` fails,
-/// without clobbering queued steer/follow-up turns or unrelated states.
 #[cfg_attr(verus_only, verus_spec(result =>
     ensures rollback_law(activity, command, result),
     no_unwind
