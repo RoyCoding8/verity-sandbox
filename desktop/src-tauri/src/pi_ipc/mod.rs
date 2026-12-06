@@ -1402,7 +1402,7 @@ impl PiAppState {
                     .filter(|p| !p.trim().is_empty() && Path::new(p).is_file())
             });
         let Some(session_path) = session_path else {
-            // V020: An untouched blank chat has no .jsonl file on disk yet; adopt the
+            // An untouched blank chat has no .jsonl file on disk yet; adopt the
             // replacement child's fresh confirmed session ID instead of disconnecting.
             if is_untouched_blank {
                 if let Some(fresh_id) = current_id.filter(|id| !id.trim().is_empty()) {
@@ -1794,7 +1794,7 @@ impl PiAppState {
         }
     }
 
-    /// Stops any active, pending, or pooled Pi supervisors owned by a removed project (V024).
+    /// Stops any active, pending, or pooled Pi supervisors owned by a removed project.
     fn stop_project_supervisors(&self, project_id: &str, project_path: &Path) {
         let canonical = normalize_project_path(project_path);
         let mut to_stop: Vec<Arc<PiSessionSupervisor>> = Vec::new();
@@ -1895,7 +1895,7 @@ impl PiAppState {
     }
 
     /// Persists an updated project registry before parking the active supervisor so a failed
-    /// `projects.json` write never disconnects or shuts down a working active chat (V105).
+    /// `projects.json` write never disconnects or shuts down a working active chat.
     fn persist_registry_and_park_locked(
         &self,
         old_project_id: &str,
@@ -2436,7 +2436,7 @@ impl PiAppState {
                 match stage_res {
                     Ok(()) => return Ok(None),
                     Err(startup_err) => {
-                        // V023: Persist validated project registration/removal even when Pi
+                        // Persist validated project registration/removal even when Pi
                         // cannot start, returning the startup error for disconnected state.
                         let _transition = self.inner.lock_supervisors()?;
                         self.persist_registry_and_park_locked(&old_project_id, true, Some(next))?;
@@ -4639,7 +4639,7 @@ impl PiAppState {
                         .map(|_| *source)
                 })
             });
-            // V066: Keep live pooled extension dialog routes across session activation instead of
+            // Keep live pooled extension dialog routes across session activation instead of
             // draining all dialogs on switch. Still cancel attempt-scoped dialogs and dead routes.
             let mut prev_dialogs = std::mem::take(&mut stream.dialogs);
             let mut cancellations = Vec::new();
@@ -6799,7 +6799,7 @@ lines.on("line", (line) => {
             "<html>htm-ok</html>"
         );
 
-        // V086: relative export paths resolve against project_root (not process cwd).
+        // Relative export paths resolve against project_root (not process cwd).
         let from_relative = eval("  session.html  ");
         assert_eq!(from_relative.path, valid_html.to_string_lossy().as_ref());
         assert_eq!(from_relative.html, "<html>temp-ok</html>");
@@ -8422,7 +8422,7 @@ printf '{"type":"response","id":"%s","command":"new_session","success":true,"dat
 
     #[test]
     fn provider_reload_while_connected_recycles_transparently_without_wedging() {
-        let dir = unique_temp_dir("p1-01-provider-reload");
+        let dir = unique_temp_dir("provider-reload");
         let store_path = dir.join("providers.json");
         let providers_dump = dir.join("providers_env.log");
         let session_file = dir.join("s-1.jsonl");
@@ -8519,7 +8519,7 @@ printf '{"type":"response","id":"%s","command":"switch_session","success":true,"
 
     #[test]
     fn answer_workspace_dialog_does_not_deadlock_while_supervisor_transition_locked() {
-        let dir = unique_temp_dir("p1-04-dialog-lock");
+        let dir = unique_temp_dir("dialog-lock");
         let store_path = dir.join("providers.json");
 
         let config = FakePiHarness::new()
@@ -8572,7 +8572,7 @@ printf '{"type":"response","id":"%s","command":"switch_session","success":true,"
 
     #[test]
     fn capture_snapshot_failure_does_not_block_sending_prompt() {
-        let dir = unique_temp_dir("p1-06-snapshot-fail");
+        let dir = unique_temp_dir("snapshot-fail");
         let proj = dir.join("project");
         fs::create_dir_all(&proj).unwrap();
         let store_path = dir.join("providers.json");

@@ -136,7 +136,7 @@ fn cli_rejects_legacy_execution_and_exposes_shared_schema() {
         .get("mode")
         .is_some());
 
-    // BrokenPipe on closed stdout exits cleanly without panicking (V120).
+    // BrokenPipe on closed stdout exits cleanly without panicking.
     let mut pipe_child = Command::new(env!("CARGO_BIN_EXE_verity"))
         .arg("schema")
         .stdout(Stdio::piped())
@@ -184,7 +184,7 @@ fn cli_log_on_clean_repo_does_not_create_verity_dir() {
     assert!(log.stdout.is_empty());
     assert!(!temp.0.join(".verity").exists());
 
-    // Missing path and regular file must fail with non-zero exit (V119).
+    // Missing path and regular file must fail with non-zero exit.
     let missing = temp.0.join("does-not-exist");
     let file = temp.0.join("not-a-dir");
     fs::write(&file, "x").unwrap();
@@ -311,7 +311,7 @@ fn cli_routes_review_approval_and_checkout_errors() {
         Some("merged")
     );
 
-    // Corrupt delegation result is reported by both CLI `results` and MCP `verity_results` (V116).
+    // Corrupt delegation result is reported by both CLI `results` and MCP `verity_results`.
     let corrupt_dir = repo.join(".git/verity-delegations/corrupt-entry");
     fs::create_dir_all(&corrupt_dir).unwrap();
     fs::write(corrupt_dir.join("result.json"), "{bad json").unwrap();

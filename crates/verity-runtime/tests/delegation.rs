@@ -1264,7 +1264,7 @@ fn native_failures_retain_work_and_never_become_checked_passes() {
         "{upstream_res:?}"
     );
 
-    // V078: terminal delegation outcomes are recorded durably in RunLog across restarts.
+    // Terminal delegation outcomes are recorded durably in RunLog across restarts.
     let log_lines = verity_runtime::handoff::RunLog::open(repo.path())
         .unwrap()
         .read_lines()

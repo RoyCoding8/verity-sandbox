@@ -647,7 +647,7 @@ impl PiSessionSupervisor {
                             ShutdownState::Stopped;
                     }
                     drop(tasks);
-                    // V065: Transport is already closed; transition activity and clear
+                    // Transport is already closed; transition activity and clear
                     // extension UI immediately even if a tracked delegation keeps the
                     // supervisor in Draining state.
                     {
@@ -672,7 +672,7 @@ impl PiSessionSupervisor {
                     }
                 }
 
-                // V065: Emit ProcessExited immediately on unexpected transport loss even when
+                // Emit ProcessExited immediately on unexpected transport loss even when
                 // a draining supervisor still owns a tracked delegation so the UI never stays
                 // stranded in Working.
                 if !was_shutdown {

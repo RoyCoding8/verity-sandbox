@@ -426,7 +426,7 @@ async function main() {
       assert.equal(s.extensionDialogs[0].title, "Continue after restart?");
     }]);
 
-    scenarios.push(["auto_retry_start -> auto_retry_end (failure exhaustion and V063 success recovery)", async () => {
+    scenarios.push(["auto_retry_start -> auto_retry_end (failure exhaustion and success recovery)", async () => {
       // Failure exhaustion preserves queue until agent_settled
       let s = submitPrompt(createInitialPiState(), "u-7", "Retry me", "S7.prompt", "10:06");
       s = dispatchEvent(s, { type: "queue_update", pending_count: 2 }, "S7.queue");
@@ -442,13 +442,13 @@ async function main() {
       assert.equal(s.pendingQueueCount, 0);
       assert.equal(s.messages.some((m) => m.streaming), false);
 
-      // V063: auto_retry_end(true) & subsequent assistant success clear earlier transient retry errors
+      // auto_retry_end(true) & subsequent assistant success clear earlier transient retry errors
       const { state: base } = await bootstrappedState("1");
-      let retry = dispatchAction(base, { type: "prompt_submitted", message: userMsg("u-r1", "Hi"), nowMs: 400 }, "w2b.v063.sub");
-      retry = dispatchEvent(retry, msgEnd("a-err", { stop_reason: "error", error_message: "429 rate limited" }), "w2b.v063.err");
-      retry = dispatchEvent(retry, { type: "auto_retry_start", attempt: 1, max_attempts: 3, delay_ms: 1000 }, "w2b.v063.start");
-      retry = dispatchEvent(retry, { type: "auto_retry_end", success: true }, "w2b.v063.ok");
-      retry = dispatchEvent(retry, msgEnd("a-ok", { text: "Recovered answer", stop_reason: "stop" }), "w2b.v063.ans");
+      let retry = dispatchAction(base, { type: "prompt_submitted", message: userMsg("u-r1", "Hi"), nowMs: 400 }, "retry.sub");
+      retry = dispatchEvent(retry, msgEnd("a-err", { stop_reason: "error", error_message: "429 rate limited" }), "retry.err");
+      retry = dispatchEvent(retry, { type: "auto_retry_start", attempt: 1, max_attempts: 3, delay_ms: 1000 }, "retry.start");
+      retry = dispatchEvent(retry, { type: "auto_retry_end", success: true }, "retry.ok");
+      retry = dispatchEvent(retry, msgEnd("a-ok", { text: "Recovered answer", stop_reason: "stop" }), "retry.ans");
       assert.equal(retry.messages.some((m) => m.stopReason === "error" || Boolean(m.errorMessage)), false);
       assert.equal(retry.messages[retry.messages.length - 1].content, "Recovered answer");
     }]);
@@ -553,7 +553,7 @@ async function main() {
         { trigger: "/", name: "compact", description: "Compact conversation context with optional focus instructions", insertText: "/compact ", source: "builtin" },
       ]);
       assert.equal(merged.filter((c) => c.normalizedName === "compact").length, 1);
-      // V085: /clone registered as builtin slash command
+      // /clone registered as builtin slash command
       assert.ok(merged.some((c) => c.normalizedName === "clone"));
 
       for (const query of ["/ski", "ski"]) {
@@ -576,7 +576,7 @@ async function main() {
         assert.deepEqual(parseBuiltinSlashInvocation(input), expected, `parseBuiltinSlashInvocation(${input})`);
       }
 
-      // Wave 2A: local command queue guard
+      // Local command queue guard
       for (const [input, blocked] of [
         ["!ls", true], ["!!git status", true], ["/compact", true], ["/model opus", true],
         ["/new", true], ["normal follow-up", false], ["/custom-skill arg", false],
@@ -584,7 +584,7 @@ async function main() {
         assert.equal(localCommandQueueRejection(input) !== null, blocked, `queue guard: ${input}`);
       }
 
-      // V060: parseOptionalPathArg handles quoted Windows paths and bare paths
+      // parseOptionalPathArg handles quoted Windows paths and bare paths
       for (const [raw, expected] of [
         ["", undefined], ["   ", undefined], ["report.html", "report.html"],
         ['"C:\\Users\\Jane Doe\\session export.html"', "C:\\Users\\Jane Doe\\session export.html"],
@@ -612,16 +612,16 @@ async function main() {
       assert.equal(s.bashRunning, false);
       assert.match(s.messages[0].content, /\(no output\)/);
 
-      // V055: bash_execution_update streams output and bash_finished preserves truncated + fullOutputPath
+      // bash_execution_update streams output and bash_finished preserves truncated + fullOutputPath
       const { state: base } = await bootstrappedState("1");
-      let bState = dispatchAction(base, { type: "bash_started", command: "cat big.log" }, "w2b.v055.start");
-      bState = dispatchEvent(bState, { type: "bash_execution_update", output: "line 1\n", done: false }, "w2b.v055.chunk");
+      let bState = dispatchAction(base, { type: "bash_started", command: "cat big.log" }, "bash.start");
+      bState = dispatchEvent(bState, { type: "bash_execution_update", output: "line 1\n", done: false }, "bash.chunk");
       assert.equal(bState.bashRunning, true);
       assert.ok(bState.bashOutput.includes("line 1"));
       bState = dispatchAction(bState, {
         type: "bash_finished", command: "cat big.log",
         result: parsePiBashResult({ output: "tail", exit_code: 0, cancelled: false, truncated: true, full_output_path: "/tmp/full.log" }),
-      }, "w2b.v055.end");
+      }, "bash.end");
       assert.equal(bState.bashRunning, false);
       assert.ok(bState.messages[bState.messages.length - 1].content.includes("/tmp/full.log"));
     }]);
@@ -988,7 +988,7 @@ async function main() {
       assert.equal(afterMatchingRestore.draft, "restored draft");
     }]);
 
-    scenarios.push(["P2-06 generation fencing & cross-workspace resets (sessionStats, error unstick, V100 active vs background settle)", async () => {
+    scenarios.push(["Generation fencing & cross-workspace resets (sessionStats, error unstick, active vs background settle)", async () => {
       let { state: s, data } = await bootstrappedState("1");
       s = dispatchAction(s, { type: "set_session_stats", stats: { sessionId: "sess-1", totalMessages: 4 } }, "P2.stats");
       assert.equal(s.sessionStats?.totalMessages, 4);
@@ -1007,16 +1007,16 @@ async function main() {
       assert.equal(s2.generation, "3");
       assert.equal(s2.sessionStats, null);
 
-      // V100: active agent_settled invalidates sessionStats; background agent_settled does not
-      let s3 = dispatchAction(switched, { type: "set_session_stats", stats: { contextTokens: 1000, contextWindow: 100000 } }, "w2d.v100.set");
+      // Active agent_settled invalidates sessionStats; background agent_settled does not
+      let s3 = dispatchAction(switched, { type: "set_session_stats", stats: { contextTokens: 1000, contextWindow: 100000 } }, "stats.set");
       const settledEv = parsePiUiEventPayload({ type: "agent_settled", summary: null });
-      s3 = dispatchAction(s3, wsPi(s3.generation, settledEv, "sess-other"), "w2d.v100.bgSettle");
+      s3 = dispatchAction(s3, wsPi(s3.generation, settledEv, "sess-other"), "stats.bgSettle");
       assert.notEqual(s3.sessionStats, null);
-      s3 = dispatchAction(s3, { type: "pi_event", event: settledEv }, "w2d.v100.activeSettle");
+      s3 = dispatchAction(s3, { type: "pi_event", event: settledEv }, "stats.activeSettle");
       assert.equal(s3.sessionStats, null);
     }]);
 
-    scenarios.push(["Extension dialogs lifecycle (same-gen preservation, disconnect/gen-bump clear, V066-V068 metadata/deadline/close)", async () => {
+    scenarios.push(["Extension dialogs lifecycle (same-gen preservation, disconnect/gen-bump clear, metadata/deadline/close)", async () => {
       let s = workspace(createInitialPiState(), "5", "connected", mkBootstrap(), true);
       assert.equal(s.generation, "5");
       assert.equal(s.isStreaming, true);
@@ -1031,18 +1031,18 @@ async function main() {
       assert.equal(workspace(s, "5", "disconnected", null, false).extensionDialogs.length, 0);
       assert.equal(workspace(s, "6", "connected", null, false).extensionDialogs.length, 0);
 
-      // V067 + V068: dialog metadata (description/message, placeholder, prefill) + deadlineMs
+      // Dialog metadata (description/message, placeholder, prefill) + deadlineMs
       const { state: base } = await bootstrappedState("10");
       const sessA = base.sessions[0];
       const sessB = mkSession("sess-b", { projectId: base.activeProjectId, name: "Chat B", updatedAt: "Just now" });
       let d = dispatchAction(base, {
         type: "pi_event", nowMs: 1000,
         event: parsePiUiEventPayload({ type: "extension_ui_request", id: "dlg-c", kind: "confirm", title: "Deploy?", message: "Push to prod", timeoutMs: 5000, deadlineMs: 99999 }),
-      }, "w2c.v067.confirm");
+      }, "dialog.confirm");
       d = dispatchAction(d, {
         type: "pi_event", nowMs: 1000,
         event: parsePiUiEventPayload({ type: "extension_ui_request", id: "dlg-i", kind: "input", title: "Tag", description: "Release tag", placeholder: "v1.0.0", prefill: "v0.9.0", timeout_ms: 4000 }),
-      }, "w2c.v067.input");
+      }, "dialog.input");
       assert.equal(d.extensionDialogs[0].description, "Push to prod");
       assert.equal(d.extensionDialogs[0].deadlineMs, 99999);
       assert.equal(d.extensionDialogs[1].description, "Release tag");
@@ -1050,11 +1050,11 @@ async function main() {
       assert.equal(d.extensionDialogs[1].prefill, "v0.9.0");
       assert.equal(d.extensionDialogs[1].deadlineMs, 5000);
 
-      // V066: extension_ui_closed & close_dialog remove active and buffered dialogs
-      let multi = dispatchAction(d, { type: "session_switched", session: sessB, messages: [] }, "w2c.v066.switchB");
-      multi = dispatchEvent(multi, dialogReq("dlg-b", { title: "B?" }), "w2c.v066.reqB");
-      multi = dispatchAction(multi, { type: "pi_event", event: parsePiUiEventPayload({ type: "extension_ui_closed", id: "dlg-b" }) }, "w2c.v066.closeActive");
-      multi = dispatchAction(multi, { type: "pi_event", event: parsePiUiEventPayload({ type: "extension_ui_effect", method: "close_dialog", requestId: "dlg-c" }) }, "w2c.v066.closeBuffered");
+      // extension_ui_closed & close_dialog remove active and buffered dialogs
+      let multi = dispatchAction(d, { type: "session_switched", session: sessB, messages: [] }, "dialog.switchB");
+      multi = dispatchEvent(multi, dialogReq("dlg-b", { title: "B?" }), "dialog.reqB");
+      multi = dispatchAction(multi, { type: "pi_event", event: parsePiUiEventPayload({ type: "extension_ui_closed", id: "dlg-b" }) }, "dialog.closeActive");
+      multi = dispatchAction(multi, { type: "pi_event", event: parsePiUiEventPayload({ type: "extension_ui_effect", method: "close_dialog", requestId: "dlg-c" }) }, "dialog.closeBuffered");
       assert.equal(multi.extensionDialogs.length, 0);
       assert.deepEqual(multi.sessionBuffers[sessA.id].extensionDialogs.map((x) => x.id), ["dlg-i"]);
     }]);
@@ -1253,7 +1253,7 @@ async function main() {
       assert.match(html, /<img[^>]*src="http:\/\/127\.0\.0\.1:8080\/p\.png"/);
       assert.doesNotMatch(html, /secret\.png|example\.com\/p\.png|data:image/);
 
-      // Wave 2A: Markdown reference-style links across code fences (ignoring definitions inside fences)
+      // Markdown reference-style links across code fences (ignoring definitions inside fences)
       for (const [md, mustContain, mustNotContain] of [
         ["See [docs][d].\n\n```ts\nconst x = 1;\n```\n\n[d]: https://example.com/docs", 'href="https://example.com/docs"', null],
         ["[g]: https://example.com/guide\n\n```ts\nconst y = 2;\n```\n\nRead [guide][g].", 'href="https://example.com/guide"', null],
@@ -1326,7 +1326,7 @@ async function main() {
       bg = dispatchAction(bg, { type: "session_switched", session: sessA, messages: [userMsg("ua", "Hi A")] }, "bg.switch_a_after_answer");
       assert.deepEqual(bg.sessionBuffers[sessB.id]?.extensionDialogs, []);
 
-      // 3c. parseSubagentTranscriptView decodes native Rust wire fields + V079 toolResult/args/isError/exitCode
+      // 3c. parseSubagentTranscriptView decodes native Rust wire fields and toolResult/args/isError/exitCode
       for (const tc of [
         {
           label: "camelCase native Rust wire shape",
@@ -1359,7 +1359,7 @@ async function main() {
         assert.equal(parsed.entries[1]?.content, tc.expectedAnswer, tc.label);
         assert.equal(parsed.entries[1]?.timestamp, tc.expectedTs, tc.label);
       }
-      // V079: toolResult maps to role:"tool" and preserves args/isError/exitCode
+      // toolResult maps to role:"tool" and preserves args/isError/exitCode
       const parsedErrTr = parseSubagentTranscriptView({
         task_id: "sub-err",
         entries: [
@@ -1403,7 +1403,7 @@ async function main() {
       assert.equal(thinkOnly.label, "Thought for 8s");
     }]);
 
-    scenarios.push(["Custom notices, delegations_changed parsing, and Wave 2A per-session isolation", () => {
+    scenarios.push(["Custom notices, delegations_changed parsing, and per-session isolation", () => {
       // role:"custom" verity-subagent-complete stores as role:"notice" without splitting active streaming turn
       let ns = streamTurn(createInitialPiState(), "Delegate work", "a-live", ["Working on main..."], "notice.t1", "u-live");
       ns = dispatchEvent(ns, { type: "message_start", message_id: "n-sub-1", role: "custom", customType: "verity-subagent-complete" }, "notice.start");
@@ -1441,84 +1441,84 @@ async function main() {
       assert.equal(parsedDelegations?.delegations.length, 1);
       assert.equal(parsedDelegations?.delegations[0]?.task_id, "live-1");
 
-      // Wave 2A: per-session compaction + undo revert + failed-switch preservation + stale turn_aborted + follow-up timer reset
+      // Per-session compaction + undo revert + failed-switch preservation + stale turn_aborted + follow-up timer reset
       const sess1 = mkSession("s-keep", { projectId: "p1", name: "Keep" });
       const sess2 = mkSession("s-del", { projectId: "p1", name: "Delete me" });
-      let iso = dispatchAction(createInitialPiState(), { type: "session_switched", session: sess1, messages: [userMsg("u1", "A")] }, "w2a.s1");
-      iso = dispatchEvent(iso, { type: "compaction_start", reason: "manual" }, "w2a.compactA");
-      iso = dispatchAction(iso, { type: "turn_reverted", session: sess1, messages: [userMsg("u1", "A")], restoredPrompt: null, canRedo: true, revertedFiles: ["src/a.ts"] }, "w2a.revertA");
+      let iso = dispatchAction(createInitialPiState(), { type: "session_switched", session: sess1, messages: [userMsg("u1", "A")] }, "iso.s1");
+      iso = dispatchEvent(iso, { type: "compaction_start", reason: "manual" }, "iso.compactA");
+      iso = dispatchAction(iso, { type: "turn_reverted", session: sess1, messages: [userMsg("u1", "A")], restoredPrompt: null, canRedo: true, revertedFiles: ["src/a.ts"] }, "iso.revertA");
       assert.equal(iso.isCompacting, true);
       assert.equal(iso.canRedoRevert, true);
-      iso = dispatchAction(iso, { type: "session_switched", session: sess2, messages: [userMsg("u2", "B")] }, "w2a.s2");
+      iso = dispatchAction(iso, { type: "session_switched", session: sess2, messages: [userMsg("u2", "B")] }, "iso.s2");
       assert.equal(iso.isCompacting, false);
       assert.equal(iso.canRedoRevert, false);
-      iso = dispatchAction(iso, wsPi("1", { type: "compaction_end", aborted: false, will_retry: false, error_message: null, summary: null }, sess1.id), "w2a.bgCompactEnd");
+      iso = dispatchAction(iso, wsPi("1", { type: "compaction_end", aborted: false, will_retry: false, error_message: null, summary: null }, sess1.id), "iso.bgCompactEnd");
       assert.equal(iso.sessionBuffers[sess1.id]?.isCompacting, false);
-      iso = dispatchAction(iso, { type: "bootstrap_loaded", data: mkBootstrap({ sessions: [sess1, sess2], activeSessionId: sess1.id, messages: [userMsg("u1", "A")] }) }, "w2a.backToS1");
+      iso = dispatchAction(iso, { type: "bootstrap_loaded", data: mkBootstrap({ sessions: [sess1, sess2], activeSessionId: sess1.id, messages: [userMsg("u1", "A")] }) }, "iso.backToS1");
       assert.equal(iso.isCompacting, false);
       assert.equal(iso.canRedoRevert, true);
       assert.deepEqual(iso.lastRevertedFiles, ["src/a.ts"]);
 
-      let live = dispatchAction(iso, { type: "prompt_submitted", message: userMsg("u-live", "Go"), nowMs: 10_000 }, "w2a.live");
+      let live = dispatchAction(iso, { type: "prompt_submitted", message: userMsg("u-live", "Go"), nowMs: 10_000 }, "iso.live");
       live = workspace(live, live.generation, "switching", null, false);
       assert.equal(live.isStreaming, true);
-      live = dispatchAction(live, { type: "turn_aborted", generation: "0", nowMs: 11_000 }, "w2a.staleAbort");
+      live = dispatchAction(live, { type: "turn_aborted", generation: "0", nowMs: 11_000 }, "iso.staleAbort");
       assert.equal(live.isStreaming, true);
-      live = dispatchAction(live, { type: "queued_prompt_submitted", item: { id: "fu-1", kind: "followUp", text: "Next step", createdAtMs: 12_000 }, nowMs: 12_000 }, "w2a.fuSubmit");
-      live = dispatchAction(live, { type: "pi_event", event: { type: "message_end", message_id: "fu-u1", role: "user", text: "Next step", thinking: null, stop_reason: null, error_message: null, custom_type: null, details: null }, nowMs: 25_000 }, "w2a.fuPromote");
+      live = dispatchAction(live, { type: "queued_prompt_submitted", item: { id: "fu-1", kind: "followUp", text: "Next step", createdAtMs: 12_000 }, nowMs: 12_000 }, "iso.fuSubmit");
+      live = dispatchAction(live, { type: "pi_event", event: { type: "message_end", message_id: "fu-u1", role: "user", text: "Next step", thinking: null, stop_reason: null, error_message: null, custom_type: null, details: null }, nowMs: 25_000 }, "iso.fuPromote");
       assert.equal(live.activeTurnStartedAtMs, 25_000);
     }]);
 
-    scenarios.push(["Wave 2B wire-parity fixes (catalog, settings hydration, providers_updated, live queue, drafts, contextUsage, optimistic settle, FIFO attachments, fork prefill)", async () => {
-      // V019: initial empty catalog keeps selectedModel null
+    scenarios.push(["Wire-parity state transitions (catalog, settings hydration, providers_updated, live queue, drafts, contextUsage, optimistic settle, FIFO attachments, fork prefill)", async () => {
+      // Initial empty catalog keeps selectedModel null
       const fresh = createInitialPiState();
       assert.deepEqual(fresh.models, []);
       assert.equal(fresh.selectedModel, null);
 
       const { state: base, data: fixture } = await bootstrappedState("1");
-      // V036: bootstrap_loaded hydrates optional Pi runtime settings
+      // bootstrap_loaded hydrates optional Pi runtime settings
       const hydrated = dispatchAction(base, {
         type: "bootstrap_loaded",
         data: { ...fixture, autoCompactionEnabled: false, autoRetryEnabled: false, steeringMode: "all", followUpMode: "all" },
-      }, "w2b.v036");
+      }, "bootstrap.settings");
       assert.equal(hydrated.autoCompactionEnabled, false);
       assert.equal(hydrated.autoRetryEnabled, false);
       assert.equal(hydrated.steeringMode, "all");
       assert.equal(hydrated.followUpMode, "all");
 
-      // V021: providers_updated removes stale custom provider models and updates selectedModel
+      // providers_updated removes stale custom provider models and updates selectedModel
       const customProv = (models) => [{ id: "custom-a", name: "Custom A", api: "openai-completions", base_url: "http://127.0.0.1:8080/v1", models, sign_in_url: null, has_api_key: true }];
-      let prov = dispatchAction(hydrated, { type: "providers_updated", providers: customProv(["m-old", "m-keep"]) }, "w2b.v021.add");
-      prov = dispatchAction(prov, { type: "model_selected", model: { provider: "custom-a", modelId: "m-old", label: "m-old" } }, "w2b.v021.sel");
-      prov = dispatchAction(prov, { type: "providers_updated", providers: customProv(["m-keep"]) }, "w2b.v021.trim");
+      let prov = dispatchAction(hydrated, { type: "providers_updated", providers: customProv(["m-old", "m-keep"]) }, "providers.add");
+      prov = dispatchAction(prov, { type: "model_selected", model: { provider: "custom-a", modelId: "m-old", label: "m-old" } }, "providers.sel");
+      prov = dispatchAction(prov, { type: "providers_updated", providers: customProv(["m-keep"]) }, "providers.trim");
       assert.equal(prov.models.some((m) => m.provider === "custom-a" && m.modelId === "m-old"), false);
       assert.notEqual(prov.selectedModel?.modelId, "m-old");
 
-      // V026: same-session bootstrap_loaded preserves live pendingQueue even when server messages grew
-      let liveQ = dispatchAction(hydrated, { type: "prompt_submitted", message: userMsg("local-q1", "Start"), nowMs: 100 }, "w2b.v026.start");
-      liveQ = dispatchAction(liveQ, { type: "queued_prompt_submitted", item: { id: "st-1", kind: "steer", text: "Steer now", createdAtMs: 120 }, nowMs: 120 }, "w2b.v026.q");
-      liveQ = dispatchAction(liveQ, { type: "bootstrap_loaded", data: { ...fixture, messages: [...liveQ.messages, { id: "a-extra", role: "assistant", content: "Partial", timestamp: "10:01" }] } }, "w2b.v026.refresh");
+      // Same-session bootstrap_loaded preserves live pendingQueue even when server messages grew
+      let liveQ = dispatchAction(hydrated, { type: "prompt_submitted", message: userMsg("local-q1", "Start"), nowMs: 100 }, "liveQueue.start");
+      liveQ = dispatchAction(liveQ, { type: "queued_prompt_submitted", item: { id: "st-1", kind: "steer", text: "Steer now", createdAtMs: 120 }, nowMs: 120 }, "liveQueue.q");
+      liveQ = dispatchAction(liveQ, { type: "bootstrap_loaded", data: { ...fixture, messages: [...liveQ.messages, { id: "a-extra", role: "assistant", content: "Partial", timestamp: "10:01" }] } }, "liveQueue.refresh");
       assert.equal(liveQ.isStreaming, true);
       assert.equal(liveQ.pendingQueue.length, 1);
       assert.equal(liveQ.pendingQueue[0].text, "Steer now");
 
-      // V031: per-session draft and attachments isolated across session_switched
+      // Per-session draft and attachments isolated across session_switched
       const imgA = imgAttachment("a.png", "AA==");
       const imgB = imgAttachment("b.png", "BB==");
-      let d = dispatchAction(hydrated, { type: "set_draft", draft: "Draft in A" }, "w2b.v031.draftA");
-      d = dispatchAction(d, { type: "add_attachment", attachment: imgA }, "w2b.v031.attA");
+      let d = dispatchAction(hydrated, { type: "set_draft", draft: "Draft in A" }, "drafts.draftA");
+      d = dispatchAction(d, { type: "add_attachment", attachment: imgA }, "drafts.attA");
       const sessA = d.sessions.find((s) => s.id === d.activeSessionId);
       const sessB = mkSession("sess-b", { projectId: d.activeProjectId, name: "Chat B", updatedAt: "Just now" });
-      d = dispatchAction(d, { type: "session_switched", session: sessB, messages: [] }, "w2b.v031.toB");
+      d = dispatchAction(d, { type: "session_switched", session: sessB, messages: [] }, "drafts.toB");
       assert.equal(d.draft, "");
       assert.deepEqual(d.attachments, []);
-      d = dispatchAction(d, { type: "session_switched", session: sessA, messages: d.messages }, "w2b.v031.backA");
+      d = dispatchAction(d, { type: "session_switched", session: sessA, messages: d.messages }, "drafts.backA");
       assert.equal(d.draft, "Draft in A");
       assert.equal(d.attachments.length, 1);
       assert.ok(typeof d.attachments[0].id === "string" && d.attachments[0].id.length > 0);
       assert.deepEqual(d.attachments.map(({ id: _id, ...rest }) => rest), [imgA]);
 
-      // V037: resolveContextUsage prefers nested contextUsage and never substitutes cumulative tokens.total
+      // resolveContextUsage prefers nested contextUsage and never substitutes cumulative tokens.total
       for (const [stats, expected] of [
         [{ tokens: { total: 95000 }, contextWindow: 200000, contextUsage: { tokens: 12000, contextWindow: 200000, percent: 6 } }, { tokens: 12000, contextWindow: 200000, percent: 6 }],
         [{ tokens: { total: 95000 }, contextWindow: 200000 }, { tokens: null, contextWindow: 200000, percent: null }],
@@ -1527,91 +1527,91 @@ async function main() {
         assert.deepEqual(resolveContextUsage(stats), expected);
       }
 
-      // V047: optimistic prompt settles cleanly on agent_settled with no assistant turn
-      let extCmd = dispatchAction(hydrated, { type: "prompt_submitted", message: userMsg("local-ext", "/custom-ext"), nowMs: 200 }, "w2b.v047.sub");
-      extCmd = dispatchEvent(extCmd, { type: "agent_settled", summary: null }, "w2b.v047.settle");
+      // Optimistic prompt settles cleanly on agent_settled with no assistant turn
+      let extCmd = dispatchAction(hydrated, { type: "prompt_submitted", message: userMsg("local-ext", "/custom-ext"), nowMs: 200 }, "extCmd.sub");
+      extCmd = dispatchEvent(extCmd, { type: "agent_settled", summary: null }, "extCmd.settle");
       assert.equal(extCmd.isStreaming, false);
       assert.equal(extCmd.activeTurnStartedAtMs, null);
 
-      // V048+V049: duplicate captions with distinct images, FIFO queue preservation, and expanded /skill correlation
-      let qState = dispatchAction(hydrated, { type: "prompt_submitted", message: userMsg("local-sk", "/skill:audit"), nowMs: 300 }, "w2b.v049.sub");
-      qState = dispatchEvent(qState, { type: "message_end", message_id: "srv-sk", role: "user", text: "Expanded audit instructions..." }, "w2b.v049.echo");
+      // Duplicate captions with distinct images, FIFO queue preservation, and expanded /skill correlation
+      let qState = dispatchAction(hydrated, { type: "prompt_submitted", message: userMsg("local-sk", "/skill:audit"), nowMs: 300 }, "skill.sub");
+      qState = dispatchEvent(qState, { type: "message_end", message_id: "srv-sk", role: "user", text: "Expanded audit instructions..." }, "skill.echo");
       assert.equal(qState.messages.filter((m) => m.role === "user" && (m.id === "srv-sk" || m.id === "local-sk")).length, 1);
-      qState = dispatchAction(qState, { type: "queued_prompt_submitted", item: { id: "q-1", kind: "followUp", text: "Check", attachments: [imgA], createdAtMs: 310 }, nowMs: 310 }, "w2b.v048.q1");
-      qState = dispatchAction(qState, { type: "queued_prompt_submitted", item: { id: "q-2", kind: "followUp", text: "Check", attachments: [imgB], createdAtMs: 320 }, nowMs: 320 }, "w2b.v048.q2");
-      qState = dispatchEvent(qState, { type: "queue_update", steering: [], follow_up: ["Check"], pending_count: 1 }, "w2b.v048.fifo");
+      qState = dispatchAction(qState, { type: "queued_prompt_submitted", item: { id: "q-1", kind: "followUp", text: "Check", attachments: [imgA], createdAtMs: 310 }, nowMs: 310 }, "fifo.q1");
+      qState = dispatchAction(qState, { type: "queued_prompt_submitted", item: { id: "q-2", kind: "followUp", text: "Check", attachments: [imgB], createdAtMs: 320 }, nowMs: 320 }, "fifo.q2");
+      qState = dispatchEvent(qState, { type: "queue_update", steering: [], follow_up: ["Check"], pending_count: 1 }, "fifo.fifo");
       assert.equal(qState.pendingQueue.length, 1);
       assert.deepEqual(qState.pendingQueue[0].attachments, [imgB]);
 
-      // V052: fork/revert prefill preserves attachments alongside text
-      let forked = dispatchAction(hydrated, { type: "session_created", session: sessB, messages: [], restoredPrompt: "Retry image", restoredAttachments: [imgA] }, "w2b.v052.fork");
+      // Fork/revert prefill preserves attachments alongside text
+      let forked = dispatchAction(hydrated, { type: "session_created", session: sessB, messages: [], restoredPrompt: "Retry image", restoredAttachments: [imgA] }, "forkPrefill.fork");
       assert.equal(forked.editorPrefillText, "Retry image");
       assert.deepEqual(forked.editorPrefillAttachments, [imgA]);
-      forked = dispatchAction(forked, { type: "consume_editor_prefill" }, "w2b.v052.consume");
+      forked = dispatchAction(forked, { type: "consume_editor_prefill" }, "forkPrefill.consume");
       assert.equal(forked.editorPrefillText, null);
       assert.equal(forked.editorPrefillAttachments, null);
     }]);
 
-    scenarios.push(["Wave 2C disconnected catalog and background extension effects (V029, V070)", async () => {
+    scenarios.push(["Disconnected catalog and background extension effects", async () => {
       const { state: base, data: fixture } = await bootstrappedState("10");
       const sessA = base.sessions[0];
       const sessB = mkSession("sess-b", { projectId: base.activeProjectId, name: "Chat B", updatedAt: "Just now" });
 
-      // V029: workspace catalog update applies even when disconnected on the same generation
+      // Workspace catalog update applies even when disconnected on the same generation
       let disc = workspace(base, "10", "disconnected", { ...fixture, sessions: [sessA, sessB] });
       assert.equal(disc.connectionState, "disconnected");
       assert.equal(disc.sessions.length, 2);
       disc = workspace(disc, "10", "disconnected", { ...fixture, sessions: [sessA] });
       assert.deepEqual(disc.sessions.map((s) => s.id), [sessA.id]);
 
-      // V070: background notify routes to global toasts tagged with session name; setStatus & setWidget persist in SessionBuffer
-      let bg = dispatchAction(base, { type: "session_switched", session: sessB, messages: [] }, "w2c.v070.seedB");
-      bg = dispatchAction(bg, { type: "session_switched", session: sessA, messages: base.messages }, "w2c.v070.toA");
+      // Background notify routes to global toasts tagged with session name; setStatus & setWidget persist in SessionBuffer
+      let bg = dispatchAction(base, { type: "session_switched", session: sessB, messages: [] }, "bgEffect.seedB");
+      bg = dispatchAction(bg, { type: "session_switched", session: sessA, messages: base.messages }, "bgEffect.toA");
       for (const raw of [
         { type: "extension_ui_effect", method: "notify", message: "Build ready", notifyType: "info" },
         { type: "extension_ui_effect", method: "setStatus", statusKey: "ci", statusText: "passing" },
         { type: "extension_ui_effect", method: "setWidget", widgetKey: "lint", widgetLines: ["0 errors"] },
       ]) {
-        bg = dispatchAction(bg, wsPi(bg.generation, parsePiUiEventPayload(raw), sessB.id), "w2c.v070.bg");
+        bg = dispatchAction(bg, wsPi(bg.generation, parsePiUiEventPayload(raw), sessB.id), "bgEffect.bg");
       }
       assert.ok(bg.extensionToasts.some((t) => t.message.includes("[Chat B]") && t.message.includes("Build ready")));
       assert.equal(bg.sessionBuffers[sessB.id].extensionStatus.ci, "passing");
       assert.deepEqual(bg.sessionBuffers[sessB.id].extensionWidgets[0].lines, ["0 errors"]);
-      const backB = dispatchAction(bg, { type: "session_switched", session: sessB, messages: [] }, "w2c.v070.restoreB");
+      const backB = dispatchAction(bg, { type: "session_switched", session: sessB, messages: [] }, "bgEffect.restoreB");
       assert.equal(backB.extensionStatus.ci, "passing");
       assert.deepEqual(backB.extensionWidgets[0].lines, ["0 errors"]);
     }]);
 
-    scenarios.push(["Wave 2D fixes (V087 modal fencing, V101 unique attachment IDs, V104 project tab persistence, V106/V107 optimistic setting tracker)", async () => {
+    scenarios.push(["Modal fencing, unique attachment IDs, project tab persistence, and optimistic setting tracker", async () => {
       const { createOptimisticSettingTracker, persistProjectTabIds } = reducerMod;
       const { state: base, data: fixture } = await bootstrappedState("10");
       const sessA = base.sessions[0];
       const sessB = mkSession("sess-b", { projectId: base.activeProjectId, name: "Chat B", updatedAt: "Just now" });
 
-      // V087: monotonic modal request fencing drops stale responses after close or newer open
+      // Monotonic modal request fencing drops stale responses after close or newer open
       const forkModal = { kind: "fork", candidates: [{ entryId: "e1", preview: "Hi", timestamp: "10:00", canFork: true }] };
       const histModal = { kind: "history", nodes: [{ id: "n1", parentId: null, role: "user", preview: "x", timestamp: "10:00", depth: 0, isActiveBranch: true }] };
-      let mState = dispatchAction(base, { type: "begin_workspace_modal", requestId: 1 }, "w2d.v087.open1");
-      mState = dispatchAction(mState, { type: "set_modal", modal: null }, "w2d.v087.close");
-      mState = dispatchAction(mState, { type: "workspace_modal", generation: mState.generation, requestId: 1, modal: forkModal }, "w2d.v087.lateAfterClose");
+      let mState = dispatchAction(base, { type: "begin_workspace_modal", requestId: 1 }, "modalFence.open1");
+      mState = dispatchAction(mState, { type: "set_modal", modal: null }, "modalFence.close");
+      mState = dispatchAction(mState, { type: "workspace_modal", generation: mState.generation, requestId: 1, modal: forkModal }, "modalFence.lateAfterClose");
       assert.equal(mState.modal, null);
-      mState = dispatchAction(mState, { type: "begin_workspace_modal", requestId: 2 }, "w2d.v087.open2");
-      mState = dispatchAction(mState, { type: "begin_workspace_modal", requestId: 3 }, "w2d.v087.open3");
-      mState = dispatchAction(mState, { type: "workspace_modal", generation: mState.generation, requestId: 2, modal: histModal }, "w2d.v087.stale2");
+      mState = dispatchAction(mState, { type: "begin_workspace_modal", requestId: 2 }, "modalFence.open2");
+      mState = dispatchAction(mState, { type: "begin_workspace_modal", requestId: 3 }, "modalFence.open3");
+      mState = dispatchAction(mState, { type: "workspace_modal", generation: mState.generation, requestId: 2, modal: histModal }, "modalFence.stale2");
       assert.equal(mState.modal, null);
-      mState = dispatchAction(mState, { type: "workspace_modal", generation: mState.generation, requestId: 3, modal: forkModal }, "w2d.v087.fresh3");
+      mState = dispatchAction(mState, { type: "workspace_modal", generation: mState.generation, requestId: 3, modal: forkModal }, "modalFence.fresh3");
       assert.equal(mState.modal?.kind, "fork");
 
-      // V101: two attachments with identical filename keep distinct IDs and remove individually
-      let aState = dispatchAction(base, { type: "add_attachment", attachment: imgAttachment("screenshot.png", "MQ==", 1) }, "w2d.v101.add1");
-      aState = dispatchAction(aState, { type: "add_attachment", attachment: imgAttachment("screenshot.png", "Mg==", 2) }, "w2d.v101.add2");
+      // Two attachments with identical filename keep distinct IDs and remove individually
+      let aState = dispatchAction(base, { type: "add_attachment", attachment: imgAttachment("screenshot.png", "MQ==", 1) }, "attachId.add1");
+      aState = dispatchAction(aState, { type: "add_attachment", attachment: imgAttachment("screenshot.png", "Mg==", 2) }, "attachId.add2");
       assert.equal(aState.attachments.length, 2);
       assert.notEqual(aState.attachments[0].id, aState.attachments[1].id);
       const keepId = aState.attachments[1].id;
-      aState = dispatchAction(aState, { type: "remove_attachment", id: aState.attachments[0].id, filename: "screenshot.png" }, "w2d.v101.rm1");
+      aState = dispatchAction(aState, { type: "remove_attachment", id: aState.attachments[0].id, filename: "screenshot.png" }, "attachId.rm1");
       assert.deepEqual(aState.attachments.map((a) => [a.id, a.base64_data]), [[keepId, "Mg=="]]);
 
-      // V104: project-scoped openTabs restored on bootstrap_loaded (filtering stale IDs)
+      // Project-scoped openTabs restored on bootstrap_loaded (filtering stale IDs)
       const memStorage = new Map();
       const prevStorage = globalThis.localStorage;
       try {
@@ -1624,14 +1624,14 @@ async function main() {
           { kind: "main", sessionId: sessB.id, title: sessB.name },
           { kind: "main", sessionId: "deleted-sess", title: "Gone" },
         ]);
-        const restored = dispatchAction(createInitialPiState(), { type: "bootstrap_loaded", data: { ...fixture, sessions: [sessA, sessB] } }, "w2d.v104.restore");
+        const restored = dispatchAction(createInitialPiState(), { type: "bootstrap_loaded", data: { ...fixture, sessions: [sessA, sessB] } }, "openTabs.restore");
         assert.deepEqual(restored.openTabs.map((t) => (t.kind === "main" ? t.sessionId : t.taskId)), [sessA.id, sessB.id]);
       } finally {
         if (prevStorage === undefined) delete globalThis.localStorage;
         else globalThis.localStorage = prevStorage;
       }
 
-      // V106/V107: optimistic setting tracker tracks confirmed value independently of latest in-flight request
+      // Optimistic setting tracker tracks confirmed value independently of latest in-flight request
       const tracker = createOptimisticSettingTracker();
       tracker.confirmExternal("mode", "one-at-a-time");
       const r1 = tracker.begin("mode", "one-at-a-time");
@@ -1644,37 +1644,37 @@ async function main() {
       assert.deepEqual(tracker.confirm("mode", r4, "one-at-a-time"), { isLatest: true });
       assert.equal(tracker.reject("mode", r3).isLatest, false);
 
-      // V048: two image-only follow-ups delivered one-at-a-time render A then B in order (not B twice)
-      let qState = dispatchAction(base, { type: "prompt_submitted", message: userMsg("local-u1", "First turn") }, "v048.submit");
+      // Two image-only follow-ups delivered one-at-a-time render A then B in order (not B twice)
+      let qState = dispatchAction(base, { type: "prompt_submitted", message: userMsg("local-u1", "First turn") }, "imgQueue.submit");
       qState = dispatchAction(qState, {
         type: "queued_prompt_submitted",
         item: { id: "q-img-a", kind: "followUp", text: "", attachments: [imgAttachment("a.png", "QUFB", 3)], createdAtMs: 10 },
-      }, "v048.enqueueA");
+      }, "imgQueue.enqueueA");
       qState = dispatchAction(qState, {
         type: "queued_prompt_submitted",
         item: { id: "q-img-b", kind: "followUp", text: "", attachments: [imgAttachment("b.png", "QkJC", 3)], createdAtMs: 20 },
-      }, "v048.enqueueB");
+      }, "imgQueue.enqueueB");
       qState = dispatchAction(qState, {
         type: "pi_event",
         event: parsePiUiEventPayload({ type: "queue_update", steering: [], follow_up: [], pending_count: 1 }),
-      }, "v048.queueUpdateAfterA");
+      }, "imgQueue.queueUpdateAfterA");
       const imgEndA = parsePiUiEventPayload({
         type: "message_end",
         message_id: "u-img-a",
         message: { role: "user", content: [{ type: "image", mimeType: "image/png", data: "QUFB" }] },
       });
       assert.equal(imgEndA?.attachments?.[0]?.base64_data, "QUFB");
-      qState = dispatchAction(qState, { type: "pi_event", event: imgEndA }, "v048.deliverA");
+      qState = dispatchAction(qState, { type: "pi_event", event: imgEndA }, "imgQueue.deliverA");
       qState = dispatchAction(qState, {
         type: "pi_event",
         event: parsePiUiEventPayload({ type: "queue_update", steering: [], follow_up: [], pending_count: 0 }),
-      }, "v048.queueUpdateAfterB");
+      }, "imgQueue.queueUpdateAfterB");
       const imgEndB = parsePiUiEventPayload({
         type: "message_end",
         message_id: "u-img-b",
         message: { role: "user", content: [{ type: "image", mimeType: "image/png", data: "QkJC" }] },
       });
-      qState = dispatchAction(qState, { type: "pi_event", event: imgEndB }, "v048.deliverB");
+      qState = dispatchAction(qState, { type: "pi_event", event: imgEndB }, "imgQueue.deliverB");
       assert.deepEqual(
         qState.messages.filter((m) => m.id === "u-img-a" || m.id === "u-img-b").map((m) => m.attachments?.[0]?.base64_data),
         ["QUFB", "QkJC"]

@@ -208,7 +208,7 @@ mod tests {
         assert_eq!(json["autoBackgroundAfterSecs"], 3600);
         assert_eq!(json["thinkingDisplayMode"], "verbose");
 
-        // V107: failed mirror validation/write must not advance global config ahead of mirror.
+        // Failed mirror validation/write must not advance global config ahead of mirror.
         let missing_project = root.join("missing-project");
         assert!(save_ui_settings_at(
             &config_path,
@@ -222,7 +222,7 @@ mod tests {
         assert_eq!(load_ui_settings_at(&config_path).unwrap(), saved);
         assert_eq!(load_ui_settings_at(&mirror_path).unwrap(), saved);
 
-        // V107: failed global config write must roll back the project mirror.
+        // Failed global config write must roll back the project mirror.
         let blocked_config = root.join("blocked-config-dir");
         fs::create_dir_all(&blocked_config).unwrap();
         assert!(save_ui_settings_at(
