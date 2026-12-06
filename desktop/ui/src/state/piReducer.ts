@@ -1612,7 +1612,36 @@ export function applyPiEvent(state: PiWorkspaceState, event: PiUiEvent, nowMsArg
           }
         }
 
-        // Second: promote matching item from pendingQueue into state.messages at true chronological position.
+        const eventAttachments =
+          event.attachments && event.attachments.length > 0 ? event.attachments : undefined;
+
+        // Second: correlate an image-only queued follow-up already popped by an earlier queue_update
+        // before inspecting remaining pendingQueue entries (prevents image B from being consumed when image A arrives).
+        const deliveredImages = state.deliveredImageQueue ?? [];
+        if (userText.length === 0 && deliveredImages.length > 0) {
+          const [promoted, ...restDelivered] = deliveredImages;
+          const startsNewTurn = promoted.kind === "followUp" || state.isStreaming;
+          const priorMessages = startsNewTurn
+            ? finalizeActiveTurnMessages(state.messages, nowMs, state.activeTurnStartedAtMs, { stampTurnEnd: true })
+            : state.messages;
+          return {
+            ...state,
+            deliveredImageQueue: restDelivered,
+            activeTurnStartedAtMs: startsNewTurn ? nowMs : state.activeTurnStartedAtMs,
+            messages: [
+              ...priorMessages,
+              {
+                id: incomingId ?? promoted.id,
+                role: "user",
+                content: "",
+                attachments: eventAttachments ?? promoted.attachments,
+                timestamp: nowTimeLabel(),
+              },
+            ],
+          };
+        }
+
+        // Third: promote matching item from pendingQueue into state.messages at true chronological position.
         let queueIdx = state.pendingQueue.findIndex((item) => {
           const itemText = item.text.trim();
           if (userText.length > 0) return itemText === userText;
@@ -1646,34 +1675,6 @@ export function applyPiEvent(state: PiWorkspaceState, event: PiUiEvent, nowMsArg
                 id: incomingId ?? promoted.id,
                 role: "user",
                 content: promotedText || userText,
-                attachments: promoted.attachments,
-                timestamp: nowTimeLabel(),
-              },
-            ],
-          };
-        }
-
-        const eventAttachments =
-          event.attachments && event.attachments.length > 0 ? event.attachments : undefined;
-
-        // Third: correlate an image-only queued follow-up whose empty queue_update arrived before message_end(user).
-        const deliveredImages = state.deliveredImageQueue ?? [];
-        if (userText.length === 0 && deliveredImages.length > 0) {
-          const [promoted, ...restDelivered] = deliveredImages;
-          const startsNewTurn = promoted.kind === "followUp" || state.isStreaming;
-          const priorMessages = startsNewTurn
-            ? finalizeActiveTurnMessages(state.messages, nowMs, state.activeTurnStartedAtMs, { stampTurnEnd: true })
-            : state.messages;
-          return {
-            ...state,
-            deliveredImageQueue: restDelivered,
-            activeTurnStartedAtMs: startsNewTurn ? nowMs : state.activeTurnStartedAtMs,
-            messages: [
-              ...priorMessages,
-              {
-                id: incomingId ?? promoted.id,
-                role: "user",
-                content: "",
                 attachments: eventAttachments ?? promoted.attachments,
                 timestamp: nowTimeLabel(),
               },

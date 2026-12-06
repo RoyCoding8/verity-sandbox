@@ -51,6 +51,18 @@ export function delegationIdentityKey(
   return normalizedRepo ? `${normalizedRepo}::${taskId}` : taskId;
 }
 
+export function findDelegationBySelection(
+  subagents: readonly SubagentTaskItem[],
+  selectionKey: string | null
+): SubagentTaskItem | null {
+  if (!selectionKey) return null;
+  return (
+    subagents.find((t) => delegationIdentityKey(t.repoPath, t.taskId) === selectionKey) ??
+    subagents.find((t) => t.taskId === selectionKey) ??
+    null
+  );
+}
+
 export interface PolledRepoDelegationBatch {
   readonly repoPath: string;
   readonly results: readonly DelegationResult[];
@@ -210,7 +222,7 @@ export function useDelegationWorkspace({
         setTrackedDelegations(tracked);
         if (tracked.length > 0) {
           setSubagents((previous) => mergeTrackedIntoSubagents(previous, tracked));
-          setSelectedTaskId((previous) => previous ?? tracked[0]?.task_id ?? null);
+          setSelectedTaskId((previous) => previous ?? (tracked[0] ? delegationIdentityKey(tracked[0].repo_path, tracked[0].task_id) : null));
         }
       })
       .catch(() => {});
@@ -247,7 +259,7 @@ export function useDelegationWorkspace({
           },
         }));
         setSubagents((previous) => appendMissingDelegations(previous, mapped));
-        setSelectedTaskId((previous) => previous ?? mapped[0]?.taskId ?? null);
+        setSelectedTaskId((previous) => previous ?? (mapped[0] ? delegationIdentityKey(mapped[0].repoPath, mapped[0].taskId) : null));
         setRawLogLines((previous) => [...new Set([...previous, ...logs])]);
       })
       .catch((error) => {
@@ -372,7 +384,7 @@ export function useDelegationWorkspace({
             }),
           ];
         });
-        setSelectedTaskId((previous) => previous ?? entries[0]?.result.task_id ?? liveTracked[0]?.task_id ?? null);
+        setSelectedTaskId((previous) => previous ?? (entries[0] ? entries[0].key : liveTracked[0] ? delegationIdentityKey(liveTracked[0].repo_path, liveTracked[0].task_id) : null));
         if (newlyCompleted) {
           void refreshRunLog();
         }
@@ -399,7 +411,7 @@ export function useDelegationWorkspace({
         setTrackedDelegations(event.delegations);
         if (event.delegations.length > 0) {
           setSubagents((previous) => mergeTrackedIntoSubagents(previous, event.delegations));
-          setSelectedTaskId((previous) => previous ?? event.delegations[0]?.task_id ?? null);
+          setSelectedTaskId((previous) => previous ?? (event.delegations[0] ? delegationIdentityKey(event.delegations[0].repo_path, event.delegations[0].task_id) : null));
         }
         void refresh();
         return;
@@ -428,7 +440,7 @@ export function useDelegationWorkspace({
   }, [desktopRuntime, activeProjectPath, watchingDelegations, refreshRunLog]);
 
   const selectedTask = useMemo(
-    () => subagents.find((t) => t.taskId === selectedTaskId) ?? null,
+    () => findDelegationBySelection(subagents, selectedTaskId),
     [subagents, selectedTaskId]
   );
 
@@ -459,7 +471,7 @@ export function useDelegationWorkspace({
           wallClockSecsUsed: 0,
           wallClockSecsLimit: req.timeoutSecs,
         });
-        setSelectedTaskId(req.taskId);
+        setSelectedTaskId(delegationIdentityKey(activeProjectPath, req.taskId));
         setManualTask({ taskId: req.taskId, repoPath: activeProjectPath });
         setCancellingManual(false);
         const result = await tauriApi.delegate({
@@ -481,7 +493,7 @@ export function useDelegationWorkspace({
           repoPath: activeProjectPath,
         };
         setSubagents((prev) => [item, ...prev.filter((t) => delegationIdentityKey(t.repoPath, t.taskId) !== delegationIdentityKey(item.repoPath, item.taskId))]);
-        setSelectedTaskId(item.taskId);
+        setSelectedTaskId(delegationIdentityKey(item.repoPath, item.taskId));
         setRawLogLines((prev) => [
           JSON.stringify({ task_id: result.task_id, kind: result.lifecycle, detail: result.reason }),
           ...prev,

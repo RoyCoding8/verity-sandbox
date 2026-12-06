@@ -18,6 +18,7 @@ import {
   ShieldCheckIcon,
   TerminalIcon,
 } from "./Icons";
+import { delegationIdentityKey } from "../hooks/useDelegationWorkspace";
 import { parseDelegationMode, parseModeKind } from "../types/delegation";
 import "./VerificationRail.css";
 
@@ -188,7 +189,10 @@ export function SubagentRail({
   }
 
   function renderTaskCard(task: SubagentTaskItem) {
-    const selected = task.taskId === selectedTaskId;
+    const taskKey = delegationIdentityKey(task.repoPath, task.taskId);
+    const selected =
+      selectedTaskId === taskKey ||
+      (selectedTaskId !== null && !selectedTaskId.includes("::") && task.taskId === selectedTaskId);
     const statusInfo = statusPresentation(task.status, task.mode, task.result?.phase);
     const toolRatio = budgetRatio(
       task.budget?.toolCallsUsed ?? 0,
@@ -211,9 +215,9 @@ export function SubagentRail({
 
     return (
       <button
-        key={task.taskId}
+        key={taskKey}
         type="button"
-        onClick={() => onSelectTask(task.taskId)}
+        onClick={() => onSelectTask(taskKey)}
         aria-pressed={selected}
         className={`vr-task-card${selected ? " is-selected" : ""}`}
       >
