@@ -1707,7 +1707,7 @@ pub(super) fn validate_queue_mode(field: &str, mode: &str) -> Result<String, Str
 }
 
 pub(super) fn resolve_export_html_path(raw_path: &str, project_root: Option<&Path>) -> PathBuf {
-    let candidate = Path::new(raw_path);
+    let candidate = Path::new(raw_path.trim());
     if candidate.is_relative() {
         if let Some(root) = project_root {
             return root.join(candidate);
@@ -1753,10 +1753,11 @@ pub fn parse_export_html(
     let raw_path = opt_str(val, &["path", "outputPath", "output_path"])
         .or_else(|| fallback_path.map(ToString::to_string))
         .unwrap_or_default();
-    let path = if raw_path.is_empty() {
-        raw_path
+    let trimmed = raw_path.trim();
+    let path = if trimmed.is_empty() {
+        String::new()
     } else {
-        resolve_export_html_path(&raw_path, project_root)
+        resolve_export_html_path(trimmed, project_root)
             .to_string_lossy()
             .to_string()
     };
