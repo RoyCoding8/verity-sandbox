@@ -219,6 +219,93 @@ mod tests {
     use std::time::Instant;
     use verity_core::delegation::*;
 
+    struct CheckSandbox {
+        root: PathBuf,
+        repo: PathBuf,
+        evidence: PathBuf,
+    }
+
+    impl CheckSandbox {
+        fn new() -> Self {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let root = std::env::temp_dir().join(format!(
+                "verity-evidence-{}-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            let repo = root.join("repo");
+            let evidence = root.join("evidence");
+            fs::create_dir_all(&repo).unwrap();
+            fs::create_dir_all(&evidence).unwrap();
+            Self {
+                root,
+                repo,
+                evidence,
+            }
+        }
+
+        fn git_repo(files: &[(&str, &str)], canonicalize: bool) -> Self {
+            let mut sb = Self::new();
+            sb.git_ok(&["init"]);
+            sb.git_ok(&["config", "user.email", "test@example.invalid"]);
+            sb.git_ok(&["config", "user.name", "Test"]);
+            sb.write_files(files);
+            sb.git_ok(&["add", "."]);
+            sb.git_ok(&["commit", "-m", "init"]);
+            if canonicalize {
+                sb.repo = sb.repo.canonicalize().unwrap();
+                sb.evidence = sb.evidence.canonicalize().unwrap();
+            }
+            sb
+        }
+
+        fn git_ok(&self, args: &[&str]) {
+            let out = crate::git::run_git(&self.repo, args).unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+
+        fn write_files(&self, files: &[(&str, &str)]) {
+            for (rel, content) in files {
+                let path = self.repo.join(rel);
+                if let Some(parent) = path.parent() {
+                    fs::create_dir_all(parent).unwrap();
+                }
+                fs::write(path, content).unwrap();
+            }
+        }
+
+        fn commit_file(&self, rel: &str, content: &str, msg: &str) {
+            self.write_files(&[(rel, content)]);
+            self.git_ok(&["add", rel]);
+            self.git_ok(&["commit", "-m", msg]);
+        }
+
+        fn context<'a>(&'a self, timeout: Duration, cancelled: &'a AtomicBool) -> CheckContext<'a> {
+            CheckContext {
+                repo: &self.repo,
+                checkout: &self.repo,
+                evidence: &self.evidence,
+                timeout,
+                cancelled,
+            }
+        }
+    }
+
+    impl Drop for CheckSandbox {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
     fn obligation(name: &str) -> Obligation {
         Obligation {
             name: name.into(),
@@ -226,73 +313,67 @@ mod tests {
         }
     }
 
-    fn evidence_directory() -> PathBuf {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let directory = std::env::temp_dir().join(format!(
-            "verity-evidence-{}-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir(&directory).unwrap();
-        directory
+    fn test_check(
+        id: &str,
+        language: Language,
+        adapter: TestAdapter,
+        project_dir: &str,
+        targets: &[&str],
+    ) -> TestCheck {
+        TestCheck {
+            id: id.into(),
+            language,
+            adapter,
+            project_dir: project_dir.into(),
+            targets: targets.iter().map(|&t| t.into()).collect(),
+            protected_paths: vec![],
+        }
     }
 
-    #[test]
-    fn formal_kani_rejects_non_rs_include_with_unreviewed_assume() {
-        let directory = evidence_directory();
-        let repo = directory.join("repo");
-        let evidence = directory.join("evidence");
-        fs::create_dir_all(repo.join("src")).unwrap();
-        fs::create_dir(&evidence).unwrap();
-
-        let git_ok = |args: &[&str]| {
-            let out = crate::git::run_git(&repo, args).unwrap();
-            assert!(
-                out.status.success(),
-                "git {:?} failed: {}",
-                args,
-                String::from_utf8_lossy(&out.stderr)
-            );
-        };
-        git_ok(&["init"]);
-        git_ok(&["config", "user.email", "test@example.com"]);
-        git_ok(&["config", "user.name", "Test"]);
-        fs::write(
-            repo.join("src/lib.rs"),
-            "#[kani::proof]\nfn verify_it() {\n    include!(\"payload.inc\");\n}\n",
-        )
-        .unwrap();
-        fs::write(repo.join("src/payload.inc"), "kani::assume(false);\n").unwrap();
-        git_ok(&["add", "."]);
-        git_ok(&["commit", "-m", "init"]);
-
-        let repo = repo.canonicalize().unwrap();
-        let evidence = evidence.canonicalize().unwrap();
-        let cancelled = AtomicBool::new(false);
-        let context = CheckContext {
-            repo: &repo,
-            checkout: &repo,
-            evidence: &evidence,
-            timeout: Duration::from_secs(15),
-            cancelled: &cancelled,
-        };
-        let check = FormalCheck {
-            id: "kani-include".into(),
-            adapter: FormalAdapter::Kani,
-            project_dir: ".".into(),
-            targets: vec!["src/lib.rs".into()],
-            artifacts: vec![],
-            obligations: vec![obligation("verify_it")],
+    fn formal_check(
+        id: &str,
+        adapter: FormalAdapter,
+        project_dir: &str,
+        targets: &[&str],
+        obligations: Vec<Obligation>,
+        artifacts: Vec<ContractArtifact>,
+    ) -> FormalCheck {
+        FormalCheck {
+            id: id.into(),
+            adapter,
+            project_dir: project_dir.into(),
+            targets: targets.iter().map(|&t| t.into()).collect(),
+            artifacts,
+            obligations,
             allowed_axioms: vec![],
             scope: ClaimScope::Code,
             assumptions: vec![],
             bounds: vec![],
-        };
+        }
+    }
+
+    #[test]
+    fn formal_kani_rejects_non_rs_include_with_unreviewed_assume() {
+        let sb = CheckSandbox::git_repo(
+            &[
+                (
+                    "src/lib.rs",
+                    "#[kani::proof]\nfn verify_it() {\n    include!(\"payload.inc\");\n}\n",
+                ),
+                ("src/payload.inc", "kani::assume(false);\n"),
+            ],
+            true,
+        );
+        let cancelled = AtomicBool::new(false);
+        let context = sb.context(Duration::from_secs(15), &cancelled);
+        let check = formal_check(
+            "kani-include",
+            FormalAdapter::Kani,
+            ".",
+            &["src/lib.rs"],
+            vec![obligation("verify_it")],
+            vec![],
+        );
         let result = run_formal(&context, &check, 0);
         assert_eq!(result.outcome, CheckingOutcome::Failed, "{result:?}");
         assert!(
@@ -302,24 +383,16 @@ mod tests {
         );
 
         // Missing or out-of-tree include! targets must fail closed rather than silently skipping.
-        let outside = directory.join("outside.inc");
-        fs::write(
-            &outside,
-            "let _ = 1;
-",
-        )
-        .unwrap();
+        fs::write(sb.root.join("outside.inc"), "let _ = 1;\n").unwrap();
         for (inc_expr, expected_substr) in [
             ("missing.inc", "unresolvable include!"),
             ("../../outside.inc", "escapes checkout"),
         ] {
-            fs::write(
-                repo.join("src/lib.rs"),
-                format!("#[kani::proof]\nfn verify_it() {{\n    include!(\"{inc_expr}\");\n}}\n"),
-            )
-            .unwrap();
-            git_ok(&["add", "src/lib.rs"]);
-            git_ok(&["commit", "-m", inc_expr]);
+            sb.commit_file(
+                "src/lib.rs",
+                &format!("#[kani::proof]\nfn verify_it() {{\n    include!(\"{inc_expr}\");\n}}\n"),
+                inc_expr,
+            );
             let res = run_formal(&context, &check, 1);
             assert_eq!(res.outcome, CheckingOutcome::Failed, "{res:?}");
             assert!(
@@ -328,202 +401,151 @@ mod tests {
                 res.reason
             );
         }
-        fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]
     fn normalize_vitest_accepts_passing_and_rejects_empty_or_undeclared_targets() {
-        let dir = evidence_directory();
-        let target = dir.join("tests/sample.test.ts");
-        fs::create_dir_all(target.parent().unwrap()).unwrap();
-        fs::write(&target, "export {};\n").unwrap();
-        let canon_project = dir.canonicalize().unwrap();
-        let canon_target = target.canonicalize().unwrap();
-        let passing = serde_json::json!({
-            "success": true,
-            "testResults": [{
-                "name": canon_target.to_string_lossy(),
-                "assertionResults": [
-                    { "fullName": "adds numbers", "status": "passed" }
-                ]
-            }]
-        });
-        let report = normalize_vitest(
-            &passing,
-            std::slice::from_ref(&canon_target),
-            &canon_project,
-        )
-        .unwrap();
-        assert_eq!(report["executed"], 1);
-        assert_eq!(report["failed"], 0);
-        assert_eq!(report["skipped"], 0);
+        let sb = CheckSandbox::new();
+        sb.write_files(&[
+            ("tests/sample.test.ts", "export {};\n"),
+            ("tests/other.test.ts", "export {};\n"),
+        ]);
+        let canon_project = sb.repo.canonicalize().unwrap();
+        let canon_target = sb.repo.join("tests/sample.test.ts").canonicalize().unwrap();
+        let canon_other = sb.repo.join("tests/other.test.ts").canonicalize().unwrap();
+        let target_name = canon_target.to_string_lossy().into_owned();
+        let other_name = canon_other.to_string_lossy().into_owned();
 
-        let one_failure = serde_json::json!({
-            "success": false,
-            "testResults": [{
-                "name": canon_target.to_string_lossy(),
-                "assertionResults": [
-                    { "fullName": "fails once", "status": "failed" }
-                ]
-            }]
-        });
-        let report = normalize_vitest(
-            &one_failure,
-            std::slice::from_ref(&canon_target),
-            &canon_project,
-        )
-        .unwrap();
-        assert_eq!(report["executed"], 1);
-        assert_eq!(report["failed"], 1);
+        let payload = |success: bool, name: &str, assertions: serde_json::Value| {
+            serde_json::json!({
+                "success": success,
+                "testResults": [{ "name": name, "assertionResults": assertions }]
+            })
+        };
 
-        let suite_failure = serde_json::json!({
-            "success": false,
-            "testResults": [{
-                "name": canon_target.to_string_lossy(),
-                "assertionResults": [
-                    { "fullName": "passes", "status": "passed" }
-                ]
-            }]
-        });
-        let report = normalize_vitest(
-            &suite_failure,
-            std::slice::from_ref(&canon_target),
-            &canon_project,
-        )
-        .unwrap();
-        assert_eq!(report["executed"], 1);
-        assert_eq!(report["failed"], 1);
-
-        let empty = serde_json::json!({
-            "success": true,
-            "testResults": [{
-                "name": canon_target.to_string_lossy(),
-                "assertionResults": []
-            }]
-        });
-        let err = normalize_vitest(&empty, std::slice::from_ref(&canon_target), &canon_project)
-            .unwrap_err();
-        assert!(err.contains("zero tests"), "{err}");
-
-        let undeclared = dir.join("tests/other.test.ts");
-        fs::write(&undeclared, "export {};\n").unwrap();
-        let wrong = serde_json::json!({
-            "success": true,
-            "testResults": [{
-                "name": undeclared.canonicalize().unwrap().to_string_lossy(),
-                "assertionResults": [{ "fullName": "x", "status": "passed" }]
-            }]
-        });
-        let err = normalize_vitest(&wrong, std::slice::from_ref(&canon_target), &canon_project)
-            .unwrap_err();
-        assert!(err.contains("undeclared target"), "{err}");
-        let _ = fs::remove_dir_all(&dir);
+        for (case, input, expected) in [
+            (
+                "passing",
+                payload(
+                    true,
+                    &target_name,
+                    serde_json::json!([{ "fullName": "adds numbers", "status": "passed" }]),
+                ),
+                Ok((1, 0, 0)),
+            ),
+            (
+                "one failure",
+                payload(
+                    false,
+                    &target_name,
+                    serde_json::json!([{ "fullName": "fails once", "status": "failed" }]),
+                ),
+                Ok((1, 1, 0)),
+            ),
+            (
+                "suite failure with passing assertion",
+                payload(
+                    false,
+                    &target_name,
+                    serde_json::json!([{ "fullName": "passes", "status": "passed" }]),
+                ),
+                Ok((1, 1, 0)),
+            ),
+            (
+                "empty",
+                payload(true, &target_name, serde_json::json!([])),
+                Err("zero tests"),
+            ),
+            (
+                "undeclared target",
+                payload(
+                    true,
+                    &other_name,
+                    serde_json::json!([{ "fullName": "x", "status": "passed" }]),
+                ),
+                Err("undeclared target"),
+            ),
+        ] {
+            let res = normalize_vitest(&input, std::slice::from_ref(&canon_target), &canon_project);
+            match expected {
+                Ok((exec, fail, skip)) => {
+                    let report = res.unwrap_or_else(|e| panic!("{case}: {e}"));
+                    assert_eq!(report["executed"], exec, "{case}");
+                    assert_eq!(report["failed"], fail, "{case}");
+                    assert_eq!(report["skipped"], skip, "{case}");
+                }
+                Err(substr) => {
+                    let err = res.unwrap_err();
+                    assert!(err.contains(substr), "{case}: {err}");
+                }
+            }
+        }
     }
 
     #[test]
     fn python_unittest_runner_passes_real_test_and_rejects_skipped_case() {
-        let dir = evidence_directory();
-        let checkout = dir.join("proj");
-        let evidence = dir.join("evidence");
-        fs::create_dir(&checkout).unwrap();
-        fs::create_dir(&evidence).unwrap();
-        let test_file = checkout.join("test_sample.py");
-        fs::write(
-            &test_file,
+        let sb = CheckSandbox::new();
+        sb.write_files(&[(
+            "test_sample.py",
             "import unittest\nclass S(unittest.TestCase):\n    def test_ok(self):\n        self.assertEqual(2 + 2, 4)\n",
-        )
-        .unwrap();
-        let check = TestCheck {
-            id: "py-unit".into(),
-            language: Language::Python,
-            adapter: TestAdapter::Unittest,
-            project_dir: ".".into(),
-            targets: vec!["test_sample.py".into()],
-            protected_paths: vec![],
-        };
+        )]);
+        let check = test_check(
+            "py-unit",
+            Language::Python,
+            TestAdapter::Unittest,
+            ".",
+            &["test_sample.py"],
+        );
         let cancelled = AtomicBool::new(false);
-        let context = CheckContext {
-            repo: &checkout,
-            checkout: &checkout,
-            evidence: &evidence,
-            timeout: Duration::from_secs(30),
-            cancelled: &cancelled,
-        };
+        let context = sb.context(Duration::from_secs(30), &cancelled);
         let res = run_test(&context, &check, 0);
         assert_eq!(res.outcome, CheckingOutcome::Passed, "{res:?}");
-        assert_eq!(res.executed, 1);
-        assert_eq!(res.failed, 0);
-        assert_eq!(res.skipped, 0);
+        assert_eq!((res.executed, res.failed, res.skipped), (1, 0, 0));
 
-        fs::write(
-            &test_file,
+        sb.write_files(&[(
+            "test_sample.py",
             "import unittest\nclass S(unittest.TestCase):\n    @unittest.skip('later')\n    def test_skip(self):\n        self.assertTrue(True)\n",
-        )
-        .unwrap();
+        )]);
         let skipped = run_test(&context, &check, 1);
         assert_eq!(skipped.outcome, CheckingOutcome::Failed, "{skipped:?}");
-        assert_eq!(skipped.executed, 0);
-        assert_eq!(skipped.skipped, 1);
-        let _ = fs::remove_dir_all(&dir);
+        assert_eq!((skipped.executed, skipped.skipped), (0, 1));
     }
 
     #[test]
     fn cargo_test_check_rejects_empty_targets() {
-        let directory = evidence_directory();
-        let checkout = directory.join("proj");
-        let evidence = directory.join("evidence");
-        fs::create_dir(&checkout).unwrap();
-        fs::create_dir(&evidence).unwrap();
+        let sb = CheckSandbox::new();
         let cancelled = AtomicBool::new(false);
-        let context = CheckContext {
-            repo: &checkout,
-            checkout: &checkout,
-            evidence: &evidence,
-            timeout: Duration::from_secs(5),
-            cancelled: &cancelled,
-        };
-        let check = TestCheck {
-            id: "empty-cargo".into(),
-            language: Language::Rust,
-            adapter: TestAdapter::Cargo,
-            project_dir: ".".into(),
-            targets: vec![],
-            protected_paths: vec![],
-        };
+        let context = sb.context(Duration::from_secs(5), &cancelled);
+        let check = test_check("empty-cargo", Language::Rust, TestAdapter::Cargo, ".", &[]);
         let result = run_test(&context, &check, 0);
         assert_eq!(result.outcome, CheckingOutcome::Failed, "{result:?}");
         assert!(result.reason.contains("at least one target"), "{result:?}");
-        fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]
     fn verus_obligation_targets_accepts_visibility_mode_modifiers_and_comments() {
         let source = "verus! {\npub(crate) broadcast proof fn lemma_ok(x: int) /* note */\n    ensures x == x,\n{\n}\n}\n";
-        let check = FormalCheck {
-            id: "verus-mods".into(),
-            adapter: FormalAdapter::Verus,
-            project_dir: ".".into(),
-            targets: vec!["proof.rs".into()],
-            artifacts: vec![ContractArtifact {
-                path: "proof.rs".into(),
-                content: source.into(),
-            }],
-            obligations: vec![Obligation {
+        let check = formal_check(
+            "verus-mods",
+            FormalAdapter::Verus,
+            ".",
+            &["proof.rs"],
+            vec![Obligation {
                 name: "lemma_ok".into(),
                 statement:
                     "pub(crate) broadcast proof fn lemma_ok(x: int) /* note */\n    ensures x == x,"
                         .into(),
             }],
-            allowed_axioms: vec![],
-            scope: ClaimScope::Code,
-            assumptions: vec![],
-            bounds: vec![],
-        };
+            vec![ContractArtifact {
+                path: "proof.rs".into(),
+                content: source.into(),
+            }],
+        );
         let resolved = verus_obligation_targets(&check).unwrap();
         assert_eq!(resolved.len(), 1);
         assert_eq!(resolved[0].1, "proof.rs");
 
-        let mut missing_ensures = check.clone();
+        let mut missing_ensures = check;
         missing_ensures.obligations[0].statement =
             "pub(crate) broadcast proof fn lemma_ok(x: int)".into();
         assert!(verus_obligation_targets(&missing_ensures).is_err());
@@ -531,13 +553,11 @@ mod tests {
 
     #[test]
     fn node_runner_checks_canonical_paths_and_keeps_case_identities() {
-        let directory = evidence_directory();
-        let checkout = directory.join("project with spaces");
-        let evidence = directory.join("evidence");
+        let sb = CheckSandbox::new();
+        let checkout = sb.root.join("project with spaces");
         fs::create_dir_all(checkout.join("tests")).unwrap();
-        fs::create_dir(&evidence).unwrap();
         let checkout = checkout.canonicalize().unwrap();
-        let evidence = evidence.canonicalize().unwrap();
+        let evidence = sb.evidence.canonicalize().unwrap();
         let cancelled = AtomicBool::new(false);
         let context = CheckContext {
             repo: &checkout,
@@ -546,14 +566,13 @@ mod tests {
             timeout: Duration::from_secs(15),
             cancelled: &cancelled,
         };
-        let check = TestCheck {
-            id: "canonical-node".into(),
-            language: Language::JavaScript,
-            adapter: TestAdapter::Node,
-            project_dir: ".".into(),
-            targets: vec!["tests/required test.cjs".into()],
-            protected_paths: vec![],
-        };
+        let check = test_check(
+            "canonical-node",
+            Language::JavaScript,
+            TestAdapter::Node,
+            ".",
+            &["tests/required test.cjs"],
+        );
         for (body, expected) in [
             ("test('required', () => {});", CheckingOutcome::Passed),
             (
@@ -581,8 +600,7 @@ mod tests {
         }
         fs::write(
             checkout.join("tests/required test.cjs"),
-            "const assert = require('node:assert/strict'); assert.equal(1, 1);
-",
+            "const assert = require('node:assert/strict'); assert.equal(1, 1);\n",
         )
         .unwrap();
         let synthetic = run_test(&context, &check, 1);
@@ -593,7 +611,6 @@ mod tests {
             ),
             "{synthetic:?}"
         );
-        fs::remove_dir_all(directory).unwrap();
     }
 
     #[cfg(windows)]
@@ -617,8 +634,8 @@ mod tests {
 
     #[test]
     fn tlc_command_keeps_canonical_artifacts_and_native_filesystem_paths() {
-        let directory = evidence_directory();
-        let project = directory.join("project with spaces");
+        let sb = CheckSandbox::new();
+        let project = sb.root.join("project with spaces");
         fs::create_dir_all(project.join("nested models")).unwrap();
         for (path, content) in [
             ("nested models/Counter.tla", "frozen model"),
@@ -627,7 +644,7 @@ mod tests {
         ] {
             fs::write(project.join(path), content).unwrap();
         }
-        let project = inside(&directory, "project with spaces", true).unwrap();
+        let project = inside(&sb.root, "project with spaces", true).unwrap();
         let config = inside(&project, "nested models/Counter.cfg", false).unwrap();
         let model = inside(&project, "nested models/Counter.tla", false).unwrap();
         let jar = inside(&project, "tla tools.jar", false).unwrap();
@@ -667,7 +684,6 @@ mod tests {
             "frozen model"
         );
         assert!(inside(&project, "../outside.tla", false).is_err());
-        fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]
@@ -701,15 +717,19 @@ mod tests {
 
     #[test]
     fn recursive_kani_evidence_contains_readable_diagnostics_and_no_directories() {
-        let directory = evidence_directory();
-        let run = directory.join("formal-1-kani/formal-kani-123/nested");
+        let sb = CheckSandbox::new();
+        let run = sb.evidence.join("formal-1-kani/formal-kani-123/nested");
         fs::create_dir_all(&run).unwrap();
         for name in ["report.json", "checker.stdout", "checker.stderr"] {
             fs::write(run.join(name), "diagnostic").unwrap();
         }
-        fs::write(directory.join("formal-1-version.stdout"), "checker version").unwrap();
-        fs::write(directory.join("formal-10.stdout"), "unrelated check").unwrap();
-        let files = evidence_files(&directory, "formal-1");
+        fs::write(
+            sb.evidence.join("formal-1-version.stdout"),
+            "checker version",
+        )
+        .unwrap();
+        fs::write(sb.evidence.join("formal-10.stdout"), "unrelated check").unwrap();
+        let files = evidence_files(&sb.evidence, "formal-1");
         assert_eq!(files.len(), 4);
         for name in ["report.json", "checker.stdout", "checker.stderr"] {
             assert!(files.iter().any(|file| Path::new(file)
@@ -717,7 +737,6 @@ mod tests {
                 .is_some_and(|value| value == name)));
         }
         assert!(files.iter().all(|file| fs::read_to_string(file).is_ok()));
-        fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]
@@ -751,12 +770,12 @@ mod tests {
 
     #[test]
     fn missing_checker_is_unavailable() {
+        let sb = CheckSandbox::new();
         let cancelled = AtomicBool::new(false);
-        let directory = evidence_directory();
         let context = CheckContext {
             repo: Path::new("."),
             checkout: Path::new("."),
-            evidence: &directory,
+            evidence: &sb.evidence,
             timeout: Duration::from_secs(1),
             cancelled: &cancelled,
         };
@@ -771,31 +790,25 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.starts_with("unavailable:"), "{error}");
-        fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]
     fn aborts_take_precedence_over_input_errors_and_cannot_pass() {
+        let sb = CheckSandbox::new();
         let cancelled = AtomicBool::new(true);
-        let directory = evidence_directory();
-        let context = CheckContext {
-            repo: &directory,
-            checkout: &directory,
-            evidence: &directory,
-            timeout: Duration::ZERO,
-            cancelled: &cancelled,
-        };
-        let check = TestCheck {
-            id: "aborted".into(),
-            language: Language::JavaScript,
-            adapter: TestAdapter::Node,
-            project_dir: "missing".into(),
-            targets: vec!["missing.test.mjs".into()],
-            protected_paths: vec![],
-        };
+        let context = sb.context(Duration::ZERO, &cancelled);
+        let check = test_check(
+            "aborted",
+            Language::JavaScript,
+            TestAdapter::Node,
+            "missing",
+            &["missing.test.mjs"],
+        );
         let result = run_test(&context, &check, 0);
-        assert_eq!(result.outcome, CheckingOutcome::Failed);
-        assert_eq!(result.reason, "cancelled");
+        assert_eq!(
+            (result.outcome, result.reason.as_str()),
+            (CheckingOutcome::Failed, "cancelled")
+        );
         cancelled.store(false, std::sync::atomic::Ordering::Relaxed);
         let result = run_test(&context, &check, 0);
         assert_eq!(result.outcome, CheckingOutcome::Failed);
@@ -811,7 +824,6 @@ mod tests {
             finalize_check_outcome(&zero_deadline, &cancelled, phase_err),
             Err("cancelled".into())
         );
-        fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]
@@ -826,31 +838,28 @@ mod tests {
             "pkg/",
             "from fixtures.data import helper\nimport shared_utils as su\n",
         );
-        assert!(py_deps.contains(&"pkg/fixtures/__init__.py".to_string()));
-        assert!(py_deps.contains(&"pkg/fixtures/data.py".to_string()));
-        assert!(py_deps.contains(&"pkg/fixtures/data/helper.py".to_string()));
-        assert!(py_deps.contains(&"pkg/shared_utils.py".to_string()));
+        for expected in [
+            "pkg/fixtures/__init__.py",
+            "pkg/fixtures/data.py",
+            "pkg/fixtures/data/helper.py",
+            "pkg/shared_utils.py",
+        ] {
+            assert!(py_deps.contains(&expected.to_string()), "{expected}");
+        }
 
-        let directory = evidence_directory();
-        let repo = directory.join("repo");
-        fs::create_dir_all(&repo).unwrap();
-        assert!(crate::git::run_git(&repo, &["init"])
-            .unwrap()
-            .status
-            .success());
-        fs::write(repo.join("huge.py"), vec![b'a'; 4 * 1024 * 1024 + 1]).unwrap();
-        let base = crate::git::commit_worktree_changes(&repo, "huge").unwrap();
-        let check = TestCheck {
-            id: "py".into(),
-            language: Language::Python,
-            adapter: TestAdapter::Unittest,
-            project_dir: ".".into(),
-            targets: vec!["test_a.py".into()],
-            protected_paths: vec![],
-        };
-        let err = freeze_baseline(&repo, &base, &[check], &[]).unwrap_err();
+        let sb = CheckSandbox::new();
+        sb.git_ok(&["init"]);
+        fs::write(sb.repo.join("huge.py"), vec![b'a'; 4 * 1024 * 1024 + 1]).unwrap();
+        let base = crate::git::commit_worktree_changes(&sb.repo, "huge").unwrap();
+        let check = test_check(
+            "py",
+            Language::Python,
+            TestAdapter::Unittest,
+            ".",
+            &["test_a.py"],
+        );
+        let err = freeze_baseline(&sb.repo, &base, &[check], &[]).unwrap_err();
         assert!(err.contains("4 MiB"), "{err}");
-        fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]
@@ -914,62 +923,35 @@ mod tests {
 
     #[test]
     fn lean_preflight_scopes_sources_to_declared_paths_and_precompiled_artifacts_to_project_dir() {
-        let directory = evidence_directory();
-        let repo = directory.join("repo");
-        let evidence = directory.join("evidence");
-        fs::create_dir_all(repo.join("lean_pkg")).unwrap();
-        fs::create_dir_all(repo.join("other_dir")).unwrap();
-        fs::create_dir(&evidence).unwrap();
-        let git_ok = |args: &[&str]| {
-            let out = crate::git::run_git(&repo, args).unwrap();
-            assert!(out.status.success(), "git {:?} failed", args);
-        };
-        git_ok(&["init"]);
-        git_ok(&["config", "user.email", "test@example.com"]);
-        git_ok(&["config", "user.name", "Test"]);
-        let spec = "theorem spec_ok : True := by trivial
-";
-        fs::write(
-            repo.join("lean_pkg/Retry.lean"),
-            "theorem retry_ok : True := by trivial
-",
-        )
-        .unwrap();
-        fs::write(repo.join("lean_pkg/FormalSpec.lean"), spec).unwrap();
-        fs::write(
-            repo.join("other_dir/Unrelated.lean"),
-            "import Implementation
-theorem bad : False := by sorry
-",
-        )
-        .unwrap();
-        fs::write(repo.join("other_dir/Stale.olean"), "precompiled").unwrap();
-        git_ok(&["add", "."]);
-        git_ok(&["commit", "-m", "init"]);
-
-        let check = FormalCheck {
-            id: "lean-scoped".into(),
-            adapter: FormalAdapter::Lean,
-            project_dir: "lean_pkg".into(),
-            targets: vec!["Retry.lean".into()],
-            obligations: vec![obligation("retry_ok")],
-            artifacts: vec![ContractArtifact {
+        let spec = "theorem spec_ok : True := by trivial\n";
+        let sb = CheckSandbox::git_repo(
+            &[
+                (
+                    "lean_pkg/Retry.lean",
+                    "theorem retry_ok : True := by trivial\n",
+                ),
+                ("lean_pkg/FormalSpec.lean", spec),
+                (
+                    "other_dir/Unrelated.lean",
+                    "import Implementation\ntheorem bad : False := by sorry\n",
+                ),
+                ("other_dir/Stale.olean", "precompiled"),
+            ],
+            false,
+        );
+        let check = formal_check(
+            "lean-scoped",
+            FormalAdapter::Lean,
+            "lean_pkg",
+            &["Retry.lean"],
+            vec![obligation("retry_ok")],
+            vec![ContractArtifact {
                 path: "FormalSpec.lean".into(),
                 content: spec.into(),
             }],
-            scope: ClaimScope::Code,
-            assumptions: vec![],
-            bounds: vec![],
-            allowed_axioms: vec![],
-        };
+        );
         let cancelled = AtomicBool::new(false);
-        let context = CheckContext {
-            repo: &repo,
-            checkout: &repo,
-            evidence: &evidence,
-            timeout: Duration::from_secs(5),
-            cancelled: &cancelled,
-        };
+        let context = sb.context(Duration::from_secs(5), &cancelled);
         let mut phases = Vec::new();
         let result = run_formal_with_phase(&context, &check, 0, |p| phases.push(p.to_string()));
         assert!(
@@ -981,9 +963,11 @@ theorem bad : False := by sorry
         assert_eq!(phases.first().map(String::as_str), Some("version"));
 
         // A precompiled artifact inside project_dir must still be rejected.
-        fs::write(repo.join("lean_pkg/InProject.olean"), "precompiled").unwrap();
-        git_ok(&["add", "lean_pkg/InProject.olean"]);
-        git_ok(&["commit", "-m", "add in-project olean"]);
+        sb.commit_file(
+            "lean_pkg/InProject.olean",
+            "precompiled",
+            "add in-project olean",
+        );
         let blocked = run_formal(&context, &check, 1);
         assert_eq!(blocked.outcome, CheckingOutcome::Failed);
         assert!(
@@ -996,7 +980,6 @@ theorem bad : False := by sorry
             blocked.reason.contains("lean_pkg/InProject.olean"),
             "{blocked:?}"
         );
-        fs::remove_dir_all(directory).unwrap();
     }
 
     #[cfg(unix)]
@@ -1014,24 +997,9 @@ theorem bad : False := by sorry
             }
         }
 
-        let directory = evidence_directory();
-        let repo = directory.join("repo");
-        let evidence = directory.join("evidence");
-        fs::create_dir_all(&repo).unwrap();
-        fs::create_dir_all(&evidence).unwrap();
-        let git_ok = |args: &[&str]| {
-            let out = crate::git::run_git(&repo, args).unwrap();
-            assert!(out.status.success(), "git {args:?} failed");
-        };
-        git_ok(&["init"]);
-        git_ok(&["config", "user.email", "test@example.invalid"]);
-        git_ok(&["config", "user.name", "Test"]);
         let spec = "proof fn req() ensures true {}\n";
-        fs::write(repo.join("spec.rs"), spec).unwrap();
-        git_ok(&["add", "."]);
-        git_ok(&["commit", "-m", "init"]);
-
-        let fake_verus = directory.join("fake-verus.sh");
+        let sb = CheckSandbox::git_repo(&[("spec.rs", spec)], false);
+        let fake_verus = sb.root.join("fake-verus.sh");
         fs::write(
             &fake_verus,
             "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'Verus 0.1'; exit 0; fi\necho 'verification results:: 0 verified, 1 errors'\nexit 1\n",
@@ -1042,36 +1010,24 @@ theorem bad : False := by sorry
         let _restore = RestoreEnv(std::env::var_os("VERITY_VERUS"));
         std::env::set_var("VERITY_VERUS", &fake_verus);
 
-        let check = FormalCheck {
-            id: "verus-fail-count".into(),
-            adapter: FormalAdapter::Verus,
-            project_dir: ".".into(),
-            targets: vec!["spec.rs".into()],
-            obligations: vec![Obligation {
+        let check = formal_check(
+            "verus-fail-count",
+            FormalAdapter::Verus,
+            ".",
+            &["spec.rs"],
+            vec![Obligation {
                 name: "req".into(),
                 statement: "proof fn req() ensures true".into(),
             }],
-            artifacts: vec![ContractArtifact {
+            vec![ContractArtifact {
                 path: "spec.rs".into(),
                 content: spec.into(),
             }],
-            scope: ClaimScope::Code,
-            assumptions: vec![],
-            bounds: vec![],
-            allowed_axioms: vec![],
-        };
+        );
         let cancelled = AtomicBool::new(false);
-        let context = CheckContext {
-            repo: &repo,
-            checkout: &repo,
-            evidence: &evidence,
-            timeout: Duration::from_secs(5),
-            cancelled: &cancelled,
-        };
+        let context = sb.context(Duration::from_secs(5), &cancelled);
         let result = run_formal(&context, &check, 0);
         assert_eq!(result.outcome, CheckingOutcome::Failed, "{result:?}");
-        assert_eq!(result.executed, 1, "{result:?}");
-        assert_eq!(result.failed, 1, "{result:?}");
-        fs::remove_dir_all(directory).unwrap();
+        assert_eq!((result.executed, result.failed), (1, 1), "{result:?}");
     }
 }

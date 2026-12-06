@@ -60,27 +60,52 @@ mod tests {
     use super::*;
     use crate::git;
     use std::fs;
+    use std::path::{Path, PathBuf};
     use verity_core::delegation::*;
 
-    #[test]
-    fn list_results_skips_corrupt_and_non_task_id_entries() {
-        let root =
-            std::env::temp_dir().join(format!("verity-list-results-test-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(&root).unwrap();
-        let init = git::run_git(&root, &["init"]).unwrap();
-        assert!(init.status.success());
+    struct TestRepo(PathBuf);
 
-        let store = storage(&root).unwrap();
-        fs::create_dir_all(&store).unwrap();
+    impl TestRepo {
+        fn new(label: &str) -> Self {
+            let root =
+                std::env::temp_dir().join(format!("verity-{label}-test-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&root);
+            fs::create_dir_all(&root).unwrap();
+            assert!(git::run_git(&root, &["init", "-b", "main"])
+                .unwrap()
+                .status
+                .success());
+            Self(root)
+        }
 
-        // Valid result entry
-        let valid = DelegationResult {
+        fn commit_file(&self, name: &str, content: &str, message: &str) -> verity_core::CommitOid {
+            fs::write(self.0.join(name), content).unwrap();
+            git::commit_worktree_changes(&self.0, message).unwrap()
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TestRepo {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn fixture_result(
+        task_id: &str,
+        mode: &str,
+        lifecycle: Lifecycle,
+        checking: CheckingOutcome,
+    ) -> DelegationResult {
+        DelegationResult {
             schema_version: SCHEMA_VERSION,
-            task_id: "valid-task".into(),
-            mode: "audit".into(),
-            lifecycle: Lifecycle::Completed,
-            checking: CheckingOutcome::NotChecked,
+            task_id: task_id.into(),
+            mode: mode.into(),
+            lifecycle,
+            checking,
             reason: "ok".into(),
             provider: "openai".into(),
             model: "gpt-5".into(),
@@ -92,72 +117,63 @@ mod tests {
             request_digest: "0".repeat(64),
             checks: vec![],
             evidence: vec![],
-            summary: "done".into(),
-            elapsed_ms: 1,
+            summary: String::new(),
+            elapsed_ms: 0,
             tool_calls: 0,
             claim_limits: vec![],
             cleaned_up: false,
             failure_kind: None,
             phase: None,
-        };
-        let valid_dir = store.join("valid-task");
-        fs::create_dir_all(&valid_dir).unwrap();
-        fs::write(valid_dir.join("result.json"), valid.to_json()).unwrap();
+        }
+    }
 
-        // Corrupt result.json entry
-        let corrupt_dir = store.join("corrupt-task");
-        fs::create_dir_all(&corrupt_dir).unwrap();
-        fs::write(corrupt_dir.join("result.json"), "{not valid json").unwrap();
+    #[test]
+    fn list_results_skips_corrupt_and_non_task_id_entries() {
+        let repo = TestRepo::new("list-results");
+        let store = storage(repo.path()).unwrap();
+        fs::create_dir_all(&store).unwrap();
 
-        // Non-TaskId directory name (spaces / invalid chars)
-        let bad_name_dir = store.join("not a task id!");
-        fs::create_dir_all(&bad_name_dir).unwrap();
-        fs::write(bad_name_dir.join("result.json"), valid.to_json()).unwrap();
+        let mut valid = fixture_result(
+            "valid-task",
+            "audit",
+            Lifecycle::Completed,
+            CheckingOutcome::NotChecked,
+        );
+        valid.summary = "done".into();
+        valid.elapsed_ms = 1;
+        let valid_json = valid.to_json();
+        for (dir_name, content) in [
+            ("valid-task", valid_json.as_str()),
+            ("corrupt-task", "{not valid json"),
+            ("not a task id!", valid_json.as_str()),
+        ] {
+            let entry_dir = store.join(dir_name);
+            fs::create_dir_all(&entry_dir).unwrap();
+            fs::write(entry_dir.join("result.json"), content).unwrap();
+        }
 
-        let listed = list_results(&root).unwrap();
+        let listed = list_results(repo.path()).unwrap();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].task_id, "valid-task");
 
-        let (listed_with_err, unreadable) = list_results_with_errors(&root).unwrap();
+        let (listed_with_err, unreadable) = list_results_with_errors(repo.path()).unwrap();
         assert_eq!(listed_with_err, listed);
         assert_eq!(unreadable.len(), 1);
         assert_eq!(unreadable[0].task_id, "corrupt-task");
         assert!(!unreadable[0].error.is_empty());
-
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
     fn cleanup_is_idempotent_after_partial_crash_and_partial_task_dir_recovers() {
-        let root = std::env::temp_dir().join(format!(
-            "verity-cleanup-recovery-test-{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(&root).unwrap();
-        assert!(git::run_git(&root, &["init", "-b", "main"])
-            .unwrap()
-            .status
-            .success());
-        fs::write(
-            root.join("a.txt"),
-            "hello
-",
-        )
-        .unwrap();
-        let base = git::commit_worktree_changes(&root, "base").unwrap();
-        let repo = repository(&root).unwrap();
+        let test_repo = TestRepo::new("cleanup-recovery");
+        let base = test_repo.commit_file("a.txt", "hello\n", "base");
+        let repo = repository(test_repo.path()).unwrap();
 
         // 1. Partial task dir (crash before first result.json write) recovers cleanly.
         let partial_task = TaskId::parse("partial-task").unwrap();
         let partial_dir = task_dir(&repo, &partial_task).unwrap();
         fs::create_dir_all(&partial_dir).unwrap();
-        fs::write(
-            partial_dir.join("active"),
-            "locked
-",
-        )
-        .unwrap();
+        fs::write(partial_dir.join("active"), "locked\n").unwrap();
         fs::write(partial_dir.join("request.json"), "{}").unwrap();
         let cand_ref = candidate_ref_for(&partial_task);
         let active = reserve_task_directory(&repo, &partial_dir, &partial_task, &cand_ref).unwrap();
@@ -177,43 +193,27 @@ mod tests {
                 git::update_ref_cas(&repo, &cref, &base, None).unwrap();
             }
             let expected_wt = repo.join(".verity/worktrees").join(tid.as_str());
-            let record = DelegationResult {
-                schema_version: SCHEMA_VERSION,
-                task_id: task_name.into(),
-                mode: "tested".into(),
-                lifecycle: Lifecycle::Running,
-                checking: CheckingOutcome::Pending,
-                reason: "delegation in progress".into(),
-                provider: "openai".into(),
-                model: "gpt-5".into(),
-                thinking: None,
-                worktree_path: Some(expected_wt.to_string_lossy().into_owned()),
-                base_commit: Some(base.as_str().into()),
-                candidate_commit: Some(base.as_str().into()),
-                checked_commit: None,
-                request_digest: "0".repeat(64),
-                checks: vec![],
-                evidence: vec![],
-                summary: String::new(),
-                elapsed_ms: 0,
-                tool_calls: 0,
-                claim_limits: vec![],
-                cleaned_up: false,
-                failure_kind: None,
-                phase: Some("worker".into()),
-            };
+            let mut record = fixture_result(
+                task_name,
+                "tested",
+                Lifecycle::Running,
+                CheckingOutcome::Pending,
+            );
+            record.reason = "delegation in progress".into();
+            record.worktree_path = Some(expected_wt.to_string_lossy().into_owned());
+            record.base_commit = Some(base.as_str().into());
+            record.candidate_commit = Some(base.as_str().into());
+            record.phase = Some("worker".into());
             atomic_write(&dir.join("result.json"), &record.to_json()).unwrap();
+
             let cleaned = cleanup(&repo, task_name, base.as_str()).unwrap();
             assert!(cleaned.cleaned_up);
             assert_eq!(cleaned.lifecycle, Lifecycle::Failed);
             assert_eq!(cleaned.checking, CheckingOutcome::Failed);
             assert_eq!(cleaned.phase.as_deref(), Some("worker"));
             assert_eq!(git::read_ref(&repo, &cref).unwrap(), None);
-            // Calling cleanup again is idempotent.
             assert!(cleanup(&repo, task_name, base.as_str()).unwrap().cleaned_up);
         }
-
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -285,18 +285,10 @@ mod tests {
     fn worker_jsonl_and_transcript_flush_incrementally_while_running() {
         use std::time::{Duration, Instant};
 
-        let root =
-            std::env::temp_dir().join(format!("verity-live-flush-test-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(&root).unwrap();
-        assert!(git::run_git(&root, &["init", "-b", "main"])
-            .unwrap()
-            .status
-            .success());
-        fs::write(root.join("README.md"), "hi\n").unwrap();
-        git::commit_worktree_changes(&root, "init").unwrap();
+        let test_repo = TestRepo::new("live-flush");
+        test_repo.commit_file("README.md", "hi\n", "init");
 
-        let release = root.join("release");
+        let release = test_repo.path().join("release");
         let script = format!(
             r#"read -r m
 printf '%s\n' '{{"type":"response","id":"verity-model","success":true}}'
@@ -311,7 +303,7 @@ printf '%s\n' '{{"type":"agent_settled","summary":"finished"}}'"#,
         );
         let request = DelegationRequest {
             retry_of: None,
-            repo_path: root.to_string_lossy().into_owned(),
+            repo_path: test_repo.path().to_string_lossy().into_owned(),
             task_id: "live-flush".into(),
             goal: "check live transcript".into(),
             execution: Execution {
@@ -331,7 +323,7 @@ printf '%s\n' '{{"type":"agent_settled","summary":"finished"}}'"#,
         opts.provider_keys
             .insert("OPENAI_API_KEY".into(), "test".into());
 
-        let repo_canon = repository(&root).unwrap();
+        let repo_canon = repository(test_repo.path()).unwrap();
         let dir = task_dir(&repo_canon, &TaskId::parse("live-flush").unwrap()).unwrap();
         let handle = std::thread::spawn(move || delegate_with_options(request, opts));
 
@@ -341,7 +333,7 @@ printf '%s\n' '{{"type":"agent_settled","summary":"finished"}}'"#,
             let jsonl_ok = fs::read_to_string(dir.join("worker.jsonl"))
                 .map(|raw| raw.contains("live failure"))
                 .unwrap_or(false);
-            let transcript_ok = load_transcript(&root, "live-flush")
+            let transcript_ok = load_transcript(test_repo.path(), "live-flush")
                 .ok()
                 .flatten()
                 .and_then(|doc| {
@@ -367,7 +359,5 @@ printf '%s\n' '{{"type":"agent_settled","summary":"finished"}}'"#,
             "expected live worker.jsonl and transcript.json while running"
         );
         assert_eq!(result.lifecycle, Lifecycle::Completed);
-
-        let _ = fs::remove_dir_all(&root);
     }
 }
