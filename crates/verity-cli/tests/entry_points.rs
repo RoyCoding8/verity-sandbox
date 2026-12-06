@@ -1,9 +1,11 @@
 use std::fs;
 use std::io::Write;
+#[cfg(unix)]
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use verity_core::json::{escape_json_string, parse_json, JsonValue};
-use verity_core::{CheckerVerdict, RelPath, TaskId, VerdictStatus, VerifierKind};
+use verity_core::{CheckerVerdict, CommitOid, RelPath, TaskId, VerdictStatus, VerifierKind};
 use verity_runtime::git::{
     commit_worktree_changes, create_worktree, read_ref, remove_worktree, run_git,
 };
@@ -15,6 +17,7 @@ struct TempDir(PathBuf);
 impl TempDir {
     fn new(label: &str) -> Self {
         let root = std::env::temp_dir().join(format!("verity-cli-{label}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
         fs::create_dir(&root).unwrap();
         Self(root)
     }
@@ -42,6 +45,17 @@ fn git(repo: &Path, args: &[&str]) {
     );
 }
 
+fn init_repo(repo: &Path, files: &[(&str, &str)]) -> CommitOid {
+    fs::create_dir_all(repo).unwrap();
+    git(repo, &["init", "-b", "main"]);
+    git(repo, &["config", "user.name", "Test"]);
+    git(repo, &["config", "user.email", "test@local"]);
+    for (rel, content) in files {
+        fs::write(repo.join(rel), content).unwrap();
+    }
+    commit_worktree_changes(repo, "base").unwrap()
+}
+
 fn expect_failure(out: Output, exit_code: i32, diagnostic: &str) {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(exit_code), "{stderr}");
@@ -58,21 +72,69 @@ fn stdout_json(out: Output) -> JsonValue {
     parse_json(std::str::from_utf8(&out.stdout).unwrap()).unwrap()
 }
 
+fn json_str<'a>(val: &'a JsonValue, key: &str) -> Option<&'a str> {
+    val.get(key).and_then(JsonValue::as_str)
+}
+
+fn call(id: i32, name: &str, arguments: &str) -> String {
+    format!(
+        r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/call","params":{{"name":"{name}","arguments":{arguments}}}}}"#
+    )
+}
+
+fn mcp_exchange(requests: &[String]) -> Vec<JsonValue> {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_verity"))
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let mut input = child.stdin.take().unwrap();
+        for request in requests {
+            writeln!(input, "{request}").unwrap();
+        }
+    }
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| parse_json(line).unwrap())
+        .collect()
+}
+
+fn tool_text(reply: &JsonValue, is_error: bool) -> &str {
+    let result = reply.get("result").unwrap();
+    assert_eq!(
+        result.get("isError").and_then(JsonValue::as_bool),
+        Some(is_error)
+    );
+    result.get("content").unwrap().as_array().unwrap()[0]
+        .get("text")
+        .and_then(JsonValue::as_str)
+        .unwrap()
+}
+
 #[test]
 fn cli_rejects_legacy_execution_and_exposes_shared_schema() {
-    expect_failure(verity(&["spawn"]), 1, "legacy execution command retired");
-    expect_failure(
-        verity(&["run-readonly"]),
-        1,
-        "legacy execution command retired",
-    );
-    let capabilities = stdout_json(verity(&["capabilities"]));
+    for legacy in ["spawn", "run-readonly"] {
+        expect_failure(verity(&[legacy]), 1, "legacy execution command retired");
+    }
     assert_eq!(
-        capabilities.get("schema_version"),
+        stdout_json(verity(&["capabilities"])).get("schema_version"),
         Some(&JsonValue::Number(1.0))
     );
-    let schema = stdout_json(verity(&["schema"]));
-    assert!(schema.get("properties").unwrap().get("mode").is_some());
+    assert!(stdout_json(verity(&["schema"]))
+        .get("properties")
+        .unwrap()
+        .get("mode")
+        .is_some());
 
     // BrokenPipe on closed stdout exits cleanly without panicking (V120).
     let mut pipe_child = Command::new(env!("CARGO_BIN_EXE_verity"))
@@ -124,30 +186,18 @@ fn cli_log_on_clean_repo_does_not_create_verity_dir() {
 
     // Missing path and regular file must fail with non-zero exit (V119).
     let missing = temp.0.join("does-not-exist");
-    expect_failure(
-        verity(&["log", missing.to_str().unwrap()]),
-        1,
-        "does not exist",
-    );
     let file = temp.0.join("not-a-dir");
     fs::write(&file, "x").unwrap();
-    expect_failure(
-        verity(&["log", file.to_str().unwrap()]),
-        1,
-        "not a directory",
-    );
+    for (path, diagnostic) in [(&missing, "does not exist"), (&file, "not a directory")] {
+        expect_failure(verity(&["log", path.to_str().unwrap()]), 1, diagnostic);
+    }
 }
 
 #[test]
 fn cli_routes_review_approval_and_checkout_errors() {
     let temp = TempDir::new("approval");
     let repo = temp.0.join("repo");
-    fs::create_dir(&repo).unwrap();
-    git(&repo, &["init", "-b", "main"]);
-    git(&repo, &["config", "user.name", "Test"]);
-    git(&repo, &["config", "user.email", "test@local"]);
-    fs::write(repo.join("math.rs"), "pub fn zero() -> u8 { 0 }\n").unwrap();
-    let base = commit_worktree_changes(&repo, "base").unwrap();
+    let base = init_repo(&repo, &[("math.rs", "pub fn zero() -> u8 { 0 }\n")]);
 
     let task = "fixture-review";
     let task_id = TaskId::parse(task).unwrap();
@@ -189,23 +239,22 @@ fn cli_routes_review_approval_and_checkout_errors() {
         "handoff not found",
     );
     let reviewed = stdout_json(verity(&["review", repo_arg, task]));
+    assert_eq!(json_str(&reviewed, "spec_digest"), Some(digest.as_str()));
     assert_eq!(
-        reviewed.get("spec_digest").and_then(JsonValue::as_str),
-        Some(digest.as_str())
-    );
-    assert_eq!(
-        reviewed.get("candidate_commit").and_then(JsonValue::as_str),
+        json_str(&reviewed, "candidate_commit"),
         Some(candidate.as_str())
     );
 
     let merge = |branch: &str, approved: &str| verity(&["merge", repo_arg, task, branch, approved]);
-    expect_failure(merge("main", "bad-digest"), 1, "invalid spec digest");
-    expect_failure(
-        merge("main", &"0".repeat(64)),
-        1,
-        "approved digest mismatch",
-    );
-    expect_failure(merge("missing", &digest), 1, "git ref not found");
+    let zero_digest = "0".repeat(64);
+    for (branch, approved, diagnostic) in [
+        ("main", "bad-digest", "invalid spec digest"),
+        ("main", zero_digest.as_str(), "approved digest mismatch"),
+        ("missing", digest.as_str(), "git ref not found"),
+    ] {
+        expect_failure(merge(branch, approved), 1, diagnostic);
+    }
+
     git(&repo, &["branch", "other-checkout"]);
     let other = temp.0.join("other");
     git(
@@ -232,10 +281,7 @@ fn cli_routes_review_approval_and_checkout_errors() {
 
     let merged = stdout_json(merge("HEAD", &digest));
     let commit = read_ref(&repo, "HEAD").unwrap().unwrap();
-    assert_eq!(
-        merged.get("commit").and_then(JsonValue::as_str),
-        Some(commit.as_str())
-    );
+    assert_eq!(json_str(&merged, "commit"), Some(commit.as_str()));
     assert_eq!(
         merged.get("already_merged").and_then(JsonValue::as_bool),
         Some(false)
@@ -250,23 +296,18 @@ fn cli_routes_review_approval_and_checkout_errors() {
             escape_json_string(repo_arg)
         ),
     )]);
-    let result = tool_text(&reply[0], false);
-    let retry = parse_json(result).unwrap();
+    let retry = parse_json(tool_text(&reply[0], false)).unwrap();
     assert_eq!(
         retry.get("already_merged").and_then(JsonValue::as_bool),
         Some(true)
     );
-    assert_eq!(
-        retry.get("commit").and_then(JsonValue::as_str),
-        Some(commit.as_str())
-    );
+    assert_eq!(json_str(&retry, "commit"), Some(commit.as_str()));
     let log = verity(&["log", repo_arg]);
     assert!(log.status.success());
     let lines = String::from_utf8(log.stdout).unwrap();
     assert_eq!(lines.lines().count(), 1);
-    let event = parse_json(lines.trim()).unwrap();
     assert_eq!(
-        event.get("kind").and_then(JsonValue::as_str),
+        json_str(&parse_json(lines.trim()).unwrap(), "kind"),
         Some("merged")
     );
 
@@ -300,70 +341,19 @@ fn cli_routes_review_approval_and_checkout_errors() {
         .and_then(JsonValue::as_array)
         .unwrap();
     assert_eq!(unreadable.len(), 1);
-    assert_eq!(
-        unreadable[0].get("task_id").and_then(JsonValue::as_str),
-        Some("corrupt-entry")
-    );
-}
-
-fn call(id: i32, name: &str, arguments: &str) -> String {
-    format!(
-        r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/call","params":{{"name":"{name}","arguments":{arguments}}}}}"#
-    )
-}
-
-fn mcp_exchange(requests: &[String]) -> Vec<JsonValue> {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_verity"))
-        .arg("mcp")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    {
-        let mut input = child.stdin.take().unwrap();
-        for request in requests {
-            writeln!(input, "{request}").unwrap();
-        }
-    }
-    let out = child.wait_with_output().unwrap();
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8(out.stdout)
-        .unwrap()
-        .lines()
-        .map(|line| parse_json(line).unwrap())
-        .collect()
-}
-
-fn tool_text(reply: &JsonValue, is_error: bool) -> &str {
-    let result = reply.get("result").unwrap();
-    assert_eq!(
-        result.get("isError").and_then(JsonValue::as_bool),
-        Some(is_error)
-    );
-    result.get("content").unwrap().as_array().unwrap()[0]
-        .get("text")
-        .and_then(JsonValue::as_str)
-        .unwrap()
+    assert_eq!(json_str(&unreadable[0], "task_id"), Some("corrupt-entry"));
 }
 
 #[test]
 fn current_mcp_delegate_refuses_executable_and_checker_command_before_launch() {
     let temp = TempDir::new("mcp-delegate-reject");
-    git(&temp.0, &["init", "-b", "main"]);
-    fs::write(temp.0.join("index.mjs"), "export {};\n").unwrap();
-    let base = commit_worktree_changes(&temp.0, "base").unwrap();
+    let base = init_repo(&temp.0, &[("index.mjs", "export {};\n")]);
     let repo = escape_json_string(temp.0.to_str().unwrap());
     let requests = [
-        ("pi_bin", r#","pi_bin":"unexpected-worker""#, ""),
-        ("command", "", r#","command":["unexpected-checker"]"#),
+        (1, r#","pi_bin":"unexpected-worker""#, ""),
+        (2, "", r#","command":["unexpected-checker"]"#),
     ]
-    .map(|(field, request_extra, check_extra)| {
-        let id = if field == "pi_bin" { 1 } else { 2 };
+    .map(|(id, request_extra, check_extra)| {
         call(id, "verity_delegate", &format!(
             r#"{{"repo_path":{repo},"task_id":"refused-{id}","goal":"verify the committed fixture",
             "execution":{{"provider":"openai","model":"fixture","max_tool_calls":1,"timeout_secs":5}},
@@ -431,27 +421,13 @@ fn mcp_stdio_routes_protocol_and_tool_errors_and_continues_after_invalid_input()
     ];
     let replies = mcp_exchange(&requests);
     assert_eq!(replies.len(), requests.len() - 1);
+    assert_eq!(json_str(&replies[0], "id"), Some("init"));
+    let init_res = replies[0].get("result").unwrap();
     assert_eq!(
-        replies[0].get("id").and_then(JsonValue::as_str),
-        Some("init")
-    );
-    assert_eq!(
-        replies[0]
-            .get("result")
-            .unwrap()
-            .get("serverInfo")
-            .unwrap()
-            .get("version")
-            .and_then(JsonValue::as_str),
+        json_str(init_res.get("serverInfo").unwrap(), "version"),
         Some(env!("CARGO_PKG_VERSION"))
     );
-    assert!(replies[0]
-        .get("result")
-        .unwrap()
-        .get("capabilities")
-        .unwrap()
-        .get("tools")
-        .is_some());
+    assert!(init_res.get("capabilities").unwrap().get("tools").is_some());
     for (reply, expected) in replies[1..8]
         .iter()
         .zip([-32700, -32600, -32600, -32600, -32600, -32601, -32602])
@@ -480,7 +456,7 @@ fn mcp_stdio_routes_protocol_and_tool_errors_and_continues_after_invalid_input()
         .unwrap();
     let names: Vec<_> = tools
         .iter()
-        .map(|tool| tool.get("name").unwrap().as_str().unwrap())
+        .map(|tool| json_str(tool, "name").unwrap())
         .collect();
     assert_eq!(
         names,
@@ -494,16 +470,51 @@ fn mcp_stdio_routes_protocol_and_tool_errors_and_continues_after_invalid_input()
             "verity_merge_approved"
         ]
     );
-    let merge_schema = tools[6].get("inputSchema").unwrap();
     assert_eq!(
-        merge_schema.get("additionalProperties"),
+        tools[6]
+            .get("inputSchema")
+            .unwrap()
+            .get("additionalProperties"),
         Some(&JsonValue::Bool(false))
     );
-    assert_eq!(
-        replies[13].get("id").and_then(JsonValue::as_str),
-        Some("check")
-    );
+    assert_eq!(json_str(&replies[13], "id"), Some("check"));
     assert!(replies[13].get("result").is_some());
+}
+
+#[cfg(unix)]
+fn mcp_delegate_call(
+    pi_script: &Path,
+    id: i32,
+    req: &str,
+    cancel_after_ms: Option<u64>,
+) -> JsonValue {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_verity"))
+        .arg("mcp")
+        .env("VERITY_PI_BIN", pi_script)
+        .env("OPENAI_API_KEY", "test-key")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    writeln!(stdin, "{}", call(id, "verity_delegate", req)).unwrap();
+    stdin.flush().unwrap();
+    if let Some(delay_ms) = cancel_after_ms {
+        std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+        writeln!(
+            stdin,
+            r#"{{"jsonrpc":"2.0","method":"notifications/cancelled","params":{{"requestId":{id}}}}}"#
+        )
+        .unwrap();
+        stdin.flush().unwrap();
+    }
+    let mut line = String::new();
+    stdout.read_line(&mut line).unwrap();
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+    parse_json(line.trim()).unwrap()
 }
 
 #[cfg(unix)]
@@ -513,12 +524,7 @@ fn cli_and_mcp_delegate_return_error_status_with_full_receipt_on_non_completed_l
 
     let temp = TempDir::new("delegate-exit-contract");
     let repo = temp.0.join("repo");
-    fs::create_dir(&repo).unwrap();
-    git(&repo, &["init", "-b", "main"]);
-    git(&repo, &["config", "user.name", "Test"]);
-    git(&repo, &["config", "user.email", "test@local"]);
-    fs::write(repo.join("README.md"), "fixture\n").unwrap();
-    commit_worktree_changes(&repo, "base").unwrap();
+    init_repo(&repo, &[("README.md", "fixture\n")]);
 
     let pi_script = temp.0.join("fake-pi.sh");
     fs::write(
@@ -575,78 +581,28 @@ esac
         );
         let receipt = parse_json(std::str::from_utf8(&out.stdout).unwrap()).unwrap();
         assert_eq!(
-            receipt.get("task_id").and_then(JsonValue::as_str),
+            json_str(&receipt, "task_id"),
             Some(format!("cli-{label}").as_str())
         );
-        assert_eq!(
-            receipt.get("lifecycle").and_then(JsonValue::as_str),
-            Some(expected_lifecycle)
-        );
+        assert_eq!(json_str(&receipt, "lifecycle"), Some(expected_lifecycle));
 
         // MCP boundary (keep stdin open until response arrives so EOF does not cancel the delegate)
         let mcp_req = make_req(&format!("mcp-{label}"), goal, timeout_secs);
-        let mut child = Command::new(env!("CARGO_BIN_EXE_verity"))
-            .arg("mcp")
-            .env("VERITY_PI_BIN", &pi_script)
-            .env("OPENAI_API_KEY", "test-key")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let mut stdin = child.stdin.take().unwrap();
-        let mut stdout = std::io::BufReader::new(child.stdout.take().unwrap());
-        writeln!(stdin, "{}", call(1, "verity_delegate", &mcp_req)).unwrap();
-        stdin.flush().unwrap();
-        let mut line = String::new();
-        std::io::BufRead::read_line(&mut stdout, &mut line).unwrap();
-        drop(stdin);
-        let status = child.wait().unwrap();
-        assert!(status.success());
-        let reply = parse_json(line.trim()).unwrap();
-        let text = tool_text(&reply, !expect_ok);
-        let mcp_receipt = parse_json(text).unwrap();
+        let reply = mcp_delegate_call(&pi_script, 1, &mcp_req, None);
+        let mcp_receipt = parse_json(tool_text(&reply, !expect_ok)).unwrap();
         assert_eq!(
-            mcp_receipt.get("task_id").and_then(JsonValue::as_str),
+            json_str(&mcp_receipt, "task_id"),
             Some(format!("mcp-{label}").as_str())
         );
         assert_eq!(
-            mcp_receipt.get("lifecycle").and_then(JsonValue::as_str),
+            json_str(&mcp_receipt, "lifecycle"),
             Some(expected_lifecycle)
         );
     }
 
     // Cancelled lifecycle via MCP notifications/cancelled also returns isError: true with receipt.
     let cancel_req = make_req("mcp-cancel", "MODE_TIMEOUT", 10);
-    let mut child = Command::new(env!("CARGO_BIN_EXE_verity"))
-        .arg("mcp")
-        .env("VERITY_PI_BIN", &pi_script)
-        .env("OPENAI_API_KEY", "test-key")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut stdin = child.stdin.take().unwrap();
-    let mut stdout = std::io::BufReader::new(child.stdout.take().unwrap());
-    writeln!(stdin, "{}", call(42, "verity_delegate", &cancel_req)).unwrap();
-    stdin.flush().unwrap();
-    std::thread::sleep(std::time::Duration::from_millis(200));
-    writeln!(
-        stdin,
-        r#"{{"jsonrpc":"2.0","method":"notifications/cancelled","params":{{"requestId":42}}}}"#
-    )
-    .unwrap();
-    stdin.flush().unwrap();
-    let mut cancel_line = String::new();
-    std::io::BufRead::read_line(&mut stdout, &mut cancel_line).unwrap();
-    drop(stdin);
-    assert!(child.wait().unwrap().success());
-    let cancel_reply = parse_json(cancel_line.trim()).unwrap();
-    let cancel_text = tool_text(&cancel_reply, true);
-    let cancel_receipt = parse_json(cancel_text).unwrap();
-    assert_eq!(
-        cancel_receipt.get("lifecycle").and_then(JsonValue::as_str),
-        Some("cancelled")
-    );
+    let cancel_reply = mcp_delegate_call(&pi_script, 42, &cancel_req, Some(200));
+    let cancel_receipt = parse_json(tool_text(&cancel_reply, true)).unwrap();
+    assert_eq!(json_str(&cancel_receipt, "lifecycle"), Some("cancelled"));
 }

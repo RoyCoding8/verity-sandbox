@@ -98,6 +98,25 @@ mod tests {
     use std::thread;
     use verity_core::json::{parse_json, JsonValue};
 
+    fn profile_input(
+        id: &str,
+        name: &str,
+        api: &str,
+        base_url: &str,
+        models: &[&str],
+        api_key: Option<&str>,
+    ) -> ProviderProfileInput {
+        ProviderProfileInput {
+            id: id.to_string(),
+            name: name.to_string(),
+            api: api.to_string(),
+            base_url: base_url.to_string(),
+            sign_in_url: None,
+            models: models.iter().map(|m| (*m).to_string()).collect(),
+            api_key: api_key.map(str::to_string),
+        }
+    }
+
     fn catalog_server(
         body: String,
         status: &str,
@@ -180,21 +199,21 @@ mod tests {
                 Duration::ZERO,
             );
             let base_url = format!("{base}{suffix}");
+            let stored_url = if matched {
+                base_url.clone()
+            } else {
+                format!("{base}/other")
+            };
             let mut store = ProviderStore::default();
             store
-                .upsert(ProviderProfileInput {
-                    id: "scan".into(),
-                    name: "Scan".into(),
-                    api: api.into(),
-                    base_url: if matched {
-                        base_url.clone()
-                    } else {
-                        format!("{base}/other")
-                    },
-                    sign_in_url: None,
-                    models: vec!["manual".into()],
-                    api_key: Some("saved-secret".into()),
-                })
+                .upsert(profile_input(
+                    "scan",
+                    "Scan",
+                    api,
+                    &stored_url,
+                    &["manual"],
+                    Some("saved-secret"),
+                ))
                 .unwrap();
             store.save_atomic(&path).unwrap();
             let before = fs::read(&path).unwrap();
@@ -235,15 +254,14 @@ mod tests {
             let (base, server) = catalog_server("{\"data\":[]}".into(), "200 OK", Duration::ZERO);
             let mut store = ProviderStore::default();
             store
-                .upsert(ProviderProfileInput {
-                    id: "scan".into(),
-                    name: "Scan".into(),
-                    api: "openai-completions".into(),
-                    base_url: base.clone(),
-                    sign_in_url: None,
-                    models: vec![],
-                    api_key: Some("saved-secret".into()),
-                })
+                .upsert(profile_input(
+                    "scan",
+                    "Scan",
+                    "openai-completions",
+                    &base,
+                    &[],
+                    Some("saved-secret"),
+                ))
                 .unwrap();
             store.save_atomic(&path).unwrap();
             assert!(scan_models_at(
@@ -252,9 +270,9 @@ mod tests {
                     provider_id: id.map(str::to_string),
                     api: api.into(),
                     base_url: base,
-                    api_key: None
+                    api_key: None,
                 },
-                Duration::from_secs(2)
+                Duration::from_secs(2),
             )
             .unwrap()
             .is_empty());
@@ -267,57 +285,48 @@ mod tests {
     fn model_scan_rejects_bad_catalogs_redirects_and_excessive_responses() {
         let dir = unique_temp_dir("scan-errors");
         let path = dir.join("absent.json");
+        let oversized = "x".repeat(MODEL_SCAN_BODY_LIMIT as usize + 1);
         for (body, status, delay, expected) in [
             (
-                "not-json".into(),
+                "not-json",
+                "200 OK",
+                Duration::ZERO,
+                "Invalid model catalog",
+            ),
+            ("{}", "200 OK", Duration::ZERO, "Invalid model catalog"),
+            (
+                "{\"data\":[{\"id\":3}]}",
                 "200 OK",
                 Duration::ZERO,
                 "Invalid model catalog",
             ),
             (
-                "{}".into(),
+                "{\"data\":null}",
                 "200 OK",
                 Duration::ZERO,
                 "Invalid model catalog",
             ),
             (
-                "{\"data\":[{\"id\":3}]}".into(),
-                "200 OK",
-                Duration::ZERO,
-                "Invalid model catalog",
-            ),
-            (
-                "{\"data\":null}".into(),
-                "200 OK",
-                Duration::ZERO,
-                "Invalid model catalog",
-            ),
-            (
-                "secret-body".into(),
+                "secret-body",
                 "401 Unauthorized",
                 Duration::ZERO,
                 "HTTP 401",
             ),
             (
-                "secret-body".into(),
+                "secret-body",
                 "302 Found\r\nLocation: http://127.0.0.1:1/secret-destination",
                 Duration::ZERO,
                 "HTTP 302",
             ),
+            (oversized.as_str(), "200 OK", Duration::ZERO, "1 MiB"),
             (
-                "x".repeat(MODEL_SCAN_BODY_LIMIT as usize + 1),
-                "200 OK",
-                Duration::ZERO,
-                "1 MiB",
-            ),
-            (
-                "{\"data\":[]}".into(),
+                "{\"data\":[]}",
                 "200 OK",
                 Duration::from_millis(150),
                 "timed out",
             ),
         ] {
-            let (base, server) = catalog_server(body, status, delay);
+            let (base, server) = catalog_server(body.to_string(), status, delay);
             let error = scan_models_at(
                 &path,
                 ProviderModelScanInput {
@@ -344,14 +353,8 @@ mod tests {
             }
             server.join().unwrap();
         }
-        for base in [
-            "https://example.com/v1?q=secret",
-            "https://example.com/v1#secret",
-            "https://user:secret@example.com/v1",
-            "ftp://example.com/v1",
-        ] {
-            assert!(models_url(base).is_err());
-        }
+        // Thin limb wiring check: full URL validation matrix is proved in formal/src/provider_laws.rs.
+        assert!(models_url("ftp://example.com/v1").is_err());
         let error = scan_models_at(
             &path,
             ProviderModelScanInput {
@@ -373,15 +376,14 @@ mod tests {
         let base_url = "https://provider.example.com/v1";
         let api = "openai-completions";
         let new_url = "https://other.example.com/v1";
-        let initial = ProviderProfileInput {
-            id: "provider".to_string(),
-            name: "Provider".to_string(),
-            api: api.to_string(),
-            base_url: base_url.to_string(),
-            sign_in_url: None,
-            models: vec![],
-            api_key: Some("original-key".to_string()),
-        };
+        let initial = profile_input(
+            "provider",
+            "Provider",
+            api,
+            base_url,
+            &[],
+            Some("original-key"),
+        );
 
         for (case, url, api, key, expected) in [
             ("same endpoint", base_url, api, None, Some("original-key")),
@@ -424,18 +426,16 @@ mod tests {
         let path = dir.join("providers.json");
 
         let mut store = ProviderStore::default();
-        let pub_view = store
-            .upsert(ProviderProfileInput {
-                id: "local-vllm".to_string(),
-                name: "Local vLLM".to_string(),
-                api: "openai-completions".to_string(),
-                base_url: "http://127.0.0.1:8000/v1".to_string(),
-                sign_in_url: Some("https://auth.example.com/login".to_string()),
-                models: vec!["qwen-2.5".to_string(), "qwen-2.5".to_string()],
-                api_key: Some("sk-super-secret-123".to_string()),
-            })
-            .unwrap();
-
+        let mut first = profile_input(
+            "local-vllm",
+            "Local vLLM",
+            "openai-completions",
+            "http://127.0.0.1:8000/v1",
+            &["qwen-2.5", "qwen-2.5"],
+            Some("sk-super-secret-123"),
+        );
+        first.sign_in_url = Some("https://auth.example.com/login".to_string());
+        let pub_view = store.upsert(first).unwrap();
         assert!(pub_view.has_api_key);
         assert_eq!(pub_view.models, vec!["qwen-2.5"]);
 
@@ -448,20 +448,18 @@ mod tests {
             assert_eq!(mode, 0o600, "provider store must have 0o600 permissions");
         }
 
-        let reloaded = ProviderStore::load(&path).unwrap();
-        assert_eq!(reloaded, store);
+        let mut updated = ProviderStore::load(&path).unwrap();
+        assert_eq!(updated, store);
 
-        let mut updated = reloaded;
         let pub2 = updated
-            .upsert(ProviderProfileInput {
-                id: "local-vllm".to_string(),
-                name: "Local vLLM Renamed".to_string(),
-                api: "openai-completions".to_string(),
-                base_url: "http://127.0.0.1:8000/v1".to_string(),
-                sign_in_url: None,
-                models: vec!["qwen-3".to_string()],
-                api_key: None,
-            })
+            .upsert(profile_input(
+                "local-vllm",
+                "Local vLLM Renamed",
+                "openai-completions",
+                "http://127.0.0.1:8000/v1",
+                &["qwen-3"],
+                None,
+            ))
             .unwrap();
         assert!(pub2.has_api_key);
         updated.save_atomic(&path).unwrap();
@@ -483,15 +481,14 @@ mod tests {
     fn validates_provider_profiles_urls_and_uniqueness_on_upsert_and_load() {
         let mut store = ProviderStore::default();
         let google = store
-            .upsert(ProviderProfileInput {
-                id: "my-gemini".to_string(),
-                name: "Google Gemini".to_string(),
-                api: "google-generative-ai".to_string(),
-                base_url: "https://generativelanguage.googleapis.com/v1beta".to_string(),
-                sign_in_url: None,
-                models: vec!["gemini-2.5-pro".to_string()],
-                api_key: Some("gm-secret".to_string()),
-            })
+            .upsert(profile_input(
+                "my-gemini",
+                "Google Gemini",
+                "google-generative-ai",
+                "https://generativelanguage.googleapis.com/v1beta",
+                &["gemini-2.5-pro"],
+                Some("gm-secret"),
+            ))
             .unwrap();
         assert_eq!(google.api, "google-generative-ai");
 
@@ -511,17 +508,9 @@ mod tests {
                 "https://",
             ),
         ] {
-            let err = store
-                .upsert(ProviderProfileInput {
-                    id: id.to_string(),
-                    name: id.to_string(),
-                    api: "google-generative-ai".to_string(),
-                    base_url: base_url.to_string(),
-                    sign_in_url: sign_in_url.map(str::to_string),
-                    models: vec![],
-                    api_key: None,
-                })
-                .unwrap_err();
+            let mut input = profile_input(id, id, "google-generative-ai", base_url, &[], None);
+            input.sign_in_url = sign_in_url.map(str::to_string);
+            let err = store.upsert(input).unwrap_err();
             assert!(err.contains(expected), "{id}: {err}");
         }
 
@@ -548,32 +537,40 @@ mod tests {
     }
 
     #[test]
-    fn public_profile_redacts_secret_and_env_injects_strictly() {
+    fn public_profile_and_debug_redact_secrets_and_env_injects_strictly() {
         let mut store = ProviderStore::default();
         let secret = "sk-live-secret-do-not-leak-999";
 
         store
-            .upsert(ProviderProfileInput {
-                id: "my-anthropic".to_string(),
-                name: "Anthropic Proxy".to_string(),
-                api: "anthropic-messages".to_string(),
-                base_url: "https://proxy.example.com/v1".to_string(),
-                sign_in_url: None,
-                models: vec!["claude-sonnet".to_string()],
-                api_key: Some(secret.to_string()),
-            })
+            .upsert(profile_input(
+                "my-anthropic",
+                "Anthropic Proxy",
+                "anthropic-messages",
+                "https://proxy.example.com/v1",
+                &["claude-sonnet"],
+                Some(secret),
+            ))
             .unwrap();
         store
-            .upsert(ProviderProfileInput {
-                id: "ollama".to_string(),
-                name: "Ollama".to_string(),
-                api: "openai-completions".to_string(),
-                base_url: "http://localhost:11434/v1".to_string(),
-                sign_in_url: None,
-                models: vec!["llama3".to_string()],
-                api_key: None,
-            })
+            .upsert(profile_input(
+                "ollama",
+                "Ollama",
+                "openai-completions",
+                "http://localhost:11434/v1",
+                &["llama3"],
+                None,
+            ))
             .unwrap();
+
+        // StoredProviderProfile Debug redacts present keys and renders None cleanly.
+        let stored_with_key = format!("{:?}", store.profiles[0]);
+        assert!(stored_with_key.contains("[REDACTED]"), "{stored_with_key}");
+        assert!(!stored_with_key.contains(secret), "{stored_with_key}");
+        let stored_without_key = format!("{:?}", store.profiles[1]);
+        assert!(
+            stored_without_key.contains("api_key: None"),
+            "{stored_without_key}"
+        );
 
         let public = store.public_profiles();
         assert_eq!(public.len(), 2);
@@ -651,28 +648,5 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn stored_provider_profile_debug_redacts_api_key() {
-        let with_key = StoredProviderProfile {
-            id: "openai".to_string(),
-            name: "OpenAI".to_string(),
-            api: ProviderApi::OpenAiResponses,
-            base_url: "https://api.openai.com/v1".to_string(),
-            sign_in_url: None,
-            models: vec!["gpt-5".to_string()],
-            api_key: Some("sk-super-secret-token".to_string()),
-        };
-        let rendered = format!("{with_key:?}");
-        assert!(rendered.contains("[REDACTED]"), "{rendered}");
-        assert!(!rendered.contains("sk-super-secret-token"), "{rendered}");
-
-        let without_key = StoredProviderProfile {
-            api_key: None,
-            ..with_key
-        };
-        let rendered_none = format!("{without_key:?}");
-        assert!(rendered_none.contains("api_key: None"), "{rendered_none}");
     }
 }

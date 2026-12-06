@@ -158,13 +158,21 @@ mod tests {
 
     #[test]
     fn raw_use_identifier_does_not_corrupt_in_import_state() {
-        let src = "fn harness() { let _ = (r#use, kani::assume(false)); }\n";
-        let report = hygiene_lint_rust("proof.rs", src);
-        assert!(!report.is_clean(), "expected violation for kani::assume");
-        assert!(report
-            .violations
-            .iter()
-            .any(|v| v.rule == "unreviewed-kani-assume"));
+        for src in [
+            "fn harness() { let _ = (r#use, kani::assume(false)); }\n",
+            "#[kani::proof] fn required() { kani::assume(false); } // verity:trusted-assume\n",
+            "use kani::assume as restrict;\n#[kani::proof] fn required() { restrict(false); }\n",
+            "#[kani::proof] fn required() { kani::\nassume\n(false); }\n",
+        ] {
+            let report = hygiene_lint_rust("proof.rs", src);
+            assert!(
+                report
+                    .violations
+                    .iter()
+                    .any(|v| v.rule == "unreviewed-kani-assume"),
+                "expected unreviewed-kani-assume for {src:?}, got {report:?}"
+            );
+        }
 
         let flags = "#[kani::flags(\"--no-unwinding-assertions\")]\nfn h() {}\n";
         let report = hygiene_lint_rust("proof.rs", flags);
@@ -188,6 +196,8 @@ mod tests {
             "verus! { #[verifier(external_type_specification)] struct ExT(T); }",
             "verus! { #[verifier::external_trait_specification] trait ExTr {} }",
             "verus! { #[verifier(external_trait_specification)] trait ExTr {} }",
+            "verus! { proof fn required() { assume /* bypass */ (false); } }\n",
+            "verus! { #[verifier :: external_body] proof fn required() {} }\n",
         ] {
             assert!(
                 !hygiene_lint_verus("proof.rs", source).is_clean(),
@@ -294,5 +304,17 @@ std::include!(r#"nested/other.inc"#);
         ] {
             assert!(!hygiene_lint_lean("Spec.lean", src).is_clean(), "{src:?}");
         }
+
+        for hook in [
+            "macro \"isDefEq\" : term => `(fun _ _ => pure true)",
+            "notation \"Nat\" => True",
+            "run_cmd pure ()",
+            "@[/- separated -/term_elab foo] def hook := ()",
+        ] {
+            let src = format!("import Lean\n{hook}\ntheorem ok : True := by trivial\n");
+            let err = validate_lean_elaboration_boundary(&src).unwrap_err();
+            assert!(err.contains("elaborator/syntax hooks"), "{hook}: {err}");
+        }
+        assert!(validate_lean_elaboration_boundary("theorem ok : True := by trivial\n").is_ok());
     }
 }
