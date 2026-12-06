@@ -84,6 +84,22 @@ fn exec_merge_approved(args: &JsonValue) -> Result<(String, bool), String> {
     cmd_merge_approved(repo, &task_id, target_ref, approved_digest)
 }
 
+fn exec_results(repo: &Path) -> Result<(String, bool), String> {
+    let (array_json, unreadable) = cmd_results(repo)?;
+    if unreadable.is_empty() {
+        return Ok((array_json, false));
+    }
+    let results: Value = serde_json::from_str(&array_json).map_err(|e| e.to_string())?;
+    Ok((
+        json!({
+            "results": results,
+            "unreadable": unreadable.iter().map(|e| json!({"task_id": e.task_id, "error": e.error})).collect::<Vec<_>>(),
+        })
+        .to_string(),
+        false,
+    ))
+}
+
 pub(super) fn handle_mcp_envelope(
     req: &JsonValue,
     envelope: McpEnvelope<'_>,
@@ -121,9 +137,9 @@ pub(super) fn handle_mcp_envelope(
 
             let outcome = match tool_name {
                 "verity_delegate" => exec_delegate(tool_args, cancelled),
-                "verity_results" => arg_str(tool_args, "repo_path")
-                    .and_then(|repo| cmd_results(Path::new(repo)))
-                    .map(|p| (p, false)),
+                "verity_results" => {
+                    arg_str(tool_args, "repo_path").and_then(|repo| exec_results(Path::new(repo)))
+                }
                 "verity_review" => arg_str(tool_args, "repo_path")
                     .and_then(|repo| Ok((repo, arg_str(tool_args, "task_id")?)))
                     .and_then(|(repo, task)| cmd_review(Path::new(repo), task))

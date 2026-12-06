@@ -123,6 +123,7 @@ fn missing_baseline_case_fails_even_when_unchanged_target_runs_another() {
     commit_worktree_changes(repo.path(), "baseline with two cases").unwrap();
     let result = delegate_with_options(repo.request("omitted", "tested"), options("pass")).unwrap();
     assert_eq!(result.checking, CheckingOutcome::Failed);
+    assert_eq!(result.phase.as_deref(), Some("checking"));
     assert_eq!(result.checks[0].executed, 1);
     assert!(
         result

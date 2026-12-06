@@ -4,6 +4,7 @@ use std::env;
 use std::path::{Path, PathBuf};
 use std::process;
 use verity_core::TaskId;
+use verity_runtime::delegation::UnreadableTaskResult;
 use verity_runtime::handoff::RunLog;
 use verity_runtime::orchestrator::{approve_and_merge, handoff_to_json, load_handoff, MergeResult};
 
@@ -35,16 +36,28 @@ fn fail(error: &str) -> ! {
     process::exit(1)
 }
 
-pub(crate) fn cmd_results(repo: &Path) -> Result<String, String> {
-    let results = verity_runtime::delegation::list_results(repo)?;
-    Ok(format!(
+fn write_stdout_line(line: &str) {
+    use std::io::Write;
+    let mut stdout = std::io::stdout().lock();
+    if let Err(error) = writeln!(stdout, "{line}").and_then(|()| stdout.flush()) {
+        if error.kind() == std::io::ErrorKind::BrokenPipe {
+            process::exit(0);
+        }
+        fail(&format!("stdout write failed: {error}"));
+    }
+}
+
+pub(crate) fn cmd_results(repo: &Path) -> Result<(String, Vec<UnreadableTaskResult>), String> {
+    let (results, unreadable) = verity_runtime::delegation::list_results_with_errors(repo)?;
+    let array_json = format!(
         "[{}]",
         results
             .iter()
             .map(|result| result.to_json())
             .collect::<Vec<_>>()
             .join(",")
-    ))
+    );
+    Ok((array_json, unreadable))
 }
 
 pub(crate) fn cmd_review(repo: &Path, task: &str) -> Result<String, String> {
@@ -119,8 +132,8 @@ fn main() {
                 process::exit(1);
             }
         }
-        "capabilities" => println!("{}", verity_core::delegation::capabilities()),
-        "schema" => println!("{}", verity_core::delegation::request_schema()),
+        "capabilities" => write_stdout_line(&verity_core::delegation::capabilities().to_string()),
+        "schema" => write_stdout_line(&verity_core::delegation::request_schema().to_string()),
         "delegate" => {
             if args.len() != 2 {
                 usage();
@@ -151,7 +164,7 @@ fn main() {
             .unwrap_or_else(|error| fail(&format!("cannot install native cancellation handler: {error}")));
             let result = verity_runtime::delegation::delegate_with_options(request, options)
                 .unwrap_or_else(|error| fail(&error));
-            println!("{}", result.to_json());
+            write_stdout_line(&result.to_json());
             if result.lifecycle != verity_core::delegation::Lifecycle::Completed {
                 process::exit(1);
             }
@@ -161,8 +174,15 @@ fn main() {
                 usage();
                 process::exit(2);
             }
-            let json = cmd_results(Path::new(&args[1])).unwrap_or_else(|error| fail(&error));
-            println!("{json}");
+            let (json, unreadable) =
+                cmd_results(Path::new(&args[1])).unwrap_or_else(|error| fail(&error));
+            for entry in unreadable {
+                eprintln!(
+                    "warning: unreadable delegation result '{}': {}",
+                    entry.task_id, entry.error
+                );
+            }
+            write_stdout_line(&json);
         }
         "cleanup" | "delegation-cleanup" => {
             if args.len() != 4 {
@@ -171,7 +191,7 @@ fn main() {
             }
             let json = cmd_cleanup(Path::new(&args[1]), &args[2], &args[3])
                 .unwrap_or_else(|error| fail(&error));
-            println!("{json}");
+            write_stdout_line(&json);
         }
         "cancel" | "delegation-cancel" => {
             if args.len() != 3 {
@@ -180,7 +200,7 @@ fn main() {
             }
             let json = cmd_cancel(Path::new(&args[1]), &args[2])
                 .unwrap_or_else(|error| fail(&error));
-            println!("{json}");
+            write_stdout_line(&json);
         }
         "spawn" | "run-readonly" => fail("legacy execution command retired; use verity delegate with an explicit provider, model and four-mode request"),
         "review" => {
@@ -194,7 +214,7 @@ fn main() {
                 process::exit(2);
             });
             match cmd_review(&repo_dir, &args[2]) {
-                Ok(json) => println!("{json}"),
+                Ok(json) => write_stdout_line(&json),
                 Err(e) => {
                     eprintln!("review failed: {}", e);
                     process::exit(1);
@@ -210,7 +230,7 @@ fn main() {
                 });
                 match cmd_merge_approved(&repo, &task_id, &args[3], &args[4]) {
                     Ok((json, is_conflict)) => {
-                        println!("{json}");
+                        write_stdout_line(&json);
                         if is_conflict {
                             process::exit(1);
                         }
@@ -231,10 +251,17 @@ fn main() {
                 process::exit(2);
             }
             let repo = PathBuf::from(&args[1]);
+            if !repo.is_dir() {
+                eprintln!(
+                    "log error: repository directory does not exist or is not a directory: {}",
+                    repo.display()
+                );
+                process::exit(1);
+            }
             match RunLog::open(&repo).and_then(|l| l.read_lines()) {
                 Ok(lines) => {
                     for line in lines {
-                        println!("{}", line);
+                        write_stdout_line(&line);
                     }
                 }
                 Err(e) => {

@@ -9,7 +9,10 @@ use std::sync::Arc;
 use verity_core::TaskId;
 
 pub use run::delegate_with_options;
-pub use storage::{cancel, cleanup, list_results, load_result, load_transcript, try_load_result};
+pub use storage::{
+    cancel, cleanup, list_results, list_results_with_errors, load_result, load_transcript,
+    try_load_result, UnreadableTaskResult,
+};
 
 #[derive(Clone, Default)]
 pub struct DelegateOptions {
@@ -114,6 +117,12 @@ mod tests {
         let listed = list_results(&root).unwrap();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].task_id, "valid-task");
+
+        let (listed_with_err, unreadable) = list_results_with_errors(&root).unwrap();
+        assert_eq!(listed_with_err, listed);
+        assert_eq!(unreadable.len(), 1);
+        assert_eq!(unreadable[0].task_id, "corrupt-task");
+        assert!(!unreadable[0].error.is_empty());
 
         let _ = fs::remove_dir_all(&root);
     }
