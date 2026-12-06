@@ -22,16 +22,38 @@ pub use scanner::{
 };
 
 #[cfg(test)]
-use scanner::updated_at_sort_key;
-#[cfg(test)]
-use std::collections::HashSet;
-#[cfg(test)]
-use std::fs;
-
-#[cfg(test)]
 mod tests {
+    use super::scanner::updated_at_sort_key;
     use super::*;
     use crate::fs_util::unique_temp_dir;
+    use std::collections::HashSet;
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    fn corrupt_backups(dir: &Path, prefix: &str) -> Vec<PathBuf> {
+        fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                path.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .strip_prefix(prefix)
+                    .is_some_and(|suffix| suffix.parse::<u128>().is_ok())
+            })
+            .collect()
+    }
+
+    fn write_session_jsonl(path: &Path, id: &str, name: &str, ts: &str, cwd: &Path) {
+        fs::write(
+            path,
+            format!(
+                r#"{{"type":"session","id":"{id}","name":"{name}","timestamp":"{ts}","cwd":{}}}"#,
+                verity_core::json::escape_json_string(&cwd.to_string_lossy())
+            ),
+        )
+        .unwrap();
+    }
 
     #[test]
     fn startup_preserves_malformed_projects_and_initializes_missing_projects() {
@@ -51,17 +73,7 @@ mod tests {
         assert_eq!(recovered, missing);
         assert_eq!(ProjectRegistry::load(&store_path).unwrap(), missing);
 
-        let backups: Vec<_> = fs::read_dir(&root)
-            .unwrap()
-            .map(|entry| entry.unwrap().path())
-            .filter(|path| {
-                path.file_name()
-                    .unwrap()
-                    .to_string_lossy()
-                    .strip_prefix("projects.json.corrupt-")
-                    .is_some_and(|suffix| suffix.parse::<u128>().is_ok())
-            })
-            .collect();
+        let backups = corrupt_backups(&root, "projects.json.corrupt-");
         assert_eq!(backups.len(), 1);
         assert_eq!(fs::read(&backups[0]).unwrap(), corrupt);
 
@@ -81,9 +93,9 @@ mod tests {
         let proj_a = root.join("alpha");
         let proj_b = root.join("beta");
         let default_proj = root.join("fallback");
-        fs::create_dir_all(&proj_a).unwrap();
-        fs::create_dir_all(&proj_b).unwrap();
-        fs::create_dir_all(&default_proj).unwrap();
+        for dir in [&proj_a, &proj_b, &default_proj] {
+            fs::create_dir_all(dir).unwrap();
+        }
         let store_path = root.join("projects.json");
 
         let mut initial = load_or_init_projects(&store_path, &proj_a);
@@ -97,14 +109,10 @@ mod tests {
             let mut degraded = load_or_init_projects(&store_path, &default_proj);
             assert_eq!(degraded.projects.len(), 1);
             assert_eq!(degraded.projects[0].name, "fallback");
-
-            // Must NOT quarantine on I/O error.
-            let backups: Vec<_> = fs::read_dir(&root)
-                .unwrap()
-                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-                .filter(|name| name.starts_with("projects.json.corrupt-"))
-                .collect();
-            assert!(backups.is_empty(), "must not quarantine on I/O error");
+            assert!(
+                corrupt_backups(&root, "projects.json.corrupt-").is_empty(),
+                "must not quarantine on I/O error"
+            );
 
             // Restore read permissions; degraded registry must still refuse to clobber disk.
             fs::set_permissions(&store_path, fs::Permissions::from_mode(0o644)).unwrap();
@@ -131,7 +139,7 @@ mod tests {
     }
 
     #[test]
-    fn archive_update_quarantines_malformed_session_metadata() {
+    fn archive_update_quarantines_or_refuses_malformed_session_metadata() {
         let root = unique_temp_dir("corrupt-session-meta");
         let meta_path = root.join("session-meta.json");
         let corrupt = b"{malformed session meta";
@@ -145,45 +153,40 @@ mod tests {
             serde_json::json!({"archivedSessionIds": ["session-a"]})
         );
 
-        let backups: Vec<_> = fs::read_dir(&root)
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name())
-            .filter(|name| {
-                name.to_string_lossy()
-                    .strip_prefix("session-meta.json.corrupt-")
-                    .is_some_and(|suffix| suffix.parse::<u128>().is_ok())
-            })
-            .collect();
+        let backups = corrupt_backups(&root, "session-meta.json.corrupt-");
         assert_eq!(backups.len(), 1);
-        assert_eq!(fs::read(root.join(&backups[0])).unwrap(), corrupt);
+        assert_eq!(fs::read(&backups[0]).unwrap(), corrupt);
 
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn archive_update_refuses_to_write_when_session_metadata_cannot_be_quarantined() {
-        let root = unique_temp_dir("blocked-session-meta-backup");
-        // The original name fits within 255 characters, but the quarantine suffix exceeds it.
-        let meta_path = root.join(format!("{}-session-meta.json", "a".repeat(222)));
-        let corrupt = b"{malformed session meta";
-        fs::write(&meta_path, corrupt).unwrap();
-
-        let error = set_session_archived_at(&meta_path, "session-a", true).unwrap_err();
+        // When the quarantine suffix exceeds 255 characters, refuse to overwrite the corrupt file.
+        let long_meta = root.join(format!("{}-session-meta.json", "a".repeat(222)));
+        fs::write(&long_meta, corrupt).unwrap();
+        let error = set_session_archived_at(&long_meta, "session-a", true).unwrap_err();
         assert!(error.contains("failed to parse session meta"), "{error}");
         assert!(error.contains("Could not preserve session meta"), "{error}");
-        assert_eq!(fs::read(&meta_path).unwrap(), corrupt);
+        assert_eq!(fs::read(&long_meta).unwrap(), corrupt);
 
         let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
-    fn persists_deduplicates_switches_and_removes_projects() {
+    fn persists_deduplicates_switches_removes_and_derives_distinct_project_ids() {
         let root = unique_temp_dir("registry");
         let store_path = root.join("projects.json");
         let proj_a = root.join("alpha");
         let proj_b = root.join("beta");
-        fs::create_dir_all(&proj_a).unwrap();
-        fs::create_dir_all(&proj_b).unwrap();
+        let same_a = root.join("one").join("app");
+        let same_b = root.join("two").join("app");
+        for dir in [&proj_a, &proj_b, &same_a, &same_b] {
+            fs::create_dir_all(dir).unwrap();
+        }
+
+        // Distinct deterministic IDs even when two projects share the same basename.
+        let id_a1 = derive_project_id(&fs::canonicalize(&same_a).unwrap());
+        let id_a2 = derive_project_id(&fs::canonicalize(&same_a).unwrap());
+        let id_b = derive_project_id(&fs::canonicalize(&same_b).unwrap());
+        assert_eq!(id_a1, id_a2);
+        assert_ne!(id_a1, id_b);
+        assert!(id_a1.starts_with("proj-app-"));
 
         let mut reg = load_or_init_projects(&store_path, &proj_a);
         assert_eq!(reg.projects.len(), 1);
@@ -240,25 +243,6 @@ mod tests {
     }
 
     #[test]
-    fn derives_distinct_deterministic_ids_for_same_basename_paths() {
-        let root = unique_temp_dir("ids");
-        let a = root.join("one").join("app");
-        let b = root.join("two").join("app");
-        fs::create_dir_all(&a).unwrap();
-        fs::create_dir_all(&b).unwrap();
-
-        let id_a1 = derive_project_id(&fs::canonicalize(&a).unwrap());
-        let id_a2 = derive_project_id(&fs::canonicalize(&a).unwrap());
-        let id_b = derive_project_id(&fs::canonicalize(&b).unwrap());
-
-        assert_eq!(id_a1, id_a2);
-        assert_ne!(id_a1, id_b);
-        assert!(id_a1.starts_with("proj-app-"));
-
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
     fn scans_pi_disk_sessions_from_encoded_and_local_dirs_and_merges_live() {
         let root = unique_temp_dir("scanner");
         let proj = root.join("my-repo");
@@ -293,39 +277,35 @@ mod tests {
         // 2. Project-local .pi/sessions/
         let local_sessions = canon_proj.join(".pi").join("sessions");
         fs::create_dir_all(&local_sessions).unwrap();
-        let s2_path = local_sessions.join("local-2.jsonl");
-        fs::write(
-            &s2_path,
-            format!(
-                r#"{{"type":"session","id":"sess-2","name":"Local Scratch","timestamp":"2026-11-21T12:00:00Z","cwd":{}}}"#,
-                verity_core::json::escape_json_string(&canon_proj.to_string_lossy())
-            ),
-        )
-        .unwrap();
+        write_session_jsonl(
+            &local_sessions.join("local-2.jsonl"),
+            "sess-2",
+            "Local Scratch",
+            "2026-11-21T12:00:00Z",
+            &canon_proj,
+        );
 
         // 3. Another project's session in pi_sessions_root must NOT be included
         let other_encoded = pi_sessions_root.join(encode_pi_session_dir_name(&canon_other));
         assert_eq!(other_encoded, encoded_dir);
-        fs::write(
-            other_encoded.join("other.jsonl"),
-            format!(
-                r#"{{"type":"session","id":"sess-other","name":"Other","timestamp":"2026-11-22T00:00:00Z","cwd":{}}}"#,
-                verity_core::json::escape_json_string(&canon_other.to_string_lossy())
-            ),
-        )
-        .unwrap();
+        write_session_jsonl(
+            &other_encoded.join("other.jsonl"),
+            "sess-other",
+            "Other",
+            "2026-11-22T00:00:00Z",
+            &canon_other,
+        );
 
         // 4. Sibling dir (e.g. symlink alias) must still be scanned even when encoded_dir has sessions.
         let alias_dir = pi_sessions_root.join("--alias-my-repo--");
         fs::create_dir_all(&alias_dir).unwrap();
-        fs::write(
-            alias_dir.join("alias-3.jsonl"),
-            format!(
-                r#"{{"type":"session","id":"sess-alias","name":"Alias Session","timestamp":"2026-11-19T08:00:00Z","cwd":{}}}"#,
-                verity_core::json::escape_json_string(&canon_proj.to_string_lossy())
-            ),
-        )
-        .unwrap();
+        write_session_jsonl(
+            &alias_dir.join("alias-3.jsonl"),
+            "sess-alias",
+            "Alias Session",
+            "2026-11-19T08:00:00Z",
+            &canon_proj,
+        );
 
         let scanned = scan_project_sessions_with_root_and_archived(
             "proj-1",
@@ -371,24 +351,20 @@ mod tests {
         fs::create_dir_all(&local_sessions).unwrap();
 
         let canon_proj = fs::canonicalize(&proj).unwrap();
-        let s1 = local_sessions.join("s1.jsonl");
-        let s2 = local_sessions.join("s2.jsonl");
-        fs::write(
-            &s1,
-            format!(
-                r#"{{"type":"session","id":"sess-a","name":"Alpha","timestamp":"2026-11-20T10:00:00Z","cwd":{}}}"#,
-                verity_core::json::escape_json_string(&canon_proj.to_string_lossy())
-            ),
-        )
-        .unwrap();
-        fs::write(
-            &s2,
-            format!(
-                r#"{{"type":"session","id":"sess-b","name":"Beta","timestamp":"2026-11-21T12:00:00Z","cwd":{}}}"#,
-                verity_core::json::escape_json_string(&canon_proj.to_string_lossy())
-            ),
-        )
-        .unwrap();
+        write_session_jsonl(
+            &local_sessions.join("s1.jsonl"),
+            "sess-a",
+            "Alpha",
+            "2026-11-20T10:00:00Z",
+            &canon_proj,
+        );
+        write_session_jsonl(
+            &local_sessions.join("s2.jsonl"),
+            "sess-b",
+            "Beta",
+            "2026-11-21T12:00:00Z",
+            &canon_proj,
+        );
 
         assert!(load_archived_session_ids_from(&meta_path).is_empty());
 
@@ -433,61 +409,46 @@ mod tests {
         let local_sess = local_dir.join("l1.jsonl");
         let outside_jsonl = proj.join("important.jsonl");
         let non_jsonl = local_dir.join("notes.txt");
-        fs::write(&global_sess, "{}\n").unwrap();
-        fs::write(&local_sess, "{}\n").unwrap();
-        fs::write(&outside_jsonl, "{}\n").unwrap();
-        fs::write(&non_jsonl, "keep\n").unwrap();
+        for (path, body) in [
+            (&global_sess, "{}\n"),
+            (&local_sess, "{}\n"),
+            (&outside_jsonl, "{}\n"),
+            (&non_jsonl, "keep\n"),
+        ] {
+            fs::write(path, body).unwrap();
+        }
 
         let empty_registry = ProjectRegistry::default();
         let mut registered = ProjectRegistry::default();
         registered.add_project(&proj).unwrap();
 
-        // Rejects non-jsonl files even inside .pi/sessions/
-        assert!(delete_session_file_with_root(
-            &non_jsonl.to_string_lossy(),
-            Some(&pi_root),
-            Some(&registered),
-        )
-        .is_err());
-        assert!(non_jsonl.exists());
+        // Rejects non-jsonl, outside-sessions .jsonl, and unregistered project-local .jsonl.
+        for (target, reg) in [
+            (&non_jsonl, &registered),
+            (&outside_jsonl, &registered),
+            (&local_sess, &empty_registry),
+        ] {
+            assert!(delete_session_file_with_root(
+                &target.to_string_lossy(),
+                Some(&pi_root),
+                Some(reg)
+            )
+            .is_err());
+            assert!(target.exists());
+        }
 
-        // Rejects .jsonl files outside Pi sessions directories
-        assert!(delete_session_file_with_root(
-            &outside_jsonl.to_string_lossy(),
-            Some(&pi_root),
-            Some(&registered),
-        )
-        .is_err());
-        assert!(outside_jsonl.exists());
+        // Allows deleting .jsonl inside global root and registered project-local .pi/sessions/.
+        for target in [&global_sess, &local_sess] {
+            assert!(delete_session_file_with_root(
+                &target.to_string_lossy(),
+                Some(&pi_root),
+                Some(&registered),
+            )
+            .unwrap());
+            assert!(!target.exists());
+        }
 
-        // Rejects project-local .pi/sessions/*.jsonl when project is not registered
-        assert!(delete_session_file_with_root(
-            &local_sess.to_string_lossy(),
-            Some(&pi_root),
-            Some(&empty_registry),
-        )
-        .is_err());
-        assert!(local_sess.exists());
-
-        // Allows deleting .jsonl inside global Pi sessions root
-        assert!(delete_session_file_with_root(
-            &global_sess.to_string_lossy(),
-            Some(&pi_root),
-            Some(&registered),
-        )
-        .unwrap());
-        assert!(!global_sess.exists());
-
-        // Allows deleting .jsonl inside registered project-local .pi/sessions/
-        assert!(delete_session_file_with_root(
-            &local_sess.to_string_lossy(),
-            Some(&pi_root),
-            Some(&registered),
-        )
-        .unwrap());
-        assert!(!local_sess.exists());
-
-        // Deleting an already-deleted file is idempotent Ok(false)
+        // Deleting an already-deleted file is idempotent Ok(false).
         assert!(!delete_session_file_with_root(
             &local_sess.to_string_lossy(),
             Some(&pi_root),
@@ -495,7 +456,7 @@ mod tests {
         )
         .unwrap());
 
-        // Symlink inside sessions dir is unlinked directly without deleting its target
+        // Symlink inside sessions dir is unlinked directly without deleting its target.
         #[cfg(unix)]
         {
             let link_path = local_dir.join("linked.jsonl");
