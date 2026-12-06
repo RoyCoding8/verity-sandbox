@@ -646,6 +646,19 @@ pub(crate) mod tests {
         assert_eq!(env.read("notes.txt"), "original");
     }
 
+    fn quarantined_checkpoints(cp_path: &Path) -> Vec<PathBuf> {
+        fs::read_dir(cp_path.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("checkpoints.corrupt.") && n.ends_with(".json"))
+            })
+            .collect()
+    }
+
     #[test]
     fn targeted_revert_restores_modified_deletes_new_and_preserves_untouched_mtime() {
         let env = TestEnv::new("revert", false);
@@ -659,7 +672,24 @@ pub(crate) mod tests {
 
         let snap1 = env.capture();
         assert_eq!(snap1.len(), 40);
+        // Non-git directory uses shadow gitdir without creating project/.git.
+        assert!(!env.path(".git").exists());
+        assert!(shadow_git_dir_for_project(&env.project)
+            .join("HEAD")
+            .exists());
+
+        // Empty-diff revert touches zero files; empty-files redo still verifies tree OID exists.
         thread::sleep(Duration::from_millis(30));
+        assert!(env.revert(&snap1).unwrap().reverted_files.is_empty());
+        assert_eq!(
+            mtime_before,
+            fs::metadata(env.path("untouched.txt"))
+                .unwrap()
+                .modified()
+                .unwrap()
+        );
+        let missing_oid = "a".repeat(40);
+        assert!(redo_targeted_revert_checked(&env.project, &missing_oid, &[], None).is_err());
 
         env.write("src/app.rs", "fn main() { println!(\"v2-broken\"); }\n");
         env.rm("keep_me.txt");
@@ -704,64 +734,36 @@ pub(crate) mod tests {
                 .modified()
                 .unwrap()
         );
-    }
-
-    #[test]
-    fn non_git_directory_works_via_shadow_gitdir_without_creating_project_dot_git() {
-        let env = TestEnv::new("nongit", false);
-        env.write("notes.md", "version 1\n");
-        let oid = env.capture();
-        assert_eq!(oid.len(), 40);
-        assert!(!env.path(".git").exists());
-        assert!(shadow_git_dir_for_project(&env.project)
-            .join("HEAD")
-            .exists());
-
-        env.write("notes.md", "version 2\n");
-        assert_eq!(
-            env.revert(&oid).unwrap().reverted_files,
-            vec!["notes.md".to_string()]
-        );
-        assert_eq!(env.read("notes.md"), "version 1\n");
         assert!(!env.path(".git").exists());
     }
 
     #[test]
-    fn empty_diff_revert_touches_zero_files() {
-        let env = TestEnv::new("noop", false);
-        env.write("a.txt", "same\n");
-        let mtime_before = fs::metadata(env.path("a.txt")).unwrap().modified().unwrap();
-        let oid = env.capture();
-        thread::sleep(Duration::from_millis(25));
-        assert!(env.revert(&oid).unwrap().reverted_files.is_empty());
-        assert_eq!(
-            mtime_before,
-            fs::metadata(env.path("a.txt")).unwrap().modified().unwrap()
-        );
-    }
-
-    #[test]
-    fn revert_and_redo_preserve_sibling_ignored_file_inside_shared_directory() {
+    fn revert_and_redo_preserve_sibling_ignored_files_and_handle_dir_to_file_transition() {
         let env = TestEnv::new("sib-ign", true);
         env.write(".gitignore", "*.ignored\n");
         env.write("shape/keep.txt", "v1");
         env.write("shape/local.ignored", "stay safe");
         fs::create_dir(env.path("shape/local-empty")).unwrap();
+        env.write("file_to_dir", "original file");
         let snap1 = env.capture();
 
         env.write("shape/keep.txt", "v2");
         env.write("shape/added.txt", "extra");
+        env.rm("file_to_dir");
+        env.write("file_to_dir/visible.txt", "dir file");
         let outcome = env.revert(&snap1).unwrap();
         assert_eq!(env.read("shape/keep.txt"), "v1");
         assert!(!env.path("shape/added.txt").exists());
         assert_eq!(env.read("shape/local.ignored"), "stay safe");
         assert!(env.path("shape/local-empty").is_dir());
+        assert_eq!(env.read("file_to_dir"), "original file");
 
         env.redo(&outcome).unwrap();
         assert_eq!(env.read("shape/keep.txt"), "v2");
         assert_eq!(env.read("shape/added.txt"), "extra");
         assert_eq!(env.read("shape/local.ignored"), "stay safe");
         assert!(env.path("shape/local-empty").is_dir());
+        assert_eq!(env.read("file_to_dir/visible.txt"), "dir file");
     }
 
     #[test]
@@ -879,25 +881,6 @@ pub(crate) mod tests {
                 assert!(env.path(dir).is_dir(), "{}: {dir}", case.prefix);
             }
         }
-    }
-
-    #[test]
-    fn revert_and_redo_succeed_for_dir_to_file_transition_without_ignored_files() {
-        let env = TestEnv::new("shape-ok", true);
-        env.write("aaa.txt", "before");
-        env.write("shape", "original file");
-        let snap1 = env.capture();
-        env.write("aaa.txt", "after");
-        env.rm("shape");
-        env.write("shape/visible.txt", "dir file");
-
-        let outcome = env.revert(&snap1).unwrap();
-        assert_eq!(env.read("aaa.txt"), "before");
-        assert_eq!(env.read("shape"), "original file");
-
-        env.redo(&outcome).unwrap();
-        assert_eq!(env.read("aaa.txt"), "after");
-        assert_eq!(env.read("shape/visible.txt"), "dir file");
     }
 
     #[test]
@@ -1062,17 +1045,43 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn revert_with_code_rejects_malformed_checkpoints_and_accepts_missing_checkpoints() {
+    fn corrupt_checkpoints_store_is_quarantined_on_record_and_revert() {
         use crate::pi_ipc::PiAppState;
         use crate::pi_session::{EventSink, PiSessionConfig};
         use std::sync::Arc;
 
-        let env = TestEnv::new("revert-checkpoints", false);
-        let path = checkpoints_path_for_project(&env.project);
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        let corrupt = b"{malformed checkpoints";
-        fs::write(&path, corrupt).unwrap();
+        let env = TestEnv::new("corrupt-store", false);
+        env.write("a.txt", "v1");
+        let oid = env.capture();
+        let cp_path = checkpoints_path_for_project(&env.project);
+        fs::create_dir_all(cp_path.parent().unwrap()).unwrap();
+        fs::write(&cp_path, "{not valid json").unwrap();
 
+        let cp = record_turn_checkpoint(
+            &env.project,
+            "sess-1".into(),
+            "e-1".into(),
+            Some(0),
+            "prompt".into(),
+            oid,
+        )
+        .expect("corrupt store should quarantine and allow recording new checkpoints");
+        assert_eq!(cp.entry_id, "e-1");
+
+        let quarantined = quarantined_checkpoints(&cp_path);
+        assert_eq!(quarantined.len(), 1);
+        assert_eq!(
+            fs::read_to_string(&quarantined[0]).unwrap(),
+            "{not valid json"
+        );
+        let reloaded = load_checkpoint_store(&env.project).unwrap();
+        assert_eq!(reloaded.checkpoints.len(), 1);
+        assert_eq!(reloaded.checkpoints[0].entry_id, "e-1");
+        fs::remove_file(&quarantined[0]).unwrap();
+
+        // Corrupt checkpoints during revert-with-code also quarantine and fall back cleanly.
+        let corrupt = b"{malformed checkpoints";
+        fs::write(&cp_path, corrupt).unwrap();
         let script = r#"
 const replies = {
   get_state: { id: "original-chat" },
@@ -1097,79 +1106,20 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", (l
             },
         );
         let sink: EventSink = Arc::new(|_| {});
-        let revert =
-            || state.revert_turn_with_sink(Arc::clone(&sink), "u-1".into(), true, None, None);
-
-        let result = revert().unwrap();
+        let result = state
+            .revert_turn_with_sink(sink, "u-1".into(), true, None, None)
+            .unwrap();
         assert_eq!(result.session.id, "forked-chat");
         assert!(!result.code_reverted);
         assert_eq!(
             result.code_revert_note.as_deref(),
             Some("No code snapshot was recorded for this turn.")
         );
-        assert!(!path.exists());
-        let quarantined: Vec<PathBuf> = fs::read_dir(path.parent().unwrap())
-            .unwrap()
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| {
-                p.file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.starts_with("checkpoints.corrupt.") && n.ends_with(".json"))
-            })
-            .collect();
+        assert!(!cp_path.exists());
+        let quarantined = quarantined_checkpoints(&cp_path);
         assert_eq!(quarantined.len(), 1);
         assert_eq!(fs::read(&quarantined[0]).unwrap(), corrupt);
         state.shutdown();
-    }
-
-    #[test]
-    fn corrupt_checkpoints_store_is_quarantined_and_recovers_for_future_turns() {
-        let env = TestEnv::new("corrupt-store", false);
-        env.write("a.txt", "v1");
-        let oid = env.capture();
-        let cp_path = checkpoints_path_for_project(&env.project);
-        fs::create_dir_all(cp_path.parent().unwrap()).unwrap();
-        fs::write(&cp_path, "{not valid json").unwrap();
-
-        let cp = record_turn_checkpoint(
-            &env.project,
-            "sess-1".into(),
-            "e-1".into(),
-            Some(0),
-            "prompt".into(),
-            oid,
-        )
-        .expect("corrupt store should quarantine and allow recording new checkpoints");
-        assert_eq!(cp.entry_id, "e-1");
-
-        let quarantined: Vec<PathBuf> = fs::read_dir(cp_path.parent().unwrap())
-            .unwrap()
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| {
-                p.file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.starts_with("checkpoints.corrupt.") && n.ends_with(".json"))
-            })
-            .collect();
-        assert_eq!(quarantined.len(), 1);
-        assert_eq!(
-            fs::read_to_string(&quarantined[0]).unwrap(),
-            "{not valid json"
-        );
-        let reloaded = load_checkpoint_store(&env.project).unwrap();
-        assert_eq!(reloaded.checkpoints.len(), 1);
-        assert_eq!(reloaded.checkpoints[0].entry_id, "e-1");
-    }
-
-    #[test]
-    fn empty_files_redo_still_verifies_tree_oid_exists() {
-        let env = TestEnv::new("empty-redo-check", false);
-        env.write("a.txt", "v1");
-        let _ = env.capture();
-        let missing_oid = "a".repeat(40);
-        assert!(redo_targeted_revert_checked(&env.project, &missing_oid, &[], None).is_err());
     }
 
     #[test]

@@ -1417,14 +1417,56 @@ mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
 
-    fn mock_sh_config(script: &str) -> PiSessionConfig {
+    fn mock_sh_in(script: &str, cwd: PathBuf) -> PiSessionConfig {
         PiSessionConfig {
             program: "sh".to_string(),
             args: vec!["-c".to_string(), script.to_string()],
-            cwd: std::env::temp_dir(),
+            cwd,
             env: Vec::new(),
             command_timeout: Duration::from_secs(5),
             no_session: false,
+        }
+    }
+
+    fn mock_sh_config(script: &str) -> PiSessionConfig {
+        mock_sh_in(script, std::env::temp_dir())
+    }
+
+    fn noop_reload() -> ReloadHook {
+        Arc::new(|| {})
+    }
+
+    fn prompt_cmd(message: &str) -> PiRpcCommand {
+        PiRpcCommand::Prompt {
+            message: message.into(),
+            images: vec![],
+        }
+    }
+
+    fn event_channel_sink() -> (EventSink, mpsc::Receiver<PiUiEvent>) {
+        let (tx, rx) = mpsc::channel();
+        let sink: EventSink = Arc::new(move |ev| {
+            let _ = tx.send(ev);
+        });
+        (sink, rx)
+    }
+
+    fn wait_for_event(
+        rx: &mpsc::Receiver<PiUiEvent>,
+        timeout: Duration,
+        pred: impl Fn(&PiUiEvent) -> bool,
+        label: &str,
+    ) -> PiUiEvent {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(!remaining.is_zero(), "timed out waiting for {label}");
+            let ev = rx
+                .recv_timeout(remaining)
+                .unwrap_or_else(|_| panic!("timed out waiting for {label}"));
+            if pred(&ev) {
+                return ev;
+            }
         }
     }
 
@@ -1732,25 +1774,24 @@ mod tests {
 
     #[test]
     fn parses_error_events_and_rejects_missing_success_in_rpc_response() {
-        let err_raw = r#"{"type":"error","error":"provider auth failed"}"#;
-        let err_ev = parse_pi_ui_event(&parse_json(err_raw).unwrap(), err_raw).unwrap();
-        assert_eq!(
-            err_ev,
-            PiUiEvent::Error {
-                message: "provider auth failed".to_string(),
-                raw_json: err_raw.to_string(),
-            }
-        );
-
-        let ext_err_raw = r#"{"type":"extension_error","message":"extension crashed"}"#;
-        let ext_err_ev = parse_pi_ui_event(&parse_json(ext_err_raw).unwrap(), ext_err_raw).unwrap();
-        assert_eq!(
-            ext_err_ev,
-            PiUiEvent::Error {
-                message: "extension crashed".to_string(),
-                raw_json: ext_err_raw.to_string(),
-            }
-        );
+        for (raw, expected_msg) in [
+            (
+                r#"{"type":"error","error":"provider auth failed"}"#,
+                "provider auth failed",
+            ),
+            (
+                r#"{"type":"extension_error","message":"extension crashed"}"#,
+                "extension crashed",
+            ),
+        ] {
+            assert_eq!(
+                parse_pi_ui_event(&parse_json(raw).unwrap(), raw).unwrap(),
+                PiUiEvent::Error {
+                    message: expected_msg.to_string(),
+                    raw_json: raw.to_string(),
+                }
+            );
+        }
 
         // Missing `success` must NOT default to true.
         let missing_success =
@@ -1858,21 +1899,12 @@ mod tests {
         assert_eq!(state.command.as_deref(), Some("get_state"));
 
         // Start prompt -> transitions to Streaming.
-        let prompt_resp = sup
-            .rpc(PiRpcCommand::Prompt {
-                message: "say hi".into(),
-                images: vec![],
-            })
-            .expect("prompt");
-        assert!(prompt_resp.success);
+        assert!(sup.rpc(prompt_cmd("say hi")).expect("prompt").success);
         assert!(sup.activity().is_streaming());
 
         // Single-flight exclusivity: second prompt while Streaming is rejected.
         assert_eq!(
-            sup.rpc(PiRpcCommand::Prompt {
-                message: "overlap".into(),
-                images: vec![]
-            }),
+            sup.rpc(prompt_cmd("overlap")),
             Err(PiSessionError::Session(SessionError::NotIdle))
         );
 
@@ -1963,26 +1995,17 @@ mod tests {
             )
             .build_config(std::env::temp_dir());
 
-        let (exit_tx, exit_rx) = mpsc::channel();
-        let sink: EventSink = Arc::new(move |ev| {
-            if let PiUiEvent::ProcessExited {
-                exit_code,
-                stderr_tail,
-            } = ev
-            {
-                let _ = exit_tx.send((exit_code, stderr_tail));
-            }
-        });
-        let sup = PiSessionSupervisor::spawn(cfg, sink, Arc::new(|| {})).expect("spawn mock pi");
-
-        sup.rpc(PiRpcCommand::Prompt {
-            message: "boom".into(),
-            images: vec![],
-        })
-        .expect("prompt");
-        let (_exit_code, stderr_tail) = exit_rx
-            .recv_timeout(Duration::from_secs(3))
-            .expect("must emit ProcessExited on unexpected EOF");
+        let (sink, rx) = event_channel_sink();
+        let sup = PiSessionSupervisor::spawn(cfg, sink, noop_reload()).expect("spawn mock pi");
+        sup.rpc(prompt_cmd("boom")).expect("prompt");
+        let PiUiEvent::ProcessExited { stderr_tail, .. } = wait_for_event(
+            &rx,
+            Duration::from_secs(3),
+            |ev| matches!(ev, PiUiEvent::ProcessExited { .. }),
+            "ProcessExited on unexpected EOF",
+        ) else {
+            unreachable!()
+        };
         assert_eq!(sup.activity(), SessionActivity::Idle);
         assert!(
             stderr_tail
@@ -1998,27 +2021,22 @@ mod tests {
 
     #[test]
     fn shutdown_finishes_while_pi_is_not_reading_stdin() {
-        let (ready_tx, ready_rx) = mpsc::channel();
+        let (sink, rx) = event_channel_sink();
         let sup = Arc::new(
             PiSessionSupervisor::spawn(
                 mock_sh_config(
                     "printf '%s\\n' '{\"type\":\"queue_update\",\"pending_count\":0}'; sleep 15",
                 ),
-                Arc::new(move |_| {
-                    let _ = ready_tx.send(());
-                }),
-                Arc::new(|| {}),
+                sink,
+                noop_reload(),
             )
             .unwrap(),
         );
-        ready_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        rx.recv_timeout(Duration::from_secs(3)).unwrap();
         let writer = sup.clone();
         let (write_tx, write_rx) = mpsc::channel();
         std::thread::spawn(move || {
-            let _ = write_tx.send(writer.rpc(PiRpcCommand::Prompt {
-                message: "x".repeat(1024 * 1024),
-                images: vec![],
-            }));
+            let _ = write_tx.send(writer.rpc(prompt_cmd(&"x".repeat(1024 * 1024))));
         });
         assert!(matches!(
             write_rx.recv_timeout(Duration::from_millis(200)),
@@ -2041,50 +2059,39 @@ mod tests {
 
     #[test]
     fn stdout_reader_failure_terminates_a_pi_that_is_still_running() {
-        let (tx, rx) = mpsc::channel();
+        let (sink, rx) = event_channel_sink();
         let sup = PiSessionSupervisor::spawn(
             mock_sh_config("printf '\\377\\n'; sleep 15"),
-            Arc::new(move |event| {
-                if matches!(event, PiUiEvent::ProcessExited { .. }) {
-                    let _ = tx.send(());
-                }
-            }),
-            Arc::new(|| {}),
+            sink,
+            noop_reload(),
         )
         .unwrap();
-        rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        wait_for_event(
+            &rx,
+            Duration::from_secs(3),
+            |ev| matches!(ev, PiUiEvent::ProcessExited { .. }),
+            "ProcessExited after stdout reader failure",
+        );
         assert!(!sup.is_alive());
     }
 
     #[test]
     fn rpc_command_timeout_stops_pi_resets_idle_and_emits_process_exited() {
-        for cmd in [
-            PiRpcCommand::Prompt {
-                message: "start".into(),
-                images: vec![],
-            },
-            PiRpcCommand::GetState,
-        ] {
-            let (exit_tx, exit_rx) = mpsc::channel();
+        for cmd in [prompt_cmd("start"), PiRpcCommand::GetState] {
+            let (sink, rx) = event_channel_sink();
             let mut cfg = mock_sh_config("read -r _line; sleep 15");
             cfg.command_timeout = Duration::from_millis(300);
-            let sup = PiSessionSupervisor::spawn(
-                cfg,
-                Arc::new(move |ev| {
-                    if matches!(ev, PiUiEvent::ProcessExited { .. }) {
-                        let _ = exit_tx.send(());
-                    }
-                }),
-                Arc::new(|| {}),
-            )
-            .unwrap();
+            let sup = PiSessionSupervisor::spawn(cfg, sink, noop_reload()).unwrap();
             let err = sup.rpc(cmd).unwrap_err();
             assert!(matches!(err, PiSessionError::Timeout { .. }), "{err:?}");
             assert_eq!(sup.activity(), SessionActivity::Idle);
             assert!(!sup.is_alive());
-            exit_rx
-                .recv_timeout(Duration::from_secs(2))
-                .expect("ProcessExited must be emitted when an RPC command times out");
+            wait_for_event(
+                &rx,
+                Duration::from_secs(2),
+                |ev| matches!(ev, PiUiEvent::ProcessExited { .. }),
+                "ProcessExited when an RPC command times out",
+            );
         }
     }
 
@@ -2108,12 +2115,8 @@ mod tests {
                 seen_clone.lock().unwrap().push(label);
             }
         });
-        let sup = PiSessionSupervisor::spawn(cfg, sink, Arc::new(|| {})).expect("spawn mock pi");
-        sup.rpc(PiRpcCommand::Prompt {
-            message: "hang".into(),
-            images: vec![],
-        })
-        .expect("prompt");
+        let sup = PiSessionSupervisor::spawn(cfg, sink, noop_reload()).expect("spawn mock pi");
+        sup.rpc(prompt_cmd("hang")).expect("prompt");
         assert!(sup.activity().is_streaming());
 
         sup.rpc(PiRpcCommand::Abort)
@@ -2163,17 +2166,17 @@ IFS= read -r line
 printf '{"type":"tool_execution_start","toolCallId":"tc","toolName":"verity_delegate","args":{"repo_path":".","task_id":"fixture"}}\n'
 exit 1
 "#;
-            let (started_tx, started_rx) = mpsc::channel();
-            let sink: EventSink = Arc::new(move |event| {
-                if matches!(event, PiUiEvent::ToolExecutionStart { .. }) {
-                    let _ = started_tx.send(());
-                }
-            });
-            let mut config = mock_sh_config(script);
-            config.cwd = repo.clone();
-            let sup = PiSessionSupervisor::spawn(config, sink, Arc::new(|| {})).unwrap();
+            let (sink, rx) = event_channel_sink();
+            let sup =
+                PiSessionSupervisor::spawn(mock_sh_in(script, repo.clone()), sink, noop_reload())
+                    .unwrap();
             sup.write_jsonl(r#"{"type":"prompt"}"#).unwrap();
-            started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            wait_for_event(
+                &rx,
+                Duration::from_secs(2),
+                |ev| matches!(ev, PiUiEvent::ToolExecutionStart { .. }),
+                "ToolExecutionStart",
+            );
             assert_eq!(
                 sup.delegations.lock().unwrap()["tc"]
                     .repo
@@ -2251,7 +2254,7 @@ require("node:readline").createInterface({input:process.stdin}).on("line", (line
                 let _ = dialogs.send(());
             }
         });
-        let supervisor = PiSessionSupervisor::spawn(config, sink, Arc::new(|| {})).unwrap();
+        let supervisor = PiSessionSupervisor::spawn(config, sink, noop_reload()).unwrap();
         supervisor.rpc(PiRpcCommand::GetState).unwrap();
         shown.recv_timeout(Duration::from_secs(2)).unwrap();
         let switched = supervisor
@@ -2306,17 +2309,16 @@ while IFS= read -r line; do
   esac
 done
 "#;
-        let (started_tx, started_rx) = mpsc::channel();
-        let sink: EventSink = Arc::new(move |event| {
-            if matches!(event, PiUiEvent::ToolExecutionStart { .. }) {
-                let _ = started_tx.send(());
-            }
-        });
-        let mut config = mock_sh_config(script);
-        config.cwd = repo.clone();
-        let sup = PiSessionSupervisor::spawn(config, sink, Arc::new(|| {})).unwrap();
+        let (sink, rx) = event_channel_sink();
+        let sup = PiSessionSupervisor::spawn(mock_sh_in(script, repo.clone()), sink, noop_reload())
+            .unwrap();
         sup.write_jsonl(r#"{"type":"prompt"}"#).unwrap();
-        started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        wait_for_event(
+            &rx,
+            Duration::from_secs(2),
+            |ev| matches!(ev, PiUiEvent::ToolExecutionStart { .. }),
+            "ToolExecutionStart",
+        );
         sup.shutdown_until(Instant::now());
         assert!(sup.is_alive());
         assert!(!sup.activity().is_idle());
@@ -2368,9 +2370,8 @@ done
                 let _ = settled_tx.send(());
             }
         });
-        let mut config = mock_sh_config(script);
-        config.cwd = repo.clone();
-        let sup = PiSessionSupervisor::spawn(config, sink, Arc::new(|| {})).unwrap();
+        let sup = PiSessionSupervisor::spawn(mock_sh_in(script, repo.clone()), sink, noop_reload())
+            .unwrap();
         sup.write_jsonl(r#"{"type":"prompt"}"#).unwrap();
         settled_rx.recv_timeout(Duration::from_secs(2)).unwrap();
         assert_eq!(sup.activity(), SessionActivity::Idle);
@@ -2420,7 +2421,7 @@ done
     }
 
     #[test]
-    fn parses_nested_streaming_thinking_and_extension_ui_events() {
+    fn parses_nested_streaming_thinking_tool_wrappers_and_extension_ui_events() {
         let start_raw =
             r#"{"type":"message_start","message":{"id":"msg-42","role":"assistant","content":[]}}"#;
         assert_eq!(
@@ -2433,7 +2434,7 @@ done
         );
 
         // Table-driven MessageUpdate cases: nested deltas, thinking lifecycle, snake_case,
-        // whitespace-only deltas, Anthropic content_block_delta, and flat compatibility keys.
+        // whitespace-only deltas, Anthropic content_block_delta, unknown input_json_delta, and flat keys.
         type UpdateCase<'a> = (
             &'a str,
             Option<&'a str>,
@@ -2492,7 +2493,7 @@ done
                 None,
             ),
             (
-                r#"{"type":"message_update","message":{"id":"m1"},"assistantMessageEvent":{"type":"text_delta","delta":"\n"}}"#,
+                r#"{"type":"message_update","message":{"id":"m1"},"assistant_message_event":{"type":"text_delta","delta":"\n"}}"#,
                 Some("m1"),
                 Some("\n"),
                 None,
@@ -2503,6 +2504,14 @@ done
                 r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"chunk-a"}}"#,
                 None,
                 Some("chunk-a"),
+                None,
+                None,
+                None,
+            ),
+            (
+                r#"{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"path\":\"a.rs\"}","delta":"{\"path\":\"a.rs\"}"}}"#,
+                None,
+                None,
                 None,
                 None,
                 None,
@@ -2564,6 +2573,21 @@ done
             );
         }
 
+        // Non-prose toolcall and lifecycle message_update envelopes are suppressed.
+        for raw in [
+            r#"{"type":"message_update","message":{"id":"m1"},"assistantMessageEvent":{"type":"toolcall_start","toolCall":{"id":"tc1","name":"bash"}}}"#,
+            r#"{"type":"message_update","message":{"id":"m1"},"assistantMessageEvent":{"type":"toolcall_delta","delta":"{\"cmd\":\"ls\"}"}}"#,
+            r#"{"type":"message_update","message":{"id":"m1"},"assistantMessageEvent":{"type":"toolcall_end","toolCall":{"id":"tc1"}}}"#,
+            r#"{"type":"message_update","message":{"id":"m1"},"assistantMessageEvent":{"type":"text_start"}}"#,
+            r#"{"type":"message_update","message":{"id":"m1"},"assistantMessageEvent":{"type":"start"}}"#,
+            r#"{"type":"message_update","message":{"id":"m1"},"assistantMessageEvent":{"type":"done"}}"#,
+        ] {
+            assert!(
+                parse_pi_ui_event(&parse_json(raw).unwrap(), raw).is_none(),
+                "expected None for non-prose assistantMessageEvent: {raw}"
+            );
+        }
+
         // Nested message_end with thinking + text + toolCall content blocks + errorMessage.
         let end_raw = r#"{"type":"message_end","message":{"id":"msg-42","role":"assistant","stopReason":"stop","errorMessage":"partial warning","content":[{"type":"thinking","thinking":"First thought"},{"type":"thinking","thinking":"Second thought"},{"type":"toolCall","id":"tc-1","name":"read"},{"type":"text","text":"Final answer"}]}}"#;
         assert_eq!(
@@ -2598,7 +2622,7 @@ done
             }
         );
 
-        // Live tool_execution_start preserves shell command and non-shell args_summary.
+        // Live tool_execution_start, update, end wrappers and extract_tool_output_text.
         let bash_start = r#"{"type":"tool_execution_start","toolCallId":"tc-b","toolName":"bash","args":{"command":"cargo test"}}"#;
         assert_eq!(
             parse_pi_ui_event(&parse_json(bash_start).unwrap(), bash_start).unwrap(),
@@ -2620,6 +2644,41 @@ done
                 args_summary: Some("t-9 (direct)".to_string()),
                 raw_json: delegate_start.to_string(),
             }
+        );
+        let upd_raw = r#"{"type":"tool_execution_update","toolCallId":"tc-1","toolName":"bash","partialResult":{"content":[{"type":"text","text":"line 1"},{"text":"line 2"}]}}"#;
+        assert_eq!(
+            parse_pi_ui_event(&parse_json(upd_raw).unwrap(), upd_raw).unwrap(),
+            PiUiEvent::ToolExecutionUpdate {
+                tool_call_id: Some("tc-1".to_string()),
+                tool_name: Some("bash".to_string()),
+                partial_result: Some("line 1\nline 2".to_string()),
+                raw_json: upd_raw.to_string(),
+            }
+        );
+        let end_tool_raw = r#"{"type":"tool_execution_end","toolCallId":"tc-1","toolName":"read","isError":false,"result":{"content":[{"type":"text","text":"file body"}],"details":{"exitCode":0}}}"#;
+        assert_eq!(
+            parse_pi_ui_event(&parse_json(end_tool_raw).unwrap(), end_tool_raw).unwrap(),
+            PiUiEvent::ToolExecutionEnd {
+                tool_call_id: Some("tc-1".to_string()),
+                tool_name: Some("read".to_string()),
+                is_error: false,
+                exit_code: Some(0),
+                result: Some("file body".to_string()),
+                raw_json: end_tool_raw.to_string(),
+            }
+        );
+        let literal_json = r#"{"content":[{"type":"text","text":"inner"}]}"#;
+        assert_eq!(
+            extract_tool_output_text(&JsonValue::String(literal_json.to_string())),
+            Some(literal_json.to_string())
+        );
+        assert_eq!(
+            extract_tool_output_text(&parse_json(r#"{"output":"clean output"}"#).unwrap()),
+            Some("clean output".to_string())
+        );
+        assert_eq!(
+            extract_tool_output_text(&parse_json(r#"{"text":"clean text"}"#).unwrap()),
+            Some("clean text".to_string())
         );
 
         // DelegationsChanged wire shape matches UI contract.
@@ -2755,7 +2814,7 @@ done
     }
 
     #[test]
-    fn mock_sh_agent_end_settles_streaming_session_and_emits_nested_events() {
+    fn mock_sh_streams_nested_chunks_incrementally_and_settles_on_agent_end() {
         let cfg = FakePiHarness::new()
             .on(
                 "prompt",
@@ -2766,39 +2825,56 @@ done
                     "\n",
                     r#"printf '{"type":"message_update","message":{"id":"m99"},"assistantMessageEvent":{"type":"thinking_delta","delta":"hmm"}}\n'"#,
                     "\n",
-                    r#"printf '{"type":"message_update","message":{"id":"m99"},"assistantMessageEvent":{"type":"text_delta","delta":"done"}}\n'"#,
+                    r#"printf '{"type":"message_update","message":{"id":"m99"},"assistantMessageEvent":{"type":"text_delta","delta":"first "}}\n'"#,
                     "\n",
-                    r#"printf '{"type":"message_end","message":{"id":"m99","role":"assistant","stopReason":"stop","content":[{"type":"thinking","thinking":"hmm"},{"type":"text","text":"done"}]}}\n'"#,
+                    "sleep 0.25\n",
+                    r#"printf '{"type":"message_update","message":{"id":"m99"},"assistantMessageEvent":{"type":"text_delta","delta":"second"}}\n'"#,
+                    "\n",
+                    r#"printf '{"type":"message_end","message":{"id":"m99","role":"assistant","stopReason":"stop","content":[{"type":"thinking","thinking":"hmm"},{"type":"text","text":"first second"}]}}\n'"#,
                     "\n",
                     r#"printf '{"type":"agent_end","messages":[]}\n'"#,
                 ),
             )
             .build_config(std::env::temp_dir());
 
-        let events: Arc<Mutex<Vec<PiUiEvent>>> = Arc::new(Mutex::new(Vec::new()));
-        let (settled_tx, settled_rx) = mpsc::channel();
-        let events_clone = Arc::clone(&events);
+        let (ev_tx, ev_rx) = mpsc::channel::<(PiUiEvent, Instant)>();
         let sink: EventSink = Arc::new(move |ev| {
-            let is_settled = matches!(ev, PiUiEvent::AgentSettled { .. });
-            events_clone.lock().unwrap().push(ev);
-            if is_settled {
-                let _ = settled_tx.send(());
-            }
+            let _ = ev_tx.send((ev, Instant::now()));
         });
-        let reload_hook: ReloadHook = Arc::new(|| {});
-        let sup = PiSessionSupervisor::spawn(cfg, sink, reload_hook).expect("spawn mock pi");
+        let sup = PiSessionSupervisor::spawn(cfg, sink, noop_reload()).expect("spawn mock pi");
+        sup.rpc(prompt_cmd("stream nested")).expect("prompt");
 
-        sup.rpc(PiRpcCommand::Prompt {
-            message: "test nested".into(),
-            images: vec![],
-        })
-        .expect("prompt");
-        settled_rx
-            .recv_timeout(Duration::from_secs(3))
-            .expect("agent_end must settle session");
+        let mut recorded = Vec::new();
+        let mut text_chunks = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(!remaining.is_zero(), "agent_end must settle session");
+            let (ev, at) = ev_rx.recv_timeout(remaining).expect("expected event");
+            if let PiUiEvent::MessageUpdate {
+                delta: Some(ref d),
+                thinking_delta: None,
+                ..
+            } = ev
+            {
+                text_chunks.push((d.clone(), at));
+            }
+            let settled = matches!(ev, PiUiEvent::AgentSettled { .. });
+            recorded.push(ev);
+            if settled {
+                break;
+            }
+        }
         assert_eq!(sup.activity(), SessionActivity::Idle);
-
-        let recorded = events.lock().unwrap();
+        assert_eq!(text_chunks.len(), 2);
+        assert_eq!(text_chunks[0].0, "first ");
+        assert_eq!(text_chunks[1].0, "second");
+        // Chunk 1 must arrive significantly before chunk 2 (proving line-by-line streaming with zero EOF buffering).
+        let gap = text_chunks[1].1.saturating_duration_since(text_chunks[0].1);
+        assert!(
+            gap >= Duration::from_millis(120),
+            "expected incremental arrival gap >= 120ms between chunk 1 and chunk 2, got {gap:?}"
+        );
         assert!(recorded.iter().any(|e| matches!(
             e,
             PiUiEvent::MessageStart {
@@ -2817,23 +2893,14 @@ done
         )));
         assert!(recorded.iter().any(|e| matches!(
             e,
-            PiUiEvent::MessageUpdate {
-                delta: Some(d),
-                thinking_delta: None,
-                ..
-            } if d == "done"
-        )));
-        assert!(recorded.iter().any(|e| matches!(
-            e,
             PiUiEvent::MessageEnd {
                 role: Some(role),
                 stop_reason: Some(sr),
                 text: Some(txt),
                 thinking: Some(th),
                 ..
-            } if role == "assistant" && sr == "stop" && txt == "done" && th == "hmm"
+            } if role == "assistant" && sr == "stop" && txt == "first second" && th == "hmm"
         )));
-        drop(recorded);
         sup.shutdown();
     }
 
@@ -2857,179 +2924,20 @@ done
     }
 
     #[test]
-    fn streams_message_update_chunks_incrementally_before_next_chunk_is_written() {
-        let cfg = FakePiHarness::new()
-            .on(
-                "prompt",
-                concat!(
-                    r#"printf '{"type":"response","id":"%s","command":"prompt","success":true}\n' "$id""#,
-                    "\n",
-                    r#"printf '{"type":"message_start","message":{"id":"ms-1","role":"assistant","content":[]}}\n'"#,
-                    "\n",
-                    r#"printf '{"type":"message_update","message":{"id":"ms-1"},"assistantMessageEvent":{"type":"text_delta","delta":"first "}}\n'"#,
-                    "\n",
-                    "sleep 0.25\n",
-                    r#"printf '{"type":"message_update","message":{"id":"ms-1"},"assistantMessageEvent":{"type":"text_delta","delta":"second"}}\n'"#,
-                    "\n",
-                    r#"printf '{"type":"message_end","message":{"id":"ms-1","role":"assistant","stopReason":"stop","content":[{"type":"text","text":"first second"}]}}\n'"#,
-                    "\n",
-                    r#"printf '{"type":"agent_end","messages":[]}\n'"#,
-                ),
-            )
-            .build_config(std::env::temp_dir());
-
-        let (chunk_tx, chunk_rx) = mpsc::channel::<(String, Instant)>();
-        let (settled_tx, settled_rx) = mpsc::channel::<()>();
-        let sink: EventSink = Arc::new(move |ev| match ev {
-            PiUiEvent::MessageUpdate { delta: Some(d), .. } => {
-                let _ = chunk_tx.send((d, Instant::now()));
-            }
-            PiUiEvent::AgentSettled { .. } => {
-                let _ = settled_tx.send(());
-            }
-            _ => {}
-        });
-
-        let sup =
-            PiSessionSupervisor::spawn(cfg, sink, Arc::new(|| {})).expect("spawn streaming mock");
-        sup.rpc(PiRpcCommand::Prompt {
-            message: "stream test".into(),
-            images: vec![],
-        })
-        .expect("prompt");
-
-        let (chunk1, t1) = chunk_rx
-            .recv_timeout(Duration::from_secs(3))
-            .expect("must receive chunk 1");
-        let (chunk2, t2) = chunk_rx
-            .recv_timeout(Duration::from_secs(3))
-            .expect("must receive chunk 2");
-        settled_rx
-            .recv_timeout(Duration::from_secs(3))
-            .expect("must receive agent_settled");
-
-        assert_eq!(chunk1, "first ");
-        assert_eq!(chunk2, "second");
-        // Chunk 1 must arrive significantly before chunk 2 (proving line-by-line streaming with zero EOF buffering).
-        let gap = t2.saturating_duration_since(t1);
-        assert!(
-            gap >= Duration::from_millis(120),
-            "expected incremental arrival gap >= 120ms between chunk 1 and chunk 2, got {:?}",
-            gap
-        );
-
-        sup.shutdown();
-    }
-
-    #[test]
-    fn suppresses_non_prose_toolcall_and_lifecycle_message_updates() {
-        for raw in [
-            r#"{"type":"message_update","message":{"id":"m1"},"assistantMessageEvent":{"type":"toolcall_start","toolCall":{"id":"tc1","name":"bash"}}}"#,
-            r#"{"type":"message_update","message":{"id":"m1"},"assistantMessageEvent":{"type":"toolcall_delta","delta":"{\"cmd\":\"ls\"}"}}"#,
-            r#"{"type":"message_update","message":{"id":"m1"},"assistantMessageEvent":{"type":"toolcall_end","toolCall":{"id":"tc1"}}}"#,
-            r#"{"type":"message_update","message":{"id":"m1"},"assistantMessageEvent":{"type":"text_start"}}"#,
-            r#"{"type":"message_update","message":{"id":"m1"},"assistantMessageEvent":{"type":"start"}}"#,
-            r#"{"type":"message_update","message":{"id":"m1"},"assistantMessageEvent":{"type":"done"}}"#,
-        ] {
-            let val = parse_json(raw).unwrap();
-            assert!(
-                parse_pi_ui_event(&val, raw).is_none(),
-                "expected None for non-prose assistantMessageEvent: {}",
-                raw
-            );
-        }
-
-        // Unknown nested content_block_delta type (e.g. input_json_delta) must NOT leak partial JSON as prose.
-        let input_json_raw = r#"{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"path\":\"a.rs\"}","delta":"{\"path\":\"a.rs\"}"}}"#;
-        let input_json_ev =
-            parse_pi_ui_event(&parse_json(input_json_raw).unwrap(), input_json_raw).unwrap();
-        assert_eq!(
-            input_json_ev,
-            PiUiEvent::MessageUpdate {
-                message_id: None,
-                delta: None,
-                thinking_delta: None,
-                thinking_phase: None,
-                thinking_content: None,
-                raw_json: input_json_raw.to_string(),
-            }
-        );
-    }
-
-    #[test]
-    fn unwraps_tool_execution_update_and_end_json_wrappers() {
-        let upd_raw = r#"{"type":"tool_execution_update","toolCallId":"tc-1","toolName":"bash","partialResult":{"content":[{"type":"text","text":"line 1"},{"text":"line 2"}]}}"#;
-        let upd_ev = parse_pi_ui_event(&parse_json(upd_raw).unwrap(), upd_raw).unwrap();
-        assert_eq!(
-            upd_ev,
-            PiUiEvent::ToolExecutionUpdate {
-                tool_call_id: Some("tc-1".to_string()),
-                tool_name: Some("bash".to_string()),
-                partial_result: Some("line 1\nline 2".to_string()),
-                raw_json: upd_raw.to_string(),
-            }
-        );
-
-        let end_raw = r#"{"type":"tool_execution_end","toolCallId":"tc-1","toolName":"read","isError":false,"result":{"content":[{"type":"text","text":"file body"}],"details":{"exitCode":0}}}"#;
-        let end_ev = parse_pi_ui_event(&parse_json(end_raw).unwrap(), end_raw).unwrap();
-        assert_eq!(
-            end_ev,
-            PiUiEvent::ToolExecutionEnd {
-                tool_call_id: Some("tc-1".to_string()),
-                tool_name: Some("read".to_string()),
-                is_error: false,
-                exit_code: Some(0),
-                result: Some("file body".to_string()),
-                raw_json: end_raw.to_string(),
-            }
-        );
-
-        let literal_json = r#"{"content":[{"type":"text","text":"inner"}]}"#;
-        assert_eq!(
-            extract_tool_output_text(&JsonValue::String(literal_json.to_string())),
-            Some(literal_json.to_string())
-        );
-
-        assert_eq!(
-            extract_tool_output_text(&parse_json(r#"{"output":"clean output"}"#).unwrap()),
-            Some("clean output".to_string())
-        );
-        assert_eq!(
-            extract_tool_output_text(&parse_json(r#"{"text":"clean text"}"#).unwrap()),
-            Some("clean text".to_string())
-        );
-    }
-
-    #[test]
     fn extension_ui_response_preserves_dialog_on_stdin_write_failure() {
         let script = r#"
 printf '{"type":"extension_ui_request","id":"dlg-keep","method":"confirm","title":"Keep?"}
 '
 sleep 0.2
 "#;
-        let (tx, rx) = std::sync::mpsc::channel();
-        let sup = PiSessionSupervisor::spawn(
-            mock_sh_config(script),
-            Arc::new(move |ev| {
-                let _ = tx.send(ev);
-            }),
-            Arc::new(|| {}),
-        )
-        .unwrap();
-
-        let deadline = Instant::now() + Duration::from_secs(3);
-        let mut saw_dialog = false;
-        while Instant::now() < deadline {
-            if let Ok(PiUiEvent::ExtensionUiRequest { id, .. }) =
-                rx.recv_timeout(Duration::from_millis(50))
-            {
-                if id == "dlg-keep" {
-                    saw_dialog = true;
-                    break;
-                }
-            }
-        }
-        assert!(saw_dialog, "expected extension_ui_request dlg-keep");
+        let (sink, rx) = event_channel_sink();
+        let sup = PiSessionSupervisor::spawn(mock_sh_config(script), sink, noop_reload()).unwrap();
+        wait_for_event(
+            &rx,
+            Duration::from_secs(3),
+            |ev| matches!(ev, PiUiEvent::ExtensionUiRequest { id, .. } if id == "dlg-keep"),
+            "extension_ui_request dlg-keep",
+        );
 
         // Close stdin without resetting the tracker to simulate a broken-pipe write failure.
         {
@@ -3086,27 +2994,14 @@ sleep 0.2
             r#"done"#,
             "\n",
         );
-        let (tx, rx) = mpsc::channel();
-        let sup = PiSessionSupervisor::spawn(
-            mock_sh_config(script),
-            Arc::new(move |ev| {
-                let _ = tx.send(ev);
-            }),
-            Arc::new(|| {}),
-        )
-        .unwrap();
+        let (sink, rx) = event_channel_sink();
+        let sup = PiSessionSupervisor::spawn(mock_sh_config(script), sink, noop_reload()).unwrap();
 
-        let deadline = Instant::now() + Duration::from_secs(3);
-        let mut saw_turn_end = false;
-        while Instant::now() < deadline {
-            if let Ok(PiUiEvent::TurnEnd { .. }) = rx.recv_timeout(Duration::from_millis(50)) {
-                saw_turn_end = true;
-                break;
-            }
-        }
-        assert!(
-            saw_turn_end,
-            "expected agent_end with willRetry to emit TurnEnd"
+        wait_for_event(
+            &rx,
+            Duration::from_secs(3),
+            |ev| matches!(ev, PiUiEvent::TurnEnd { .. }),
+            "TurnEnd from agent_end with willRetry",
         );
         assert!(
             sup.activity().is_streaming(),
@@ -3119,14 +3014,12 @@ sleep 0.2
         })
         .expect("steer must succeed after agent_start sync");
 
-        let mut saw_settled = false;
-        while Instant::now() < deadline {
-            if let Ok(PiUiEvent::AgentSettled { .. }) = rx.recv_timeout(Duration::from_millis(50)) {
-                saw_settled = true;
-                break;
-            }
-        }
-        assert!(saw_settled, "expected agent_settled");
+        wait_for_event(
+            &rx,
+            Duration::from_secs(3),
+            |ev| matches!(ev, PiUiEvent::AgentSettled { .. }),
+            "AgentSettled",
+        );
         assert_eq!(sup.activity(), SessionActivity::Idle);
         sup.shutdown();
     }

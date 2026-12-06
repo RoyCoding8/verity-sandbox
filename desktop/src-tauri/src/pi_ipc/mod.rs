@@ -5300,6 +5300,80 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", (l
         }
     }
 
+    fn noop_sink() -> EventSink {
+        Arc::new(|_| {})
+    }
+
+    fn settled_sink() -> (EventSink, mpsc::Receiver<()>) {
+        let (tx, rx) = mpsc::channel();
+        let sink: EventSink = Arc::new(move |ev| {
+            if matches!(ev, PiUiEvent::AgentSettled { .. }) {
+                let _ = tx.send(());
+            }
+        });
+        (sink, rx)
+    }
+
+    fn node_config(cwd: PathBuf, script: &str) -> PiSessionConfig {
+        let mut config = PiSessionConfig::default_pi(cwd);
+        config.program = "node".to_string();
+        config.args = vec!["-e".to_string(), script.to_string()];
+        config
+    }
+
+    fn provider_input(
+        id: &str,
+        name: &str,
+        api: &str,
+        base_url: &str,
+        models: &[&str],
+        api_key: Option<&str>,
+    ) -> ProviderProfileInput {
+        ProviderProfileInput {
+            id: id.to_string(),
+            name: name.to_string(),
+            api: api.to_string(),
+            base_url: base_url.to_string(),
+            sign_in_url: None,
+            models: models.iter().map(|m| (*m).to_string()).collect(),
+            api_key: api_key.map(str::to_string),
+        }
+    }
+
+    fn save_provider(store_path: &Path, input: ProviderProfileInput) {
+        let mut store = ProviderStore::default();
+        store.upsert(input).unwrap();
+        store.save_atomic(store_path).unwrap();
+    }
+
+    fn write_session_file(
+        sessions_dir: &Path,
+        filename: &str,
+        id: &str,
+        name: &str,
+        ts: &str,
+        cwd: &Path,
+    ) -> PathBuf {
+        let path = sessions_dir.join(filename);
+        fs::write(
+            &path,
+            format!(
+                r#"{{"type":"session","id":"{id}","name":"{name}","timestamp":"{ts}","cwd":{}}}"#,
+                verity_core::json::escape_json_string(&cwd.to_string_lossy())
+            ),
+        )
+        .unwrap();
+        path
+    }
+
+    fn connect_workspace(state: &PiAppState) -> Result<PiBootstrapData, String> {
+        state.workspace_switch(
+            0,
+            |sink| state.bootstrap_with_sink(sink),
+            |data| Some(Some(data.clone())),
+        )
+    }
+
     #[test]
     fn incomplete_shutdown_retains_owner_and_rejects_replacement_until_retry() {
         let root = unique_temp_dir("retained-shutdown-owner");
@@ -5908,11 +5982,12 @@ lines.on("line", (line) => {
   console.log(JSON.stringify({ type: "response", id: req.id, command: req.type, success: true, data }));
 });
 "#;
-        let mut config = PiSessionConfig::default_pi(root.clone());
-        config.program = "node".to_string();
-        config.args = vec!["-e".to_string(), script.to_string()];
-        let state = PiAppState::with_config(root.clone(), root.join("providers.json"), config);
-        let sink: EventSink = Arc::new(|_| {});
+        let state = PiAppState::with_config(
+            root.clone(),
+            root.join("providers.json"),
+            node_config(root.clone(), script),
+        );
+        let sink = noop_sink();
         let previous = state.bootstrap_with_sink(Arc::clone(&sink)).unwrap();
         let result = state.switch_session_with_sink(
             Arc::clone(&sink),
@@ -5946,11 +6021,12 @@ lines.on("line", (line) => {
   console.log(JSON.stringify({ type: "response", id: req.id, command: req.type, success: true, data }));
 });
 "#;
-        let mut config = PiSessionConfig::default_pi(root.clone());
-        config.program = "node".to_string();
-        config.args = vec!["-e".to_string(), script.to_string()];
-        let state = PiAppState::with_config(root.clone(), root.join("providers.json"), config);
-        let sink: EventSink = Arc::new(|_| {});
+        let state = PiAppState::with_config(
+            root.clone(),
+            root.join("providers.json"),
+            node_config(root.clone(), script),
+        );
+        let sink = noop_sink();
         assert_eq!(
             state
                 .fork_with_sink(Arc::clone(&sink), "first".into())
@@ -6005,12 +6081,12 @@ lines.on("line", line => {
   console.log(JSON.stringify({ type: "response", id: req.id, command: req.type, success: true, data }));
 });
 "#;
-        let mut config = PiSessionConfig::default_pi(env.project.clone());
-        config.program = "node".into();
-        config.args = vec!["-e".into(), script.into()];
-        let state =
-            PiAppState::with_config(env.project.clone(), env.root.join("providers.json"), config);
-        let sink: EventSink = Arc::new(|_| {});
+        let state = PiAppState::with_config(
+            env.project.clone(),
+            env.root.join("providers.json"),
+            node_config(env.project.clone(), script),
+        );
+        let sink = noop_sink();
         let confirmed = state.bootstrap_with_sink(Arc::clone(&sink)).unwrap();
         assert_eq!(confirmed.active_session_id, "previous");
         state.stream().confirmed = Some(confirmed);
@@ -6095,10 +6171,11 @@ lines.on("line", (line) => {
   }
 });
 "#;
-        let mut config = PiSessionConfig::default_pi(alpha.clone());
-        config.program = "node".to_string();
-        config.args = vec!["-e".to_string(), script.to_string()];
-        let state = PiAppState::with_config(alpha.clone(), root.join("providers.json"), config);
+        let state = PiAppState::with_config(
+            alpha.clone(),
+            root.join("providers.json"),
+            node_config(alpha.clone(), script),
+        );
         state
             .update_projects(|registry| {
                 registry.add_project(&beta)?;
@@ -6111,13 +6188,7 @@ lines.on("line", (line) => {
         state.stream().emit = Some(Arc::new(move |event| {
             let _ = tx.send(event);
         }));
-        state
-            .workspace_switch(
-                0,
-                |sink| state.bootstrap_with_sink(sink),
-                |data| Some(Some(data.clone())),
-            )
-            .unwrap();
+        connect_workspace(&state).unwrap();
         let take = || rx.recv_timeout(Duration::from_secs(8)).unwrap();
         assert_eq!(take()["payload"]["phase"], "switching");
         let connected = take();
@@ -6283,11 +6354,12 @@ lines.on("line", (line) => {
     success: true, data }));
 });
 "#;
-        let mut config = PiSessionConfig::default_pi(alpha.clone());
-        config.program = "node".to_string();
-        config.args = vec!["-e".to_string(), script.to_string()];
-        let state = PiAppState::with_config(alpha.clone(), root.join("providers.json"), config);
-        let sink: EventSink = Arc::new(|_| {});
+        let state = PiAppState::with_config(
+            alpha.clone(),
+            root.join("providers.json"),
+            node_config(alpha.clone(), script),
+        );
+        let sink = noop_sink();
         let added = state
             .add_project_with_sink(Arc::clone(&sink), beta.to_string_lossy().into_owned())
             .unwrap();
@@ -6419,18 +6491,17 @@ lines.on("line", (line) => {
     }
 
     #[test]
-    fn builds_launch_env_with_provider_secrets_and_verity_mcp_bin() {
+    fn builds_launch_env_and_default_pi_config_with_extension_and_secrets() {
         let mut store = ProviderStore::default();
         store
-            .upsert(ProviderProfileInput {
-                id: "anthropic-main".to_string(),
-                name: "Anthropic".to_string(),
-                api: "anthropic-messages".to_string(),
-                base_url: "https://api.anthropic.com/v1".to_string(),
-                sign_in_url: None,
-                models: vec!["claude-sonnet-5-5".to_string()],
-                api_key: Some("sk-secret-token".to_string()),
-            })
+            .upsert(provider_input(
+                "anthropic-main",
+                "Anthropic",
+                "anthropic-messages",
+                "https://api.anthropic.com/v1",
+                &["claude-sonnet-5-5"],
+                Some("sk-secret-token"),
+            ))
             .unwrap();
 
         let env_pairs = build_pi_launch_env(&store, Some(Path::new("/usr/local/bin/verity")));
@@ -6446,6 +6517,22 @@ lines.on("line", (line) => {
             "/usr/local/bin/verity".to_string()
         )));
         assert!(env_pairs.contains(&("VERITY_MCP_ARGS".to_string(), "mcp".to_string())));
+
+        let ext = PathBuf::from("/Users/alice/.verity/extensions/verity-providers.js");
+        let with_ext = build_default_pi_config(PathBuf::from("/tmp/repo"), Some(&ext));
+        assert!(!with_ext.no_session);
+        assert_eq!(
+            with_ext.args,
+            vec![
+                "--mode",
+                "rpc",
+                "--extension",
+                "/Users/alice/.verity/extensions/verity-providers.js",
+            ]
+        );
+        let without_ext = build_default_pi_config(PathBuf::from("/tmp/repo"), None);
+        assert!(!without_ext.no_session);
+        assert_eq!(without_ext.args, vec!["--mode", "rpc"]);
     }
 
     #[test]
@@ -6694,87 +6781,50 @@ lines.on("line", (line) => {
         fs::write(&valid_htm, "<html>htm-ok</html>").unwrap();
         fs::write(&non_html, "not-html-secret").unwrap();
 
-        let from_temp = parse_export_html(
-            &parse_json(&format!(
+        let eval = |raw_path: &str| {
+            let val = parse_json(&format!(
                 r#"{{"path":{}}}"#,
-                serde_json::to_string(&valid_html.to_string_lossy()).unwrap()
+                serde_json::to_string(raw_path).unwrap()
             ))
-            .unwrap(),
-            None,
-            Some(&dir),
-        );
-        assert_eq!(from_temp.html, "<html>temp-ok</html>");
+            .unwrap();
+            parse_export_html(&val, None, Some(&dir))
+        };
 
-        let from_htm = parse_export_html(
-            &parse_json(&format!(
-                r#"{{"path":{}}}"#,
-                serde_json::to_string(&valid_htm.to_string_lossy()).unwrap()
-            ))
-            .unwrap(),
-            None,
-            Some(&dir),
+        assert_eq!(
+            eval(&valid_html.to_string_lossy()).html,
+            "<html>temp-ok</html>"
         );
-        assert_eq!(from_htm.html, "<html>htm-ok</html>");
+        assert_eq!(
+            eval(&valid_htm.to_string_lossy()).html,
+            "<html>htm-ok</html>"
+        );
 
         // V086: relative export paths resolve against project_root (not process cwd).
-        let from_relative = parse_export_html(
-            &parse_json(r#"{"path":"  session.html  "}"#).unwrap(),
-            None,
-            Some(&dir),
-        );
+        let from_relative = eval("  session.html  ");
         assert_eq!(from_relative.path, valid_html.to_string_lossy().as_ref());
         assert_eq!(from_relative.html, "<html>temp-ok</html>");
 
-        // Reject /etc/passwd
-        let passwd = parse_export_html(
-            &parse_json(r#"{"path":"/etc/passwd"}"#).unwrap(),
-            None,
-            Some(&dir),
-        );
-        assert!(passwd.html.is_empty());
+        // Reject /etc/passwd, non-HTML extensions, and real .html files outside allowed roots.
+        let outside_html = Path::new(env!("CARGO_MANIFEST_DIR")).join("../ui/index.html");
+        assert!(outside_html.is_file());
+        for rejected in [
+            "/etc/passwd".to_string(),
+            non_html.to_string_lossy().into_owned(),
+            outside_html.to_string_lossy().into_owned(),
+        ] {
+            assert!(
+                eval(&rejected).html.is_empty(),
+                "expected rejection for {rejected}"
+            );
+        }
 
-        // Reject non-HTML extension even inside allowed root
-        let rejected_non_html = parse_export_html(
-            &parse_json(&format!(
-                r#"{{"path":{}}}"#,
-                serde_json::to_string(&non_html.to_string_lossy()).unwrap()
-            ))
-            .unwrap(),
-            None,
-            Some(&dir),
-        );
-        assert!(rejected_non_html.html.is_empty());
-
-        // Reject symlinks even when pointing to a valid .html file inside allowed root
+        // Reject symlinks even when pointing to a valid .html file inside allowed root.
         #[cfg(unix)]
         {
             let link_path = dir.join("link.html");
             std::os::unix::fs::symlink(&valid_html, &link_path).unwrap();
-            let rejected_link = parse_export_html(
-                &parse_json(&format!(
-                    r#"{{"path":{}}}"#,
-                    serde_json::to_string(&link_path.to_string_lossy()).unwrap()
-                ))
-                .unwrap(),
-                None,
-                Some(&dir),
-            );
-            assert!(rejected_link.html.is_empty());
+            assert!(eval(&link_path.to_string_lossy()).html.is_empty());
         }
-
-        // Reject real .html files outside both temp_dir() and project_root
-        let outside_html = Path::new(env!("CARGO_MANIFEST_DIR")).join("../ui/index.html");
-        assert!(outside_html.is_file());
-        let rejected_outside = parse_export_html(
-            &parse_json(&format!(
-                r#"{{"path":{}}}"#,
-                serde_json::to_string(&outside_html.to_string_lossy()).unwrap()
-            ))
-            .unwrap(),
-            None,
-            Some(&dir),
-        );
-        assert!(rejected_outside.html.is_empty());
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -6929,19 +6979,17 @@ lines.on("line", (line) => {
         // 2. Saved custom provider store surfaces its models cleanly when Pi CLI is absent.
         let dir = unique_temp_dir("degraded-provider");
         let store_path = dir.join("providers.json");
-        let mut store = ProviderStore::default();
-        store
-            .upsert(ProviderProfileInput {
-                id: "local-vllm".to_string(),
-                name: "Local vLLM".to_string(),
-                api: "openai-completions".to_string(),
-                base_url: "http://127.0.0.1:8000/v1".to_string(),
-                sign_in_url: None,
-                models: vec!["qwen-2.5".to_string()],
-                api_key: Some("sk-local".to_string()),
-            })
-            .unwrap();
-        store.save_atomic(&store_path).unwrap();
+        save_provider(
+            &store_path,
+            provider_input(
+                "local-vllm",
+                "Local vLLM",
+                "openai-completions",
+                "http://127.0.0.1:8000/v1",
+                &["qwen-2.5"],
+                Some("sk-local"),
+            ),
+        );
 
         let state =
             PiAppState::with_config(dir.clone(), store_path, missing_pi_config(dir.clone()));
@@ -6981,19 +7029,17 @@ lines.on("line", (line) => {
         fs::create_dir_all(fake_verity_bin.parent().unwrap()).unwrap();
         fs::write(&fake_verity_bin, "#!/bin/sh\nexit 0\n").unwrap();
 
-        let mut store = ProviderStore::default();
-        store
-            .upsert(ProviderProfileInput {
-                id: "openai-dev".to_string(),
-                name: "OpenAI Dev".to_string(),
-                api: "openai-responses".to_string(),
-                base_url: "https://api.openai.com/v1".to_string(),
-                sign_in_url: None,
-                models: vec!["gpt-6.1-sol".to_string()],
-                api_key: Some("sk-test-env-injection-42".to_string()),
-            })
-            .unwrap();
-        store.save_atomic(&store_path).unwrap();
+        save_provider(
+            &store_path,
+            provider_input(
+                "openai-dev",
+                "OpenAI Dev",
+                "openai-responses",
+                "https://api.openai.com/v1",
+                &["gpt-6.1-sol"],
+                Some("sk-test-env-injection-42"),
+            ),
+        );
 
         let config = FakePiHarness::new()
             .preamble(format!(
@@ -7021,8 +7067,16 @@ lines.on("line", (line) => {
             )
             .reply(
                 "get_commands",
-                r#"{"commands":[{"trigger":"/","name":"compact","description":"Compact context"}]}"#,
+                r#"{"commands":[{"trigger":"/","name":"compact","description":"Compact context"},{"name":"review","description":"Review code","source":"skill","location":"/skills/review.md"}]}"#,
             )
+            .reply("bash", r#"{"output":"hello","exitCode":0}"#)
+            .reply("get_session_stats", r#"{"totalTokens":1234,"cost":0.02}"#)
+            .reply("get_last_assistant_text", r#"{"text":"Last reply"}"#)
+            .reply(
+                "cycle_model",
+                r#"{"model":{"provider":"anthropic","modelId":"claude-opus-5","label":"Claude Opus 5"}}"#,
+            )
+            .reply("cycle_thinking_level", r#"{"level":"high"}"#)
             .on(
                 "switch_session",
                 "ACTIVE=sess-2; CONTENT=switched\nprintf '{\"type\":\"response\",\"id\":\"%s\",\"command\":\"switch_session\",\"success\":true,\"data\":{\"cancelled\":false}}\\n' \"$id\"",
@@ -7106,7 +7160,12 @@ lines.on("line", (line) => {
         assert_eq!(boot.selected_model.model_id, "gpt-6.1-sol");
         assert_eq!(boot.thinking_level, ThinkingLevel::High);
         assert_eq!(boot.messages.len(), 1);
-        assert_eq!(boot.commands.len(), 1);
+        assert_eq!(boot.commands.len(), 2);
+        assert_eq!(boot.commands[1].source.as_deref(), Some("skill"));
+        assert_eq!(
+            boot.commands[1].location.as_deref(),
+            Some("/skills/review.md")
+        );
 
         let dumped_env = fs::read_to_string(&env_dump_path).expect("env dump written");
         assert!(dumped_env.contains("KEY=sk-test-env-injection-42"));
@@ -7200,10 +7259,52 @@ lines.on("line", (line) => {
             .unwrap();
         assert_eq!(level, ThinkingLevel::Xhigh);
 
-        // 11b. pi_compact
+        // 11b. pi_compact and additional live-supervisor RPCs
         state
             .compact_with_sink(Arc::clone(&sink), Some("brief".to_string()))
             .unwrap();
+        let bash_res = state
+            .bash_with_sink(Arc::clone(&sink), "echo hello".to_string(), false)
+            .unwrap();
+        assert_eq!(bash_res["output"], "hello");
+        assert_eq!(bash_res["exitCode"], 0);
+        state.abort_bash_with_sink(Arc::clone(&sink)).unwrap();
+        let stats = state
+            .get_session_stats_with_sink(Arc::clone(&sink))
+            .unwrap();
+        assert_eq!(stats["totalTokens"], 1234);
+        assert_eq!(
+            state
+                .get_last_assistant_text_with_sink(Arc::clone(&sink))
+                .unwrap()
+                .as_deref(),
+            Some("Last reply")
+        );
+        state
+            .set_auto_compaction_with_sink(Arc::clone(&sink), true)
+            .unwrap();
+        state
+            .set_auto_retry_with_sink(Arc::clone(&sink), false)
+            .unwrap();
+        state
+            .set_steering_mode_with_sink(Arc::clone(&sink), "one-at-a-time".to_string())
+            .unwrap();
+        assert!(state
+            .set_steering_mode_with_sink(Arc::clone(&sink), "invalid".to_string())
+            .is_err());
+        state
+            .set_follow_up_mode_with_sink(Arc::clone(&sink), "all".to_string())
+            .unwrap();
+        assert_eq!(
+            state.cycle_model_with_sink(Arc::clone(&sink)).unwrap()["model"]["modelId"],
+            "claude-opus-5"
+        );
+        assert_eq!(
+            state
+                .cycle_thinking_level_with_sink(Arc::clone(&sink))
+                .unwrap()["level"],
+            "high"
+        );
 
         // 12. pi_prompt (triggers live message_start + extension_ui_request)
         let img = PendingAttachment {
@@ -7323,6 +7424,32 @@ lines.on("line", (line) => {
         assert!(state
             .answer_workspace_dialog(0, " ".to_string(), ExtensionUiAnswer::Cancelled)
             .is_err());
+
+        // Thin limb wiring check across prompt/steer/follow_up: full attachment matrix is proved in formal/src/desktop_core_laws.rs.
+        let bad_img = PendingAttachment {
+            filename: "evil.svg".to_string(),
+            mime_type: "image/svg+xml".to_string(),
+            base64_data: "AAAA".to_string(),
+            size_bytes: 3,
+        };
+        assert!(state
+            .prompt_with_sink(
+                Arc::clone(&sink),
+                "hi".to_string(),
+                vec![bad_img.clone()],
+                "proj".to_string(),
+                "sess".to_string(),
+            )
+            .unwrap_err()
+            .contains("invalid image attachment"));
+        assert!(state
+            .steer_with_sink(Arc::clone(&sink), "hi".to_string(), vec![bad_img.clone()])
+            .unwrap_err()
+            .contains("invalid image attachment"));
+        assert!(state
+            .follow_up_with_sink(Arc::clone(&sink), "hi".to_string(), vec![bad_img])
+            .unwrap_err()
+            .contains("invalid image attachment"));
         assert!(!state.has_live_supervisor());
 
         // Calling ensure_supervisor_with_sink twice reuses the exact same live supervisor.
@@ -7395,86 +7522,6 @@ lines.on("line", (line) => {
         let fallback = merge_models_with_fallback(Vec::new(), Vec::new(), Vec::new());
         assert_eq!(fallback, default_catalog_models());
 
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn build_default_pi_config_attaches_extension_flag_when_present() {
-        let ext = PathBuf::from("/Users/alice/.verity/extensions/verity-providers.js");
-        let with_ext = build_default_pi_config(PathBuf::from("/tmp/repo"), Some(&ext));
-        assert!(!with_ext.no_session);
-        assert_eq!(
-            with_ext.args,
-            vec![
-                "--mode",
-                "rpc",
-                "--extension",
-                "/Users/alice/.verity/extensions/verity-providers.js",
-            ]
-        );
-
-        let without_ext = build_default_pi_config(PathBuf::from("/tmp/repo"), None);
-        assert!(!without_ext.no_session);
-        assert_eq!(without_ext.args, vec!["--mode", "rpc"]);
-    }
-
-    #[test]
-    fn notify_providers_changed_recycles_idle_supervisor_with_fresh_provider_env() {
-        let dir = unique_temp_dir("provider-reload");
-        let store_path = dir.join("providers.json");
-        let providers_dump = dir.join("providers_env.log");
-
-        let config = FakePiHarness::new()
-            .preamble(format!(
-                r#"printf '%s\n' "$VERITY_DESKTOP_PROVIDERS" >> "{}""#,
-                providers_dump.display()
-            ))
-            .build_config(dir.clone());
-        let state = PiAppState::with_config(dir.clone(), store_path.clone(), config);
-        let sink: EventSink = Arc::new(|_| {});
-
-        // First spawn sees empty provider list.
-        let sup1 = state
-            .ensure_supervisor_with_sink(Arc::clone(&sink))
-            .unwrap();
-        sup1.rpc(PiRpcCommand::GetState).unwrap();
-
-        // Save a new custom provider and notify PiAppState while Idle.
-        let mut store = ProviderStore::default();
-        store
-            .upsert(ProviderProfileInput {
-                id: "openrouter".to_string(),
-                name: "OpenRouter".to_string(),
-                api: "openai-completions".to_string(),
-                base_url: "https://openrouter.ai/api/v1".to_string(),
-                sign_in_url: None,
-                models: vec!["qwen/qwen4-max:free".to_string()],
-                api_key: Some("sk-or-test-key".to_string()),
-            })
-            .unwrap();
-        store.save_atomic(&store_path).unwrap();
-        state.notify_providers_changed();
-        assert!(!state.has_live_supervisor());
-
-        // Next call spawns a fresh supervisor with the updated VERITY_DESKTOP_PROVIDERS.
-        let sup2 = state
-            .ensure_supervisor_with_sink(Arc::clone(&sink))
-            .unwrap();
-        sup2.rpc(PiRpcCommand::GetState).unwrap();
-        assert!(!Arc::ptr_eq(&sup1, &sup2));
-
-        let lines: Vec<String> = fs::read_to_string(&providers_dump)
-            .unwrap()
-            .lines()
-            .map(ToString::to_string)
-            .collect();
-        assert_eq!(lines.len(), 2);
-        assert_eq!(lines[0], "[]");
-        assert!(lines[1].contains("openrouter"));
-        assert!(lines[1].contains("qwen/qwen4-max:free"));
-        assert!(!lines[1].contains("sk-or-test-key"));
-
-        state.shutdown();
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -7613,100 +7660,20 @@ lines.on("line", (line) => {
     }
 
     #[test]
-    fn additional_rpc_commands_use_the_live_supervisor() {
-        let dir = unique_temp_dir("new-rpcs");
-        let store_path = dir.join("providers.json");
-
-        let config = FakePiHarness::new()
-            .reply("get_state", r#"{"id":"s-cur","path":"/tmp/current.jsonl"}"#)
-            .reply("bash", r#"{"output":"hello","exitCode":0}"#)
-            .reply("get_session_stats", r#"{"totalTokens":1234,"cost":0.02}"#)
-            .reply("get_last_assistant_text", r#"{"text":"Last reply"}"#)
-            .reply(
-                "cycle_model",
-                r#"{"model":{"provider":"anthropic","modelId":"claude-opus-5","label":"Claude Opus 5"}}"#,
-            )
-            .reply("cycle_thinking_level", r#"{"level":"high"}"#)
-            .reply(
-                "get_commands",
-                r#"{"commands":[{"name":"review","description":"Review code","source":"skill","location":"/skills/review.md"}]}"#,
-            )
-            .build_config(dir.clone());
-
-        let state = PiAppState::with_config(dir.clone(), store_path, config);
-        let sink: EventSink = Arc::new(|_| {});
-
-        let bash_res = state
-            .bash_with_sink(Arc::clone(&sink), "echo hello".to_string(), false)
-            .unwrap();
-        assert_eq!(bash_res["output"], "hello");
-        assert_eq!(bash_res["exitCode"], 0);
-
-        state.abort_bash_with_sink(Arc::clone(&sink)).unwrap();
-
-        let stats = state
-            .get_session_stats_with_sink(Arc::clone(&sink))
-            .unwrap();
-        assert_eq!(stats["totalTokens"], 1234);
-
-        let last = state
-            .get_last_assistant_text_with_sink(Arc::clone(&sink))
-            .unwrap();
-        assert_eq!(last.as_deref(), Some("Last reply"));
-
-        state
-            .set_auto_compaction_with_sink(Arc::clone(&sink), true)
-            .unwrap();
-        state
-            .set_auto_retry_with_sink(Arc::clone(&sink), false)
-            .unwrap();
-        state
-            .set_steering_mode_with_sink(Arc::clone(&sink), "one-at-a-time".to_string())
-            .unwrap();
-        assert!(state
-            .set_steering_mode_with_sink(Arc::clone(&sink), "invalid".to_string())
-            .is_err());
-        state
-            .set_follow_up_mode_with_sink(Arc::clone(&sink), "all".to_string())
-            .unwrap();
-
-        let cycled_model = state.cycle_model_with_sink(Arc::clone(&sink)).unwrap();
-        assert_eq!(cycled_model["model"]["modelId"], "claude-opus-5");
-
-        let cycled_thinking = state
-            .cycle_thinking_level_with_sink(Arc::clone(&sink))
-            .unwrap();
-        assert_eq!(cycled_thinking["level"], "high");
-
-        let cmds = state
-            .bootstrap_with_sink(Arc::clone(&sink))
-            .unwrap()
-            .commands;
-        assert_eq!(cmds.len(), 1);
-        assert_eq!(cmds[0].source.as_deref(), Some("skill"));
-        assert_eq!(cmds[0].location.as_deref(), Some("/skills/review.md"));
-
-        state.shutdown();
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
     fn cycle_model_falls_back_to_merged_models_when_pi_returns_null_and_normalizes_shape() {
         let dir = unique_temp_dir("cycle-model-fallback");
         let store_path = dir.join("providers.json");
-        let mut store = ProviderStore::default();
-        store
-            .upsert(ProviderProfileInput {
-                id: "custom-a".to_string(),
-                name: "Custom A".to_string(),
-                api: "openai-completions".to_string(),
-                base_url: "https://a.example.com/v1".to_string(),
-                sign_in_url: None,
-                models: vec!["model-alpha".to_string(), "model-beta".to_string()],
-                api_key: Some("k-a".to_string()),
-            })
-            .unwrap();
-        store.save_atomic(&store_path).unwrap();
+        save_provider(
+            &store_path,
+            provider_input(
+                "custom-a",
+                "Custom A",
+                "openai-completions",
+                "https://a.example.com/v1",
+                &["model-alpha", "model-beta"],
+                Some("k-a"),
+            ),
+        );
 
         let config = FakePiHarness::new()
             .reply("get_available_models", r#"{"models":[]}"#)
@@ -7771,20 +7738,12 @@ lines.on("line", (line) => {
 
     #[test]
     fn revert_turn_and_redo_work_with_snapshot_and_missing_snapshot_note() {
-        let _env_lock = crate::snapshots::tests::TEST_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let dir = unique_temp_dir("revert-turn-e2e");
-        let verity_home = dir.join("verity-home");
-        let prev_vh = env::var("VERITY_HOME").ok();
-        env::set_var("VERITY_HOME", &verity_home);
-
-        let project_dir = dir.join("proj");
-        fs::create_dir_all(&project_dir).unwrap();
+        let env = crate::snapshots::tests::TestEnv::new("revert-turn-e2e", false);
+        let project_dir = env.project.clone();
         let code_file = project_dir.join("main.rs");
         fs::write(&code_file, "fn main() { /* v1 */ }\n").unwrap();
 
-        let store_path = dir.join("providers.json");
+        let store_path = env.root.join("providers.json");
         let config = FakePiHarness::new()
             .preamble("PROMPTED=0\nFRESH=0\nSESSION=sess-rev")
             .on(
@@ -7831,12 +7790,7 @@ fi"#,
             .build_config(project_dir.clone());
 
         let state = PiAppState::with_config(project_dir.clone(), store_path, config);
-        let (settled_tx, settled_rx) = mpsc::channel();
-        let sink: EventSink = Arc::new(move |ev| {
-            if matches!(ev, PiUiEvent::AgentSettled { .. }) {
-                let _ = settled_tx.send(());
-            }
-        });
+        let (sink, settled_rx) = settled_sink();
 
         let initial = state.bootstrap_with_sink(Arc::clone(&sink)).unwrap();
         state
@@ -7896,11 +7850,6 @@ fi"#,
         );
 
         state.shutdown();
-        match prev_vh {
-            Some(v) => env::set_var("VERITY_HOME", v),
-            None => env::remove_var("VERITY_HOME"),
-        }
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -7916,34 +7865,30 @@ fi"#,
         let canon_a = fs::canonicalize(&proj_a).unwrap();
         let canon_b = fs::canonicalize(&proj_b).unwrap();
 
-        let a1_path = a_sessions.join("a1.jsonl");
-        let a2_path = a_sessions.join("a2.jsonl");
-        let b1_path = b_sessions.join("b1.jsonl");
-
-        fs::write(
-            &a1_path,
-            format!(
-                r#"{{"type":"session","id":"sess-a1","name":"Alpha One","timestamp":"2026-11-22T10:00:00Z","cwd":{}}}"#,
-                verity_core::json::escape_json_string(&canon_a.to_string_lossy())
-            ),
-        )
-        .unwrap();
-        fs::write(
-            &a2_path,
-            format!(
-                r#"{{"type":"session","id":"sess-a2","name":"Alpha Two","timestamp":"2026-11-21T10:00:00Z","cwd":{}}}"#,
-                verity_core::json::escape_json_string(&canon_a.to_string_lossy())
-            ),
-        )
-        .unwrap();
-        fs::write(
-            &b1_path,
-            format!(
-                r#"{{"type":"session","id":"sess-b1","name":"Beta One","timestamp":"2026-11-23T10:00:00Z","cwd":{}}}"#,
-                verity_core::json::escape_json_string(&canon_b.to_string_lossy())
-            ),
-        )
-        .unwrap();
+        let a1_path = write_session_file(
+            &a_sessions,
+            "a1.jsonl",
+            "sess-a1",
+            "Alpha One",
+            "2026-11-22T10:00:00Z",
+            &canon_a,
+        );
+        let a2_path = write_session_file(
+            &a_sessions,
+            "a2.jsonl",
+            "sess-a2",
+            "Alpha Two",
+            "2026-11-21T10:00:00Z",
+            &canon_a,
+        );
+        let _b1_path = write_session_file(
+            &b_sessions,
+            "b1.jsonl",
+            "sess-b1",
+            "Beta One",
+            "2026-11-23T10:00:00Z",
+            &canon_b,
+        );
 
         // Mock Pi tracks current session id/path across switch_session and new_session.
         let config = FakePiHarness::new()
@@ -8154,24 +8099,9 @@ esac"#,
 
     #[test]
     fn chained_revert_resolves_entry_identity_and_compensates_when_pi_fails() {
-        let _env_lock = crate::snapshots::tests::TEST_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        let dir = unique_temp_dir("chained-revert-lineage");
-        let home = dir.join("verity-home");
-        let project_dir = dir.join("repo");
-        fs::create_dir_all(&home).unwrap();
-        fs::create_dir_all(&project_dir).unwrap();
-        let prev_vh = env::var("VERITY_HOME").ok();
-        env::set_var("VERITY_HOME", &home);
-
-        // Initialize git so .gitignore rules apply cleanly.
-        assert!(Command::new("git")
-            .args(["init", project_dir.to_str().unwrap()])
-            .status()
-            .unwrap()
-            .success());
-
+        let env = crate::snapshots::tests::TestEnv::new("chained-revert-lineage", true);
+        let dir = env.root.clone();
+        let project_dir = env.project.clone();
         let code_file = project_dir.join("app.rs");
         fs::write(&code_file, "v0\n").unwrap();
         let secret_file = project_dir.join("secret.env");
@@ -8226,12 +8156,7 @@ fi"#,
             .build_config(project_dir.clone());
 
         let state = PiAppState::with_config(project_dir.clone(), store_path, config);
-        let (settled_tx, settled_rx) = mpsc::channel();
-        let sink: EventSink = Arc::new(move |ev| {
-            if matches!(ev, PiUiEvent::AgentSettled { .. }) {
-                let _ = settled_tx.send(());
-            }
-        });
+        let (sink, settled_rx) = settled_sink();
 
         let boot = state.bootstrap_with_sink(Arc::clone(&sink)).unwrap();
         assert_eq!(boot.active_session_id, "sess-root");
@@ -8407,11 +8332,6 @@ fi"#,
         assert_eq!(fs::read_to_string(&code_file).unwrap(), "v0\n");
 
         state.shutdown();
-        match prev_vh {
-            Some(v) => env::set_var("VERITY_HOME", v),
-            None => env::remove_var("VERITY_HOME"),
-        }
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -8454,70 +8374,6 @@ printf '{"type":"response","id":"%s","command":"new_session","success":true,"dat
         assert!(sup.is_alive(), "background streaming chat must stay alive");
 
         state.shutdown();
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn ipc_boundary_rejects_invalid_pending_attachments_on_prompt_steer_and_follow_up() {
-        let dir = unique_temp_dir("attach-boundary");
-        let store_path = dir.join("providers.json");
-        let state = PiAppState::with_config(
-            dir.clone(),
-            store_path,
-            PiSessionConfig::default_pi(dir.clone()),
-        );
-        let sink: EventSink = Arc::new(|_| {});
-
-        let invalid_cases = vec![
-            PendingAttachment {
-                filename: "evil.svg".to_string(),
-                mime_type: "image/svg+xml".to_string(),
-                base64_data: "AAAA".to_string(),
-                size_bytes: 3,
-            },
-            PendingAttachment {
-                filename: "huge.png".to_string(),
-                mime_type: "image/png".to_string(),
-                base64_data: "AAAA".to_string(),
-                size_bytes: crate::attachments::MAX_IMAGE_BYTES + 1,
-            },
-            PendingAttachment {
-                filename: "   ".to_string(),
-                mime_type: "image/png".to_string(),
-                base64_data: "AAAA".to_string(),
-                size_bytes: 3,
-            },
-            PendingAttachment {
-                filename: "badlen.png".to_string(),
-                mime_type: "image/png".to_string(),
-                base64_data: "AAA".to_string(),
-                size_bytes: 2,
-            },
-        ];
-
-        for bad in invalid_cases {
-            let err_p = state
-                .prompt_with_sink(
-                    Arc::clone(&sink),
-                    "hi".to_string(),
-                    vec![bad.clone()],
-                    "proj".to_string(),
-                    "sess".to_string(),
-                )
-                .unwrap_err();
-            assert!(err_p.contains("invalid image attachment"), "{err_p}");
-
-            let err_s = state
-                .steer_with_sink(Arc::clone(&sink), "hi".to_string(), vec![bad.clone()])
-                .unwrap_err();
-            assert!(err_s.contains("invalid image attachment"), "{err_s}");
-
-            let err_f = state
-                .follow_up_with_sink(Arc::clone(&sink), "hi".to_string(), vec![bad])
-                .unwrap_err();
-            assert!(err_f.contains("invalid image attachment"), "{err_f}");
-        }
-
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -8604,28 +8460,21 @@ printf '{"type":"response","id":"%s","command":"switch_session","success":true,"
             let _ = tx.send(event);
         }));
 
-        let bootstrap = state
-            .workspace_switch(
-                0,
-                |sink| state.bootstrap_with_sink(sink),
-                |data| Some(Some(data.clone())),
-            )
-            .unwrap();
+        let bootstrap = connect_workspace(&state).unwrap();
         assert!(matches!(state.stream().phase, WorkspacePhase::Connected));
+        let sup1 = state.live_supervisor().expect("initial live supervisor");
 
-        let mut store = ProviderStore::default();
-        store
-            .upsert(ProviderProfileInput {
-                id: "custom-p1".to_string(),
-                name: "Custom P1".to_string(),
-                api: "openai-completions".to_string(),
-                base_url: "https://api.example.com/v1".to_string(),
-                sign_in_url: None,
-                models: vec!["model-x".to_string()],
-                api_key: Some("sk-secret".to_string()),
-            })
-            .unwrap();
-        store.save_atomic(&store_path).unwrap();
+        save_provider(
+            &store_path,
+            provider_input(
+                "custom-p1",
+                "Custom P1",
+                "openai-completions",
+                "https://api.example.com/v1",
+                &["model-x"],
+                Some("sk-secret"),
+            ),
+        );
 
         state.notify_providers_changed();
         assert!(!state.has_live_supervisor());
@@ -8637,6 +8486,10 @@ printf '{"type":"response","id":"%s","command":"switch_session","success":true,"
             .expect("provider reload while connected must not wedge desktop");
         assert_eq!(stats["ok"], true);
         assert!(matches!(state.stream().phase, WorkspacePhase::Connected));
+        let sup2 = state
+            .live_supervisor()
+            .expect("replacement live supervisor");
+        assert!(!Arc::ptr_eq(&sup1, &sup2));
         state
             .workspace_request(1, |sink| {
                 state.prompt_with_sink(
@@ -8657,6 +8510,8 @@ printf '{"type":"response","id":"%s","command":"switch_session","success":true,"
         assert_eq!(lines.len(), 2);
         assert_eq!(lines[0], "[]");
         assert!(lines[1].contains("custom-p1"));
+        assert!(lines[1].contains("model-x"));
+        assert!(!lines[1].contains("sk-secret"));
 
         state.shutdown();
         let _ = fs::remove_dir_all(&dir);
@@ -8688,13 +8543,7 @@ printf '{"type":"response","id":"%s","command":"switch_session","success":true,"
             }
         }));
 
-        state
-            .workspace_switch(
-                0,
-                |sink| state.bootstrap_with_sink(sink),
-                |data| Some(Some(data.clone())),
-            )
-            .unwrap();
+        connect_workspace(&state).unwrap();
         state
             .workspace_request(1, |sink| state.get_session_stats_with_sink(sink))
             .unwrap();
@@ -8822,15 +8671,14 @@ printf '{"type":"response","id":"%s","command":"switch_session","success":true,"
         let sessions_dir = dir.join(".pi").join("sessions");
         fs::create_dir_all(&sessions_dir).unwrap();
         let canon = fs::canonicalize(&dir).unwrap();
-        let s1_path = sessions_dir.join("s1.jsonl");
-        fs::write(
-            &s1_path,
-            format!(
-                r#"{{"type":"session","id":"s-1","name":"First Chat","timestamp":"2026-12-03T00:00:00Z","cwd":{}}}"#,
-                verity_core::json::escape_json_string(&canon.to_string_lossy())
-            ),
-        )
-        .unwrap();
+        let s1_path = write_session_file(
+            &sessions_dir,
+            "s1.jsonl",
+            "s-1",
+            "First Chat",
+            "2026-12-03T00:00:00Z",
+            &canon,
+        );
         let s1_escaped = s1_path.to_string_lossy().replace('\\', "/");
 
         let config = FakePiHarness::new()
@@ -8858,13 +8706,7 @@ printf '{"type":"agent_start"}\n'"#,
             let _ = tx.send(event);
         }));
 
-        let boot = state
-            .workspace_switch(
-                0,
-                |sink| state.bootstrap_with_sink(sink),
-                |data| Some(Some(data.clone())),
-            )
-            .unwrap();
+        let boot = connect_workspace(&state).unwrap();
         assert_eq!(boot.active_session_id, "s-1");
         assert_eq!(
             boot.sessions.iter().find(|s| s.id == "s-1").unwrap().name,
@@ -8947,21 +8789,22 @@ printf '{"type":"agent_start"}\n'"#,
         let canon = fs::canonicalize(&dir).unwrap();
         let proj_id = project_from_path(&canon).id;
 
-        let active_path = sessions_dir.join("active.jsonl");
-        let bg_path = sessions_dir.join("bg.jsonl");
-        for (path, id, name) in [
-            (&active_path, "s-active", "Active Chat"),
-            (&bg_path, "s-bg", "Background Chat"),
-        ] {
-            fs::write(
-                path,
-                format!(
-                    r#"{{"type":"session","id":"{id}","name":"{name}","timestamp":"2026-12-03T00:00:00Z","cwd":{}}}"#,
-                    verity_core::json::escape_json_string(&canon.to_string_lossy())
-                ),
-            )
-            .unwrap();
-        }
+        let active_path = write_session_file(
+            &sessions_dir,
+            "active.jsonl",
+            "s-active",
+            "Active Chat",
+            "2026-12-03T00:00:00Z",
+            &canon,
+        );
+        let bg_path = write_session_file(
+            &sessions_dir,
+            "bg.jsonl",
+            "s-bg",
+            "Background Chat",
+            "2026-12-03T00:00:00Z",
+            &canon,
+        );
         let bg_escaped = bg_path.to_string_lossy().replace('\\', "/");
 
         let config = FakePiHarness::new()
@@ -9072,26 +8915,14 @@ printf '{"type":"response","id":"%s","command":"switch_session","success":true,"
         let canon = fs::canonicalize(&dir).unwrap();
 
         let config = FakePiHarness::new()
-            .on(
+            .reply(
                 "get_state",
-                r#"printf '{"type":"response","id":"%s","command":"get_state","success":true,"data":{"sessionId":"s-reconnected","sessionName":"Main"}}\n' "$id""#,
+                r#"{"sessionId":"s-reconnected","sessionName":"Main"}"#,
             )
-            .on(
-                "get_messages",
-                r#"printf '{"type":"response","id":"%s","command":"get_messages","success":true,"data":{"messages":[]}}\n' "$id""#,
-            )
-            .on(
-                "get_available_models",
-                r#"printf '{"type":"response","id":"%s","command":"get_available_models","success":true,"data":{"models":[]}}\n' "$id""#,
-            )
-            .on(
-                "get_available_thinking_levels",
-                r#"printf '{"type":"response","id":"%s","command":"get_available_thinking_levels","success":true,"data":{"levels":["medium"]}}\n' "$id""#,
-            )
-            .on(
-                "get_commands",
-                r#"printf '{"type":"response","id":"%s","command":"get_commands","success":true,"data":{"commands":[]}}\n' "$id""#,
-            )
+            .reply("get_messages", r#"{"messages":[]}"#)
+            .reply("get_available_models", r#"{"models":[]}"#)
+            .reply("get_available_thinking_levels", r#"{"levels":["medium"]}"#)
+            .reply("get_commands", r#"{"commands":[]}"#)
             .build_config(canon.clone());
 
         let state = PiAppState::with_config(canon.clone(), dir.join("providers.json"), config);
