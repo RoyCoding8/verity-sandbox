@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { ExtensionUiAnswer } from "../api/tauri";
+import { tauriApi, type ExtensionUiAnswer } from "../api/tauri";
 import type {
   ExtensionSnackbar,
   ExtensionWidget,
@@ -21,6 +21,7 @@ export interface ExtensionUiLayerProps {
   readonly onRespond: (dialogId: string, answer: ExtensionUiAnswer) => void | Promise<void>;
   readonly onDismissSnackbar: (id: string) => void;
   readonly onDismissWidget: (id: string) => void;
+  readonly onOpenSnackbarPath?: (path: string) => void | Promise<void>;
 }
 
 export function ExtensionUiLayer({
@@ -30,17 +31,19 @@ export function ExtensionUiLayer({
   onRespond,
   onDismissSnackbar,
   onDismissWidget,
+  onOpenSnackbarPath,
 }: ExtensionUiLayerProps) {
   const activeDialog = dialogs[0] ?? null;
   const activeDialogId = activeDialog?.id ?? null;
   const activeDialogKind = activeDialog?.kind ?? null;
-  const activeDialogDefaultOption = activeDialog?.options[0] ?? "";
+  const activeDialogOptions = activeDialog?.options ?? [];
+  const activeDialogDefaultIndex = activeDialogOptions.length > 0 ? 0 : null;
   const activeDialogPrefill = activeDialog?.prefill ?? "";
   const activeDialogTimeoutMs = activeDialog?.timeoutMs ?? null;
   const activeDialogDeadlineMs = activeDialog?.deadlineMs ?? null;
 
   const [textValue, setTextValue] = useState(() => activeDialogPrefill);
-  const [selectedOption, setSelectedOption] = useState(() => activeDialogDefaultOption);
+  const [selectedOptionIndex, setSelectedOptionIndex] = useState<number | null>(() => activeDialogDefaultIndex);
   const [remainingMs, setRemainingMs] = useState<number | null>(() =>
     activeDialogDeadlineMs !== null
       ? Math.max(0, activeDialogDeadlineMs - Date.now())
@@ -51,8 +54,10 @@ export function ExtensionUiLayer({
   const dialogRef = useRef<HTMLDivElement | null>(null);
   const textValueRef = useRef(textValue);
   textValueRef.current = textValue;
-  const selectedOptionRef = useRef(selectedOption);
-  selectedOptionRef.current = selectedOption;
+  const selectedOptionIndexRef = useRef<number | null>(selectedOptionIndex);
+  selectedOptionIndexRef.current = selectedOptionIndex;
+  const activeDialogOptionsRef = useRef<readonly string[]>(activeDialogOptions);
+  activeDialogOptionsRef.current = activeDialogOptions;
   const respondingIdRef = useRef<string | null>(null);
   const snackbarTimersRef = useRef<Map<string, number>>(new Map());
   const onRespondRef = useRef(onRespond);
@@ -77,7 +82,7 @@ export function ExtensionUiLayer({
   // Reset form state and focus the topmost dialog whenever the head of the FIFO queue changes
   useEffect(() => {
     setTextValue(activeDialogPrefill);
-    setSelectedOption(activeDialogDefaultOption);
+    setSelectedOptionIndex(activeDialogDefaultIndex);
     setRemainingMs(
       activeDialogDeadlineMs !== null
         ? Math.max(0, activeDialogDeadlineMs - Date.now())
@@ -89,7 +94,7 @@ export function ExtensionUiLayer({
       );
       (focusTarget ?? dialogRef.current).focus();
     }
-  }, [activeDialogId, activeDialogDefaultOption, activeDialogPrefill, activeDialogTimeoutMs, activeDialogDeadlineMs]);
+  }, [activeDialogId, activeDialogDefaultIndex, activeDialogPrefill, activeDialogTimeoutMs, activeDialogDeadlineMs]);
 
   // Countdown + auto-cancel using absolute deadlineMs when present (or receipt-time timeoutMs fallback)
   useEffect(() => {
@@ -151,8 +156,11 @@ export function ExtensionUiLayer({
         e.stopPropagation();
         if (kind === "input") {
           submitResponse(dialogId, { kind: "value", data: textValueRef.current });
-        } else if (kind === "select" && selectedOptionRef.current) {
-          submitResponse(dialogId, { kind: "value", data: selectedOptionRef.current });
+        } else if (kind === "select" && selectedOptionIndexRef.current !== null) {
+          const chosen = activeDialogOptionsRef.current[selectedOptionIndexRef.current];
+          if (chosen !== undefined) {
+            submitResponse(dialogId, { kind: "value", data: chosen });
+          }
         } else if (kind === "confirm") {
           submitResponse(dialogId, { kind: "confirmed", data: true });
         }
@@ -322,20 +330,20 @@ export function ExtensionUiLayer({
                     role="radiogroup"
                     aria-label={activeDialog.title}
                   >
-                    {activeDialog.options.map((option) => {
-                      const isSelected = selectedOption === option;
+                    {activeDialog.options.map((option, idx) => {
+                      const isSelected = selectedOptionIndex === idx;
                       return (
                         <button
-                          key={option}
+                          key={`${idx}:${option}`}
                           type="button"
                           role="radio"
                           aria-checked={isSelected}
                           className={`pi-option-btn vo-option-btn ${isSelected ? "selected" : ""}`}
-                          onClick={() => setSelectedOption(option)}
+                          onClick={() => setSelectedOptionIndex(idx)}
                         >
                           <span className="vo-option-label">
                             <span className="vo-radio-dot" aria-hidden="true" />
-                            <span>{option}</span>
+                            <span>{option === "" ? "(empty)" : option}</span>
                           </span>
                           {isSelected && <CheckIcon size={15} />}
                         </button>
@@ -423,13 +431,21 @@ export function ExtensionUiLayer({
                 <button
                   type="button"
                   className="md3-btn-filled"
-                  disabled={!selectedOption || isResponding}
-                  onClick={() =>
-                    submitResponse(activeDialog.id, {
-                      kind: "value",
-                      data: selectedOption,
-                    })
+                  disabled={
+                    selectedOptionIndex === null ||
+                    activeDialog.options[selectedOptionIndex] === undefined ||
+                    isResponding
                   }
+                  onClick={() => {
+                    if (selectedOptionIndex === null) return;
+                    const chosen = activeDialog.options[selectedOptionIndex];
+                    if (chosen !== undefined) {
+                      submitResponse(activeDialog.id, {
+                        kind: "value",
+                        data: chosen,
+                      });
+                    }
+                  }}
                 >
                   <CheckIcon size={14} />
                   Select
@@ -470,6 +486,22 @@ export function ExtensionUiLayer({
                 )}
                 <span>{sb.message}</span>
               </span>
+              {sb.action && (
+                <button
+                  type="button"
+                  className="vo-snackbar-action"
+                  onClick={() => {
+                    const targetPath = sb.action!.path;
+                    if (onOpenSnackbarPath) {
+                      void onOpenSnackbarPath(targetPath);
+                    } else {
+                      void tauriApi.openLocalPath(targetPath).catch(() => {});
+                    }
+                  }}
+                >
+                  {sb.action.label}
+                </button>
+              )}
               <button
                 type="button"
                 className="vo-snackbar-dismiss"

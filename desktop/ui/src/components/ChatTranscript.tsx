@@ -253,14 +253,18 @@ const MarkdownView = memo(function MarkdownView({
   content,
   streaming,
   variant = "default",
+  workspacePath: explicitWorkspacePath,
   onExternalLinkError,
 }: {
   readonly content: string;
   readonly streaming?: boolean;
   readonly variant?: "default" | "compact";
+  readonly workspacePath?: string | null;
   readonly onExternalLinkError: ExternalLinkError;
 }) {
-  const workspacePath = useContext(WorkspacePathContext);
+  const contextWorkspacePath = useContext(WorkspacePathContext);
+  const workspacePath =
+    explicitWorkspacePath !== undefined ? explicitWorkspacePath : contextWorkspacePath;
   const segments = useMemo(() => parseMarkdownSegments(content), [content]);
 
   function handleContainerClick(event: MouseEvent<HTMLDivElement>): void {
@@ -684,11 +688,13 @@ export function ThinkingRow({
   thinking,
   streaming = false,
   defaultExpanded = false,
+  workspacePath,
   onExternalLinkError = NOOP_LINK_ERROR,
 }: {
   readonly thinking: string;
   readonly streaming?: boolean;
   readonly defaultExpanded?: boolean;
+  readonly workspacePath?: string | null;
   readonly onExternalLinkError?: ExternalLinkError;
 }) {
   const [expanded, setExpanded] = useState(defaultExpanded);
@@ -731,6 +737,7 @@ export function ThinkingRow({
             content={thinking}
             variant="compact"
             streaming={streaming}
+            workspacePath={workspacePath}
             onExternalLinkError={onExternalLinkError}
           />
         </div>
@@ -1130,17 +1137,18 @@ function formatNoticeDuration(elapsedSecs: number): string {
   return formatDurationSecs(elapsedSecs);
 }
 
-function resolveNoticeTone(
+export function resolveNoticeTone(
   item: SubagentCompletionNotice
 ): { readonly label: string; readonly tone: "success" | "warning" | "danger" } {
-  if (item.status === "timed_out" || item.failureKind === "timeout") {
+  const lifecycle = (item.lifecycle ?? item.status).trim().toLowerCase();
+  if (lifecycle === "cancelled") {
+    return { label: "Cancelled", tone: "warning" };
+  }
+  if (lifecycle === "timed_out" || item.failureKind === "timeout") {
     return { label: "Timed out", tone: "warning" };
   }
-  if (item.isError || item.status === "failed" || item.checking === "failed") {
+  if (lifecycle === "failed" || item.isError || item.checking === "failed") {
     return { label: "Failed", tone: "danger" };
-  }
-  if (item.status === "cancelled") {
-    return { label: "Cancelled", tone: "warning" };
   }
   return { label: "Completed", tone: "success" };
 }
@@ -1160,29 +1168,31 @@ function SubagentNoticeCard({
 }) {
   const [copiedPath, setCopiedPath] = useState<string | null>(null);
 
-  const anyTimedOut = notices.some(
-    (n) => n.status === "timed_out" || n.failureKind === "timeout"
-  );
-  const anyFailed = notices.some(
-    (n) => n.isError || n.status === "failed" || n.checking === "failed"
-  );
-  const cardTone: "success" | "warning" | "danger" = anyTimedOut
-    ? "warning"
-    : anyFailed
-      ? "danger"
+  const resolvedTones = notices.map(resolveNoticeTone);
+  const anyFailed = resolvedTones.some((t) => t.tone === "danger");
+  const anyTimedOut = resolvedTones.some((t) => t.label === "Timed out");
+  const anyCancelled = resolvedTones.some((t) => t.label === "Cancelled");
+  const cardTone: "success" | "warning" | "danger" = anyFailed
+    ? "danger"
+    : anyTimedOut || anyCancelled
+      ? "warning"
       : "success";
   const headerTitle =
     notices.length === 1
-      ? anyTimedOut
-        ? "Subagent timed out"
-        : anyFailed
-          ? "Subagent failed"
-          : "Subagent completed"
-      : anyTimedOut
-        ? `${notices.length} subagents finished (timed out)`
-        : anyFailed
-          ? `${notices.length} subagents finished (with failures)`
-          : `${notices.length} subagents completed`;
+      ? anyCancelled
+        ? "Subagent cancelled"
+        : anyTimedOut
+          ? "Subagent timed out"
+          : anyFailed
+            ? "Subagent failed"
+            : "Subagent completed"
+      : anyFailed
+        ? `${notices.length} subagents finished (with failures)`
+        : anyTimedOut
+          ? `${notices.length} subagents finished (timed out)`
+          : anyCancelled
+            ? `${notices.length} subagents finished (cancelled)`
+            : `${notices.length} subagents completed`;
 
   async function handleCopyEvidence(path: string): Promise<void> {
     if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
@@ -1348,14 +1358,28 @@ function isDelegateToolName(name: string): boolean {
   return lower.includes("delegate") || lower.includes("subagent");
 }
 
-function anchorSubagentsToTurns(
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+export function containsExactTaskId(text: string | undefined | null, taskId: string): boolean {
+  if (!text || !taskId) return false;
+  const pattern = new RegExp(`(?<![A-Za-z0-9_-])${escapeRegExp(taskId)}(?![A-Za-z0-9_-])`);
+  return pattern.test(text);
+}
+
+export function anchorSubagentsToTurns(
   blocks: readonly TranscriptBlock[],
-  subagents: readonly SubagentTaskItem[]
+  subagents: readonly SubagentTaskItem[],
+  sessionId?: string
 ): {
   readonly byTurnId: ReadonlyMap<string, readonly SubagentTaskItem[]>;
   readonly orphans: readonly SubagentTaskItem[];
 } {
-  if (subagents.length === 0) {
+  const scopedSubagents = sessionId
+    ? subagents.filter((task) => task.parentSessionId === sessionId)
+    : subagents;
+  if (scopedSubagents.length === 0) {
     return { byTurnId: new Map(), orphans: [] };
   }
 
@@ -1363,7 +1387,7 @@ function anchorSubagentsToTurns(
     (b): b is Extract<TranscriptBlock, { kind: "assistant_turn" }> => b.kind === "assistant_turn"
   );
   if (assistantTurns.length === 0) {
-    return { byTurnId: new Map(), orphans: subagents };
+    return { byTurnId: new Map(), orphans: scopedSubagents };
   }
 
   const byTurnId = new Map<string, SubagentTaskItem[]>();
@@ -1387,19 +1411,20 @@ function anchorSubagentsToTurns(
     matchedTaskIds.add(task.taskId);
   };
 
-  // Pass 1: exact taskId match inside tool calls or assistant message text/thinking.
-  for (const task of subagents) {
+  // Pass 1: exact taskId boundary match inside tool calls or assistant message text/thinking.
+  for (const task of scopedSubagents) {
     for (const turn of assistantTurns) {
       const matchesTurn = turn.messages.some((msg) => {
-        if (msg.content.includes(task.taskId) || msg.thinking?.includes(task.taskId)) {
+        if (containsExactTaskId(msg.content, task.taskId) || containsExactTaskId(msg.thinking, task.taskId)) {
           return true;
         }
         return Boolean(
           msg.toolCalls?.some(
             (t) =>
-              t.id.includes(task.taskId) ||
-              t.detail?.includes(task.taskId) ||
-              t.partialOutput?.includes(task.taskId)
+              containsExactTaskId(t.id, task.taskId) ||
+              containsExactTaskId(t.argsSummary, task.taskId) ||
+              containsExactTaskId(t.detail, task.taskId) ||
+              containsExactTaskId(t.partialOutput, task.taskId)
           )
         );
       });
@@ -1413,7 +1438,7 @@ function anchorSubagentsToTurns(
   }
 
   // Pass 2: match remaining subagents chronologically to unmatched delegate tool call slots.
-  for (const task of subagents) {
+  for (const task of scopedSubagents) {
     if (matchedTaskIds.has(task.taskId)) continue;
     const slot = delegateSlots.find((s) => !s.used);
     if (slot) {
@@ -1423,7 +1448,7 @@ function anchorSubagentsToTurns(
   }
 
   // Remaining subagents with no matching turn stay in the orphan fallback section.
-  const orphans = subagents.filter((t) => !matchedTaskIds.has(t.taskId));
+  const orphans = scopedSubagents.filter((t) => !matchedTaskIds.has(t.taskId));
   return { byTurnId, orphans };
 }
 
@@ -1604,8 +1629,8 @@ export function ChatTranscript({
 
   const blocks = useMemo(() => groupTranscriptBlocks(messages), [messages]);
   const { byTurnId: anchoredSubagentsByTurn, orphans: orphanSubagents } = useMemo(
-    () => anchorSubagentsToTurns(blocks, subagents),
-    [blocks, subagents]
+    () => anchorSubagentsToTurns(blocks, subagents, sessionId || undefined),
+    [blocks, subagents, sessionId]
   );
 
   const lastBlock = blocks.length > 0 ? blocks[blocks.length - 1] : null;
@@ -1951,6 +1976,7 @@ export function ChatTranscript({
                             thinking={step.text}
                             streaming={activeThinking}
                             defaultExpanded={thinkingDisplayMode === "verbose" || activeThinking}
+                            workspacePath={workspacePath}
                             onExternalLinkError={onExternalLinkError}
                           />
                         );
@@ -1960,6 +1986,7 @@ export function ChatTranscript({
                           <div key={step.id} className="pi-intermediate-prose">
                             <StructuredContent
                               content={step.text}
+                              workspacePath={workspacePath}
                               onExternalLinkError={onExternalLinkError}
                             />
                           </div>

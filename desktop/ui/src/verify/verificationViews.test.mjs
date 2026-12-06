@@ -388,4 +388,55 @@ test("InspectorPanel, SubagentTabView, and unified SettingsModal render cleanly"
   assert.equal(parsedTr.entries[1].command, "cargo test");
   assert.equal(parsedTr.entries[1].exitCode, 101);
   assert.equal(parsedTr.entries[1].isError, true);
+
+  // V092: resolveNoticeTone prioritizes lifecycle (cancelled, timed_out) before isError
+  const { resolveNoticeTone } = await server.ssrLoadModule("/src/components/ChatTranscript.tsx");
+  for (const [notice, expectedTone, expectedLabel] of [
+    [{ status: "failed", lifecycle: "cancelled", isError: true }, "warning", "Cancelled"],
+    [{ status: "failed", lifecycle: "timed_out", isError: true }, "warning", "Timed out"],
+    [{ status: "failed", lifecycle: "failed", isError: false }, "danger", "Failed"],
+    [{ status: "completed", isError: true }, "danger", "Failed"],
+    [{ status: "completed", lifecycle: "completed", isError: false }, "success", "Completed"],
+  ]) {
+    const res = resolveNoticeTone(notice);
+    assert.equal(res.tone, expectedTone);
+    assert.equal(res.label, expectedLabel);
+  }
+
+  // V086 & V093: snackbar Open action button + select dialog empty-string choice selectable
+  const snackActionHtml = render(ExtensionUiLayer, {
+    dialogs: [],
+    snackbars: [{ id: "s1", message: "Exported session to /tmp/session.html", tone: "info", createdAtMs: 1, action: { label: "Open", path: "/tmp/session.html" } }],
+    widgets: [],
+    onRespond: noop,
+    onDismissSnackbar: noop,
+    onDismissWidget: noop,
+    onOpenSnackbarPath: noop,
+  });
+  assert.match(snackActionHtml, /\/tmp\/session\.html/);
+  assert.match(snackActionHtml, /vo-snackbar-action[^>]*>Open<\/button>/);
+
+  const selectEmptyHtml = render(ExtensionUiLayer, {
+    dialogs: [{ id: "d3", kind: "select", title: "Pick prefix", options: ["", "feat"], timeoutMs: null }],
+    snackbars: [], widgets: [], onRespond: noop, onDismissSnackbar: noop, onDismissWidget: noop,
+  });
+  assert.match(selectEmptyHtml, /\(empty\)/);
+  assert.equal(enabledButton(selectEmptyHtml, "Select"), true);
+
+  // V103: resolveCompletions + applyCompletionText replace whole command token around mid-token caret and keep trailing args
+  const { resolveCompletions, applyCompletionText } = await server.ssrLoadModule("/src/components/Composer.tsx");
+  const { mergeSlashCommands } = await server.ssrLoadModule("/src/lib/slashCommands.ts");
+  const comp = resolveCompletions("/clfoo --flag", 3, mergeSlashCommands([]), [], [], null);
+  assert.ok(comp && comp.triggerStart === 0 && comp.triggerEnd === 6);
+  const applied = applyCompletionText("/clfoo --flag", comp, comp.items[0].insertText);
+  assert.equal(applied.nextDraft, "/clone --flag");
+  assert.equal(applied.nextCaret, 6);
+
+  // V094: ThinkingRow passes workspacePath so relative links in worker reasoning resolve as local paths
+  const thinkLinkHtml = render(ThinkingRow, {
+    thinking: "Check [scope](crates/verity-core/src/scope.rs:12) next.",
+    defaultExpanded: true,
+    workspacePath: "/workspace/verity",
+  });
+  assert.match(thinkLinkHtml, /data-verity-path="crates\/verity-core\/src\/scope\.rs:12"/);
 });

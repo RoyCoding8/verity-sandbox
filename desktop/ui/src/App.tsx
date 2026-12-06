@@ -33,6 +33,7 @@ import { SubagentTabView } from "./components/SubagentTabView";
 import { useDelegationWorkspace } from "./hooks/useDelegationWorkspace";
 import {
   mainTabId,
+  persistProjectTabIds,
   usePiWorkspace,
   workspaceTabId,
 } from "./state/piStore";
@@ -99,12 +100,27 @@ function ProjectShell({ workspace }: { workspace: ReturnType<typeof usePiWorkspa
   const delegation = useDelegationWorkspace({
     desktopRuntime,
     activeProjectPath,
+    activeSessionId: state.activeSessionId,
     generation: state.generation,
     isStreaming: state.isStreaming,
     selectedModel: state.selectedModel,
     thinkingLevel: state.thinkingLevel,
     onSpecApproved: handleOpenMergeQueueOnApprove,
   });
+
+  useEffect(() => {
+    if (state.activeProjectId && state.openTabs.length > 0) {
+      persistProjectTabIds(state.activeProjectId, state.openTabs);
+    }
+  }, [state.activeProjectId, state.openTabs]);
+
+  const activeSessionSubagents = useMemo(
+    () =>
+      delegation.subagents.filter(
+        (task) => task.parentSessionId === state.activeSessionId
+      ),
+    [delegation.subagents, state.activeSessionId]
+  );
 
   useEffect(() => {
     const hasSubagents = delegation.subagents.length > 0;
@@ -179,6 +195,18 @@ function ProjectShell({ workspace }: { workspace: ReturnType<typeof usePiWorkspa
       });
     },
     [actions.notify]
+  );
+
+  const handleOpenSnackbarPath = useCallback(
+    (path: string) => {
+      void tauriApi.openLocalPath(path, activeProjectPath).catch((err: unknown) => {
+        actions.notify(
+          `Failed to open path: ${err instanceof Error ? err.message : String(err)}`,
+          "error"
+        );
+      });
+    },
+    [actions.notify, activeProjectPath]
   );
 
   const extensionStatusEntries = useMemo(
@@ -623,7 +651,7 @@ function ProjectShell({ workspace }: { workspace: ReturnType<typeof usePiWorkspa
                 thinkingDisplayMode={state.thinkingDisplayMode}
                 thinkingExpandedOverrides={state.thinkingExpandedOverrides}
                 onToggleThinkingExpanded={actions.toggleThinkingExpanded}
-                subagents={delegation.subagents}
+                subagents={activeSessionSubagents}
                 onOpenSubagentTab={handleOpenSubagentTab}
                 onAbortRetry={() => void actions.abortRetry()}
                 onRevertTurn={(entryId, revertCode, fallbackPromptText) =>
@@ -834,6 +862,7 @@ function ProjectShell({ workspace }: { workspace: ReturnType<typeof usePiWorkspa
         onRespond={handleRespondExtensionDialog}
         onDismissSnackbar={actions.dismissSnackbar}
         onDismissWidget={actions.dismissWidget}
+        onOpenSnackbarPath={handleOpenSnackbarPath}
       />
       <ExtensionToastLayer
         toasts={state.extensionToasts}

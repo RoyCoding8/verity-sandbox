@@ -79,10 +79,16 @@ export interface QueuedExtensionDialog {
   readonly deadlineMs?: number | null;
 }
 
+export interface ExtensionSnackbarAction {
+  readonly label: string;
+  readonly path: string;
+}
+
 export interface ExtensionSnackbar {
   readonly id: string;
   readonly message: string;
   readonly tone: "info" | "error";
+  readonly action?: ExtensionSnackbarAction;
 }
 
 export interface ExtensionWidget {
@@ -168,6 +174,7 @@ export interface PiWorkspaceState {
   readonly recall: ComposerRecallState;
   readonly composerEdit: number;
   readonly modal: ActiveModal;
+  readonly modalRequestId: number;
   readonly extensionDialogs: readonly QueuedExtensionDialog[];
   readonly extensionSnackbars: readonly ExtensionSnackbar[];
   readonly extensionWidgets: readonly ExtensionWidget[];
@@ -198,6 +205,93 @@ export interface PiWorkspaceState {
 }
 
 const THEME_STORAGE_KEY = "verity.desktop.theme";
+const OPEN_TABS_STORAGE_PREFIX = "verity.desktop.openTabs.";
+
+export function readStoredProjectTabIds(projectId: string): readonly string[] {
+  if (!projectId) return [];
+  try {
+    if (typeof localStorage === "undefined") return [];
+    const raw = localStorage.getItem(`${OPEN_TABS_STORAGE_PREFIX}${projectId}`);
+    if (!raw) return [];
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter((item): item is string => typeof item === "string" && item.trim().length > 0);
+  } catch {
+    return [];
+  }
+}
+
+export function persistProjectTabIds(projectId: string, openTabs: readonly WorkspaceTab[]): void {
+  if (!projectId) return;
+  try {
+    if (typeof localStorage === "undefined") return;
+    const sessionIds = openTabs
+      .filter((tab): tab is Extract<WorkspaceTab, { kind: "main" }> => tab.kind === "main")
+      .map((tab) => tab.sessionId);
+    localStorage.setItem(`${OPEN_TABS_STORAGE_PREFIX}${projectId}`, JSON.stringify(sessionIds));
+  } catch {
+    // Ignore storage errors in restricted contexts.
+  }
+}
+
+export interface OptimisticSettingTracker {
+  begin<T>(key: string, currentValue: T): number;
+  confirm<T>(key: string, reqId: number, resolvedValue: T): { readonly isLatest: boolean };
+  confirmExternal<T>(key: string, resolvedValue: T): void;
+  reject<T>(key: string, reqId: number): { readonly isLatest: boolean; readonly rollbackValue: T | undefined };
+  getConfirmed<T>(key: string): T | undefined;
+  deleteKey(key: string): void;
+  reset(): void;
+}
+
+export function createOptimisticSettingTracker(): OptimisticSettingTracker {
+  const latestReqIds: Record<string, number> = {};
+  const confirmedReqIds: Record<string, number> = {};
+  const confirmedValues: Record<string, unknown> = {};
+
+  return {
+    begin<T>(key: string, currentValue: T): number {
+      if (!(key in confirmedValues)) {
+        confirmedValues[key] = currentValue;
+        confirmedReqIds[key] = confirmedReqIds[key] ?? 0;
+      }
+      const reqId = (latestReqIds[key] ?? 0) + 1;
+      latestReqIds[key] = reqId;
+      return reqId;
+    },
+    confirm<T>(key: string, reqId: number, resolvedValue: T): { readonly isLatest: boolean } {
+      if (reqId > (confirmedReqIds[key] ?? 0)) {
+        confirmedReqIds[key] = reqId;
+        confirmedValues[key] = resolvedValue;
+      }
+      return { isLatest: reqId === latestReqIds[key] };
+    },
+    confirmExternal<T>(key: string, resolvedValue: T): void {
+      const nextId = (latestReqIds[key] ?? 0) + 1;
+      latestReqIds[key] = nextId;
+      confirmedReqIds[key] = nextId;
+      confirmedValues[key] = resolvedValue;
+    },
+    reject<T>(key: string, reqId: number): { readonly isLatest: boolean; readonly rollbackValue: T | undefined } {
+      const isLatest = reqId === latestReqIds[key];
+      return {
+        isLatest,
+        rollbackValue: key in confirmedValues ? (confirmedValues[key] as T) : undefined,
+      };
+    },
+    getConfirmed<T>(key: string): T | undefined {
+      return key in confirmedValues ? (confirmedValues[key] as T) : undefined;
+    },
+    deleteKey(key: string): void {
+      delete confirmedValues[key];
+      delete confirmedReqIds[key];
+    },
+    reset(): void {
+      for (const k of Object.keys(confirmedValues)) delete confirmedValues[k];
+      for (const k of Object.keys(confirmedReqIds)) delete confirmedReqIds[k];
+    },
+  };
+}
 
 const DEFAULT_THINKING_LEVELS: readonly ThinkingLevel[] = [
   "off",
@@ -462,6 +556,7 @@ export function createInitialPiState(): PiWorkspaceState {
     recall: { history: [], index: null, draftSnapshot: "" },
     composerEdit: 0,
     modal: { kind: "none" },
+    modalRequestId: 0,
     extensionDialogs: [],
     extensionSnackbars: [],
     extensionWidgets: [],
@@ -527,7 +622,8 @@ export function recallDown(
 
 export type PiAction =
   | { readonly type: "workspace_event"; readonly event: PiWorkspaceEvent; readonly nowMs?: number }
-  | ({ readonly type: "workspace_modal"; readonly generation: string } &
+  | { readonly type: "begin_workspace_modal"; readonly requestId: number }
+  | ({ readonly type: "workspace_modal"; readonly generation: string; readonly requestId?: number } &
       ({ readonly modal: ActiveModal } | { readonly snackbar: ExtensionSnackbar }))
   | { readonly type: "bootstrap_start" }
   | { readonly type: "bootstrap_loaded"; readonly data: PiBootstrapData }
@@ -548,7 +644,7 @@ export type PiAction =
   | { readonly type: "recall_up" }
   | { readonly type: "recall_down" }
   | { readonly type: "add_attachment"; readonly attachment: PendingAttachment }
-  | { readonly type: "remove_attachment"; readonly filename: string }
+  | { readonly type: "remove_attachment"; readonly id?: string; readonly filename?: string }
   | { readonly type: "prompt_submitted"; readonly message: PiChatMessage; readonly nowMs?: number }
   | { readonly type: "prompt_failed"; readonly generation?: string; readonly composerEdit?: number; readonly messageId?: string; readonly draft?: string; readonly attachments?: readonly PendingAttachment[]; readonly nowMs?: number }
   | { readonly type: "queued_prompt_submitted"; readonly item: PendingQueueItem; readonly nowMs?: number }
@@ -1917,6 +2013,7 @@ export function applyPiEvent(state: PiWorkspaceState, event: PiUiEvent, nowMsArg
         serverPendingQueueCount: 0,
         pendingQueueCount: 0,
         activeTurnStartedAtMs: null,
+        sessionStats: null,
         messages: finalizeActiveTurnMessages(state.messages, nowMs, state.activeTurnStartedAtMs, {
           stampTurnEnd: true,
         }).filter(isNonEmptyAssistantMessage),
@@ -2352,8 +2449,15 @@ function piReducerCore(state: PiWorkspaceState, action: PiAction): PiWorkspaceSt
       }
     }
 
+    case "begin_workspace_modal":
+      return {
+        ...state,
+        modalRequestId: Math.max(state.modalRequestId, action.requestId),
+      };
+
     case "workspace_modal":
       if (action.generation !== state.generation || state.connectionState === "connecting") return state;
+      if (action.requestId !== undefined && action.requestId !== state.modalRequestId) return state;
       return "modal" in action
         ? { ...state, modal: action.modal }
         : piReducer(state, { type: "push_snackbar", snackbar: action.snackbar });
@@ -2395,7 +2499,26 @@ function piReducerCore(state: PiWorkspaceState, action: PiAction): PiWorkspaceSt
       const activeSessionName = displaySessionName(
         action.data.sessions.find((s) => s.id === action.data.activeSessionId)?.name
       );
-      const rawBaseTabs = state.activeProjectId !== action.data.activeProjectId ? [] : state.openTabs;
+      const sessionById = new Map(action.data.sessions.map((s) => [s.id, s]));
+      const restoredTabs: WorkspaceTab[] = [];
+      if (state.activeProjectId !== action.data.activeProjectId || state.openTabs.length === 0) {
+        const storedIds = readStoredProjectTabIds(action.data.activeProjectId);
+        const seen = new Set<string>();
+        for (const sid of storedIds) {
+          if (seen.has(sid)) continue;
+          const sess = sessionById.get(sid);
+          if (sess && sess.projectId === action.data.activeProjectId && !sess.archived) {
+            seen.add(sid);
+            restoredTabs.push({ kind: "main", sessionId: sess.id, title: displaySessionName(sess.name) });
+          }
+        }
+      }
+      const rawBaseTabs =
+        state.activeProjectId !== action.data.activeProjectId
+          ? restoredTabs
+          : state.openTabs.length > 0
+            ? state.openTabs
+            : restoredTabs;
       const baseTabs = !pruneByCatalog
         ? rawBaseTabs
         : rawBaseTabs.filter((tab) =>
@@ -2626,13 +2749,28 @@ function piReducerCore(state: PiWorkspaceState, action: PiAction): PiWorkspaceSt
       return { ...state, draft: res.nextDraft, recall: res.recall, composerEdit: state.composerEdit + 1 };
     }
 
-    case "add_attachment":
-      return state.attachments.some((a) => a.filename === action.attachment.filename)
-        ? state
-        : { ...state, attachments: [...state.attachments, action.attachment], composerEdit: state.composerEdit + 1 };
+    case "add_attachment": {
+      const id = action.attachment.id ?? nextClientId("att");
+      if (action.attachment.id && state.attachments.some((a) => a.id === id)) {
+        return state;
+      }
+      const normalized: PendingAttachment =
+        action.attachment.id === id ? action.attachment : { ...action.attachment, id };
+      return {
+        ...state,
+        attachments: [...state.attachments, normalized],
+        composerEdit: state.composerEdit + 1,
+      };
+    }
 
-    case "remove_attachment":
-      return { ...state, attachments: state.attachments.filter((a) => a.filename !== action.filename), composerEdit: state.composerEdit + 1 };
+    case "remove_attachment": {
+      const target = action.id ?? action.filename;
+      return {
+        ...state,
+        attachments: state.attachments.filter((a) => (a.id ?? a.filename) !== target),
+        composerEdit: state.composerEdit + 1,
+      };
+    }
 
     case "prompt_submitted": {
       const nowMs = resolveNowMs(action.nowMs);
@@ -2739,7 +2877,7 @@ function piReducerCore(state: PiWorkspaceState, action: PiAction): PiWorkspaceSt
       return { ...state, thinkingLevel: action.level, thinkingLevels: normalizeThinkingLevels(state.thinkingLevels, action.level) };
 
     case "set_modal":
-      return { ...state, modal: action.modal };
+      return { ...state, modal: action.modal, modalRequestId: state.modalRequestId + 1 };
 
     case "providers_updated": {
       const baseModels = action.refreshedModels ?? state.models;
